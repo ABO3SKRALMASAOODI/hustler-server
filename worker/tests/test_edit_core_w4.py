@@ -38,6 +38,37 @@ def test_caption_group_follows_its_source_across_a_cut():
     assert any(a <= 4. and b >= 12. for a, b in plan(revised))
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="requires ffmpeg")
+def test_stream_copy_ends_on_a_predicted_frame_without_losing_or_repeating_pictures(tmp_path):
+    import subprocess
+    import stitch
+
+    def encode(name, bframes):
+        path = str(tmp_path/name)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        "testsrc2=s=96x64:r=24:d=3", "-c:v", "libx264", "-threads", "1",
+                        "-g", "24", "-bf", str(bframes), "-sc_threshold", "0", path], check=True)
+        return path
+
+    source = encode("past.mp4", 0)
+    keys, ends = stitch.copy_boundaries(source)
+    assert .625 not in keys and .625 in ends
+    assert stitch.snap_windows([(.625, 1.)], keys, 3., copy_ends=ends) == [(.625, 1.)]
+    output = str(tmp_path/"joined.mp4")
+    parts = [("copy", 0., .625, 0.), ("copy", .625, 1.625, 1.375)]
+    stitch.assemble_offset(source, parts, [], source, 1.625, str(tmp_path), output)
+
+    def pictures(path):
+        raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, "-an",
+                                       "-fps_mode", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+        return np.frombuffer(raw, np.uint8).reshape(-1, 64, 96)
+
+    original = pictures(source)
+    np.testing.assert_array_equal(pictures(output), np.concatenate([original[:15], original[48:72]]))
+    _, reordered_ends = stitch.copy_boundaries(encode("reordered.mp4", 2))
+    assert reordered_ends is None
+
+
 def test_light_devices_keep_their_own_length_in_a_142_frame_beat():
     scene = {"dur_f": 160, "fps": 30, "items": []}
     for device, expected in ((light.filmburn, [130, 150]), (light.leak, [8, 44]),
