@@ -19,7 +19,7 @@ def test_sensitive_urls_and_values_are_not_stored():
     assert 'private' not in str(cleaned) and 'secret@example' not in str(cleaned)
 
 def test_enterprise_contact_signals_store_only_event_fields():
-    kinds = ['enterprise_email_open', 'enterprise_draft_copy']
+    kinds = ['enterprise_quote_cta', 'enterprise_email_open', 'enterprise_draft_copy']
     payload = data(events=[{'id': str(uuid.uuid4()), 'kind': kind, 'active_seconds': 5,
                             'body': 'private draft', 'recipient': 'private@example.com'} for kind in kinds])
     payload['page'] = '/subscribe?inquiry=private-input'
