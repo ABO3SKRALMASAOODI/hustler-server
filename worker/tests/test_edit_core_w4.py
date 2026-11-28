@@ -10,6 +10,34 @@ from scene.palette import light
 from typeset import shaping
 
 
+def test_caption_group_follows_its_source_across_a_cut():
+    import copy
+    import stitch
+    from timeline import Timeline
+
+    group = {"id": "__captions_0", "template": "caption_motion", "_synthetic": True,
+             "start": 5., "end": 13., "layer": "below_captions",
+             "params": {"cues": [{"s": 0., "e": 8., "w": [{"t": "Поймай", "s": 0., "e": 1.}]}]}}
+    old = {"keep": [[0., 20.]], "motion": [group]}
+    new = {"keep": [[1., 20.]], "motion": [dict(group, id="__captions_1", start=4., end=12.)]}
+    prev, now = Timeline(old["keep"]), Timeline(new["keep"])
+    def plan(film):
+        return stitch.plan_timeline(old, film, prev, now, now.out_duration, [], [])[0]
+
+    assert plan(new) == []
+    assert not stitch._item_windows(new, now, 20.)
+    piece = stitch.window_edl(new, now, 6., 7.)
+    clipped = piece["motion"][0]
+    assert (clipped["phase_s"], clipped["full_duration_s"]) == (2., 8.)
+    assert clipped["params"] == group["params"]
+
+    revised = copy.deepcopy(new)
+    revised["motion"][0]["params"]["cues"][0]["w"][0]["t"] = "Уклон"
+    assert any(a <= 4. and b >= 12. for a, b in plan(revised))
+    revised["motion"] = []
+    assert any(a <= 4. and b >= 12. for a, b in plan(revised))
+
+
 def test_light_devices_keep_their_own_length_in_a_142_frame_beat():
     scene = {"dur_f": 160, "fps": 30, "items": []}
     for device, expected in ((light.filmburn, [130, 150]), (light.leak, [8, 44]),
