@@ -51,3 +51,30 @@ def test_legacy_checkpoint_with_missing_receipt_adopts_existing_preview(monkeypa
     assert len(calls)==1 and ctx.last_preview['storage_key']=='existing.mp4'
     agent_loop._auto_render_if_needed(ctx,None,1,{})
     assert len(calls)==1
+
+
+def test_turn_end_render_still_running_is_not_a_refusal_in_the_feed(monkeypatch):
+    """Ticket #1994: the turn-end auto preview of a long film outlived the
+    turn's render wait. The feed must say it is rendering, not log a refusal;
+    the internal receipt still names the job the request is waiting on."""
+    import read_tools
+    ctx=context();ctx.job={'id':11};ctx.turn_start_edl=None
+    ctx.rendered_versions=set();ctx.versions_written=[47]
+    msg=('PREREQUISITE: complete preview for EDL v47 is still running as job 140528. '
+         'Call wait_for_job(job_id=140528), then render_preview(complete=true) '
+         'to adopt and review the existing result. Do not restart the edit.')
+    monkeypatch.setattr(agent_loop.agent_tools,'render_preview',lambda c,**k: msg)
+    rows=[]
+    monkeypatch.setattr(agent_loop,'_activity',lambda db,sid,name,args,result,**k: rows.append(
+        read_tools.activity_row(name,args,result,**k)))
+    _latest,note=agent_loop._auto_render_if_needed(ctx,None,1,{})
+    content,meta=rows[0]
+    assert meta['tool_outcome']['status']=='success'
+    assert 'still rendering (job 140528)' in content and 'wait_for_job' not in content
+    assert 'attach automatically' in note
+    assert ctx.turn_tool_outcomes[-1]['pending_job_id']==140528
+
+
+def test_turn_end_real_render_failure_still_reaches_the_feed(monkeypatch):
+    msg='CORRECTION NEEDED: the render failed on clip 3.'
+    assert agent_loop._auto_render_feed_text(msg, 5)==msg

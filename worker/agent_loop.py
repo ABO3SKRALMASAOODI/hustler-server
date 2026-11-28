@@ -3741,6 +3741,31 @@ def _restore_terminal_preview_failure(ctx, worker_db):
     return ctx.terminal_preview_recovery
 
 
+_RENDER_IN_FLIGHT = re.compile(r"is still running as job (\d+)")
+
+
+def _auto_render_feed_text(result, version):
+    """What the turn-end auto preview writes to the activity feed.
+
+    Ticket #1994 (28 Nov 2026, project 6375): a 24-minute film's complete
+    preview takes about 24 minutes on the box, longer than the turn's
+    900 s render wait, so the turn-end auto preview came back with the
+    model-facing "PREREQUISITE: ... still running as job 140528. Call
+    wait_for_job ...". That sentence landed in the customer's feed and was
+    counted as a refused tool call, although nothing was refused: the render
+    kept going and reached the player by itself 9 minutes later
+    (project.latest_preview). At the turn's end there is no model left to
+    call wait_for_job, so the feed says what is true: the render is running
+    and attaches when it finishes. The internal receipt keeps the job id."""
+    text = str(result or "")
+    match = _RENDER_IN_FLIGHT.search(text)
+    if not match or agent_tools.tool_outcome_mod.from_legacy(
+            text).status != "prerequisite":
+        return result
+    return (f"Preview v{version} is still rendering (job {match.group(1)}); "
+            "it attaches to the player automatically when it finishes.")
+
+
 def _auto_render_if_needed(ctx, worker_db, session_id, timings,
                            turn_deadline=None):
     """If the EDL changed this turn without a successful render_preview,
@@ -3782,7 +3807,8 @@ def _auto_render_if_needed(ctx, worker_db, session_id, timings,
             ctx.autorendering = False
         timings["auto_render_s"] = round(time.monotonic() - t0, 2)
         _activity(worker_db, session_id, "render_preview",
-                  {"auto": "model skipped it"}, result,
+                  {"auto": "model skipped it"},
+                  _auto_render_feed_text(result, latest["version"]),
                   edl_version=latest["version"])
         # The same tool the editor calls, so this render corrects a failed
         # call of it. Unrecorded, that delivered turn stayed "partial".
