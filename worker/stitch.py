@@ -31,6 +31,7 @@ that come out the wrong length. `plan` returning None is the normal case
 for a structural edit and costs nothing.
 """
 
+from bisect import bisect_right
 import json
 import math
 import os
@@ -1614,11 +1615,12 @@ def _complement(spans, dur):
 
 
 def snap_parts(windows, runs, kfs, out_duration, forbidden_new,
-               forbidden_prev_animated):
+               forbidden_prev_animated, copy_ends=None):
     """The final alternating plan: [("copy", a, b, d) | ("win", a, b)].
 
-    Copies can only start and stop where the PREVIOUS file has a keyframe
-    (a + d must be a keyframe time), so copies SHRINK inward to the nearest
+    Copies start at a keyframe in the previous file. When its packets have
+    no forward dependencies a copy can stop at any measured packet boundary.
+    Otherwise both ends need keyframes. Copies shrink inward to the nearest
     usable keyframe and the re-encode windows absorb the slack — the inverse
     of round 93's outward window snap, with per-boundary offsets. A boundary
     also refuses to land inside any forbidden zone on either clock. Copies
@@ -1628,6 +1630,7 @@ def snap_parts(windows, runs, kfs, out_duration, forbidden_new,
     if not kfs:
         return None
     kfs = sorted(kfs)
+    ends = copy_ends or kfs
 
     def _ok_boundary(t, d):
         for a, b in forbidden_new:
@@ -1648,10 +1651,13 @@ def snap_parts(windows, runs, kfs, out_duration, forbidden_new,
             ka = min(cands) if cands else None
         kb = b if abs(b - out_duration) < 1e-6 else None
         if kb is None and ka is not None:
-            cands = [k - d for k in kfs if k - d <= b + 0.002]
-            cands = [t for t in cands if t > ka + 0.01
-                     and _ok_boundary(t, d)]
-            kb = max(cands) if cands else None
+            for i in range(bisect_right(ends, b + d + .002) - 1, -1, -1):
+                boundary = ends[i] - d
+                if boundary <= ka + .01:
+                    break
+                if _ok_boundary(boundary, d):
+                    kb = boundary
+                    break
         if ka is None or kb is None or kb - ka < _MIN_COPY_S:
             win.append((a, b))
             continue
@@ -1729,6 +1735,36 @@ def assemble_offset(prev_local, parts, piece_paths, audio_path,
 
 # ---------------------------------------------------------------- assembly --
 
+def copy_boundaries(path):
+    """Read packet entry and exit points from the exact encoded prior picture."""
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                            "-show_entries", "packet=pts_time,flags:stream=codec_name,has_b_frames",
+                            "-of", "json", path], capture_output=True, text=True, timeout=120)
+    if probe.returncode == 0:
+        report = json.loads(probe.stdout)
+        packets = report.get("packets") or []
+        stream = next(iter(report.get("streams") or []), {})
+        times, keys = [], []
+        ordered = stream.get("codec_name") == "h264" and stream.get("has_b_frames") == 0
+        for packet in packets:
+            try:
+                pts = float(packet["pts_time"])
+            except (KeyError, TypeError, ValueError):
+                ordered = False
+                continue
+            if not math.isfinite(pts):
+                ordered = False
+                continue
+            if times and pts <= times[-1]:
+                ordered = False
+            times.append(pts)
+            if "K" in packet.get("flags", ""):
+                keys.append(pts)
+        if keys:
+            return sorted(keys), times if ordered else None
+    return keyframe_times(path), None
+
+
 def keyframe_times(path):
     r = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -1753,7 +1789,7 @@ def keyframe_times(path):
     return sorted(out)
 
 
-def snap_windows(windows, kfs, file_dur, forbidden=()):
+def snap_windows(windows, kfs, file_dur, forbidden=(), copy_ends=None):
     """Snap each (a, b) OUTWARD to keyframe times of the previous preview.
 
     A cut boundary must satisfy TWO masters: stream copy can only start and
@@ -1770,14 +1806,9 @@ def snap_windows(windows, kfs, file_dur, forbidden=()):
 
     out = []
     for a, b in windows:
-        lo = [k for k in kfs if k <= a + 0.001] or [0.0]
-        ka = lo[-1]
-        while _in_zone(ka):
-            lo = lo[:-1]
-            if not lo:
-                ka = 0.0
-                break
-            ka = lo[-1]
+        ends = copy_ends or kfs
+        ka = next((ends[i] for i in range(bisect_right(ends, a + .001) - 1, -1, -1)
+                   if not _in_zone(ends[i])), 0.)
         hi = [k for k in kfs if k >= b - 0.001] or [file_dur]
         kb = hi[0]
         while _in_zone(kb):
