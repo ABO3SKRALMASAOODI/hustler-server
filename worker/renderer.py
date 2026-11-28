@@ -10389,10 +10389,10 @@ def _timeline_stitch(job_id, prev_edl, new_edl, tl_prev, tl_new, index,
     prev_local = _job_cached_source(prev_asset["storage_key"], workdir)
     if not prev_local:
         prev_local = _fetch_into(workdir, prev_asset["storage_key"], "prevpv")
-    kfs = stitch.keyframe_times(prev_local)
+    kfs, copy_ends = stitch.copy_boundaries(prev_local)
     runs = stitch.carve_runs(runs, [(a, b) for a, b in expanded])
     parts = stitch.snap_parts(expanded, runs, kfs, dur_out,
-                              item_spans + junction_zones, [])
+                              item_spans + junction_zones, [], copy_ends=copy_ends)
     if parts is None:
         print(f"[render {job_id}] stitch(timeline): full render (snap gave "
               "up)", flush=True)
@@ -10603,10 +10603,10 @@ def _stitched_preview(job_id, new_row, prev_row, prev_asset, index,
         # and karaoke included. Attempts 2-4 on a dynamic-caption project
         # proved no boundary policy can dodge events that tile the whole
         # program; timestamp-true burning removes the problem instead.
-        kfs = stitch.keyframe_times(prev_local)
+        kfs, copy_ends = stitch.copy_boundaries(prev_local)
         snapped = stitch.snap_windows(
             expanded, kfs, file_dur,
-            forbidden=item_spans + junction_zones)
+            forbidden=item_spans + junction_zones, copy_ends=copy_ends)
         if snapped is None:
             print(f"[render {job_id}] stitch: full render (keyframe snap "
                   "gave up)", flush=True)
