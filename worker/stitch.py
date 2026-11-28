@@ -151,6 +151,26 @@ def _footage_composite(edl):
     return False
 
 
+def _browser_caption(item):
+    return item.get("_synthetic") and item.get("template") == "caption_motion"
+
+
+def _caption_compositions(edl):
+    """Compare rendered browser groups on their own clocks, including all neighbouring cues."""
+    authored, events = [], []
+    for item in edl.get("motion") or []:
+        if not _browser_caption(item):
+            authored.append(item)
+            continue
+        # Segment numbers can move after a cut. The template draws from its
+        # parameters and local clock, including the whole group's line layout.
+        appearance = {k: v for k, v in item.items() if k not in
+                      {"id", "start", "end", "_synthetic", "footprint"}}
+        events.append((float(item["start"]), float(item["end"]),
+                       json.dumps(appearance, sort_keys=True)))
+    return (dict(edl, motion=authored), events) if events else (edl, [])
+
+
 def _item_windows(edl, tl, duration):
     """[(a, b, kind)] output spans of every changeable item in this EDL."""
     out = []
@@ -161,7 +181,10 @@ def _item_windows(edl, tl, duration):
     for v in (edl.get("vectors") or []):
         out.append((float(v["start"]), float(v["end"]), "vector"))
     for m in (edl.get("motion") or []):
-        out.append((float(m["start"]), float(m["end"]), "motion"))
+        # window_edl keeps the full caption composition and its animation
+        # phase. A patch can start inside an unchanged group.
+        if not _browser_caption(m):
+            out.append((float(m["start"]), float(m["end"]), "motion"))
     fx = edl.get("effects") or {}
     for card in fx.get("picture_cards") or []:
         out.append((float(card["start"]), float(card["end"]), "picture_card"))
@@ -1377,6 +1400,8 @@ def plan_timeline(prev_edl, new_edl, tl_prev, tl_new, out_duration,
     cap_events_*: [(start, end, payload)] caption events of each program's
     full ASS (renderer builds both — captions burn on the output clock, so
     equality has to be CHECKED, never assumed)."""
+    prev_edl, browser_prev = _caption_compositions(prev_edl)
+    new_edl, browser_new = _caption_compositions(new_edl)
     if ((prev_edl.get("captions") != new_edl.get("captions")
          or prev_edl.get("caption_mutes") != new_edl.get("caption_mutes"))
             and (cap_events_prev is None or cap_events_new is None)):
@@ -1525,6 +1550,9 @@ def plan_timeline(prev_edl, new_edl, tl_prev, tl_new, out_duration,
     if cap_events_prev or cap_events_new:
         carve += caption_mismatch_spans(
             runs, cap_events_prev or [], cap_events_new or [], out_duration)
+    if browser_prev or browser_new:
+        carve += caption_mismatch_spans(
+            runs, browser_prev, browser_new, out_duration, tol=.001)
 
     runs = carve_runs(runs, carve)
     covered = _merge_spans([(a, b) for a, b, _d in runs])
@@ -1537,11 +1565,10 @@ def plan_timeline(prev_edl, new_edl, tl_prev, tl_new, out_duration,
             for a, b in windows], runs, None
 
 
-def caption_mismatch_spans(runs, prev_events, new_events, out_duration):
+def caption_mismatch_spans(runs, prev_events, new_events, out_duration, tol=.05):
     """Spans of the NEW clock where the two programs' burned captions are
     NOT the same picture modulo the run's shift."""
     bad = []
-    tol = 0.05
     for a, b, d in runs:
         prev_here = [(s, e, p) for s, e, p in prev_events
                      if s < b + d and e > a + d]
