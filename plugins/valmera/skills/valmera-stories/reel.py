@@ -957,8 +957,21 @@ def card_lines(text, px_of, px_min=CARD_PX_MIN, one_line_px=CARD_ONE_LINE_PX, ma
     import itertools
     toks = str(text or "").split()
     one = float(px_of(" ".join(toks)))
-    if len(toks) <= 1 or one >= one_line_px:
-        return ([" ".join(toks)] if toks else []), max(px_min, one)
+    if not toks or one >= one_line_px:
+        return ([" ".join(toks)] if toks else []), one
+    # The balanced headline layout has a preferred line count. A full spoken
+    # sentence can need more rows at the reading size than a headline does.
+    rows = []
+    current = ""
+    for token in toks:
+        candidate = (current + " " + token).strip()
+        if current and px_of(candidate) < px_min:
+            rows.append(current)
+            current = ""
+        current = (current + " " + token).strip()
+    rows.append(current)
+    if len(rows) > max_lines or any(px_of(row) < px_min for row in rows):
+        return rows, min(float(px_of(row)) for row in rows)
     best = ([" ".join(toks)], one)
     for k in range(2, min(max_lines, len(toks)) + 1):
         best_k = None

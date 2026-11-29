@@ -1023,6 +1023,17 @@ def test_a_long_name_is_set_on_balanced_lines_never_one_word_stranded():
     assert R.card_lines("", px_of)[0] == []
 
 
+def test_a_spoken_sentence_wraps_beyond_four_lines_at_the_measured_width():
+    text = ("HE GIVES YOU BOTH FIGURES IN ONE BREATH. IT’S EASY TO LOSE TRACK OF "
+            "WHICH ONE COUNTS PEOPLE AND WHICH ONE MEASURES SAVINGS.")
+    def measured_size(line):
+        return 1200 / max(1, len(line))
+    rows, size = R.card_lines(text, measured_size)
+    assert " ".join(rows) == text
+    assert len(rows) > 4 and size >= R.CARD_PX_MIN
+    assert all(size <= measured_size(row) for row in rows)
+
+
 def test_a_card_on_a_device_line_keeps_the_palette_and_the_gate_runs_over_the_real_shots_only(tmp_path):
     sc = _fit_script(n=5, words=16)
     for s in sc["segments"]:
