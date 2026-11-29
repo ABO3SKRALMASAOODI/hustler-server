@@ -474,7 +474,7 @@ LEDGER_SCHEMA = {
                 "where": {"type": "string", "description": "Where to check: the whole film, a stretch such as 0-5 s, or digest ids."},
                 "pass": {"type": "string", "description": "What a checker must see on the rendered film, or read in the reply, to call it done."},
                 "otherwise": {"type": "string",
-                              "description": "What the customer said to do instead when this ask can't be done (explain why and stop, keep the presenter on screen), in their words. Empty when they gave no alternative."},
+                              "description": "Copy the customer's exact, contiguous words for an explicit alternative, in their original language. Empty when they gave no alternative. A contract paraphrase is not a quotation."},
             }}},
     },
 }
@@ -482,6 +482,8 @@ LEDGER_SCHEMA = {
 LEDGER_SYSTEM = """You read what a customer typed to a video editor and list each thing they asked for: the ask ledger. You don't edit anything.
 
 Read the contract alongside the customer's words. Resolve a short answer against the last question the editor asked. Account for each earlier ask in previous. Carry unfinished work through complaints, clarifications and track selections. Reopen a completed ask if the customer disputes the result. Drop an unfinished ask when the customer withdraws or supersedes it. Include every carried or reopened ask in asks. Distinguish the requested outcome from whatever happens to be on the timeline now.
+
+The customer's words supply every requested outcome and alternative. Keep the visual pass condition about the visual result. Inventory and available editing techniques inform how to produce that result. A lack of ready-made footage is not a customer condition. Use an available uploaded photograph when it supplies the requested on-screen look, and describe the result as an animated photograph if that is what was made.
 
 One ask per thing they really asked for, none invented, none merged away. A list of five wishes is five asks. Small talk, thanks and descriptions of the upload are not asks. What they asked to keep or avoid is an ask of kind keep. A question is an ask of kind answer. An ask with a condition and its alternative ("make X; if you can't, explain why and stop") is one ask: the alternative goes in its otherwise, never in an ask of its own, and when the alternative covers several asks each of them carries it. A qualifier of an ask (what is not enough, what it must look like, how long) is part of that ask's pass, not a keep of its own.
 
@@ -600,6 +602,25 @@ def build(ctx, request, history=None, edl=None):
             current.append({"said": req["quote"], "want": want, "pass": want,
                             "kind": {"preserve": "keep", "inspect": "answer"}.get(req.get("action"), "edit")})
     ledger = settle(dict(value, asks=current), edl, usage, source_keys={r["key"] for r in own})
+    # Verify the provenance of a quoted alternative. An editor or contract can
+    # suggest a workaround, but only the customer's words can make it an ask.
+    customer_texts = [str(request), *(str(row.get("content") or "") for row in (history or [])
+                                      if row.get("role") == "user"),
+                      *(str(req["quote"]) for req in requirements if req.get("quote")
+                        and not str(req.get("id", "")).startswith("system:")),
+                      *(old["otherwise_source"] for old in previous if old.get("otherwise_source"))]
+    for ask in ledger["asks"]:
+        alternative = ask["otherwise"].strip()
+        if alternative:
+            quoted = " ".join(alternative.casefold().split())
+            source = next((text for text in customer_texts if quoted in " ".join(text.casefold().split())), None)
+            if source is not None:
+                ask["otherwise_source"] = alternative
+            else:
+                # The same invented condition can also appear in the model's
+                # want, pass and location. Rebuild those from the requested words.
+                words = ask["said"] or str(request)
+                ask.update(want=words, otherwise="", where=ask["span"], **{"pass": words})
     ledger["previous"] = list(decisions.values())
     if ledger["previous"]:
         print("[asks] prior asks: " + ", ".join(
@@ -1498,7 +1519,7 @@ def repair_note(ledger, verdict, extra=""):
                  "ones that serve the request.\n" + "\n".join(bad))
     if extra:
         head += "\n" + extra
-    return (head + "\nDo them now on the current version and render: the check reads the new render "
+    return (head + "\nBuild on the parts the current film already delivers. If the exact technique is unavailable, keep the closest requested result in the film and describe what it actually shows. Do the remaining work on the current version and render: the check reads the new render "
                    "again, and you keep going until the film does what was asked. Only an ask that no tool "
                    "can do at all goes in the reply, with the reason. When the measurements show there is "
                    "nothing of the kind the ask wants removed (0.0 s of dead air, no filler words), the film "

@@ -97,7 +97,12 @@ unfulfilled editing instructions. Complete those when supplied in the history.
 An explicit later analysis-only or conflicting request still takes precedence.
 For a focused revision, inherit compatible preservation constraints, not earlier
 creative changes that would violate the latest instruction to keep those parts
-unchanged. An explicit conditional request to explain a missing capability and
+unchanged. Read the supplied visual assets alongside the customer's words. A
+photograph is available picture material: when the customer requests that look
+on screen, the editor can put the photograph in motion over the original sound.
+Describe the requested visual outcome. Tool limitations, guesses about missing
+footage and the editor's proposed workarounds are not customer requirements.
+An explicit conditional request to explain a missing capability and
 stop can be fulfilled by that truthful explanation; do not make the unavailable
 alternative an unconditional editing requirement.
 Retain explicit acceptable alternatives and their conditions within the same
@@ -246,8 +251,18 @@ def _call(ctx, name, schema, system, evidence):
     tool = {"type": "function", "function": {
         "name": name, "description": "Record the requested structured result.",
         "parameters": schema, "strict": True}}
-    messages = [{"role": "system", "content": system},
-                {"role": "user", "content": json.dumps(evidence, ensure_ascii=False, default=str)}]
+    evidence = dict(evidence)
+    pictures = evidence.pop("upload_frames", [])
+    content = json.dumps(evidence, ensure_ascii=False, default=str)
+    if pictures:
+        content = [{"type": "text", "text": content}]
+        for key, path in pictures:
+            try:
+                image = llm.image_part(path)
+            except OSError:
+                continue
+            content.extend([{"type": "text", "text": f"Customer upload {key}"}, image])
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
     # The plan's model when only the editing turn was upgraded
     # (model_budget): its forced tool call is kept (llm.helper_lane).
     client, model = llm.helper_lane(ctx)
@@ -337,6 +352,11 @@ def ensure(ctx):
                                                 getattr(ctx, "index", None))
     except Exception:  # noqa: BLE001 - the EDL alone still reads
         pass
+    from score import patch
+    references = patch._own_media(ctx, evidence["current_edl"], include_references=True, kinds=("image_ref",))
+    if references:
+        evidence["uploaded_pictures"] = [{k: v for k, v in r.items() if k != "frame"} for r in references]
+        evidence["upload_frames"] = [(r["key"], r["frame"]) for r in references if r.get("frame")]
     if getattr(ctx, "request_edit_origin", None):
         evidence["current_edit_origin"] = ctx.request_edit_origin
     if getattr(ctx, "operator_instruction", None):
