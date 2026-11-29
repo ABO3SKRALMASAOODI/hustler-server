@@ -42,3 +42,70 @@ def test_other_failures_and_types_are_not_escalated():
                                          RuntimeError("x"), _decision("invalid_edl"), 1)
     assert not main._escalate_oom_render(FakeDb(), {"id": 1, "type": "agent_turn", "payload": {}},
                                          RuntimeError("x"), _decision("executor_memory"), 1)
+
+
+# --- #438 / #2093 (30 Nov 2026): the orphan guardian escalates too ---------
+# Job 140821 (p6406, 29 Nov) was OOM-killed on a 5 GiB box slot and settled
+# by reconcile_remote_execution, which failed it outright: the agent then
+# stripped 24 overlays and 6 sounds from the customer's edit to make it fit.
+
+import db as dbx
+
+
+OOM_ENVELOPE = {
+    "error": ("ffmpeg was killed by the out-of-memory killer (exit -9; 1 "
+              "kernel OOM kill(s) during the encode): this render's filter "
+              "graph needs more memory than the executor has."),
+    "retryable": False,
+    "failure": {"kind": "executor_memory", "retryable": False,
+                "max_attempts": 0, "agent_repairable": True},
+    "timings": {},
+}
+
+
+class GuardianDb:
+    def __init__(self):
+        self.calls = []
+
+    def run(self, fn, *args):
+        self.calls.append(fn)
+        if fn is dbx.get_job:
+            return {"state": "running"}
+        return True
+
+
+def _row(payload, job_type="preview"):
+    return {"provider": "box", "call_id": "bx-preview-p6406-35fc504c3b0873c9cba9",
+            "function_name": "interactive", "job_id": 140821,
+            "total_claims": 1, "type": job_type, "project_id": 6406,
+            "user_id": 3555, "attempts": 1, "payload": payload}
+
+
+def _settled_oom(monkeypatch):
+    monkeypatch.setattr(remote, "_cloudflare_status", lambda *_a, **_k: {
+        "status": "failed", "envelope": dict(OOM_ENVELOPE)})
+    monkeypatch.setattr(remote, "check_executor_version", lambda quiet=True: "")
+
+
+def test_guardian_escalates_an_oom_preview_to_the_batch_lane(monkeypatch):
+    _settled_oom(monkeypatch)
+    db = GuardianDb()
+    event = remote.reconcile_remote_execution(
+        db, _row({"execution_provider": "box"}))
+    assert event["status"] == "requeued"
+    assert dbx.escalate_render_lane in db.calls
+    assert dbx.finish_job not in db.calls
+
+
+def test_guardian_fails_an_oom_preview_already_on_the_batch_lane(monkeypatch):
+    _settled_oom(monkeypatch)
+    db = GuardianDb()
+    event = remote.reconcile_remote_execution(
+        db, _row({"execution_provider": "box", "force_lane": "batch"}))
+    assert event["status"] == "failed"
+    assert dbx.escalate_render_lane not in db.calls
+    assert dbx.finish_job in db.calls
+
+
+def test_main_and_guardian_share_one_rule():
+    assert main.OOM_ESCALATE_TYPES is remote.OOM_ESCALATE_TYPES

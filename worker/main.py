@@ -430,30 +430,15 @@ def _resume_agent_after_infra(worker_db, job, err, lease_claim):
     return True
 
 
-OOM_ESCALATE_TYPES = {"preview", "preview_check", "filmstrip", "frames"}
+OOM_ESCALATE_TYPES = remote.OOM_ESCALATE_TYPES
 
 
 def _escalate_oom_render(worker_db, job, err, decision, lease_claim):
-    """An encode the kernel OOM-killed on the 8 GiB interactive lane runs
-    again ONCE on the 12 GiB batch lane instead of failing (job 111131,
-    26 Oct 2026). Re-running the same graph on the same lane would fail the
-    same way; the batch image is a superset of the interactive one."""
-    if decision.kind != "executor_memory" \
-            or job.get("type") not in OOM_ESCALATE_TYPES \
-            or (job.get("payload") or {}).get("force_lane"):
-        return False
-    try:
-        moved = worker_db.run(dbx.escalate_render_lane, job["id"],
-                              lease_claim, err, "batch")
-    except Exception as exc:
-        print(f"[job {job['id']}] OOM escalation could not requeue "
-              f"({str(exc)[:120]})", flush=True)
-        return False
-    if moved:
-        worker_db.run(dbx.bump_metric, "oom_render_escalated")
-        print(f"[job {job['id']}] out of memory on its lane; requeued once on "
-              "the batch lane (12 GiB)", flush=True)
-    return bool(moved)
+    """An OOM-killed render runs again ONCE on the batch lane (job 111131).
+    The rule lives in remote.escalate_oom_render so the orphan guardian,
+    which settles calls whose dispatcher went away, takes it too (#438)."""
+    return remote.escalate_oom_render(worker_db, job, err, decision,
+                                      lease_claim)
 
 
 def _box_turn_executor_dead(job, err, decision):

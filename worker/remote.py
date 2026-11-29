@@ -1145,6 +1145,43 @@ def _orphan_unspent_counter(job, exc, decision):
     return None
 
 
+OOM_ESCALATE_TYPES = {"preview", "preview_check", "filmstrip", "frames"}
+
+
+def escalate_oom_render(worker_db, job, err, decision, lease_claim):
+    """An encode the kernel OOM-killed on its lane runs again ONCE on the
+    batch lane (12 GiB on the box, against 3-5 GiB interactive slots)
+    instead of failing (job 111131, 26 Oct 2026). Re-running the same graph
+    on the same lane would fail the same way; the batch image is a superset
+    of the interactive one.
+
+    Both settlers of a call use it: the attached dispatcher (main.py) and
+    the orphan guardian (reconcile_remote_execution). Until 30 Nov 2026
+    only the first did, so a preview the guardian settled failed outright
+    (job 140821, p6406, 29 Nov) and the agent stripped 24 overlays and 6
+    sounds from the customer's edit to make it fit the small slot (#2093).
+    """
+    if decision.kind != "executor_memory" \
+            or job.get("type") not in OOM_ESCALATE_TYPES \
+            or (job.get("payload") or {}).get("force_lane"):
+        return False
+    try:
+        moved = worker_db.run(dbx.escalate_render_lane, job["id"],
+                              lease_claim, err, "batch")
+    except Exception as exc:
+        print(f"[job {job.get('id')}] OOM escalation could not requeue "
+              f"({str(exc)[:120]})", flush=True)
+        return False
+    if moved:
+        try:
+            worker_db.run(dbx.bump_metric, "oom_render_escalated")
+        except Exception:
+            pass
+        print(f"[job {job.get('id')}] out of memory on its lane; requeued "
+              "once on the batch lane", flush=True)
+    return bool(moved)
+
+
 def reconcile_remote_execution(worker_db, row):
     """Observe one durable provider call after its dispatcher disappeared.
 
@@ -1247,6 +1284,8 @@ def reconcile_remote_execution(worker_db, row):
             # relaunched it): this observation is stale; never fail the
             # claim another call is serving.
             return {"status": "superseded", "job": job, "error": exc}
+        if escalate_oom_render(worker_db, job, exc, decision, claim):
+            return {"status": "requeued", "job": job, "error": exc}
         if decision.retryable and job["attempts"] < decision.max_attempts:
             requeued = worker_db.run(
                 dbx.requeue_job, job_id, exc, claim)
@@ -1309,6 +1348,8 @@ def reconcile_remote_execution(worker_db, row):
             if worker_db.run(dbx.defer_unlaunched_cloudflare_busy, job_id,
                              claim, exc, limit, counter=counter):
                 return {"status": "requeued", "job": job, "error": exc}
+        if escalate_oom_render(worker_db, job, exc, decision, claim):
+            return {"status": "requeued", "job": job, "error": exc}
         if failure_policy.defer_prerequisite(
                 worker_db, job, exc, decision, claim):
             return {"status": "requeued", "job": job, "error": exc}
