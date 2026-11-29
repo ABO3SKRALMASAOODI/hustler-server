@@ -1415,6 +1415,17 @@ DEVICE_BRIEF = {
 }
 
 
+def normalize_picture_cues(script):
+    """Accept one cue or a sequence in both newly written and saved scripts."""
+    for segment in script.get("segments") or []:
+        cues = segment.get("see") or []
+        if not isinstance(cues, list):
+            cues = [cues]
+        segment["see"] = [dict(thing=cue) if isinstance(cue, str) else cue
+                          for cue in cues if isinstance(cue, (dict, str)) and cue]
+    return script
+
+
 def write(ctx, idea, card, rc, sheet, proof, inventory, notes=None):
     mode = format_of(dict(idea_full=idea), ctx.args)
     system = story_chain.WRITE + """
@@ -1444,6 +1455,7 @@ export plays. The voice leaves the recorded passages clear."""
         prompt = content + [dict(type="text", text=repair)] if repair else content
         return ask(system, prompt, what="write recorded story", effort="high")
     sc, use = story_chain.write_segments(sheet, request)
+    normalize_picture_cues(sc)
     sc["recording_pictures_only"] = mode == "showcase" or not inventory["pictures"]
     roles = {seg["role"]: i for i, seg in enumerate(sc["segments"])}
     sc.update(format=mode, hook_line=sc["segments"][0]["say"], close_line=sc["segments"][-1]["say"],
@@ -2668,7 +2680,7 @@ def external_footage(ctx, script, pack, durs, anchors, reel_kw, spend):
 
 
 def supply(ctx, script):
-    sc = script["script"]
+    sc = normalize_picture_cues(script["script"])
     sup_dir = ctx.supply
     os.makedirs(sup_dir, exist_ok=True)
     os.environ["TMPDIR"] = ctx.tmp
@@ -3832,7 +3844,7 @@ def score(ctx, script):
     if script["script"].get("format") == "showcase" and not script["script"].get("segments"):
         return showcase_score(ctx, script, pack)
     d = W3.direction_of(ctx)
-    sc = json.loads(json.dumps(script["script"]))
+    sc = json.loads(json.dumps(normalize_picture_cues(script["script"])))
     aim, pace_rec = content_pace(pack, sc)
     knobs = {k: v for k, v in d.items() if k not in ("script", "why", "alien")}
     knobs.setdefault("aim_s", aim)

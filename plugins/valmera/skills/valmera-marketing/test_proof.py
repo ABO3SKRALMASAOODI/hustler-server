@@ -720,6 +720,14 @@ def test_verified_export_titles_fill_their_own_anchors_and_only_missing_lines_re
         str(tmp_path / "footage/kept.mp4"), str(tmp_path / "footage_plain/kept.mp4")]
 
 
+def test_single_picture_cue_keeps_the_subject_and_its_spoken_moment():
+    cue = dict(thing="the recorded correction", moment="when Cuban says GPUs", still_only=False)
+    script = dict(segments=[dict(see=cue), dict(see=[cue, "the upload"]), {}])
+    P.normalize_picture_cues(script)
+    assert [s["see"] for s in script["segments"]] == [[cue], [cue, dict(thing="the upload")], []]
+    assert P.normalize_picture_cues(script)["segments"][0]["see"] == [cue]
+
+
 def test_showcase_passes_the_requested_music_setting_to_the_finisher(tmp_path, monkeypatch):
     from types import SimpleNamespace
     (tmp_path / "script.json").write_text("{}")
