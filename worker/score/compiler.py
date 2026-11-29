@@ -2426,16 +2426,27 @@ def camera_gate(ctx, b):
         z = ref.get("zoom")
         if not (ref.get("crop") or ref.get("cam") or (isinstance(z, (int, float)) and not isinstance(z, bool) and z > 1)):
             continue
-        key = f"{b.id}.p{j}"
-        ctx.wrote["camera"] = ctx.wrote.get("camera", 0) + 1
-        ev, why = taste.read_for(ctx, b, ref.get("for"), "camera")
-        bound = taste.bound_by(ctx, key, "camera") or (ev["ask"] if ev and ev["kind"] == "ask" else None)
-        gone = _gone(ctx, key, "camera", bound) or (("unearned", why) if ev is None and not bound else None)
-        if gone:
-            ctx.taste_rows.append({"id": key, "did": gone[0], "why": gone[1], "dept": "camera"})
-            continue
-        ref["_cam"] = key
-        ctx.devices[key] = {"id": key, "dept": "camera", "g": "cam", "b": b.id, "ev": ev, "bound": bound or None, "cam_key": True}
+        earn_camera(ctx, b, ref, f"{b.id}.p{j}")
+
+
+def earn_camera(ctx, b, ref, key):
+    """A crop, a camera move or a zoom on the take stands when its line names the event it answers (`for`);
+    one that doesn't keeps the take at the film's own scale (take_crop). Marks the ref `_cam` when it stands."""
+    from . import taste
+    if ref.get("asset") != "main" or ref.get("_view") is not None:
+        return
+    z = ref.get("zoom")
+    if not (ref.get("crop") or ref.get("cam") or (isinstance(z, (int, float)) and not isinstance(z, bool) and z > 1)):
+        return
+    ctx.wrote["camera"] = ctx.wrote.get("camera", 0) + 1
+    ev, why = taste.read_for(ctx, b, ref.get("for"), "camera")
+    bound = taste.bound_by(ctx, key, "camera") or (ev["ask"] if ev and ev["kind"] == "ask" else None)
+    gone = _gone(ctx, key, "camera", bound) or (("unearned", why) if ev is None and not bound else None)
+    if gone:
+        ctx.taste_rows.append({"id": key, "did": gone[0], "why": gone[1], "dept": "camera"})
+        return
+    ref["_cam"] = key
+    ctx.devices[key] = {"id": key, "dept": "camera", "g": "cam", "b": b.id if b is not None else None, "ev": ev, "bound": bound or None, "cam_key": True}
 
 
 def film_seats(ctx):
@@ -5349,6 +5360,252 @@ def run_gestures(ctx):
 RAW_KINDS = {"shot", "card", "flash", "word"}
 
 
+RAW_FRAMING = ("crop", "cam", "treat", "look", "zoom", "rate", "step", "for")
+
+
+def _raw_ref_text(v):
+    """An L1 key for a cut-out of the take, written as it lowers, said in the beat vocabulary that resolves it."""
+    if isinstance(v, str) and v.startswith("own:cut_"):
+        return "cut:" + v[len("own:cut_"):]
+    if v == "own:clean":
+        return "clean"
+    return v
+
+
+def raw_picture(ctx, it, kind, where):
+    """The picture a raw shot or card names, resolved the way a beat's pic is, or None where the item is drawn as
+    written: a card's flat plate (no picture, "plate", an empty or unreadable value) or an L1 key the vocabulary
+    has no word for. p6329, 28 Nov: an object pic reached the lowering as a dict key (TypeError: unhashable type:
+    'dict', ceiling) and the customer's First cut was lost; the documented "bin:2" was never registered."""
+    pic = it.get("pic")
+    first = pic[0] if isinstance(pic, list) and pic else pic
+    if isinstance(first, dict) and first.get("src") == "plate" and "plate" not in first:
+        first = "plate"                 # {"src": "plate"} names the plate, as the string does
+    if isinstance(first, dict):
+        first = {**first, "src": _raw_ref_text(first.get("src"))} if first.get("src") is not None else dict(first)
+    else:
+        first = _raw_ref_text(first)
+    readable = (isinstance(first, str) and first.strip()) or (isinstance(first, dict) and first)
+    if kind == "card" and (not readable or first == "plate"):
+        return None                     # a card with no picture is its flat plate (bake.card), as it always was
+    if first == "plate":
+        return None
+    if isinstance(first, str) and first.startswith("own:") and asset_for(ctx, first) is not None:
+        return None                     # another L1 key, written as it lowers: registered, the item as written
+    if not readable and it.get("plate") not in (None, "", [], {}):
+        return {"kind": "plate", "plate": plate_of(ctx, it["plate"])}    # a shot written as a colour field is that field
+    if not readable:
+        first = "main"                  # a shot always shows a picture: the take stands in, as in a beat
+    if isinstance(first, str):
+        first = {"src": first}
+    framing = {k: it[k] for k in RAW_FRAMING if k in it and not (k == "crop" and crop_path(it[k]))}
+    refs = parse_pics(ctx, {**framing, **first}, where)   # framing written on the item rides on its picture
+    return refs[0] if refs else parse_pic(ctx, "main", where)
+
+
+def _raw_fraction(v, default=1.0):
+    """A size written as a fraction of the frame, or the default where it cannot be read as one."""
+    if isinstance(v, bool):
+        return default
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return default
+    return v if 0.0 < v < 10.0 else default
+
+
+def _raw_src(v):
+    """Source seconds written on a raw item: [t0, t1], or a start alone (a number or a one-number list)."""
+    if isinstance(v, (list, tuple)):
+        nums = [float(x) for x in v if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        if len(nums) >= 2 and nums[1] > nums[0]:
+            return nums[0], nums[1]
+        return (nums[0], None) if nums else (None, None)
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v), None
+    return None, None
+
+
+def _raw_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _raw_motion(v, default):
+    """A number, or a list of numbers one per frame; anything else is the default."""
+    if _raw_num(v):
+        return float(v)
+    if isinstance(v, (list, tuple)) and v and all(_raw_num(x) for x in v):
+        return [float(x) for x in v]
+    return default
+
+
+RAW_SHADOW = {"dx": 0.006, "dy": 0.01, "blur": 0.02, "a": 0.5}      # make_card's own shadow
+RAW_BORDER = {"w": 0.012, "c": "#FFFFFF"}                         # and its border
+
+
+def raw_card_geometry(it):
+    """A raw card's geometry in the numbers the lowering draws with. A value it cannot read takes make_card's
+    default, so a loose field on the Director's card never takes the film down (lower_cards and bake.card read
+    x, y, rot, op, radius, shadow and border as numbers)."""
+    for k, dv in (("w", 0.5), ("h", 0.5)):                       # lower_cards' own default size, always written
+        it[k] = _raw_fraction(it.get(k), dv)
+    if "z" in it:
+        it["z"] = int(it["z"]) if _raw_num(it["z"]) else 0
+    if "s" in it:
+        v = _raw_motion(it["s"], None)
+        if v is None:
+            it.pop("s")
+        else:
+            it["s"] = v
+    it["x"] = _raw_motion(it.get("x"), 0.5)
+    it["y"] = _raw_motion(it.get("y"), 0.42)
+    n = it["f"][1] - it["f"][0]
+    for k in ("x", "y", "op", "rot", "s"):
+        v = it.get(k)
+        if isinstance(v, list) and len(v) != n and n > 0:
+            # one value per frame of the card: a short list holds its last value, a long one is cut
+            it[k] = (v + [v[-1]] * n)[:n]
+    for k in ("rot", "op"):
+        if k in it:
+            v = _raw_motion(it[k], None)
+            if v is None:
+                it.pop(k)
+            else:
+                it[k] = v
+    if "radius" in it:
+        r = it["radius"]
+        if _raw_num(r) and 0 <= r < 0.5:
+            it["radius"] = float(r)
+        else:
+            it.pop("radius")
+    if "shadow" in it:
+        sh = it["shadow"]
+        if isinstance(sh, dict):
+            sh = {k: float(v) for k, v in sh.items() if k in RAW_SHADOW and _raw_num(v)}
+            it["shadow"] = {**RAW_SHADOW, **sh}
+        elif sh is True:
+            it["shadow"] = dict(RAW_SHADOW)
+        else:
+            it.pop("shadow")
+    if "border" in it:
+        bd = it["border"]
+        if isinstance(bd, dict) and _raw_num(bd.get("w")):
+            it["border"] = {"w": float(bd["w"]), "c": bd.get("c") if isinstance(bd.get("c"), str) else RAW_BORDER["c"]}
+        elif bd is True or (_raw_num(bd) and 0 < bd < 0.2):
+            it["border"] = dict(RAW_BORDER, w=float(bd) if _raw_num(bd) and bd is not True else RAW_BORDER["w"])
+        else:
+            it.pop("border")
+
+
+def raw_frames(f):
+    """`f` as written on a raw item: [a, z], a start alone, numbers or numerals. (None, None) when it has no time."""
+    vals = f if isinstance(f, (list, tuple)) else [f]
+    out = []
+    for v in vals[:2]:
+        try:
+            v = float(v)
+            out.append(v if math.isfinite(v) else None)
+        except (TypeError, ValueError):
+            out.append(None)
+    a = out[0] if out else None
+    z = out[1] if len(out) > 1 and out[1] is not None and a is not None and out[1] > a else None
+    return a, z
+
+
+def raw_length(ctx, d):
+    """`d` in frames, or in seconds when written "1.5s"; two frames where it cannot be read."""
+    sec = isinstance(d, str) and d.strip().endswith("s")
+    try:
+        v = float(d.strip()[:-1]) * ctx.fps if sec else (float(d) if d is not None and not isinstance(d, bool) else None)
+    except (TypeError, ValueError):
+        v = None
+    return max(1, int(round(v))) if v is not None and math.isfinite(v) and v < 10 ** 7 else 2
+
+
+def crop_path(v):
+    """A per-frame crop (one rect of four numbers per frame), the L1 camera path, as opposed to a framing name."""
+    return isinstance(v, list) and len(v) > 1 and all(isinstance(r, (list, tuple)) and len(r) == 4 and all(_raw_num(x) for x in r) for r in v)
+
+
+def raw_as_written(ctx, it):
+    """An item drawn as written (a plate, an own: key) carries fields every later pass reads: a plate's fields,
+    a treatment, a grade, source seconds."""
+    if "plate" in it:
+        it["plate"] = plate_of(ctx, it["plate"])
+    if "treat" in it:
+        tr = parse_treat(it["treat"])
+        if tr:
+            it["treat"] = tr
+        else:
+            it.pop("treat")
+    if "grade" in it and not isinstance(it["grade"], dict):
+        it.pop("grade")
+    if "src" in it:
+        t0, t1 = _raw_src(it["src"])
+        if it.get("pic") in (None, "plate") or t0 is None:
+            it.pop("src")
+        else:
+            n = it["f"][1] - it["f"][0]
+            it["src"] = [t0, t1 if t1 is not None else t0 + n / ctx.fps]
+
+
+def place_raw_picture(ctx, it, kind, ref, a, z):
+    """A raw shot goes where a beat's shot of the same picture goes (emit_ref: a shot of the voice crosses a jump
+    in the spine as a jump cut and stays in lip sync, main@kN follows the voice inside its shot). A raw card is one
+    card, as make_card makes it: the take plays on from where the voice is. A camera step written on the take is a
+    device line, earned or not like a beat's (camera_gate)."""
+    n = z - a
+    if n <= 0:
+        ctx.find(f"item {it['id']}: no frames to show")
+        return
+    t0, t1 = _raw_src(it.get("src"))
+    base = {k: v for k, v in it.items() if k not in ("pic", "src", "plate") + RAW_FRAMING}
+    if "grade" in base and not isinstance(base["grade"], dict):
+        base.pop("grade")
+    path = it["crop"] if crop_path(it.get("crop")) and len(it["crop"]) == n else None
+    if kind == "shot":
+        if ctx.governed and ref.get("asset") != "main" and ref.get("kind") != "plate":
+            # the last look, or the floor, named this picture: the take stands in, as for a beat's picture
+            gone = _gone(ctx, str(it["id"]), "picture", None)
+            if gone:
+                ctx.taste_rows.append({"id": str(it["id"]), "did": gone[0], "why": gone[1], "dept": "picture"})
+                ref, path = {"kind": "main", "asset": "main", "sync": True}, None
+        if ctx.governed:
+            if path is not None and ref.get("asset") == "main":
+                probe = {**ref, "crop": path[0]}
+                earn_camera(ctx, None, probe, str(it["id"]))
+                path = path if probe.get("_cam") else None      # a move on the take no line earned is not made
+            else:
+                earn_camera(ctx, None, ref, str(it["id"]))
+        if t0 is not None and ref.get("kind") != "plate":
+            shots = [{"id": it["id"], "k": "shot", "f": [a, z]}]
+            shots[0].update(picture_fields(ctx, None, ref, a, z, src=[t0, t1 if t1 is not None else t0 + n / ctx.fps]))
+        else:
+            shots = emit_ref(ctx, None, ref, a, z, it["id"])
+        full = dict(base, f=[a, z], **({"crop": path} if path is not None else {}))
+        pieces = []
+        for s in shots:
+            cut = sub_item(full, s["f"][0], s["f"][1], s["id"])
+            piece = {**cut, **s}
+            if path is not None and s.get("pic") == ref.get("asset", s.get("pic")) and s.get("pic") != "plate":
+                piece["crop"] = cut["crop"]          # the move as written, cut to this piece
+            pieces.append(piece)
+        carve(ctx, a, z, pieces)
+        return
+    w, h = _raw_fraction(it.get("w"), 0.5), _raw_fraction(it.get("h"), 0.5)      # lower_cards' own default size
+    src = None
+    if t0 is not None:
+        src = [t0, t1 if t1 is not None else t0 + n / ctx.fps]
+    elif ref.get("kind") == "main" and ref.get("sync"):
+        p = follow_spine(ctx, a, z)
+        src = [p[0][2], p[0][2] + n / ctx.fps] if p else None
+    card = dict(base, f=[a, z])
+    card.update(picture_fields(ctx, None, ref, a, z, W=max(2, round(ctx.W * w)), H=max(2, round(ctx.H * h)), src=src))
+    if path is not None and card.get("pic") != "plate":
+        card["crop"] = path                     # the move as written
+    ctx.add(card)
+
+
 def run_raw(ctx, lines):
     """A raw L1 item for a moment no gesture covers. `at` and `d`, or `f`. Same rules apply."""
     for l in lines:
@@ -5365,13 +5622,13 @@ def run_raw(ctx, lines):
         if kind not in RAW_KINDS or not raw.get("id"):
             ctx.find(f"line {l['_line']}: raw item needs an id and a kind in {sorted(RAW_KINDS)}")
             continue
-        a, z = span_of(ctx, None, raw.get("at")) if raw.get("at") is not None else ((raw.get("f") or [None, None])[0], (raw.get("f") or [None, None])[1])
+        a, z = span_of(ctx, None, raw.get("at")) if raw.get("at") is not None else raw_frames(raw.get("f"))
         if a is None:
             ctx.find(f"item {raw['id']}: no time")
             continue
-        z = a + int(raw.get("d", 2)) if z is None else z
+        z = a + raw_length(ctx, raw.get("d")) if z is None else z
         it = {k: v for k, v in raw.items() if k not in ("kind", "at", "d", "for")}
-        it.update(k=kind, f=[int(a), int(z)])
+        it.update(k=kind, f=[int(round(a)), int(round(z))])
         if ctx.governed and kind != "shot":
             from . import taste
             dept = {"card": "card", "flash": "flash", "word": "display"}[kind]
@@ -5394,6 +5651,19 @@ def run_raw(ctx, lines):
                 it["v"] = "a"
             it.setdefault("role", "big")
             it.setdefault("on", it["f"][0])
+        if kind == "card":
+            raw_card_geometry(it)
+        if kind in ("shot", "card"):
+            # the item's `for` is the line a camera step on the take answers, as a beat pic's `for` is
+            ref = raw_picture(ctx, dict(it, **({"for": raw["for"]} if raw.get("for") is not None else {})), kind, raw["id"])
+            if ref is not None:
+                place_raw_picture(ctx, it, kind, ref, it["f"][0], it["f"][1])      # the frames as normalised above
+                continue
+            # drawn as written: its key is one word every later pass can read (a list or object here was the crash)
+            pic = it.get("pic")
+            first = pic[0] if isinstance(pic, list) and pic else pic
+            it["pic"] = first if isinstance(first, str) and first.strip() else None
+            raw_as_written(ctx, it)
         if kind == "shot":
             carve(ctx, it["f"][0], it["f"][1], [it])
             continue

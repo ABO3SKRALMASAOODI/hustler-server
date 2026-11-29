@@ -293,6 +293,28 @@ def test_a_film_most_of_whose_frames_lose_to_the_upload_is_taken_back_for_the_ch
     assert db.events[-1][0] == "director_fell_back" and db.events[-1][1]["stage"] == "look" and len(wrote) == 1
 
 
+def test_a_fallback_from_an_exception_names_its_type_and_where_it_was_raised(capsys):
+    # p6329, 28 Nov: "fell to the chain at direct: TypeError: unhashable type: 'dict'" had no line to start from
+    def deep():
+        return {{"a": 1}: 2}
+    try:
+        deep()
+    except TypeError as exc:
+        err = exc
+    db = _Db()
+    ctx = NS(director_state=None, director_version=None)
+    F.fell(ctx, db, {"id": 9, "user_id": 1, "project_id": 2}, "direct", err)
+    kind, detail = db.events[-1]
+    assert kind == "director_fell_back" and detail["reason"].startswith("TypeError: unhashable type")
+    assert detail["traceback"] and detail["traceback"][-1].endswith("in deep")
+    json.dumps(detail)
+    assert "in deep" in capsys.readouterr().out
+    F.fell(ctx, db, {"id": 9, "user_id": 1, "project_id": 2}, "engine", F.Fall("engine", "stall: no progress for 20 s"))
+    assert db.events[-1][1]["reason"] == "engine: stall: no progress for 20 s" and isinstance(db.events[-1][1]["traceback"], list)
+    F.fell(ctx, db, {"id": 9, "user_id": 1, "project_id": 2}, "render", "no preview")
+    assert db.events[-1][1] == {**db.events[-1][1], "reason": "no preview", "traceback": []}
+
+
 def test_a_film_the_look_only_trims_is_written_again_as_before(monkeypatch, tmp_path):
     idx = selfie(20.0)
     text = film(beats_over(idx, 4, lambda k, a, z: {"cut": [40, 45, 999], "pic": ["main", f"bin:{k}", "main"]} if k in (1, 2) else {"pic": "main"}))

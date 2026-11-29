@@ -77,8 +77,15 @@ def fell(ctx, worker_db, job, stage, reason, usd=0.0, start_edl=None):
     why = getattr(ctx, "director_fell_why", None)
     if why:                 # the last look sent the film back: first_cut reports it as a render that is not on screen
         stage, reason, ctx.director_fell_why = "look", why, None
-    print(f"[director] job {job.get('id')}: fell to the chain at {stage}: {str(reason)[:200]}", flush=True)
-    _event(worker_db, job, "director_fell_back", {"job_id": job.get("id"), "stage": stage, "reason": str(reason)[:300],
+    import traceback
+    frames = []
+    if isinstance(reason, BaseException):
+        frames = [f"{os.path.basename(f.filename)}:{f.lineno} in {f.name}"
+                  for f in traceback.extract_tb(reason.__traceback__)[-5:]]
+        reason = f"{type(reason).__name__}: {reason}" if not isinstance(reason, Fall) else str(reason)
+    print(f"[director] job {job.get('id')}: fell to the chain at {stage}: {str(reason)[:200]} "
+          + " <- ".join(frames), flush=True)
+    _event(worker_db, job, "director_fell_back", {"job_id": job.get("id"), "stage": stage, "reason": str(reason)[:300], "traceback": frames,
                                                    "usd": round(float(usd or 0), 5)})
     if start_edl is not None and getattr(ctx, "director_version", None):
         try:
@@ -1046,7 +1053,7 @@ def _attempt(ctx, worker_db, job, started, spend, trial_scope, cfg, payer=False)
         rec["usd"] = round(usd, 5)
         spend["usd"] = spend.get("usd", 0.0) + usd
         stage = exc.stage if isinstance(exc, Fall) else rec.get("at", "film")
-        fell(ctx, worker_db, job, stage, exc if isinstance(exc, Fall) else f"{type(exc).__name__}: {str(exc)[:240]}", usd, start_edl)
+        fell(ctx, worker_db, job, stage, exc, usd, start_edl)
         return None
     finally:
         try:
