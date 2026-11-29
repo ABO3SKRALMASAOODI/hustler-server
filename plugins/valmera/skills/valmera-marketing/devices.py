@@ -1211,8 +1211,8 @@ def site(l1, *, f0, f1, page, export, lib, src0=0.0, url="valmera.io", action_me
     if f1 - f0 <= card_join_frames():
         # The card's own head dissolves over this photograph in the brand finish.
         key = P.image("dv_site", page["path"], int(page["w"]), int(page["h"]))
-        P.card("page", [f0, f1], key, [0, 0, 1, 1], z=1,
-               crop=cover(page["w"] / page["h"], W / H))
+        P.items.append(dict(id="page", k="shot", f=[f0, f1], pic=key,
+                            crop=cover(page["w"] / page["h"], W / H)))
         return dict(L.lay([f0, f1]), device="cta", frames=[f0, f1], seconds=(f1-f0)/FPS,
                     lines=[], lands=[f0], brand_join=True)
     key = P.video("dv_cx", export)

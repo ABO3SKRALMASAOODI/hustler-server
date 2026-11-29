@@ -617,4 +617,6 @@ def test_recorded_site_occupies_the_brand_join_after_the_last_spoken_frame():
     photo = dict(path="/x/page.png", w=390, h=844)
     receipt = D.site(scene, f0=begin, f1=end, page=photo, export=EXPORT, lib=LIB)
     assert receipt["brand_join"] and receipt["lines"] == []
-    assert [(i["k"], i["f"]) for i in scene["items"] if i["id"].startswith("ct.")] == [("card",[begin,end])]
+    for frame in range(begin, end):
+        base = [item for item in scene["items"] if item["k"] == "shot" and item["f"][0] <= frame < item["f"][1]]
+        assert len(base) == 1 and scene["assets"][base[0]["pic"]]["path"] == photo["path"]
