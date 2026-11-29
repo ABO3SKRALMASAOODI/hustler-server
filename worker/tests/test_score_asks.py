@@ -468,6 +468,9 @@ def test_the_whole_film_numbers_see_single_cut_transitions_photos_and_the_frame_
     video = {"keep": [[0, 10]], "frame": {"ratio": "9:16"}}
     assert asks.output_size(video, {"video": {"width": 1920, "height": 1080}}) == [1080, 1920]
     assert asks.output_size({"keep": [[0, 10]]}, {}) is None
+    copied = asks.measured(edl, preview={"width": 270, "height": 480})
+    assert copied["render_size"] == [1080, 1920]
+    assert copied["preview_raster_before_export"] == [270, 480]
 
 
 def test_a_request_that_rendered_nothing_is_checked_on_its_versions_stored_preview():

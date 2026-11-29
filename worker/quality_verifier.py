@@ -1006,14 +1006,7 @@ def _negation_findings(edl, index):
 
 
 def _repeat_findings(edl, index):
-    """Words heard twice in a row in the kept programme (audit.
-    repeated_phrases). A repeated phrase ('you don't you don't') or a repeat
-    a cut made (the end of one kept span said again by the next: 'to be |
-    to be') is a defect the edit can remove: blocking. A single word the
-    speaker doubles inside one take ('we we') is an advisory: often too
-    tight to cut cleanly. Earnings run (w1023): 4563 v21's record said
-    passed over both of its restarts; 4562 shipped eight 'we we' / 'the the'
-    doubles in 30 s with nothing said."""
+    """Report whether a repeated phrase belongs to the speaker or to a cut."""
     words = (index or {}).get("words") or []
     keep = edl.get("keep") or []
     if not words or not keep:
@@ -1039,15 +1032,16 @@ def _repeat_findings(edl, index):
                    f"{h['first'][0]:.2f} (the first '{h['text'].split()[0]}') "
                    f"or start the next after {h['second'][1]:.2f}")
         else:
-            fix = (f"cut source {h['cut'][0]:.2f}-{h['cut'][1]:.2f} (the "
-                   "first saying) with cut_range or keep_segments")
+            fix = "both sayings are in the original recording"
         out.append(_finding(
             "repeated_phrase", "story",
             (f"Repeated words: \"{h['text']}\" at {at(h)} (source "
              f"{h['first'][0]:.2f}-{h['second'][1]:.2f}) — {fix}."),
             {"repeat": h},
-            "cut one saying (check_speech names it), or justify a deliberate "
-            "repetition from the audio"))
+            fix if h["across_join"] else
+            "Keep the original performance unless the customer wants speech cleanup. "
+            "For cleanup, check_speech gives the first saying's exact window.",
+            severity="error" if h["across_join"] else "advisory"))
     single = [h for h in hits if h["n"] == 1 and not h["across_join"]]
     if single:
         shown = "; ".join(f"\"{h['text']}\" at {at(h)} (cut "
