@@ -686,6 +686,65 @@ def _clear_junctions(edl, at, cuts, lo, hi, only, fps):
     return [i for i in items if _in_range(float(i.get("at") or 0.0), lo, hi)]
 
 
+def _smooth_durations(ctx, edl, targets, fps, limit):
+    import timeline
+    import renderer
+    import agent_tools
+    from rhythm_types import from_beat_grid
+
+    blocks = timeline.program_blocks(edl)
+    tl = _timeline(edl)
+    music, _ = _music_moments(ctx, edl, tl, "beat")
+    if music:
+        beats = [row[0] for row in music]
+    else:
+        grid = from_beat_grid((ctx.index or {}).get("perception") or {})
+        beats = [tl.src_to_out(t) for t in grid.get("beats") or []]
+        beats = [t for t in beats if t is not None]
+    wanted = {t for t, _, _ in targets}
+    lengths = {}
+    captures = {}
+
+    def handle(block, outgoing):
+        key = block.get("asset_key")
+        if key not in captures:
+            if key:
+                row = ctx.db.run(agent_tools.dbx.asset_by_key, ctx.project_id, key)
+                path = agent_tools._asset_local_path(ctx, row) if row else None
+            else:
+                path = ctx.proxy_path()
+            captures[key] = renderer._join_capture(path)
+        if block["kind"] == "footage":
+            sec = block["src_end"] - 1 / fps if outgoing else block["src_start"]
+        else:
+            sec = float(block.get("clip_start_s") or 0)
+            if outgoing and block.get("media") != "image":
+                sec += (block["out_end"] - block["out_start"] - 1 / fps) * block["rate"]
+        return captures[key], max(0, sec)
+
+    try:
+        for a, b in zip(blocks, blocks[1:]):
+            t = a["out_end"]
+            if t not in wanted or any(abs(t - beat) <= 1.5 / fps for beat in beats):
+                continue
+            shortest = min(t - a["out_start"], b["out_end"] - t)
+            if shortest < 0.75:
+                continue
+            try:
+                ac, at = handle(a, True)
+                bc, bt = handle(b, False)
+                if ac is not None and bc is not None and renderer._same_join_picture(
+                        ac, at, bt, incoming=bc, blend=True):
+                    lengths[t] = min(limit, 4 / fps, shortest / 8)
+            except (OSError, ValueError, RuntimeError):
+                continue
+    finally:
+        for cap in captures.values():
+            if cap is not None:
+                cap.release()
+    return lengths
+
+
 def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
                  count=None, direction=None, colour=None, start=None,
                  end=None, scope=None, only=None):
@@ -703,6 +762,9 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
         if direction is None:
             direction = style.split("_", 1)[1]
         style = "slide"
+    smooth = style == "smooth"
+    if smooth:
+        style = "dissolve"
     if style not in JUNCTION_STYLES + ("none",):
         return _r(f"style must be one of {', '.join(JUNCTION_STYLES)} or "
                   "'none'.")
@@ -811,8 +873,13 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
     d = float(duration) if duration is not None else \
         JUNCTION_DURATION.get(style, 0.4)
     d = min(max(d, 0.04), 2.0)
+    measured = _smooth_durations(ctx, edl, targets, fps, d) if smooth else None
     items = []
     for t, _s, bind in targets:
+        if measured is not None:
+            if t not in measured:
+                continue
+            d = measured[t]
         item = {"id": _new_id(edl, "jn", taken), "type": "junction",
                 "stage": "junction", "at": round(t, 2), "style": style,
                 "duration_s": round(d, 3), "device": JUNCTION_CARDS[style],
@@ -845,6 +912,9 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
     removed = [i for i in removed if i not in kept]
     ops = [w.remove_fx(i) for i in removed]
     if not items and not ops and not keep_ops:
+        if smooth:
+            return (f"NO CHANGE: {len(targets) - len(measured)} hard cuts and "
+                    f"{len(measured)} short dissolves already suit the measured joins.")
         return (f"NO CHANGE: {style} is already on those cuts. If a preview "
                 "is rendering, wait for it. Do NOT tell the user you changed "
                 "anything.")
@@ -858,6 +928,10 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
     where = ", ".join(f"{it['at']:g}" for it in items[:10])
     if len(items) > 10:
         where += f", ... {items[-1]['at']:g}"
+    if smooth:
+        return w.commit(ctx, ops, f"Measured {len(targets)} joins: "
+                        f"{len(measured)} short tonal dissolves, "
+                        f"{len(targets) - len(measured)} hard cuts.")
     out = w.commit(ctx, ops, f"set_junction: {style} ({len(items)} of "
                    f"{len(all_cuts)} cuts, {d:g}s each) at {where}s"
                    + (f" (replaced {', '.join(removed[:6])}"

@@ -4265,15 +4265,15 @@ def _join_capture(path):
     return cv2.VideoCapture(path) if path and os.path.isfile(path) else None
 
 
-def _same_join_picture(cap, before, after):
+def _same_join_picture(cap, before, after, *, incoming=None, blend=False):
     """Compare the environment on both sides of a join. Texture-bearing
     tiles discount featureless walls and black borders. A speaker can move
     while the background stays in place."""
     import cv2
     import numpy as np
     frames = []
-    for t in (before, after):
-        if not cap.set(cv2.CAP_PROP_POS_MSEC, 1000 * t):
+    for cap, t in ((cap, before), (incoming if incoming is not None else cap, after)):
+        if cap is None or not cap.set(cv2.CAP_PROP_POS_MSEC, 1000 * t):
             return None
         ok, frame = cap.read()
         if not ok:
@@ -4292,6 +4292,18 @@ def _same_join_picture(cap, before, after):
         return bool(np.mean(distances[detail] < 12) >= .65)
 
     a, b = frames
+    if blend:
+        # Blending moving contours produces two outlines. Only allow a
+        # modest tonal change over already aligned detail. Matching frames
+        # and matched action already work as a hard cut.
+        gray_a, gray_b = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32)
+                          for f in (a, b)]
+        delta = gray_b - gray_a
+        shift = np.median(delta)
+        residual = np.abs(delta - shift)
+        return bool(14 <= abs(shift) <= 28 and np.percentile(residual, 97) < 12
+                    and agreement(a, np.clip(b.astype(np.float32) - shift,
+                                             0, 255).astype(np.uint8)) is True)
     direct = agreement(a, b)
     if direct is not False:
         return direct

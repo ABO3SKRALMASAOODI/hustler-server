@@ -12356,7 +12356,7 @@ def _dissolve_at_cuts(ctx, duration_s, scope, style="dissolve", start=None,
     out = punctuation_tools.set_junction(
         ctx, style, cuts="every" if scope == "every_cut" else "scene",
         duration=d, start=start, end=end)
-    if not out.startswith("EDL"):
+    if not out.startswith("EDL") and not (style == "smooth" and out.startswith("NO CHANGE")):
         return out
     edl = dict(ctx.latest_edl()["json"])
     fx = dict(edl.get("effects") or {})
@@ -12383,7 +12383,7 @@ def set_transitions(ctx, style, duration_s=0.3, scope="scene",
                 "cut_silences — only right for a montage built from separate "
                 "clips. 'media' puts one only where B-roll, a still or a "
                 "card enters or leaves (camera changes stay hard cuts).")
-    if p in JUNCTION_TRANSITIONS:
+    if p == "smooth" or p in JUNCTION_TRANSITIONS:
         # p5520: asked three times for cross-dissolves, the editor reached
         # for this tool, found dips only and told the customer it could not.
         return _dissolve_at_cuts(ctx, duration_s, sc, p, start, end)
@@ -33849,7 +33849,7 @@ TOOLS = {
                   "set_fades(fade_in_s=0.5, fade_out_s=0.8).",
                   {"fade_in_s": {"type": "number"},
                    "fade_out_s": {"type": "number"}}),
-    "set_transitions": (set_transitions, "Transitions at SCENE CHANGES — "
+    "set_transitions": (set_transitions, "For smooth, invisible joins use smooth: compare each shot pair and its beat before choosing a hard cut or short dissolve. Transitions at SCENE CHANGES — "
                         "junctions where the footage actually changes shot, "
                         "or where an insert (b-roll, title card, generated "
                         "clip) splices in. All duration-preserving junction "
@@ -33887,7 +33887,7 @@ TOOLS = {
                         "goes the same way: one call for the whole film.",
                         {"style": {"type": "string",
                                    "enum": list(TRANSITION_STYLES)
-                                   + ["dissolve", "slide_left", "slide_right",
+                                   + ["smooth", "dissolve", "slide_left", "slide_right",
                                       "none"]},
                          "duration_s": {"type": "number"},
                          "max_transitions": {
@@ -35697,7 +35697,7 @@ _COMPACT_CONTRACTS = {
         "Speech as kinetic phrases; no speech: "
         "phrases=[{text,start,end}] (program s)."),
     "set_transitions": (
-        "One style at real scene changes (scope='scene' skips jump cuts); "
+        "For unobtrusive transitions choose smooth (measures each join). Explicit styles at real scene changes (scope='scene' skips jump cuts); "
         "report its count. start/end: only that stretch. Styles dissolve, "
         "slide_left/right, dip_black, dip_white, whip_left/right, zoom_punch, "
         "glitch, flash (fast: 0.15-0.4s). Silent: a real turn may take one "
