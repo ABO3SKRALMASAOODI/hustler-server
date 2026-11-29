@@ -234,7 +234,7 @@ def reading_move(target, ratio, count, fps, elapsed=0):
     """Ease in from a little context. Every intermediate window contains the line."""
     width = target[2] - target[0]
     cx, cy = (target[0]+target[2])/2, (target[1]+target[3])/2
-    opening = min(max(width, ratio), 1., width*1.20)
+    opening = min(ratio if width <= ratio else 1., width*1.20)
     move = max(1, round(fps*.45))
     path = []
     for f in range(count):
