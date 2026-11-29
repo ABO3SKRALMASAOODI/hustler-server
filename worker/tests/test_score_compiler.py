@@ -587,6 +587,94 @@ def test_raw_card_without_a_picture_stays_its_plate():
     assert x1.get("pic") is None and x1["plate"] == {"c0": "#FF0000"}
 
 
+CUT_VOICE = '{"k":"film","fps":30,"drop":["10-14","18-19"]}\n{"k":"b","id":"a0","w":"0-60"}\n'
+
+
+def test_raw_shot_across_speech_edits_is_cut_like_a_beat_and_its_lists_follow_each_piece():
+    idx = talk_index(33.0)
+    probe = compile_(CUT_VOICE + '{"k":"item","kind":"shot","id":"x1","at":"w5..w25","pic":"main"}\n', idx)
+    n = sum(i["f"][1] - i["f"][0] for i in probe.l1["items"] if i["k"] == "shot" and str(i["id"]).split(".")[0] == "x1")
+    item = {"k": "item", "kind": "shot", "id": "x1", "at": "w5..w25", "pic": "main", "op": [round(0.5 + k / (2 * n), 4) for k in range(n)]}
+    r = compile_(CUT_VOICE + json.dumps(item) + "\n", idx)
+    check(r)
+    pieces = sorted((i for i in r.l1["items"] if i["k"] == "shot" and str(i["id"]).split(".")[0] == "x1"), key=lambda i: i["f"][0])
+    assert len(pieces) >= 2                                    # the voice was cut inside the span: a jump cut, in lip sync
+    from score import lower
+    assert all(lower.on_spine(r.l1, p, 30) for p in pieces)
+    a = pieces[0]["f"][0]
+    assert all(len(p["op"]) == p["f"][1] - p["f"][0] and p["op"][0] == item["op"][p["f"][0] - a] for p in pieces)
+
+
+def test_raw_card_of_the_take_is_one_card_however_the_voice_was_cut():
+    idx = talk_index(33.0)
+    item = {"k": "item", "kind": "card", "id": "x1", "at": "w5..w25", "pic": {"src": "main", "crop": [0.2, 0.2, 0.8, 0.8]}, "w": 0.7, "h": 0.5}
+    r = compile_(CUT_VOICE + json.dumps(item) + "\n", idx)
+    check(r)
+    cards = [i for i in r.l1["items"] if i["k"] == "card" and str(i["id"]).split(".")[0] == "x1"]
+    assert len(cards) == 1 and cards[0]["pic"] == "main" and cards[0]["src"][1] > cards[0]["src"][0]
+    one = compile_(CUT_VOICE + json.dumps({**item, "pic": "bin:2"}) + "\n", idx)
+    assert r.meter["facts"]["design_items10"] == one.meter["facts"]["design_items10"]
+
+
+def test_raw_shot_of_one_shot_of_the_take_follows_the_voice_like_a_beat():
+    idx = talk_index(33.0)
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n'
+                 '{"k":"item","kind":"shot","id":"x1","at":"w5..w40","pic":"main@k1"}\n', idx)
+    check(r)
+    from score import lower
+    pieces = [i for i in r.l1["items"] if i["k"] == "shot" and str(i["id"]).split(".")[0] == "x1"]
+    assert pieces and all(lower.on_spine(r.l1, p, 30) for p in pieces)
+
+
+def test_governed_raw_shot_steps_the_camera_only_where_its_line_earns_it(monkeypatch):
+    monkeypatch.setattr(S, "GOVERN", True)
+    idx = talk_index(33.0)
+    head = '{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n'
+    shot = {"k": "item", "kind": "shot", "id": "x1", "at": "w5..w9", "pic": {"src": "main", "crop": [0.2, 0.2, 0.7, 0.7]}}
+    earned = compile_(head + json.dumps({**shot, "for": "w6"}) + "\n", idx)
+    bare = compile_(head + json.dumps(shot) + "\n", idx)
+    x_e = next(i for i in earned.l1["items"] if i["id"] == "x1")
+    x_b = next(i for i in bare.l1["items"] if i["id"] == "x1")
+    crop = lambda c: c[0] if isinstance(c[0], list) else c
+    assert crop(x_e["crop"]) != crop(x_b["crop"])                 # the line that names its word earns the step
+    assert "x1" in earned.ctx.devices if hasattr(earned, "ctx") else True
+
+
+@pytest.mark.parametrize("it", [
+    {"kind": "shot", "pic": "bin:2", "w": "big"},
+    {"kind": "card", "pic": "bin:2", "w": [0.5, 0.6], "h": "tall"},
+    {"kind": "card", "pic": "bin:4", "src": [1.0]},
+    {"kind": "card", "pic": "bin:4", "src": "bin:2"},
+    {"kind": "shot", "pic": "bin:4", "src": 1.5},
+    {"kind": "shot", "pic": None},
+    {"kind": "shot", "pic": 5},
+])
+def test_raw_items_with_loose_fields_still_compile(it):
+    idx = talk_index(33.0)
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n'
+                 + json.dumps({"k": "item", "id": "x1", "at": "w5..w9", **it}) + "\n", idx)
+    x1 = next(i for i in r.l1["items"] if i["id"] == "x1")
+    hash(x1.get("pic"))
+    if x1["k"] == "shot":
+        check(r)
+
+
+@pytest.mark.parametrize("pic", ["", [], 5, True, "plate"])
+def test_raw_card_with_no_readable_picture_is_its_plate(pic):
+    idx = talk_index(33.0)
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-20"}\n'
+                 + json.dumps({"k": "item", "kind": "card", "id": "x1", "at": "w5..w9", "pic": pic, "plate": {"c0": "#FF0000"},
+                               "x": 0.5, "y": 0.5, "w": 0.6, "h": 0.3}) + "\n", idx)
+    x1 = next(i for i in r.l1["items"] if i["id"] == "x1")
+    assert x1.get("pic") == (pic if pic == "plate" else None) and x1["plate"] == {"c0": "#FF0000"} and "src" not in x1
+    hash(x1.get("pic"))
+
+
+def test_raw_cut_out_keys_are_said_in_the_beat_vocabulary():
+    assert S._raw_ref_text("own:cut_face") == "cut:face" and S._raw_ref_text("own:clean") == "clean"
+    assert S._raw_ref_text("bin:2") == "bin:2" and S._raw_ref_text(None) is None
+
+
 def test_raw_shot_of_the_take_follows_the_voice_and_keeps_its_written_crop():
     idx = talk_index(33.0)
     txt = ('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-20"}\n'
