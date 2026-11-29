@@ -133,3 +133,16 @@ def test_exact_word_boundary_reaches_audio_trim():
     graph = build_filtergraph(edl, 29.27, True, Timeline(edl['keep']), None, [],
                               {'video': {'duration': 29.27}}, preview=True)
     assert 'atrim=start=0.000:end=16.415,' in graph
+
+
+def test_loud_attack_before_marked_word_after_a_real_pause(monkeypatch):
+    import cut_audio
+    words = [{'w': 'the', 't0': .1, 't1': .4},
+             {'w': 'portrait', 't0': 1., 't1': 1.4}]
+    monkeypatch.setattr(cut_audio, 'source_levels', lambda *a, **k:
+                        lambda t: -18. if .94 <= t <= 1.4 else -55.)
+    ctx, _ = _write_ctx(words)
+    from schemas import default_edl
+    ctx.write_edl(dict(default_edl(4), keep=[[.98, 4]]), 'Speech cleanup')
+    start = ctx.latest_edl()['json']['keep'][0][0]
+    assert .86 <= start < .94
