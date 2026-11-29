@@ -1,6 +1,10 @@
 """The Studio editor authors workflow devices in program time. Draw them
 against the current cut at render time so a later trim, grade or crop is visible."""
+import functools
+import hashlib
+import json
 import os
+import shutil
 import tempfile
 import sys
 
@@ -62,19 +66,39 @@ def draw_plate(path, out, moments, start, work):
     return receipt
 
 
+@functools.lru_cache(maxsize=128)
+def _file_digest(dev, inode, size, mtime, path):
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _digest(path):
+    st = os.stat(path)
+    return _file_digest(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, path)
+
+
 def materialize(edl, index, source, work, preview, locals_, patches, cancelled):
     """Produce temporary local plates below captions and above the picture.
     The parent renderer owns these files and the original audio/master."""
     import renderer
     import stitch
-    from scene import SceneFault
+    from scene import segments
 
     clean = dict(edl)
     moments = clean.pop("direction")
     tl = Timeline(clean.get("keep") or [], clean.get("inserts") or [], clean.get("speed") or [])
     overlays = list(clean.get("overlays") or [])
     local = dict(locals_ or {})
-    for a, b, group in windows(moments, tl.out_duration):
+    # Use the same bounded, swept cache as rendered scene segments.
+    cache = None
+    try:
+        source_hash = _digest(source)
+        geometry = renderer._composition_geometry(clean, source, preview)
+        dependencies = {k: _digest(v) for k, v in {**(patches or {}), **local}.items()}
+        cache = segments.cache_dir()
+    except Exception:
+        pass  # a cache or probe failure still attempts the normal render
+    for group_index, (a, b, group) in enumerate(windows(moments, tl.out_duration)):
         folder = tempfile.mkdtemp(prefix="direction_", dir=work)
         plate = os.path.join(folder, "plate.mp4")
         output = os.path.join(folder, "directed.mp4")
@@ -86,27 +110,51 @@ def materialize(edl, index, source, work, preview, locals_, patches, cancelled):
         # Source zooms happen before the plate, the bars after it.
         window["fx"] = [fx for fx in window.get("fx") or []
                         if fx.get("stage") not in {"pre_captions", "over_type"}]
-        bars = renderer._FRAME_SHIFT_BARS.set(False)
+        cached = None
+        if cache:
+            contents = [window, group, a, b, geometry, source_hash, dependencies,
+                        index, preview, renderer._PREVIEW_QUALITY.get()]
+            signature = hashlib.sha256(json.dumps(contents, sort_keys=True, default=str).encode()).hexdigest()
+            cached = segments.seg_path(cache, signature, "direction-v1")
         try:
-            renderer.render_edl(window, index, source, plate, folder, preview,
-                                patch_locals=patches, asset_locals=locals_, cancelled_cb=cancelled,
-                                cap_ass_override="", suppress_outro=True, render_fragment=True,
-                                discard_audio=True)
-        finally:
-            renderer._FRAME_SHIFT_BARS.reset(bars)
-        try:
-            receipt = draw_plate(plate, output, group, a, folder)
-        except SceneFault as exc:
-            # Headless workers without GL still draw an actual accent at its beat.
-            # Use FFmpeg on the same plate and keep the time outside each beat intact.
-            import media
-            filters = [f"eq=contrast=1.18:saturation=0.72:enable='between(t,{max(0,m['start']-a):.5f},{m['end']-a:.5f})'"
-                       for m in group]
-            media.run(["ffmpeg", "-y", "-i", plate, "-vf", ",".join(filters),
-                       "-an", "-c:v", "libx264", "-crf", "16", output], timeout=600)
-            receipt = [{"device": m["device"], "fallback": "contrast accent",
-                        "reason": str(exc)[:160]} for m in group]
-        print(f"[direction] {a:.2f}-{b:.2f}s: {receipt}", flush=True)
+            if cached and segments.have(cached):
+                shutil.copyfile(cached, output)
+            else:
+                bars = renderer._FRAME_SHIFT_BARS.set(False)
+                try:
+                    renderer.render_edl(window, index, source, plate, folder, preview,
+                                        patch_locals=patches, asset_locals=locals_, cancelled_cb=cancelled,
+                                        cap_ass_override="", suppress_outro=True, render_fragment=True,
+                                        discard_audio=True)
+                finally:
+                    renderer._FRAME_SHIFT_BARS.reset(bars)
+                receipt = draw_plate(plate, output, group, a, folder)
+                if cached and os.path.isfile(output):
+                    try:
+                        os.makedirs(os.path.dirname(cached), exist_ok=True)
+                        with tempfile.NamedTemporaryFile(dir=os.path.dirname(cached)) as tmp:
+                            shutil.copyfile(output, tmp.name)
+                            # A concurrent reader sees complete bytes on every hit.
+                            try:
+                                os.link(tmp.name, cached)
+                            except FileExistsError:
+                                pass
+                    except OSError as exc:
+                        print(f"[direction] cache write skipped: {type(exc).__name__}", flush=True)
+                print(f"[direction] {a:.2f}-{b:.2f}s: {receipt}", flush=True)
+        except Exception as exc:
+            if cancelled and cancelled():
+                raise
+            if os.path.exists(output):
+                os.remove(output)
+            # The parent can draw the accent directly even if making the base
+            # plate failed. Its edited picture, captions and audio stay live.
+            clean["fx"] = list(clean.get("fx") or []) + [
+                {"id": f"direction_fallback_{group_index}_{j}_{round(a*1000)}",
+                 "type": "accent", "kind": "white_hit", "stage": "pre_captions",
+                 "start": max(a, m["start"]), "end": min(b, m["end"]), "intensity": .22}
+                for j, m in enumerate(group)]
+            print(f"[direction] {a:.2f}-{b:.2f}s using timeline accent ({type(exc).__name__})", flush=True)
         if os.path.isfile(output):
             key = f"direction/{os.path.basename(folder)}.mp4"
             local[key] = output

@@ -871,20 +871,20 @@ _SCREEN_SYSTEM = (
     "[{\"n\": <frame number>, \"box\": [x0, y0, x1, y1]}]}.")
 
 
-def _gray_frames(path, fps=4.0, width=192):
+def _gray_frames(path, fps=4.0, width=192, deadline=None):
     """(times, frames uint8 (n, h, w)) of the whole file, or None."""
     import numpy as np
     try:
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
              "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
-            capture_output=True, text=True, timeout=30).stdout.strip().split(",")
+            capture_output=True, text=True, timeout=_remaining(deadline, 30)).stdout.strip().split(",")
         h = int(round(width * int(probe[1]) / int(probe[0])))
         h += h % 2
         raw = subprocess.run(
             ["ffmpeg", "-v", "error", "-nostdin", "-i", path, "-an", "-vf",
              f"fps={fps},scale={width}:{h},format=gray", "-f", "rawvideo",
-             "-pix_fmt", "gray", "-"], capture_output=True, timeout=180).stdout
+             "-pix_fmt", "gray", "-"], capture_output=True, timeout=_remaining(deadline, 180)).stdout
     except Exception:
         return None
     n = len(raw) // (width * h)
@@ -1052,7 +1052,16 @@ def screen_keyframes(targets, prog, hook_end):
     return keys
 
 
-def _vision_boxes(ctx, frames_at, spend):
+def _remaining(deadline, maximum):
+    if deadline is None:
+        return maximum
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("screen composition reached the render reserve")
+    return min(maximum, remaining)
+
+
+def _vision_boxes(ctx, frames_at, spend, deadline=None):
     """{n: [x0, y0, x1, y1] fractions} from one trial-model look at the
     numbered frames with their sentences; {} without the lane."""
     import claude_lane
@@ -1071,7 +1080,7 @@ def _vision_boxes(ctx, frames_at, spend):
                 ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{src_t:.2f}",
                  "-i", path, "-frames:v", "1", "-vf", "scale=768:-2", "-f",
                  "image2", "-c:v", "mjpeg", "-q:v", "5", "-"],
-                capture_output=True, timeout=30).stdout
+                capture_output=True, timeout=_remaining(deadline, 30)).stdout
         except Exception:
             jpg = b""
         if not jpg:
@@ -1088,7 +1097,7 @@ def _vision_boxes(ctx, frames_at, spend):
         resp = claude_lane.create(
             model, [{"role": "system", "content": _SCREEN_SYSTEM},
                     {"role": "user", "content": parts}],
-            max_tokens=3000, effort="low")
+            max_tokens=3000, effort="low", timeout=_remaining(deadline, 45))
         text = resp.choices[0].message.content or ""
         spend["usd"] += float(getattr(resp.usage, "provider_cost_usd", 0) or 0)
         llm.record("first_cut_screen_scout", {"model": model,
@@ -1158,7 +1167,9 @@ def screen_follow(ctx, steps, started, run, spend, hook_end):
         cache_key = json.dumps([keep, edl.get("frame")], sort_keys=True)
         paths = getattr(ctx, "first_cut_screen_paths", {})
         if cache_key in paths:
-            return run(ctx, steps, "add_zoom_path", paths[cache_key], started)
+            return run(ctx, steps, "add_zoom_path", paths[cache_key], started) if paths[cache_key] else None
+        paths[cache_key] = None
+        ctx.first_cut_screen_paths = paths
         path = ctx.proxy_path()
     except Exception:
         return None
@@ -1167,7 +1178,9 @@ def screen_follow(ctx, steps, started, run, spend, hook_end):
         aspect = float(video["width"]) / float(video["height"])
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
         aspect = 16 / 9.0
-    got = _gray_frames(path)
+    from first_cut import config, _RENDER_RESERVE_S
+    deadline = started + config.FIRST_CUT_MAX_S - _RENDER_RESERVE_S
+    got = _gray_frames(path, deadline=deadline)
     changes = page_changes(*got) if got else []
     rows = []
     for s in (ctx.index or {}).get("sentences") or []:
@@ -1211,14 +1224,19 @@ def screen_follow(ctx, steps, started, run, spend, hook_end):
     if not rows:
         return None
     rows = rows[:14]
-    boxes = _vision_boxes(ctx, [(r[1], r[2]) for r in rows], spend)
     column = text_column(ctx.index)
-    targets = []
-    for n, (t, src_t, _text) in enumerate(rows, 1):
-        box = boxes.get(n) or column_top(ctx.index, src_t, column)
-        win, z = window_for(box, aspect)
-        targets.append((round(t, 2), win, z))
-    keys = screen_keyframes(targets, prog, hook_end)
+    def camera_keys(boxes):
+        targets = []
+        for n, (t, src_t, _) in enumerate(rows, 1):
+            win, zoom = window_for(boxes.get(n) or column_top(ctx.index, src_t, column), aspect)
+            targets.append((round(t, 2), win, zoom))
+        return screen_keyframes(targets, prog, hook_end)
+    keys = camera_keys({})
+    if len(keys) < 3:
+        return None
+    boxes = _vision_boxes(ctx, [(r[1], r[2]) for r in rows], spend, deadline)
+    if boxes:
+        keys = camera_keys(boxes)
     if len(keys) < 3:
         return None
     # The scout sees source pixels; add_zoom_path frames output pixels.
@@ -1257,7 +1275,7 @@ def _rgb_frames(path, a, b, fps=ACTION_FPS, width=160):
         probe = subprocess.run(
             ["ffprobe", "-v", "error", "-select_streams", "v:0",
              "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
-            capture_output=True, text=True, timeout=30).stdout.strip().split(",")
+            capture_output=True, text=True, timeout=_remaining(deadline, 30)).stdout.strip().split(",")
         h = int(round(width * int(probe[1]) / int(probe[0])))
         h += h % 2
         raw = subprocess.run(

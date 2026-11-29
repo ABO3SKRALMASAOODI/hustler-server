@@ -4008,6 +4008,12 @@ def _original_ready(user_id, project_id, data):
     # and refusing an upload over an unreadable header would break exactly the
     # long-tail formats this check cannot help with anyway.
     claimed = a.get("duration_s")
+    source_audio = None
+    if (a.get("meta") or {}).get("client_proxy_key"):
+        try:
+            source_audio = mp4probe.audio_of_key(storage, key, nbytes)
+        except Exception:
+            pass  # the worker probes other containers on its media lane
     drift = None
     if claimed and (a.get("meta") or {}).get("client_proxy_key"):
         actual = mp4probe.duration_of_key(storage, key, nbytes)
@@ -4018,6 +4024,10 @@ def _original_ready(user_id, project_id, data):
     with vdb() as conn:
         cur = conn.cursor()
         patch = {"upload_state": "ready", "upload_progress": 1.0}
+        if source_audio is not None:
+            patch["source_has_audio"] = source_audio
+            if not source_audio:
+                patch["proxy_audio_repair"] = "indexed"
         if drift:
             patch["duration_drift"] = drift
         cur.execute("""UPDATE assets SET bytes = %s, meta = meta || %s
@@ -4064,7 +4074,7 @@ def _original_ready(user_id, project_id, data):
                       f"released {released} deferred short export(s)",
                       flush=True)
         repair_audio = False
-        if not account_gated and (a.get("meta") or {}).get("client_proxy_key"):
+        if source_audio is not False and not account_gated and (a.get("meta") or {}).get("client_proxy_key"):
             cur.execute("""UPDATE assets SET meta = meta || '{"proxy_audio_repair":"queued"}'::jsonb
                            WHERE id=%s AND meta->>'proxy_audio_repair'='waiting' RETURNING id""", (asset_id,))
             repair_audio = bool(cur.fetchone())
@@ -4078,7 +4088,7 @@ def _original_ready(user_id, project_id, data):
             owner = cur.fetchone()
             _enqueue(cur, project_id, owner["user_id"], "index",
                      {"asset_id": asset_id, "reindex": True,
-                      **({"repair_proxy_audio": True} if repair_audio else {})})
+                      **({"repair_proxy_audio": True, "duration_drift": bool(drift)} if repair_audio else {})})
             print(f"[uploads] project {project_id}: re-indexing the landed original", flush=True)
 
     record_client_event(user_id, project_id, "upload_original_ready", detail={

@@ -2663,6 +2663,15 @@ def seen_rows(ctx, pic, t):
         # four "printed" boxes sat on his face, and with them no seat in the frame was clear). The head itself is
         # kept clear by its own rule, so nothing is lost by not counting it twice as print.
         heads = []
+        if ctx.index.get("first_film"):
+            from .source_guard import printed_lines
+            evidence = (ctx.index.get("visual_storyboard") or {}).get("evidence") or []
+            same = [r for r in evidence if
+                    any(a <= t < b for a, b in r.get("covered_ranges") or [])]
+            if same:
+                row = min(same, key=lambda r: abs(r["representative_t"] - t))
+                if row.get("visible_text"):
+                    boxes.extend(printed_lines({"text": row.get("text_geometry") or []}))
         if ctx.faces:
             near = min(ctx.faces, key=lambda r: abs(r["t"] - t))
             if abs(near["t"] - t) <= 2.0:
@@ -2975,6 +2984,19 @@ def final_type_clearance(ctx, l1):
         dy = next((d for d in tries if r[1] + d >= top and r[3] + d <= bottom
                    and not any(rects_touch([r[0], r[1]+d, r[2], r[3]+d], q)
                                for q in obstacles)), None)
+        if dy is None and ctx.index.get("first_film"):
+            # A logo may occupy one side at every possible height. Try
+            # the edges of free rectangles using the whole lockup's width.
+            shifts = {0.} | {q[2]+TRAFFIC_GAP-r[0] for q in obstacles} | {q[0]-TRAFFIC_GAP-r[2] for q in obstacles}
+            positions = sorted(((x, y) for x in shifts for y in [0., *tries]
+                                if .04 <= r[0]+x and r[2]+x <= .96 and top <= r[1]+y and r[3]+y <= bottom),
+                               key=lambda v: v[0]**2 + v[1]**2)
+            place = next(((x,y) for x,y in positions if not any(rects_touch(
+                [r[0]+x,r[1]+y,r[2]+x,r[3]+y], q) for q in obstacles)), None)
+            if place:
+                dx, dy = place
+                for it in members:
+                    _shift_x(it, dx)
         if dy is None:
             unresolved.append(key)
             continue
@@ -3195,7 +3217,10 @@ def layout_lines(ctx, parts, seat_x, max_w):
     for i, (t, v) in enumerate(parts):
         vc = ctx.voices[v]
         w = text_px(t, vc)
-        gap = gap_em * vc["px"]
+        from script_words import unspaced
+        previous = parts[i-1][0] if i else ""
+        joined = previous and t and unspaced(previous[-1]) and unspaced(t[0])
+        gap = 0 if joined else gap_em * vc["px"]
         if cur and (cw + gap + w) / W > max_w:
             lines.append((cur, cw))
             cur, cw = [], 0.0
@@ -3208,8 +3233,10 @@ def layout_lines(ctx, parts, seat_x, max_w):
         x = seat_x * W - cw / 2
         row = []
         for i, w, gap in cur:
+            if row:
+                x += gap
             row.append((i, x, w))
-            x += w + gap
+            x += w
         out.append(row)
     return out
 
@@ -3429,7 +3456,7 @@ def yield_to_display(ctx):
             if b["f"][0] >= z or b["f"][1] <= a:
                 continue
             shown = set(spoken_tokens(b["t"]))
-            if said and sum(1 for q in said if q in shown) * 2 >= len(said):
+            if ctx.index.get("first_film") or (said and sum(1 for q in said if q in shown) * 2 >= len(said)):
                 cut = b["f"][0] if cut is None else min(cut, b["f"][0])
         if cut is None:
             continue
@@ -3991,7 +4018,7 @@ def display(ctx, iid, text, a, z, opt, b=None):
             peak0 = 1 / SETTLE["s_inf"] if opt.get("in") == "settle" else 1.0
             fits = lines_that_read(ctx, iid, [dict(l) for l in display_lines(ctx, text, opt)], float(opt.get("fit", 1 - 2 * SAFE_X - 0.02)) / peak0, opt.get("_room"), quiet=True) is not None
         if not fits:
-            if ctx.index.get("first_film") and a == 0 and off_take(ctx, a, z) is None:
+            if ctx.index.get("first_film") and off_take(ctx, a, z) is None:
                 opt = {k: v for k, v in opt.items() if k not in ("_want", "_noseat", "_room")}
                 opt.update(seat=[.5, .68], pool=.65)
                 end = None
@@ -4035,7 +4062,7 @@ def display(ctx, iid, text, a, z, opt, b=None):
             fit_w = min(fit_w, (fr[2] - fr[0]) * 0.92)
     if not (isinstance(seat, (list, tuple)) and len(seat) == 2):
         seat, solve = [0.5, 0.42], True
-    if ctx.governed:
+    if ctx.governed and not opt.get("_single_value"):
         lines = lines_that_read(ctx, iid, lines, fit_w, opt.get("_room"))
         if not lines:
             return None
@@ -4776,12 +4803,24 @@ def g_counter(ctx, b, g, i):
         g = dict(g, size=max(float(g.get("size") or 0.055), 0.055))
         g.setdefault("font", "grotesk-bold")
     first = bool(ctx.index.get("first_film"))
+    fmt = str(g.get("fmt", "{n}"))
+    clock = None
+    if first and not g.get("chapter"):
+        # A fully written clock from the Director is a value and its format.
+        # Animate elapsed seconds, including the carry at the next minute.
+        clock = re.fullmatch(r"(\d{1,2}):([0-5]\d)", fmt)
+        if clock:
+            v1 = int(clock[1])*60 + int(clock[2])
+            v0 = 0 if v0 >= v1 else v0
+        elif v0 == v1 and v1 > 0 and _FMT_FIELD.search(fmt):
+            v0 = 0
     step = max(1, int(g.get("step", 3)))
     run_end = z
     if first and v0 != v1:
         # Text items need a readable slot on the delivery timeline. Reserve
         # the destination before dividing the remaining frames among ticks.
         step = max(step, math.ceil(.34 * ctx.fps))
+        z = min(ctx.dur_f, max(z, min(getattr(b, "pf1", z), a + 3 * step)))
         hold = min(round(1.5 * ctx.fps), max(step, (z-a)//2))
         run_end = max(a, z-hold)
     n = max(1, (run_end - a) // step + int(first)) if v0 != v1 else 1
@@ -4789,7 +4828,6 @@ def g_counter(ctx, b, g, i):
         label = counter_text(str(g.get("fmt", "{n}")), v1, True)
         reading = math.ceil((.65 + len(label) / 14) * ctx.fps)
         z = min(ctx.dur_f, max(z, a + reading))
-    fmt = str(g.get("fmt", "{n}"))
     whole = v0 == int(v0) and v1 == int(v1)
     held = None                     # one counter, one seat: solved on its first tick and kept across cuts
     for j in range(n):
@@ -4797,6 +4835,9 @@ def g_counter(ctx, b, g, i):
         p = 1 - (1 - p) ** 2.2
         v = v0 + (v1 - v0) * p
         s = counter_text(fmt, v, whole, g.get("sep"))
+        if clock:
+            minutes, seconds = divmod(round(v), 60)
+            s = f"{minutes:0{len(clock[1])}d}:{seconds:02d}"
         f = a + j * step
         q = z if j == n - 1 else f + step
         if g.get("hold") and j == n - 1:
@@ -4804,6 +4845,8 @@ def g_counter(ctx, b, g, i):
         opt = {k: v2 for k, v2 in g.items() if k in ("size", "seat", "font", "ink", "fit", "blend", "case", "_room", "_want", "_fit0", "_noseat")}
         if g.get("chapter") is True and v0 == v1:
             opt["_chapter"] = (g["_gid"], fmt, int(v0))
+        if first:
+            opt["_single_value"] = True
         if first and (v0 != v1 or g.get("chapter")):
             # A numeric display occupies one seat for its complete run. Per-tick
             # page and taste decisions used to remove its start and destination.
@@ -5620,6 +5663,29 @@ def run_raw(ctx, lines):
                 it["v"] = "a"
             it.setdefault("role", "big")
             it.setdefault("on", it["f"][0])
+        if kind in ("shot", "card") and not isinstance(it.get("pic"), str):
+            # A raw item may name its source using the same reference as a
+            # beat. Resolve it before any consumer reads the L1 asset key.
+            ref = parse_pic(ctx, it.get("pic"), raw["id"])
+            if isinstance(ref, list):
+                ref = next(iter(ref), None)
+            ref = ref or parse_pic(ctx, "main", raw["id"])
+            w = max(2, round(ctx.W * float(it.get("w") or 1)))
+            h = max(2, round(ctx.H * float(it.get("h") or 1)))
+            spans = follow_spine(ctx, a, z) if ref.get("sync") and ref.get("k") is None else []
+            pieces = []
+            for i, (lo, hi, s0, s1) in enumerate(spans or [(a, z, None, None)]):
+                fields = picture_fields(ctx, None, ref, lo, hi, W=w, H=h,
+                                        src=[s0, s1] if s0 is not None else it.get("src"))
+                piece = dict(it, **fields)
+                piece.update(f=[lo, hi], id=it["id"] if not i else f"{it['id']}.j{i}")
+                pieces.append(piece)
+            if kind == "shot":
+                carve(ctx, a, z, pieces)
+            else:
+                for piece in pieces:
+                    ctx.add(piece)
+            continue
         if kind == "shot":
             carve(ctx, it["f"][0], it["f"][1], [it])
             continue
@@ -6890,7 +6956,12 @@ def empty_pages(ctx):
     named it, the count thinned it, it had no place), the page goes with it and the take plays through: the last look
     took 'every morning' off a closing page and the film ended on a second of black (p5575, 13 Nov)."""
     spans = [(it["f"][0], it["f"][1]) for it in ctx.items if it.get("k") in ("word", "card")]
-    spans += [(r[5], r[6]) for r in (ctx.waiting or [])]
+    if ctx.index.get("first_film"):
+        # Display words stand on the take. Only designed picture cards need
+        # their page behind them; a title or count never blanks the footage.
+        spans = [(it["f"][0], it["f"][1]) for it in ctx.items if it.get("k") == "card"]
+    else:
+        spans += [(r[5], r[6]) for r in (ctx.waiting or [])]
     out = []
     for s in ctx.shots:
         a, z = s["f"]
@@ -6951,6 +7022,13 @@ def compile_once(text, index, work_dir, bin_items, tray, faces, sid, owner, seed
     seal(ctx)
     flash_gate(ctx)            # it can take a negative off a shot, and a word's ink reads that shot
     place_waiting_words(ctx)
+    hook = ctx.index.get("first_film_hook")
+    if hook and not any("big" in i["id"].split(".") and i.get("role") == "big"
+                        and i["f"][0] < ctx.fps for i in ctx.items):
+        stop = min(ctx.dur_f, round(1.5 * ctx.fps),
+                   min((i["f"][0] for i in ctx.items if i["f"][0] > 0 and
+                        i.get("role") == "big"), default=ctx.dur_f))
+        display(ctx, "hook.big", hook, 0, stop, {"seat": [.5, .28], "size": .067, "pool": .55})
     build_captions(ctx)
     yield_to_display(ctx)
     build_sound(ctx)
@@ -7058,6 +7136,17 @@ def compile_score(text, index=None, work_dir=None, bin_items=None, tray=None, fa
     if ctx.index.get("first_film") and baked:
         picture_cuts.cut_dissolves(l1, baked, ctx.src_dur, ctx.index["video"].get("fps") or ctx.fps)
     m["source_guard"] = source_guard.apply(l1, ctx.index, ctx.perc, views=ctx.views)
+    if ctx.index.get("first_film"):
+        chapters = {}
+        for item in l1["items"]:
+            if item.get("chapter"):
+                chapters.setdefault(item["chapter"][0], []).append(item)
+        following = ctx.dur_f
+        for group in sorted(chapters.values(), key=lambda group: min(i["f"][0] for i in group), reverse=True):
+            for item in group:
+                item["f"][1] = min(item["f"][1], following)
+            following = min(i["f"][0] for i in group)
+        l1["items"] = [i for i in l1["items"] if not i.get("chapter") or i["f"][1] > i["f"][0]]
     m["final_type_clearance"] = final_type_clearance(ctx, l1)
     for key in m["final_type_clearance"]["unresolved"]:
         ctx.find(

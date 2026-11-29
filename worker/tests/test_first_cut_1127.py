@@ -13,7 +13,7 @@ def test_indexed_thai_and_english_fragments_recover_source_times():
     rows = timed_words(["ส", "วั", "ส", "ดี", "ครับ", "r", "es", "ol", "u", "tion", "pix", "el"])
     for r in rows:
         r.update(src_t0=r["t0"]*2 + 5, src_t1=r["t1"]*2 + 5)
-    result = script_words.timed(rows, "th-TH")
+    result = script_words.timed(rows, "th-TH", "สวัสดีครับ resolution pixel")
     assert [r["w"] for r in result] == ["สวัสดี", "ครับ", "resolution", "pixel"]
     assert (result[2]["t0"], result[2]["t1"]) == (.5, 1.)
     assert (result[2]["src_t0"], result[2]["src_t1"]) == (6., 7.)
@@ -49,7 +49,7 @@ def test_director_shapes_title_with_the_worker_bundled_font(text):
 def test_reading_layout_follows_complete_line_and_keeps_opening_label(monkeypatch):
     import first_cut, first_cut_visual
     edl = {"keep": [[0, 10]], "frame": {"ratio":"9:16", "mode":"pad_blur"}}
-    ctx = NS(first_cut_started=first_cut.time.monotonic(), first_cut_spend={"usd":0}, first_cut_screen_label="Compare the replies",
+    ctx = NS(first_cut_started=first_cut.time.monotonic(), first_cut_spend={"usd":0}, first_cut_screen_label="Compare the replies", index={"video": {"width": 1920, "height": 1080}},
              latest_edl=lambda: {"json":edl})
     calls = []
     def apply(c, steps, tool, args, started):
@@ -103,7 +103,7 @@ def test_reindex_refreshes_full_size_player_once(monkeypatch, has_audio):
     from unittest.mock import MagicMock
     conn = MagicMock()
     cur = conn.cursor.return_value.__enter__.return_value
-    cur.fetchone.side_effect = [{"id": 3}, None]
+    cur.fetchone.side_effect = [{"id": 3}, None, None]
     monkeypatch.setattr(db, "latest_edl", lambda c, pid: {"version": 8})
     calls = []
     monkeypatch.setattr(db, "get_or_enqueue_preview_job", lambda c, pid, uid, body: calls.append(body))
@@ -111,6 +111,9 @@ def test_reindex_refreshes_full_size_player_once(monkeypatch, has_audio):
     job = dict(payload={"repair_proxy_audio": True}, project_id=1, user_id=7)
     for _ in range(2):
         indexer._finish_proxy_audio(worker_db, job, {"id": 3}, False, {"has_audio": has_audio})
+    if not has_audio:
+        assert not calls
+        return
     payload, = calls
     assert payload["edl_version"] == 8 and payload["quality"] == "approval" and payload["force"]
     assert payload["first_cut_original"] and payload["render_dependency_key"] == "landed_original:3"
@@ -278,6 +281,9 @@ def test_screen_film_reaches_composition_and_player_with_unchanged_timeline(monk
     assert [tool for tool, _ in tools] == ["render_preview"]
     tools.clear()
     assert first_cut._render_cut(ctx, [], {"how": "continuous"}) == "rendered"
+    assert [tool for tool, _ in tools] == ["render_preview"]
+    tools.clear()
+    assert first_cut._render_cut(ctx, [], {"how": "speech"}) == "rendered"
     assert [tool for tool, _ in tools] == ["add_text", "screen_follow", "render_preview"]
     assert tools[0][1]["text"] == "Open the conversation"
 
@@ -386,3 +392,11 @@ def test_wordless_picture_check_uses_scout_and_replaces_missed_subject(monkeypat
                               2, spend, visual=True)
     assert len(checks) == 2 and "a falling leaf" in checks[0][1] and "maple leaf macro" in checks[1][1]
     assert spend["usd"] == .002 and edl["fx"][0]["credit"]["page_url"] == "second"
+
+
+def test_unspaced_script_dictionary_words_and_code_switched_asr_boundaries():
+    import script_words
+    rows = timed_words(["ถึง", "คม", "ชัด", "a", "part", "of", "it"])
+    assert [w["w"] for w in script_words.timed(rows, "th")] == ["ถึง", "คมชัด", "a", "part", "of", "it"]
+    assert script_words.join_tokens(["コーヒー", "を", "飲む"]) == "コーヒーを飲む"
+    assert script_words.join_tokens(["我们，", "他们"]) == "我们，他们"

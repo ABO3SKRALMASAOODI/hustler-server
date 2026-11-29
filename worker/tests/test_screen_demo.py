@@ -232,9 +232,8 @@ def test_ease_curves_are_what_they_claim():
     assert travel.ease_value(0.25) == 0.25
 
 
-def test_legacy_follow_expression_is_byte_identical():
-    """The round-45 strings, reproduced exactly. Renders are cached by EDL
-    fingerprint; a cosmetic change here silently re-encodes every demo."""
+def test_follow_ramp_preserves_legacy_shape_and_releases_centre_at_next_piece():
+    """The next piece owns its first frame, including its camera centre."""
     z = {"id": "z", "start": 1.0, "end": 5.0, "strength": 0.4,
          "mode": "follow",
          "path": [{"f": 0.0, "cx": 0.2, "cy": 0.2},
@@ -245,7 +244,7 @@ def test_legacy_follow_expression_is_byte_identical():
         "*clip((5.000-on/30.000)/0.400,0,1)")
     cx, _cy = travel.centre_terms(z, t, 1.0, 5.0)
     assert cx == ("(-0.3000+0.6000*clip((on/30.000-1.000)/4.000,0,1))"
-                  "*between(on/30.000,1.000,5.000)")
+                  "*gte(on/30.000,1.000)*lt(on/30.000,5.000)")
 
 
 # ------------------------------------------------------------------ #
@@ -710,7 +709,7 @@ def test_path_zoom_emits_an_eased_interpolation():
     # the cubic Hermite curve, applied to the segment's own clip()
     assert "(3-2*(clip((ld(9)-1.000)/4.000,0,1)))" in g, g
     # the STRENGTH interpolates too (this is what 'path' adds over 'follow')
-    assert "0.8000*" in g and "between(ld(9),1.000,5.000)" in g
+    assert "0.8000*" in g and "gte(ld(9),1.000)*lt(ld(9),5.000)" in g
 
 
 def test_linear_ease_emits_no_curve():

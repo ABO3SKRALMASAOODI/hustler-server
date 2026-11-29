@@ -385,7 +385,7 @@ def test_screen_follow_aims_at_the_picture_inside_the_portrait_canvas(monkeypatc
     ctx = NS(index={'video': {'width': 1920, 'height': 1080},
                     'sentences': [{'t0': 0, 't1': 4, 'text': 'the lower control'}]},
              latest_edl=lambda: {'json': edl}, proxy_path=lambda: 'unused')
-    monkeypatch.setattr(fcv, '_gray_frames', lambda path: None)
+    monkeypatch.setattr(fcv, '_gray_frames', lambda path, deadline=None: None)
     monkeypatch.setattr(fcv, '_vision_boxes', lambda *a: {1: [.45, .70, .60, .80]})
     calls = []
     def run(ctx, steps, name, args, started):
@@ -423,7 +423,7 @@ def test_screen_follow_keeps_source_canvas_coordinates(monkeypatch):
                     'sentences': [{'t0': 0, 't1': 4, 'text': 'the control'}]},
              latest_edl=lambda: {'json': edl}, proxy_path=lambda: 'unused')
     box = [.45, .70, .60, .80]
-    monkeypatch.setattr(fcv, '_gray_frames', lambda path: None)
+    monkeypatch.setattr(fcv, '_gray_frames', lambda path, deadline=None: None)
     monkeypatch.setattr(fcv, '_vision_boxes', lambda *a: {1: box})
     captured = {}
     def run(ctx, steps, name, args, started):

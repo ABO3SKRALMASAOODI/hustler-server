@@ -30,7 +30,8 @@ def samples(texts, duration, limit=12):
     if len(rows) > limit:
         # Sample the opening and closing lockups before intermediate ticks.
         first, last = min(t for _, t in rows), max(t for _, t in rows)
-        edges = sorted({n for n, t in rows if t < first+.4 or t > last-.4})
+        edges = sorted({n for n, t in rows if t < first+.4 or t > last-.4 or texts[n].get("start", 0) < 1},
+                       key=lambda n: (texts[n].get("start", 0), n))
         chosen = [next(q for q in rows if q[0] == n) for n in edges[:limit]]
         rest = [q for q in rows if q[0] not in edges]
         slots = min(len(rest), limit-len(chosen))
@@ -89,18 +90,20 @@ def measure(path, texts, W, H, duration, deadline, visible=None, moments=None):
                         timeout=max(.1, deadline-time.monotonic()))
                     images.append(Image.open(BytesIO(r.stdout)).copy())
                 result = contrast(images[1], images[0])
-                if visible is not None and result and result.get('pass'):
+                if result is not None:
                     text = texts[n].get('text')
                     item = texts[n]
                     ident = str(item.get("id") or "")
-                    if ident.startswith("tx.cap.") or any(p.startswith("counter") for p in ident.split(".")):
-                        continue
-                    if moments is not None and text:
+                    is_title = not ident.startswith("tx.cap.") and not any(p.startswith("counter") for p in ident.split("."))
+                    if moments is not None and text and is_title:
                         stem, _, suffix = ident.rpartition(".")
                         group = stem if suffix.isdecimal() else ident or f"text.{n}"
-                        moments[n] = {"text": text, "start": item["start"], "end": item["end"],
-                                      "group": group}
-                    if text and text not in visible:
+                        role = ("title" if ("big" in ident.split(".") or
+                                not ident.startswith("tx.") and item.get("template", "title") == "title")
+                                else "label")
+                        moments[n] = {"text": text, "role": role, "start": item["start"], "end": item["end"],
+                                      "group": group, "legible": result.get("pass")}
+                    if visible is not None and result.get("pass") and is_title and text and text not in visible:
                         visible.append(text)
                 if result and result.get('pass') is False:
                     item = texts[n]

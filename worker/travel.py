@@ -168,7 +168,7 @@ def centre_terms(z, t_expr, a, b):
     if len(pts) < 2:
         return None, None
     ease = z.get("ease")
-    gate = f"*between({t_expr},{a:.3f},{b:.3f})"
+    gate = f"*gte({t_expr},{a:.3f})*lt({t_expr},{b:.3f})"
     out = []
     for key in ("cx", "cy"):
         expr = path_value_expr(pts, key, t_expr, a, b, default=0.5,
@@ -205,7 +205,7 @@ def strength_term(z, t_expr, a, b):
                            ease=z.get("ease"))
     if expr is None:
         expr = f"{st:.3f}"
-    return f"({expr})*between({t_expr},{a:.3f},{b:.3f})"
+    return f"({expr})*gte({t_expr},{a:.3f})*lt({t_expr},{b:.3f})"
 
 
 def describe(z):

@@ -73,7 +73,7 @@ def level(sounds, voice, fps, shift_db=0.0, *, speaks=True, bed=None):
     v = (np.asarray(voice, np.float32).reshape(-1) if voice is not None else np.zeros(0, np.float32)) * 10 ** (shift_db / 20)
     for item in sounds:
         it = dict(item)
-        if it.get('s') not in sound.library() or it.get('layer') == 'lead':
+        if it.get('s') not in sound.library():
             out.append(it)
             continue
         raw = sound.sample_pcm(it['s'])
@@ -141,7 +141,7 @@ def level(sounds, voice, fps, shift_db=0.0, *, speaks=True, bed=None):
         gain = round(min(12.0, headroom, max(float(it.get('db', -30)), wanted)), 1)
         # Explicitly softer authored cues stay soft unless they are part of
         # the automatic hierarchy. All generated body/tick cues are levelled.
-        if it.get('tier'):
+        if it.get('tier') or it.get('layer') == 'lead' or it.get('for') == 'counter':
             it['db'] = gain
         if background_db is not None:
             actual = 10 * math.log10(sp) + float(it["db"])
@@ -185,9 +185,9 @@ def bed_space(song, sounds, fps, rate):
     out = np.asarray(song, np.float32).copy()
     curve = np.ones(len(out), np.float32)
     for item in sounds:
-        if item.get('layer') == 'lead':
-            continue
         hit = float(item.get('event_f') or 0) / fps
+        if item.get('layer') == 'lead':
+            hit = max(0., float(item.get('start_s') or 0) + float(item.get('dur_s') or 0) - .1)
         a, h, b = max(0, int((hit - .08)*rate)), max(0, int(hit*rate)), min(len(out), int((hit + .28)*rate))
         h = min(h, b)
         if b <= a:
@@ -208,6 +208,7 @@ def rendered_bed(path, track, reference, duration):
         return False
     rate = sound.AR
     length = min(.4, (b-a)/4)
+    delays = []
     for u in (.2, .7):
         t = a + (b-a-length)*u
         offset = float(track.get("offset_s") or 0) + t-a
@@ -216,10 +217,17 @@ def rendered_bed(path, track, reference, duration):
         actual = sound.pcm(path, rate, 1, t0=max(0., t-.04), dur=length+.08)
         if len(ref) < .1*rate or len(actual) < len(ref) or np.mean(ref**2) < 1e-9:
             return False
-        corr = cv2.matchTemplate(actual, ref, cv2.TM_CCORR_NORMED)
+        # Compare changes of waveform, so two independent passages of
+        # low-frequency noise cannot match solely through shared bass energy.
+        corr = cv2.matchTemplate(np.diff(actual, axis=0), np.diff(ref, axis=0),
+                                 cv2.TM_CCORR_NORMED)
         k = int(corr.argmax())
         gain = float(np.sum(actual[k:k+len(ref)]*ref) / np.sum(ref**2))
-        if float(corr[k, 0]) < .25 or np.mean((gain*ref)**2) < 1e-6:
+        # Two independent time-locked matches distinguish a quiet bed
+        # under speech from incidental spectral similarity.
+        delays.append(k / rate - min(.04, t))
+        if (float(corr[k, 0]) < .12 or abs(delays[-1] - delays[0]) > .002
+                or gain <= 0 or np.mean((gain*ref)**2) < 1e-6):
             return False
     return True
 

@@ -2169,7 +2169,7 @@ def zoom_state_at(zooms, t, out_duration, size=None):
             continue
         st = float(zm.get("strength", 0.25))
         mode = zm.get("mode") or "punch"
-        inside = a <= t <= b            # between() is inclusive
+        inside = a <= t < b
         if mode in ("follow", "path"):
             pts = travel.path_points(zm)
             if len(pts) < 2:
@@ -6488,8 +6488,8 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         _normalize_video(parts, tag + ("region" if item.get("source_crop") else "raw"), tag + "fit", W, H, fps,
                          "pad_blur", tag, grade=",".join(look) if look else None)
         # The Score is frame-authored while old EDLs store centiseconds.
-        a, b = round(start * fps), round((start + duration) * fps)
-        parts.append(f"[{tag}fit]setpts=PTS+{a}/{fps:.9f}/TB[{tag}timed]")
+        a, b = first_frame_at(start, fps), first_frame_at(start + duration, fps)
+        parts.append(f"[{tag}fit]settb=AVTB,setpts=round((N+{a})/{fps:.9f}/TB)[{tag}timed]")
         parts.append(f"[{vlabel}][{tag}timed]overlay=0:0:eof_action=pass:"
                      f"enable='gte(n,{a})*lt(n,{b})'[{tag}]")
         vlabel = tag
@@ -7004,9 +7004,9 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             rad = float(rot) * 3.14159265 / 180.0
             chain.append(f"rotate={rad:.4f}:c=black@0.0"
                          f":ow=rotw({rad:.4f}):oh=roth({rad:.4f})")
-        first_frame = round(o_start * fps)
-        end_frame = round((o_start + o_dur) * fps)
-        chain.append(f"fps={fps}:start_time=0,settb=AVTB,setpts=PTS+{first_frame}/{fps:.9f}/TB")
+        first_frame = first_frame_at(o_start, fps)
+        end_frame = first_frame_at(o_start + o_dur, fps)
+        chain.append(f"fps={fps}:start_time=0,settb=AVTB,setpts=round((N+{first_frame})/{fps:.9f}/TB)")
         parts.append(f"[{ov_src}]{','.join(chain)}[ovp{j}]")
         # position: keyframed fractions of the MAIN frame, center-anchored.
         # Slide entrance/exit rides the position expression (quadratic ease
@@ -9868,8 +9868,8 @@ def _caption_index_fp(edl_json, index):
     h = hashlib.sha256()
     h.update(b"caption-compiler:program-end-clamp-v1;")
     import script_words
-    if script_words.caption_family(index.get("language")) and not index.get("script_word_boundaries"):
-        h.update(b"caption-words:script-v1;")
+    if script_words.caption_family(index.get("language")):
+        h.update(b"caption-words:script-v2;")
     words = index.get("words") or []
     # Renders burned before split-token rejoining showed whisper's tails
     # ("-player", a lone "%"). Only transcripts that contain one change
@@ -12154,6 +12154,8 @@ def _run_render_job(worker_db, job):
                                 key = track.get("storage_key") or ""
                                 digest = hashlib.sha256(key.encode()).hexdigest()[:32]
                                 local = os.path.join(workdir, f"cached_{digest}{os.path.splitext(key)[1].lower()}")
+                                if not os.path.isfile(local):
+                                    local = _render_asset_source(key, "music", 0, workdir)
                                 if os.path.isfile(local) and first_film_sound.rendered_bed(
                                         out_local, track, local, craft_report["program_s"]):
                                     craft_report["music_present"] = True

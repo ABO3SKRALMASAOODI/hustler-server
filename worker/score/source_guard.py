@@ -13,7 +13,7 @@ def _boxes(sample):
         box = sample.get(key)
         if isinstance(box, (list, tuple)) and len(box) == 4:
             boxes.append(box)
-    return [b for b in boxes if len(b) == 4 and 0 <= b[0] < b[2] <= 1
+    return [b for b in boxes if isinstance(b, (list, tuple)) and len(b) == 4 and 0 <= b[0] < b[2] <= 1
             and 0 <= b[1] < b[3] <= 1]
 
 
@@ -230,15 +230,15 @@ def enclosing_window(boxes, ratio, minimum):
     return [x, y, x+width, y+height]
 
 
-def reading_move(target, ratio, count, fps):
+def reading_move(target, ratio, count, fps, elapsed=0):
     """Ease in from a little context. Every intermediate window contains the line."""
     width = target[2] - target[0]
     cx, cy = (target[0]+target[2])/2, (target[1]+target[3])/2
-    opening = min(1., width*1.20)
-    move = max(1, min(count-1, round(fps*.45)))
+    opening = min(max(width, ratio), 1., width*1.20)
+    move = max(1, round(fps*.45))
     path = []
     for f in range(count):
-        w = width + (opening-width)*(1-min(1., f/move))**3
+        w = width + (opening-width)*(1-min(1., (elapsed + f)/move))**3
         h = w/ratio
         x = max(0., min(1-w, cx-w/2))
         y = max(0., min(1-h, cy-h/2)) if h <= 1 else (1-h)/2
@@ -323,7 +323,8 @@ def apply(l1, index, perception, *, views=None):
             if crop:
                 frames = item.get("f") or []
                 if scene.get("dense_ui") and len(frames) == 2 and frames[1]-frames[0] >= 8:
-                    item["crop"] = reading_move(crop, ratio, frames[1]-frames[0], l1.get("fps") or 30)
+                    item["crop"] = reading_move(crop, ratio, frames[1]-frames[0], l1.get("fps") or 30,
+                        round(max(0, start - overlaps[0]["start"]) * (l1.get("fps") or 30)) if overlaps else 0)
                     item["reading_move"] = True
                 else:
                     item["crop"] = crop
@@ -361,7 +362,10 @@ def apply(l1, index, perception, *, views=None):
                 row = nearby[0] if nearby and _boxes(nearby[0]) else None
                 if row is not None:
                     if scene and ratio < 1. and item.get("k") == "shot":
-                        subjects = _boxes(row)
+                        faces = [r for r in (row.get("faces") or []) if isinstance(r, (list, tuple)) and len(r) == 4]
+                        if row.get("face"):
+                            faces.append(row["face"])
+                        subjects = faces or _boxes(row)
                         points.append(enclosing_window(subjects, ratio, minimum=ratio))
                         reason = "local_subject_crop"
                         continue
@@ -370,7 +374,7 @@ def apply(l1, index, perception, *, views=None):
                     reason = "local_subject_crop"
                 elif nearby and nearby[0].get("focus"):
                     regions = nearby[0].get("salient_regions") or []
-                    if ratio < 1 and len((scene or {}).get("subjects") or []) >= 2 and regions:
+                    if ratio < 1 and len(_boxes(scene or {})) >= 2 and regions:
                         points.append(enclosing_window(regions, ratio, minimum=ratio))
                         reason = "local_salient_regions"
                         continue

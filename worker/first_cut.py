@@ -3862,6 +3862,49 @@ def bound_to_source_screen(ctx, index_row, workdir):
     return True
 
 
+def _plan_landed_audio(ctx, worker_db, job, project, workdir):
+    """Measure the same soundtrack that the customer will hear."""
+    import indexer
+    import media
+    import perception
+    import storage
+    from score import perceive
+    original = worker_db.run(dbx.latest_asset, project["id"], "original") or {}
+    meta = original.get("meta") or {}
+    key = original.get("storage_key")
+    if not (meta.get("client_proxy_key") and key and meta.get("source_has_audio") is not False):
+        return
+    if not storage.exists(key):
+        return
+    source = storage.presign_get(key)
+    if not (meta.get("source_has_audio") or media.probe(source)["has_audio"]):
+        return
+    wav = os.path.join(workdir, "landed-audio.wav")
+    proxy = os.path.join(workdir, "planning-with-audio.mp4")
+    media.extract_wav(source, wav, limit_s=ctx.duration)
+    words, sentences, lang = indexer._transcribe_wav(job["id"], wav, ctx.duration, [])
+    silences = indexer._detect_silences(job["id"], wav, ctx.duration, [])
+    idx = dict(ctx.index, words=[w.model_dump() for w in words],
+               sentences=[s.model_dump() for s in sentences], language=lang,
+               silences=[s.model_dump() if hasattr(s, "model_dump") else s for s in silences],
+               video=dict(ctx.index["video"], has_audio=True))
+    idx["perception"] = perception.analyze_audio(wav)
+    prepared = idx.get("director_preparation")
+    if prepared:
+        idx["director_preparation"] = dict(prepared, perception=dict(
+            prepared.get("perception") or {}, audio=perceive.audio_facts(wav, True)))
+    ctx.index = idx
+    ctx.first_cut_original_audio = True
+    ctx._cut_sound = wav
+    # The visual planner also reads the programme soundtrack directly.
+    # Reuse the downloaded picture and the already extracted audio.
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", ctx.proxy_path(),
+                    "-i", wav, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+                    "-c:a", "aac", "-t", str(ctx.duration), proxy],
+                   check=True, timeout=60, capture_output=True)
+    ctx._proxy_local = proxy
+
+
 def run(worker_db, job, project, index_row):
     """Run one First cut. Returns the agent_turn result dict."""
     payload = job.get("payload") or {}
@@ -3882,13 +3925,8 @@ def run(worker_db, job, project, index_row):
     ctx.first_cut_db, ctx.first_cut_session = worker_db, session_id
     if getattr(ctx, "index", None) and not payload.get("url"):
         ctx.upload_duration = ctx.duration
-        if (ctx.index.get("video") or {}).get("has_audio") is False:
-            import storage
-            original = worker_db.run(dbx.latest_asset, project["id"], "original") or {}
-            meta = original.get("meta") or {}
-            ctx.first_cut_original_audio = bool(meta.get("client_proxy_key")
-                and meta.get("proxy_audio_repair") != "indexed"
-                and original.get("storage_key") and storage.exists(original["storage_key"]))
+        if payload.get("replan_version") is not None and (ctx.latest_edl() or {}).get("version") != payload["replan_version"]:
+            return {"status": "superseded", "billable": False}
         import script_words
         ctx.index = script_words.first_cut_index(ctx.index)
         bound_to_source_screen(ctx, index_row, workdir)
@@ -3977,6 +4015,11 @@ def run(worker_db, job, project, index_row):
                     ctx, worker_db, url, started,
                     _message_text(worker_db, payload.get("message_id")))
             else:
+                if getattr(ctx, "index", None) and (ctx.index.get("video") or {}).get("has_audio") is False:
+                    try:
+                        _plan_landed_audio(ctx, worker_db, job, project, workdir)
+                    except Exception as exc:
+                        print(f"[first_cut] provisional soundtrack: {type(exc).__name__}", flush=True)
                 # The Director's film (worker/score; app_kv.director, off
                 # by default): None means it is off, out of scope or fell,
                 # and the chain runs exactly as before.
@@ -4062,6 +4105,7 @@ def run(worker_db, job, project, index_row):
                      and preview.get("edl_version") == latest.get("version"))
     meta = {"kind": "first_cut", "first_cut": {
         "steps": steps, "elapsed_s": elapsed, "picked": picked,
+        "planned_with_audio": bool(((getattr(ctx, "index", None) or {}).get("video") or {}).get("has_audio")),
         "renders": _renders_done(steps),
         "phases": dict(getattr(ctx, "first_cut_phases", None) or {},
                        broll_stages=getattr(ctx, "broll_stages", None)),
@@ -4187,9 +4231,13 @@ def _compose_reading_screen(ctx, steps):
                if float(item.get("start", 0)) < 2.5
                and (group != "overlays" or str(item.get("id", "")).startswith("st.")
                     or item.get("kind") == "image")]
-    if not opening and isinstance(label, str) and label.strip() and prog > 0:
+    video = ctx.index.get("video") or {}
+    width, height = video.get("width") or 0, video.get("height") or 0
+    margin = (1 - (9/16) * height / width) / 2 if width and height else 0
+    size = min(.066, margin / 3)
+    if not opening and isinstance(label, str) and label.strip() and size >= .028:
         _run(ctx, steps, "add_text", {"text": label.strip(), "template": "title",
-             "y": 0.20, "font_size": 0.066, "start": 0., "end": min(prog, 2.5),
+             "y": margin / 2, "font_size": size, "start": 0., "end": min(prog, 2.5),
              "mute_captions": False}, start)
     if not (edl.get("effects") or {}).get("zooms"):
         first_cut_visual.screen_follow(ctx, steps, start, _run, ctx.first_cut_spend, 0.0)
@@ -4200,8 +4248,20 @@ def _render_cut(ctx, steps, picked):
     keep_whole = bool(picked and picked.get("how") in {"finished_piece", "continuous"})
     index = getattr(ctx, "index", {}) or {}
     director = (picked or {}).get("how") == "director"
-    readable_screen = not director and bool(index) and (_text_wider_than_crop(ctx) or _screen_like(index))
-    if not (ctx.versions_written or keep_whole or readable_screen):
+    video = index.get("video") or {}
+    loses_width = (video.get("width") or 0) > (9 / 16) * (video.get("height") or 0)
+    readable_screen = not director and loses_width and (_text_wider_than_crop(ctx) or _screen_like(index))
+    recovery = not ctx.versions_written and not keep_whole and not director and bool(index.get("video"))
+    if recovery:
+        duration = float(index["video"].get("duration") or 0)
+        selection = (picked or {})
+        span = (selection.get("start_s"), selection.get("end_s"))
+        if not all(isinstance(t, (float, int)) for t in span) or span[1] <= span[0]:
+            span = _density_pick(index, duration)
+        if span:
+            result = agent_tools.execute(ctx, "keep_segments", {"segments": [list(span)], "snap_to_words": True})
+            steps.append({"tool": "first_film_recover_selection", "ok": not _failed(result), "note": str(result)[:160]})
+    if not (ctx.versions_written or keep_whole or readable_screen or recovery):
         return None
     # Also covers early returns such as a finished-piece selection. Never
     # publish a landscape file with the vertical-first-film promise.
@@ -4217,7 +4277,7 @@ def _render_cut(ctx, steps, picked):
         steps.append({"tool": "first_film_frame", "ok": framed, "note": str(result)[:160]})
         if not framed:
             return result
-    if readable_screen and getattr(ctx, "first_cut_started", None) is not None:
+    if readable_screen and not keep_whole and getattr(ctx, "first_cut_started", None) is not None:
         try:
             _compose_reading_screen(ctx, steps)
         except Exception as exc:
@@ -4239,7 +4299,7 @@ def _render_cut(ctx, steps, picked):
             steps.append({"tool": "first_film_sound", "ok": False,
                           "note": f"{type(exc).__name__}: {str(exc)[:120]}"})
     render = None
-    if ctx.versions_written or keep_whole or readable_screen:
+    if ctx.versions_written or keep_whole or readable_screen or recovery:
         _say(ctx, "render", "Rendering your preview")
         if config.FIRST_CUT_DRAFT_FIRST and getattr(ctx, "first_cut_q1", False) and not getattr(ctx, "first_cut_original_audio", False):
             render = _render_draft_first(ctx, steps)
@@ -4462,7 +4522,8 @@ def _director_upgrade(ctx, worker_db, job, session_id, started, steps,
         import reply_truth
         named = ", ".join(got.get("named") or [])
         subject = (f"It includes footage of {named}" if named else
-                   reply_truth.first_cut_summary(preview, getattr(ctx, "upload_duration", None)))
+                   reply_truth.first_cut_summary(preview, getattr(ctx, "upload_duration", None),
+                                                 ((getattr(ctx, "index", None) or {}).get("video"))))
         text = f"The updated cut is playing now. {subject}."
         more = dict(meta, edl_version=latest["version"], preview=preview)
         more["first_cut"] = dict(meta.get("first_cut") or {}, footage={

@@ -114,6 +114,42 @@ def duration_seconds(fetch, total_bytes):
     return None
 
 
+def audio_of_key(storage, key, total_bytes):
+    """Read the media-handler type of each track without fetching sample data."""
+    remaining = _MAX_BOXES * 2
+    handlers = []
+
+    def walk(offset, end, parent):
+        nonlocal remaining
+        while offset < end:
+            remaining -= 1
+            if remaining < 0:
+                raise ValueError("box limit")
+            header = _parse_header(storage.get_range_at(key, offset, min(16, end-offset)) or b"")
+            if not header:
+                raise ValueError("short box")
+            size, kind, hlen = header
+            stop = offset + size if size else end
+            if stop < offset + hlen or stop > end:
+                raise ValueError("invalid box")
+            if (parent, kind) in ((None, b"moov"), (b"moov", b"trak"), (b"trak", b"mdia")):
+                walk(offset + hlen, stop, kind)
+                if kind == b"moov":
+                    return
+            elif parent == b"mdia" and kind == b"hdlr":
+                value = storage.get_range_at(key, offset + hlen + 8, 4)
+                if not value or len(value) != 4:
+                    raise ValueError("short handler")
+                handlers.append(value)
+            offset = stop
+
+    try:
+        walk(0, total_bytes, None)
+    except (OSError, ValueError, TypeError):
+        return None
+    return b"soun" in handlers if handlers else None
+
+
 def duration_of_key(storage, key, total_bytes):
     """duration_seconds against an object in our bucket. None on any failure."""
     def fetch(off, length):

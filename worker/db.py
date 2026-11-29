@@ -912,6 +912,13 @@ def finish_job(conn, job_id, state, error=None, result=None,
                         WHERE id = %s AND state = 'running'{lease_where}""",
                     tuple(params))
         committed = cur.rowcount > 0
+        if committed and state == "failed":
+            cur.execute("""UPDATE assets a SET meta = a.meta ||
+                           jsonb_build_object('proxy_audio_repair','indexed','audio_repair_error',true)
+                           FROM video_jobs j WHERE j.id=%s AND j.type='index'
+                           AND j.payload->>'repair_proxy_audio'='true'
+                           AND a.project_id=j.project_id AND a.id::text=j.payload->>'asset_id'
+                           AND a.meta->>'proxy_audio_repair'='queued'""", (job_id,))
     if (committed and total_claims is not None
             and state in {"done", "failed"}
             and remote_executions_table_ready(conn)):
@@ -2936,6 +2943,7 @@ def repair_proxy_audio_on_arrival(conn, project_id, user_id, asset_id):
                          'proxy_audio_repair', CASE WHEN meta->>'upload_state'='ready'
                          THEN 'queued' ELSE 'waiting' END)
                        WHERE id=%s AND project_id=%s AND kind='original'
+                         AND meta->>'source_has_audio' IS DISTINCT FROM 'false'
                          AND NOT (meta ? 'proxy_audio_repair')
                        RETURNING meta->>'proxy_audio_repair' AS state""", (asset_id, project_id))
         row = cur.fetchone()
@@ -2954,6 +2962,19 @@ def refresh_original_preview(conn, project_id, user_id, asset_id):
             return
     row = latest_edl(conn, project_id)
     if row and row["version"] > 1:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT 1 FROM assets a JOIN indexes i ON i.video_sha256=a.sha256
+                           WHERE a.id=%s AND jsonb_array_length(COALESCE(i.json->'words','[]'::jsonb))>0
+                           AND EXISTS (SELECT 1 FROM video_jobs j WHERE j.project_id=a.project_id
+                             AND j.payload->>'first_cut'='true' AND j.result->>'edl_version'=%s
+                             AND (j.result->'first_cut'->>'planned_with_audio') IS DISTINCT FROM 'true')
+                           AND NOT EXISTS (SELECT 1 FROM video_jobs j WHERE j.project_id=a.project_id
+                             AND j.type='agent_turn' AND j.payload ? 'message_id')""",
+                        (asset_id, str(row["version"])))
+            if cur.fetchone():
+                return enqueue_job(conn, project_id, user_id, "agent_turn",
+                                   {"first_cut": True, "trial_lane": True,
+                                    "replan_version": row["version"]})
         return get_or_enqueue_preview_job(conn, project_id, user_id, {
             "source": "indexed_original", "quality": "approval", "audio_model_review": False,
             "edl_version": row["version"], "first_cut_original": True, "force": True,

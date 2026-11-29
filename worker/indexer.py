@@ -444,7 +444,11 @@ def _finish_proxy_audio(worker_db, job, asset, from_client_proxy, info):
     if from_client_proxy and not info.get("has_audio"):
         worker_db.run(dbx.repair_proxy_audio_on_arrival, job["project_id"], job["user_id"], asset["id"])
     elif not from_client_proxy and job["payload"].get("repair_proxy_audio"):
-        worker_db.run(dbx.refresh_original_preview, job["project_id"], job["user_id"], asset["id"])
+        if info.get("has_audio"):
+            worker_db.run(dbx.refresh_original_preview, job["project_id"], job["user_id"], asset["id"])
+        else:
+            worker_db.run(dbx.update_asset_meta, asset["id"],
+                          {"source_has_audio": False, "proxy_audio_repair": "indexed"})
 
 
 def _refuse_unfinished_source(asset):
@@ -507,6 +511,14 @@ def run_index_job(worker_db, job):
         raise RuntimeError("Original asset not found")
     if asset["kind"] in ("video_clip", "music"):
         return _run_clip_index(worker_db, job, asset)
+    if job["payload"].get("repair_proxy_audio") and not job["payload"].get("duration_drift"):
+        has_audio = (asset.get("meta") or {}).get("source_has_audio")
+        if has_audio is None:
+            has_audio = media.probe(storage.presign_get(asset["storage_key"]))["has_audio"]
+        if not has_audio:
+            worker_db.run(dbx.update_asset_meta, asset["id"],
+                          {"source_has_audio": False, "proxy_audio_repair": "indexed"})
+            return {"source_has_audio": False}
     if (job.get("payload") or {}).get("proxy_only"):
         return run_proxy_only_job(worker_db, job, asset)
     project = worker_db.run(dbx.get_project, project_id)

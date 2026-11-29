@@ -778,6 +778,25 @@ def _wrap(text, line_chars=MAX_LINE_CHARS):
     return lines
 
 
+def _token_lines(tokens, line_chars):
+    from script_words import join_tokens, unspaced
+    tokens = list(tokens)
+    if not any(unspaced(c) for token in tokens for c in token):
+        return _wrap(" ".join(tokens), line_chars)
+    from score.compiler import script_font, shaped
+    lines, current = [], ""
+    for token in tokens:
+        candidate = join_tokens((current, token))
+        advance = shaped(script_font("InterDisplay-Black.ttf", candidate), candidate)
+        width = advance[0] if advance else sum(1 if unspaced(c) else .52 for c in candidate)
+        if current and width > .52 * line_chars:
+            lines.append(current)
+            current = token
+        else:
+            current = candidate
+    return lines + ([current] if current else [])
+
+
 def _fit_lines(words, line_chars, max_lines, text=lambda w: w["w"]):
     """``words`` in consecutive runs that each wrap (_wrap) within
     ``max_lines`` lines of ``line_chars``: a caption may split a phrase, it
@@ -785,7 +804,7 @@ def _fit_lines(words, line_chars, max_lines, text=lambda w: w["w"]):
     own (libass wraps or shrinks it as before)."""
     runs, cur = [], []
     for w in words:
-        if cur and len(_wrap(" ".join(text(x) for x in cur + [w]),
+        if cur and len(_token_lines((text(x) for x in cur + [w]),
                              line_chars)) > max_lines:
             runs.append(cur)
             cur = [w]
@@ -1042,10 +1061,8 @@ def transcript_words(edl, index, tl, mutes=None):
     word after it, so a pause cut took "has", "a", "type" out of "Every
     computer to date has used a weird type" while every one was heard)."""
     out = _mark_insert_breaks(kept_program_words(index, tl), tl)
-    out = _corrected_rejoined(out, edl.get("captions") or {})
-    import script_words
-    if not index.get("script_word_boundaries") and script_words.caption_family(index.get("language")):
-        out = script_words.timed(out, index["language"])
+    language = index.get("language")
+    out = _corrected_rejoined(out, edl.get("captions") or {}, language)
     return _drop_muted_words(out, mutes) if mutes else out
 
 
@@ -1118,7 +1135,8 @@ def heard_words(edl, index, tl, lo, hi):
                 tl.heard_part(t0, t1, _wget(w, "w"), voice) is None
             out.append({"w": _wget(w, "w"), "t0": o0, "t1": o1,
                         "src_t0": t0, "src_t1": t1, "clipped": clipped})
-    return _corrected_rejoined(out, edl.get("captions") or {})
+    return _corrected_rejoined(out, edl.get("captions") or {},
+                              index.get("language"))
 
 
 def _wget(w, key):
@@ -1141,7 +1159,7 @@ def _corrected(words, caps):
     return apply_text_fixes(words, caps.get("text_fixes"))
 
 
-def _corrected_rejoined(words, caps):
+def _corrected_rejoined(words, caps, language=None):
     """Corrections, then the rejoin, then any correction written against a
     REJOINED word.
 
@@ -1155,6 +1173,9 @@ def _corrected_rejoined(words, caps):
     reaches that pass, so nothing is corrected twice."""
     fixed = _corrected(words, caps)
     joined = rejoin_split_words(fixed)
+    if language:
+        from script_words import timed
+        joined = timed(joined, language)
     if joined is fixed or not (caps.get("corrections") or caps.get("text_fixes")):
         return joined
     new = {_norm_word(w.get("w")) for w in joined} - \
@@ -1197,9 +1218,7 @@ def events_from_transcript(out_words, max_words=None, line_chars=MAX_LINE_CHARS,
         # It is shown as consecutive events instead, never losing a word: a
         # group that fits (every group, almost always) is unchanged.
         for part in _fit_lines(group, line_chars, max_lines):
-            from script_words import join_tokens
-            text = join_tokens(w["w"] for w in part)
-            lines = _wrap(text, line_chars)[:max_lines]
+            lines = _token_lines((w["w"] for w in part), line_chars)
             start = part[0]["t0"]
             end = _hold_to_cut(max(part[-1]["t1"], start + MIN_EVENT_S),
                                part[-1], start)

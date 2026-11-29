@@ -527,6 +527,19 @@ def one_mix(work, l1, index=None):
             song = first_film_sound.bed_space(song, sounds, fps, AU.SR)
             words = SD.words_in_programme(l1, index)
             speaks = sum(b-a for a,b in words) >= 1.0 if words is not None else True
+            if speaks and words:
+                # Measure both buses at the same spoken samples. The bed is
+                # already arranged and the source carries its renderer gain.
+                song_ar = MU.to_ar(song)[:n_ar]
+                end = min(len(voice), len(song_ar))
+                mask = np.zeros(end, dtype=bool)
+                for a, b in words:
+                    mask[max(0, round(a * SD.AR)):max(0, round(b * SD.AR))] = True
+                if mask.any():
+                    voice_power = np.mean(voice[:end][mask] ** 2)
+                    bed_power = np.mean(song_ar[:end][mask] ** 2)
+                    if voice_power > 1e-9 and bed_power > 1e-9:
+                        song *= min(1., np.sqrt(voice_power / (10 * bed_power)))
             sounds, foreground = first_film_sound.level(
                 sounds, voice, fps, shift, speaks=speaks, bed=MU.to_ar(song)[:n_ar])
             AU.make_cue_space(song, [(float(s["event_f"]) / fps, s["music_duck_db"])

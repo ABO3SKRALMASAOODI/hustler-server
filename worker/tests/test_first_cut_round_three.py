@@ -58,6 +58,20 @@ def test_counter_starts_on_first_frame_and_holds_exact_destination(monkeypatch):
     assert all(a[1]==b[0] for a,b in zip(out,out[1:]))
 
 
+def test_literal_clock_counts_until_its_written_value(monkeypatch):
+    out = []
+    ctx = SimpleNamespace(index={"first_film": True}, fps=30, dur_f=90, governed=True)
+    monkeypatch.setattr(compiler, "span_of", lambda *_: (0, 90))
+    monkeypatch.setattr(compiler, "display", lambda c,i,t,a,b,*args: out.append((a,b,t)))
+    monkeypatch.setattr(compiler, "g_snd", lambda *_: None)
+    compiler.g_counter(ctx, SimpleNamespace(id="clock"), {"_gid":"clock.counter","from":37,
+                       "to":37,"fmt":"00:37"}, 0)
+    assert out[0][2] == "00:00"
+    assert out[-1][2] == "00:37"
+    assert out[-1][1] - out[-1][0] >= ctx.fps
+    assert all(before[1] == after[0] for before, after in zip(out, out[1:]))
+
+
 def test_measured_accents_at_zero_and_the_negative_control(tmp_path):
     import subprocess
     import sound_library

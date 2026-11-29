@@ -465,7 +465,7 @@ def lower_pictures(l1, work, bake, rep):
             if not full(in_window(rect_mid(c), win)) or animated([tuple(x) for x in c] if isinstance(c[0], (list, tuple)) else []):
                 zooms.append(zoom_of(it, a, b, fps, f"z.{pid}", win))
             continue
-        ov = {"id": f"ov.{pid}", "start": start, "duration_s": dur, "fit": "cover"}
+        ov = {"id": f"ov.{pid}", "start": r2(start), "duration_s": r2(r2(b/fps) - r2(start)), "fit": "cover"}
         asset = assets.get(pic)
         if pic == "plate" or asset is None:
             if pic != "plate":
@@ -901,6 +901,7 @@ def build_states(lines, a, b, fps, W, H, px):
     """A chunk whose words arrive one after another (the compiler's `prelaid` layout) as the states it passes through:
     [(first frame, end frame, text so far, the line's left edge, the line's y)] per line, or None when it lands whole
     (every word on one frame, a single word, or a word that moves). Words under three frames apart land together."""
+    from script_words import join_tokens
     out = []
     rest = lambda v: float(v[-1] if isinstance(v, list) else v)       # where a word that settles in comes to rest
     for ln in lines:
@@ -916,7 +917,7 @@ def build_states(lines, a, b, fps, W, H, px):
             while j + 1 < len(ws) and ons[j + 1] - ons[k] < 3:
                 j += 1
             end = ons[j + 1] if j + 1 < len(ws) else b
-            out.append((ons[k], end, " ".join(w["t"] for w in ws[:j + 1]), x_left, y_line))
+            out.append((ons[k], end, join_tokens(w["t"] for w in ws[:j + 1]), x_left, y_line))
             k = j + 1
     if len(out) <= len(lines):
         return None

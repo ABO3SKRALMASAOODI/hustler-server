@@ -11,11 +11,14 @@ FAMILIES = {"th": "Noto Sans Thai", "ja": "Noto Sans JP", "zh": "Noto Sans SC"}
 LANGUAGES = set(FAMILIES)
 
 
+def unspaced(char):
+    cp = ord(char)
+    return (unicodedata.east_asian_width(char) in {"W", "F"} or
+            0x0E00 <= cp <= 0x0EFF or 0x1000 <= cp <= 0x109F or 0x1780 <= cp <= 0x17FF)
+
+
 def join_tokens(tokens):
     """Join timed words without inserting a Latin space between Thai/CJK units."""
-    def unspaced(char):
-        name = unicodedata.name(char, "")
-        return name.startswith(("THAI ", "CJK ", "HIRAGANA ", "KATAKANA ", "IDEOGRAPHIC "))
     out = ""
     for token in tokens:
         if not token:
@@ -47,6 +50,9 @@ def _iterator_api():
 
 
 def _units(text, lang):
+    if lang == "th":
+        from pythainlp.tokenize import word_tokenize
+        return word_tokenize(text, engine="newmm")
     open_it, advance, close = _iterator_api()
     data = text.encode("utf-16-le")
     status = C.c_int(0)
@@ -67,25 +73,9 @@ def _aligned(rows, lang, text):
     compact = ["".join(row["w"].split()) for row in rows]
     plain = "".join(compact)
     if text is None or "".join(text.split()) != plain:
-        text = plain
-        # Historical indexes dropped the transcript's whitespace. ICU has
-        # dictionaries for Thai/CJK. For adjacent Latin subwords in such an
-        # index recover lexical boundaries without changing any character.
-        import wordninja
-        groups = itertools.groupby(rows, key=lambda r: r["w"].isascii() and r["w"].isalpha())
-        runs = []
-        for latin, group in groups:
-            words = [row["w"] for row in group]
-            joined = "".join(words)
-            if latin:
-                if len(words) > 1 and min(map(len, words)) <= 3:
-                    split = wordninja.split(joined)
-                    boundaries = set(itertools.accumulate(map(len, words)))
-                    if "".join(split) == joined and boundaries.issuperset(itertools.accumulate(map(len, split))):
-                        words = split
-                joined = " ".join(words)
-            runs.append(joined)
-        text = " ".join(runs)
+        # Preserve explicit Latin ASR words. ICU supplies dictionary
+        # boundaries only where the writing system omits spaces.
+        text = join_tokens(compact)
     ends = list(itertools.accumulate(map(len, compact)))
     out, pos = [], 0
     units = []
@@ -151,9 +141,10 @@ def timed(rows, language, transcript=None):
 def first_cut_index(index):
     """Old uploads retain their saved source index. Make a coherent planning
     view with sentence word IDs on the repaired clock."""
-    if not index or not caption_family(index.get("language")) or index.get("script_word_boundaries"):
+    if not index or not caption_family(index.get("language")):
         return index
-    words = timed(index.get("words") or [], index["language"])
+    transcript = " ".join(s.get("text") or "" for s in index.get("sentences") or [])
+    words = timed(index.get("words") or [], index["language"], transcript)
     if words == index.get("words"):
         return index
     from schemas import Word
