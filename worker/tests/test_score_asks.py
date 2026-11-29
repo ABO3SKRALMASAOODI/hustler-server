@@ -74,6 +74,21 @@ def test_route_is_set_logic_on_the_models_kinds(kinds, route):
     assert asks.route([_ask(k) for k in kinds]) == route
 
 
+@pytest.mark.parametrize("written", [False, True])
+def test_only_the_customer_can_supply_the_alternative(monkeypatch, written):
+    request = "Use the supplied look throughout the film."
+    alternative = "Keep the original if the photo cannot be used."
+    want = request + " " + alternative
+    result = _ask(said=request, want=want, otherwise=alternative, **{"pass": want})
+    monkeypatch.setattr(asks, "_call", lambda *a, **kw: ({"asks": [result]}, {}))
+    ctx = NS(semantic_contract={"requirements": [{"quote": request, "description": want}]})
+    history = [{"role": "user" if written else "assistant", "content": alternative}]
+    ask = asks.build(ctx, request, history, EDL)["asks"][0]
+    assert ask["otherwise"] == (alternative if written else "")
+    assert ask["pass"] == (want if written else request)
+    assert ask["want"] == (want if written else request)
+
+
 def test_the_ledger_is_one_model_call(monkeypatch):
     seen = {}
 

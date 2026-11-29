@@ -475,14 +475,14 @@ def _unit_tiles(ctx, a, b, prog, limit=3):
     return out
 
 
-def _own_media(ctx, edl, include_references=False):
+def _own_media(ctx, edl, include_references=False, kinds=("video_clip", "image_ref")):
     """The customer's own clips and photos besides the main video, numbered the way they say them
     (upload #n), each with one frame and where the film already uses it. [] when there are none.
     Round 2, p5460: "add in these b roll clips that I took ... #5 when I introduce the honey, then
     spread the others out" had no tool in the pass, and the loop placed them over each other."""
     import agent_tools
     rows = [r for r in asks.project_assets(ctx)
-            if not r["found"] and r.get("kind") in ("video_clip", "image_ref")
+            if not r["found"] and r.get("kind") in kinds
             and (include_references or r["meta"].get("role") not in ("edit_reference", "shorts_reference"))
             and not (r["meta"].get("staged") is True or r["meta"].get("staged") == "true")]
     if not rows:
@@ -500,13 +500,14 @@ def _own_media(ctx, edl, include_references=False):
     for r in rows[-OWN_LIMIT:]:
         frame = None
         try:
-            if r["kind"] == "image_ref":
+            still = r["kind"] == "image_ref"
+            dur = float(r.get("duration_s") or 0)
+            when = 0.0 if still else (round(dur / 2.0, 2) if dur else 0.5)
+            pairs, _err = agent_tools._asset_frames(ctx, r, [when], width=640 if still else 360,
+                                                    tag="passown", measure_motion=False)
+            frame = pairs[0][1] if pairs else None
+            if not frame and still:
                 frame = agent_tools._asset_local_path(ctx, r)
-            else:
-                dur = float(r.get("duration_s") or 0)
-                pairs, _err = agent_tools._asset_frames(ctx, r, [round(dur / 2.0, 2) if dur else 0.5], width=360,
-                                                        tag="passown", measure_motion=False)
-                frame = pairs[0][1] if pairs else None
         except Exception as exc:  # noqa: BLE001 - listed without a frame
             print(f"[pass] frame of upload #{r['n']} not read: {str(exc)[:120]}", flush=True)
         out.append({"n": r["n"], "key": str(r["storage_key"]), "kind": r["kind"],
