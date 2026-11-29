@@ -2936,6 +2936,21 @@ def _typed_asks_start(ctx, worker_db, job, session_id, user_message, cont):
         ledger["routed"] = {"to": "loop"}
     print(f"[asks] job {job.get('id')}: {len(ledger['asks'])} ask(s), route {ledger['route']} -> "
           f"{json.dumps(ledger.get('routed'), default=str)[:240]}", flush=True)
+    if ledger.get("source_turn") and ledger["route"] != "reply":
+        current = ctx.latest_edl()["json"]
+        if not current.get("source_rotation"):
+            keep_canvas = ledger.get("keep_source_canvas", False)
+            ratio = "source" if keep_canvas else (current.get("frame") or {}).get("ratio", "source")
+            try:
+                landed = agent_tools.set_frame(ctx, ratio, mode="pad_blur", rotation=ledger["source_turn"],
+                                               keep_source_canvas=keep_canvas)
+            except dbx.JobLeaseLost:
+                raise
+            except Exception as exc:
+                landed = (f"The orientation write needs a retry ({type(exc).__name__}). Use set_frame "
+                          f"with rotation={ledger['source_turn']}, ratio={ratio}, mode=pad_blur, "
+                          f"keep_source_canvas={keep_canvas}.")
+            done_by = (done_by or "") + "\nSource orientation: " + str(landed)
     if reset_note:
         done_by = reset_note + ("\n" + done_by if done_by else "")
     kept = _typed_keep_whole(ctx, ledger, job, request)

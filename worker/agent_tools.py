@@ -9596,10 +9596,10 @@ def _cap_zoom_strength(ctx, strength, room, base, stacked=0.0):
 
 
 def set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
-              _measured=False, focus_track=None, picture=None, _follow=False, rotation=None):
+              _measured=False, focus_track=None, picture=None, _follow=False, rotation=None, keep_source_canvas=False):
     res = _behind_framing_note(ctx, _set_frame(
         ctx, ratio, mode, focus_x, focus_y, _measured, focus_track, picture,
-        _follow, rotation))
+        _follow, rotation, keep_source_canvas))
     if not _measured and isinstance(res, str) and res.startswith("EDL v"):
         # An authored crop keeps the editor's aim; what it shows is said.
         try:
@@ -9632,8 +9632,8 @@ def _focus_rounding_note(ctx, payload, frame):
 
 def _set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
                _measured=False, focus_track=None, picture=None,
-               _follow=False, rotation=None):
-    payload = {"ratio": str(ratio), "mode": str(mode or "crop")}
+               _follow=False, rotation=None, keep_source_canvas=False):
+    payload = {"ratio": str(ratio), "mode": str(mode or "crop"), "keep_source_canvas": keep_source_canvas}
     if picture is not None:
         payload["picture"] = picture
     if focus_track is not None:
@@ -9668,7 +9668,7 @@ def _set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
     edl = dict(ctx.latest_edl()["json"])
     if rotation is not None:
         edl["source_rotation"] = int(rotation) or None
-    if frame.ratio == "source" and frame.picture is None:
+    if frame.ratio == "source" and frame.picture is None and not keep_source_canvas:
         edl["frame"] = None
         return ctx.write_edl(edl, "output frame back to the source ratio")
     edl["frame"] = frame.model_dump()
@@ -9684,6 +9684,10 @@ def _set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
         if spans:
             edl["frame"]["follow"] = spans
             aimed += "; the crop follows the speaker inside the shot"
+    if rotation is not None:
+        aimed += f", main picture rotated {rotation} degrees clockwise"
+    if keep_source_canvas:
+        aimed += ", original display width and height retained"
     res = ctx.write_edl(
         edl, f"output frame set to {frame.ratio} ({frame.mode}){aimed}")
     if res.startswith("NO CHANGE"):
@@ -21196,10 +21200,10 @@ def _hold_frame(ctx, edl, at, dur, dim, text=None, subtitle=None,
     return result
 
 
-def add_freeze_frame(ctx, at_output_s, duration_s=None, text=None,
+def add_freeze_frame(ctx, at_output_s=0., duration_s=None, text=None,
                      subtitle=None, blur=0.0, darken=0.0, motion="zoom_in",
                      template="title", color=None, accent_color=None,
-                     font=None, audio_mode="pause"):
+                     font=None, audio_mode="pause", sample_at_output_s=None):
     """FREEZE THE PICTURE on a moment and hold it — with an optional line of
     text over the held frame.
 
@@ -21266,11 +21270,13 @@ def add_freeze_frame(ctx, at_output_s, duration_s=None, text=None,
     at = round(min(max(at, 0.0), max(0.0, prog - 0.05)), 2)
     tl = Timeline([list(k) for k in (edl.get("keep") or [])],
                   edl.get("inserts") or [], edl.get("speed") or [])
-    src_t = tl.out_to_src(at)
+    sample = at
+    if audio_mode == "continue" and sample_at_output_s is not None:
+        sample = min(max(0., float(sample_at_output_s)), max(0., prog - .05))
+    src_t = tl.out_to_src(sample)
     if src_t is None:
-        return (f"REJECTED: {at}s of the program does not sit on the main "
-                "video (it lands on inserted media), so there is no source "
-                "frame to freeze there. Pick a moment on the footage.")
+        return (f"{sample}s of the program sits on inserted media. For a freeze from the main "
+                "footage, choose sample_at_output_s on a kept shot and keep the same placement.")
     key, err = _freeze_frame_asset(ctx, src_t, blur, darken)
     if err:
         return err
@@ -33151,7 +33157,8 @@ TOOLS = {
                   "Captions, headlines and branding stay at the full delivery resolution. "
                   "set_frame writes STILL aims: it drops a face-following path auto_reframe "
                   "measured (call auto_reframe again to re-measure one).",
-                  {"rotation": {"type": "integer", "enum": [-90, 0, 90, 180]},
+                  {"keep_source_canvas": {"type": "boolean", "description": "Keep the original display width and height in pixels. With rotation use pad_blur to fit the upright image inside the original raster."},
+                   "rotation": {"type": "integer", "enum": [-90, 0, 90, 180]},
                    "ratio": {"type": "string",
                              "enum": ["source", "16:9", "9:16", "1:1",
                                       "4:5"]},
@@ -34690,14 +34697,17 @@ TOOLS = {
              "end": {"type": "number"}}, "required": ["from", "to"]}]}},
          "operation": {"type": "string", "enum": ["replace", "append", "clear", "list"]},
          "clear": {"type": "boolean"}}),
-    "add_freeze_frame": (add_freeze_frame, "FREEZE the picture and hold it; "
+    "add_freeze_frame": (add_freeze_frame, "Freeze a screen while its audio plays: audio_mode='continue' "
+                         "with no start or duration holds one picture from 0 to the end of the programme. "
+                         "sample_at_output_s chooses which visible moment supplies the picture, independently "
+                         "of where the hold starts. Give a duration for an explicitly local hold. "
                          "audio_mode='hold' is the payoff hold before the "
                          "end card. Optionally with a line of text over "
                          "the held frame — the 'pearl' / power-phrase move: "
                          "the frame stops, blurs and darkens behind big "
                          "centred words, then the video continues. "
                          "at_output_s is the moment in the EDITED video to "
-                         "freeze; duration_s 2-4s reads well; blur 0-1 and "
+                         "freeze; for an inserted title hold 2-4s reads well; blur 0-1 and "
                          "darken 0-0.85 treat the still (0.45/0.35 is the "
                          "classic look, 0/0 keeps it clean); motion "
                          "zoom_in/zoom_out/pan_left/pan_right gives the still "
@@ -34720,7 +34730,8 @@ TOOLS = {
                          "graphic or zoom ending with the programme) holds "
                          "over it. Use it only when the source has no "
                          "natural tail to extend (restore_range first).",
-                         {"at_output_s": {"type": "number"},
+                         {"at_output_s": {"type": "number", "description": "Where the hold starts. Defaults to the beginning."},
+                          "sample_at_output_s": {"type": "number", "description": "For a visual-only freeze, take this programme frame for the entire hold."},
                           "duration_s": {"type": "number"},
                           "text": {"type": "string"},
                           "subtitle": {"type": "string"},
@@ -35492,7 +35503,7 @@ REQUIRED_ARGS = {
     "add_custom_filter": ["chain"],
     "bind_motion_motif": ["target_type", "motion_motif"],
     "remove_custom_filter": ["id"],
-    "add_freeze_frame": ["at_output_s"],
+    "add_freeze_frame": [],
     "set_caption_fixes": [],
     "enhance_video": [],
     "remove_stylize": ["id"],

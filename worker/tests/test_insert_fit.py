@@ -234,6 +234,29 @@ def test_visual_only_freeze_keeps_program_clock_and_audio(monkeypatch):
     assert "Ken Burns" not in result
 
 
+def test_one_chosen_picture_can_cover_the_whole_soundtrack(monkeypatch):
+    edl = default_edl(SRC)
+    edl["keep"] = [[0., 81.8]]
+    ctx = _Ctx(edl)
+    samples = []
+    placed = []
+
+    def capture(_ctx, t, *_):
+        samples.append(t)
+        return "generated/freeze.png", None
+
+    def place(_ctx, key, at, **kw):
+        placed.append((at, kw["duration_s"]))
+        return "EDL v2: freeze"
+
+    monkeypatch.setattr(agent_tools, "_freeze_frame_asset", capture)
+    monkeypatch.setattr(agent_tools, "add_overlay", place)
+    receipt = agent_tools.add_freeze_frame(ctx, audio_mode="continue", sample_at_output_s=26.4)
+    assert samples == [26.4]
+    assert placed == [(0., 81.8)]
+    assert "26.40s covers 0.0-81.8s" in receipt
+
+
 def test_new_inserts_preserve_the_whole_asset_by_default():
     e = default_edl(SRC)
     e["keep"] = [[0.0, 10.0]]

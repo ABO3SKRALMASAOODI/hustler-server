@@ -1077,6 +1077,16 @@ def frame_dims(src_w, src_h, ratio, *, delivery=False):
     return _even(long_out), _even(short_out)
 
 
+def programme_dims(width, height, edl, *, delivery=False):
+    """Raster for a source already displayed in the project's orientation."""
+    frame = edl.get("frame") or {}
+    if frame.get("keep_source_canvas"):
+        if (edl.get("source_rotation") or 0) % 180:
+            width, height = height, width
+        return _even(width), _even(height)
+    return frame_dims(width, height, frame.get("ratio"), delivery=delivery)
+
+
 # (short, long) box of each export class: 2K is QHD 2560x1440, 4K is UHD.
 DELIVERY_BOX = {"2k": (1440, 2560), "4k": (2160, 3840)}
 
@@ -3199,10 +3209,9 @@ def caption_tool_defects(edl, index, workdir, out_info, out_dur=None,
         if edl.get("motion"):
             video = (index or {}).get("video") or {}
             edl = json.loads(json.dumps(edl))
-            motion_layer.fill_footprints(edl, *frame_dims(
+            motion_layer.fill_footprints(edl, *programme_dims(
                 float(video.get("width") or 1920),
-                float(video.get("height") or 1080),
-                (edl.get("frame") or {}).get("ratio")), index=index, tl=tl)
+                float(video.get("height") or 1080), edl), index=index, tl=tl)
         qdir = os.path.join(workdir, "caption_qc")
         os.makedirs(qdir, exist_ok=True)
         path = caplib.build_ass(edl, index, tl,
@@ -8988,15 +8997,14 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
         focus_origin = float(info["video_start"]) - float(info.get("format_start") or 0.0)
 
     frame = edl.get("frame") or None
-    if frame and (frame.get("ratio") or "source") == "source":
+    if frame and (frame.get("ratio") or "source") == "source" and not frame.get("keep_source_canvas"):
         # a source frame holds only the export resolution (#861), which
         # delivery_upscale applies after the render: no geometry here
         frame = None
-    W, H = frame_dims(info["width"], info["height"],
-                      (frame or {}).get("ratio"), delivery=not preview)
+    W, H = programme_dims(info["width"], info["height"], edl, delivery=not preview)
     delivery_dims = (W, H)
     if not preview and sum(it.get("type") == "broll" for it in edl.get("fx") or []) > 6:
-        W, H = frame_dims(info["width"], info["height"], (frame or {}).get("ratio"))
+        W, H = programme_dims(info["width"], info["height"], edl)
 
     frame_mode = (frame or {}).get("mode", "crop") if frame else None
     if not preview and (W, H) != (info["width"], info["height"]) and not frame_mode:
@@ -10325,8 +10333,7 @@ def _composition_geometry(edl, src_local, preview):
         info = media.probe(src_local)
         if (edl.get("source_rotation") or 0) % 180:
             info = dict(info, width=info["height"], height=info["width"])
-        W, H = frame_dims(info["width"], info["height"],
-                          (edl.get("frame") or {}).get("ratio"), delivery=not preview)
+        W, H = programme_dims(info["width"], info["height"], edl, delivery=not preview)
     fps = max(1., min(float(info.get("fps") or 30.), 60.))
     return preview_geometry(W, H, fps) if preview else (W, H, fps)
 
@@ -10970,8 +10977,7 @@ def _render_changed_sections(job_id, edl_row, index, src_local, workdir,
         info = media.probe(src_local)
         if (edl.get("source_rotation") or 0) % 180:
             info = dict(info, width=info["height"], height=info["width"])
-        W, H = frame_dims(info["width"], info["height"],
-                          (edl.get("frame") or {}).get("ratio"))
+        W, H = programme_dims(info["width"], info["height"], edl)
         W, H, _fps = preview_geometry(W, H, info.get("fps") or 30.0)
     else:
         W, H = frame_dims(1920, 1080,
@@ -11465,7 +11471,7 @@ def _run_render_job(worker_db, job):
                     audio_model_review, edl_row["json"], cached.get("meta")):
             import render_qc
             cached_meta = cached.get("meta") or {}
-            return {"render_asset_id": cached["id"],
+            return {"render_asset_id": cached["id"], "width": cached.get("width"), "height": cached.get("height"),
                     **({"render_dependency_key": dependency_key} if dependency_key else {}),
                     "sheet_key": cached_meta.get("sheet_key"),
                     "verify_sheet_key": cached_meta.get("verify_sheet_key"),
@@ -12509,7 +12515,8 @@ def _run_render_job(worker_db, job):
                 "caption_review_times": caption_times,
                 "screening_pages": screening_pages,
                 "screening_frame_count": len(screening_frames),
-                "duration_s": out_dur, "edl_version": version,
+                "duration_s": out_dur, "width": out_info["width"], "height": out_info["height"],
+                "edl_version": version,
                 "variant": asset_variant, "timings": timings,
                 **({"changed_ranges": changed_ranges, "proof_segments": proof_segments,
                     "requested_ranges": requested_ranges,

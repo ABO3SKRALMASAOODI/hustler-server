@@ -1101,6 +1101,7 @@ class Frame(BaseModel):
     # the HD master with lanczos (renderer.delivery_upscale). Previews ignore
     # it. A customer asked "enhance the video quality to 2k" and the product
     # had no way to write a 2K file, so the editor guessed at the canvas.
+    keep_source_canvas: bool = False
     resolution: Optional[Literal["2k", "4k"]] = None
 
     @model_serializer(mode="wrap")
@@ -1109,6 +1110,8 @@ class Frame(BaseModel):
         # (and so store and compare) byte-identically, so an unset resolution
         # is absent, not None. A set "2k"/"4k" dumps and round-trips as usual.
         data = handler(self)
+        if not data.get("keep_source_canvas"):
+            data.pop("keep_source_canvas", None)
         if isinstance(data, dict) and data.get("resolution") is None:
             data.pop("resolution", None)
         return data
@@ -3728,7 +3731,7 @@ def validate_edl(data, duration=None, *, render_fragment=False):
     # explicit-source EDLs compare identical.
     # A source frame carrying only an export resolution stays (#861: the
     # drop erased "2k" from every uncropped edit).
-    if edl.frame is not None and edl.frame.ratio == "source":
+    if edl.frame is not None and edl.frame.ratio == "source" and not edl.frame.keep_source_canvas:
         if edl.frame.resolution:
             edl.frame = Frame(resolution=edl.frame.resolution)
         else:
@@ -5072,6 +5075,7 @@ class Moment(BaseModel):
 
 
 class VideoInfo(BaseModel):
+    display_rotation: Optional[int] = None
     duration: float
     fps: float
     width: int
