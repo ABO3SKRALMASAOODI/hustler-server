@@ -57,10 +57,15 @@ def test_unused_image_pixels_reach_ledger(monkeypatch):
         assert isinstance(content,list)
         assert any("images/new.jpg" in p.get('text','') for p in content)
         assert any(p['type'] == 'image_url' for p in content)
-        return {"asks":[{"kind":"edit","want":"use uploaded hair-down image"}]}, {}
+        assert any("restyle_video" in p.get("text", "") for p in content)
+        return {"asks":[{"kind":"edit","want":"use uploaded hair-down image",
+                         "write_tool":"restyle_video","source_assets":["images/new.jpg","other-project"]}]}, {}
     monkeypatch.setattr(asks, "_call", call)
     ledger = asks.build(NS(latest_edl=lambda: {"json":{"keep":[[0,7]]}}, index={}, duration=7), "Use the hair-down version")
     assert ledger['asks'][0]['want'] == "use uploaded hair-down image"
+    assert ledger["asks"][0]["source_assets"] == ["images/new.jpg"]
+    note = asks.editor_note(ledger)
+    assert "Build with restyle_video" in note and "images/new.jpg" in note
 
 
 def test_background_rectangle_cannot_dim_face():
