@@ -5,6 +5,22 @@ source window and the picture that an artifact actually needs.
 """
 import copy
 import json
+import math
+
+
+def first_frame_at(t, fps):
+    """The first frame index n whose time n/fps is at or after programme
+    second t — the frame the camera's half-open windows (camera.window_gate,
+    on t rounded to the millisecond) switch on, evaluated the way ffmpeg
+    evaluates (on-1)/fps."""
+    fps = round(float(fps), 3)
+    t = round(float(t), 3)
+    n = max(0, int(math.ceil(t * fps - 1e-6)))
+    while n / fps < t:
+        n += 1
+    while n > 0 and (n - 1) / fps >= t:
+        n -= 1
+    return n
 
 
 def canvas_batches(edl, batch_size=4):

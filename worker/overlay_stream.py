@@ -9,6 +9,7 @@ import shutil
 import tempfile
 
 import media
+from render_plan import first_frame_at
 
 
 def plan(items, fps, graph_only=None):
@@ -24,8 +25,8 @@ def plan(items, fps, graph_only=None):
         return []
     # Work on the output frame grid. Last layer wins at rounded overlaps,
     # just as it does in the ordinary ordered overlay chain.
-    spans = [(round(float(x['start']) * fps),
-              round((float(x['start']) + float(x['duration_s'])) * fps))
+    spans = [(first_frame_at(x['start'], fps),
+              first_frame_at(float(x['start']) + float(x['duration_s']), fps))
              for x in prefix]
     edges = sorted({0, *(n for pair in spans for n in pair)})
     pieces = []

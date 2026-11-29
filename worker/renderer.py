@@ -47,6 +47,7 @@ import graphics
 import matte_track
 import media
 import render_plan
+from render_plan import first_frame_at
 import screenframe
 import motion_captions
 import motion_layer
@@ -2357,21 +2358,6 @@ def camera_zooms(edl, index, tl=None, fps=None, src_fps=None, origin=None,
         tl.out_duration, soft=transition_windows(edl, tl))
 
 
-def first_frame_at(t, fps):
-    """The first frame index n whose time n/fps is at or after programme
-    second t — the frame the camera's half-open windows (camera.window_gate,
-    on t rounded to the millisecond) switch on, evaluated the way ffmpeg
-    evaluates (on-1)/fps."""
-    fps = round(float(fps), 3)
-    t = round(float(t), 3)
-    n = max(0, int(math.ceil(t * fps - 1e-6)))
-    while n / fps < t:
-        n += 1
-    while n > 0 and (n - 1) / fps >= t:
-        n -= 1
-    return n
-
-
 def block_clock(lengths, fps):
     """Frame counts for the concat blocks of a multi-block programme.
 
@@ -3116,7 +3102,7 @@ def block_clock_current(meta, edl):
     edl = edl or {}
     frame = edl.get("frame") if isinstance(edl.get("frame"), dict) else {}
     if len(edl.get("keep") or []) + len(edl.get("inserts") or []) < 2 \
-            and not (frame or {}).get("focus_track"):
+            and not (frame or {}).get("focus_track") and not edl.get("overlays"):
         return True
     return ((meta or {}).get("clock_v") or 0) == config.BLOCK_CLOCK_VERSION
 
@@ -6487,9 +6473,12 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                          f"x='iw*{left:.8f}':y='ih*{top:.8f}'[{tag}region]")
         _normalize_video(parts, tag + ("region" if item.get("source_crop") else "raw"), tag + "fit", W, H, fps,
                          "pad_blur", tag, grade=",".join(look) if look else None)
-        # The Score is frame-authored while old EDLs store centiseconds.
+        # Framesync selects the latest secondary PTS <= the primary PTS.
+        # Centre its sample between primary ticks: sub-microsecond concat
+        # rounding can otherwise expose the base on the first active frame.
+        # The half-open frame gate controls exactly when it is visible.
         a, b = first_frame_at(start, fps), first_frame_at(start + duration, fps)
-        parts.append(f"[{tag}fit]settb=AVTB,setpts=round((N+{a})/{fps:.9f}/TB)[{tag}timed]")
+        parts.append(f"[{tag}fit]settb=AVTB,setpts=floor((N+{a}-.5)/{fps:.9f}/TB)[{tag}timed]")
         parts.append(f"[{vlabel}][{tag}timed]overlay=0:0:eof_action=pass:"
                      f"enable='gte(n,{a})*lt(n,{b})'[{tag}]")
         vlabel = tag
@@ -6854,7 +6843,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         if item.get('_cover_windows') is not None:
             # This internal input already contains the authored per-shot
             # crop and look. Gaps expose the original picture, never black.
-            enabled = '+'.join(f'gte(n,{round(a*fps)})*lt(n,{round(b*fps)})'
+            enabled = '+'.join(f'gte(n,{first_frame_at(a,fps)})*lt(n,{first_frame_at(b,fps)})'
                                for a, b in item['_cover_windows']) or '0'
             # Like a normal cutaway, keep its last frame through a
             # fractional-rate framesync handoff. EOF must not reveal the
@@ -6862,7 +6851,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             # Concat demuxer durations round to microseconds. Restore the
             # exact frame grid so a sub-microsecond positive offset cannot
             # make framesync retain the previous shot for another frame.
-            parts.append(f'[{idx}:v]setpts=N/{fps:.9f}/TB,'
+            parts.append(f'[{idx}:v]settb=AVTB,setpts=floor((N-.5)/{fps:.9f}/TB),'
                          f'tpad=stop_mode=clone:stop_duration=0.15[ovp{j}]')
             parts.append(f"[{vlabel}][ovp{j}]overlay=0:0:eof_action=pass"
                          f":enable='{enabled}'[vov{j}]")
@@ -7006,7 +6995,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                          f":ow=rotw({rad:.4f}):oh=roth({rad:.4f})")
         first_frame = first_frame_at(o_start, fps)
         end_frame = first_frame_at(o_start + o_dur, fps)
-        chain.append(f"fps={fps}:start_time=0,settb=AVTB,setpts=round((N+{first_frame})/{fps:.9f}/TB)")
+        chain.append(f"fps={fps}:start_time=0,settb=AVTB,setpts=floor((N+{first_frame}-.5)/{fps:.9f}/TB)")
         parts.append(f"[{ov_src}]{','.join(chain)}[ovp{j}]")
         # position: keyframed fractions of the MAIN frame, center-anchored.
         # Slide entrance/exit rides the position expression (quadratic ease

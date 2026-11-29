@@ -98,7 +98,7 @@ def measure(path, texts, W, H, duration, deadline, visible=None, moments=None):
                     if moments is not None and text and is_title:
                         stem, _, suffix = ident.rpartition(".")
                         group = stem if suffix.isdecimal() else ident or f"text.{n}"
-                        role = ("title" if ("big" in ident.split(".") or
+                        role = ("title" if (any(part.startswith("big") for part in ident.split(".")) or
                                 not ident.startswith("tx.") and item.get("template", "title") == "title")
                                 else "label")
                         moments[n] = {"text": text, "role": role, "start": item["start"], "end": item["end"],

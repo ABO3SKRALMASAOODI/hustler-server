@@ -2725,7 +2725,7 @@ CAMERA_VERSION = 2
 # block after the longer of its picture and sound, a fraction of a frame
 # off — new sound or new pieces on that old picture would sit up to a frame
 # per cut out of step. A render served for its OWN version keeps its cache.
-BLOCK_CLOCK_VERSION = 1
+BLOCK_CLOCK_VERSION = 2
 
 # ── Transcript caption timing (caption hygiene, Oct 2026) ─────────────────
 # Stamped as `cap_v` on every render and compared, like `cam_v`, ONLY where a

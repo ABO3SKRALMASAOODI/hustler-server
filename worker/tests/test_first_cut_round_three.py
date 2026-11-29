@@ -201,3 +201,45 @@ def test_reply_knows_the_reframe_from_the_actual_player_size():
     player = {"width": 720, "height": 1280, "duration_s": 7}
     assert "landscape footage" in first_cut_summary(player, 13, {"width": 1920, "height": 1080})
     assert "landscape footage" not in first_cut_summary(player, 13, {"width": 1080, "height": 1920})
+
+def test_cutaways_own_first_frame_at_each_centisecond_join(tmp_path):
+    import subprocess
+    import renderer
+    files = {}
+    for color in ("black","red","blue"):
+        f = tmp_path / (color + ".mp4")
+        subprocess.run(["ffmpeg","-nostdin","-v","error","-f","lavfi","-i",
+                        f"color={color}:s=160x90:r=60:d=5","-c:v","libx264",
+                        "-threads","1",str(f)],check=True)
+        files[color] = str(f)
+    starts = [.5,1.47,2.67,3.7,4.17,5.]
+    overlays = [dict(id=f"o{i}",asset_key=("red","blue")[i%2],kind="video",
+                     fit=("cover","source_blur")[i%2],start=a,duration_s=round(b-a,2))
+                for i,(a,b) in enumerate(zip(starts,starts[1:]))]
+    e = dict(keep=[[0.,1.53],[1.7,3.23],[3.4,4.31]],frame=dict(ratio="9:16",mode="crop"),
+             inserts=[dict(id="lead",asset_key="black",kind="video",at_output_s=0.,duration_s=1.03)],
+             overlays=overlays)
+    out=str(tmp_path/"mix.mp4")
+    renderer.render_edl(e,{"video":{"duration":5}},files["black"],out,str(tmp_path),True,
+                        asset_locals=files,suppress_outro=True,discard_audio=True)
+    raw=subprocess.check_output(["ffmpeg","-v","error","-i",out,"-vf","scale=4:4",
+                                 "-pix_fmt","rgb24","-f","rawvideo","-"])
+    rgb=np.frombuffer(raw,np.uint8).reshape(-1,4,4,3).mean(axis=(1,2))
+    for i,(a,b) in enumerate(zip(starts,starts[1:])):
+        color=(0,2)[i%2]
+        assert rgb[renderer.first_frame_at(a,30):renderer.first_frame_at(b,30),color].min()>200
+
+
+def test_native_frame_time_replaces_coarse_shot_boundary(tmp_path):
+    import subprocess
+    from score import picture_cuts
+    f=tmp_path/"source.mp4"
+    subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i",
+                    "color=red:s=120x80:r=60:d=1","-vf",
+                    "drawbox=color=blue:t=fill:enable='gte(n,31)'",
+                    "-c:v","libx264","-threads","1",str(f)], check=True)
+    rec=picture_cuts.native_cut_times(f,{"cuts":[.5],"fps":15})
+    shot={"pic":"main","src":[.5,.9]}
+    picture_cuts.align_source_spans({"items":[shot]},rec)
+    assert abs(shot["src"][0]-31/60)<.001
+    assert shot["src"][1]==.9

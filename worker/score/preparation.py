@@ -75,6 +75,15 @@ def restore(index, src, work):
         local = copy.deepcopy(index)
         local["shots"] = copy.deepcopy(cache["shots"])
         local["director_cut_measure"] = copy.deepcopy(cache["cut_measure"])
+        from . import picture_cuts
+        old = local["director_cut_measure"]
+        if old and old.get("cuts") and "native_cuts" not in old:
+            measured = picture_cuts.native_cut_times(src, old)
+            mapping = dict(measured.get("native_cuts") or [])
+            for shot in local["shots"]:
+                for edge in ("start","end"):
+                    shot[edge]=mapping.get(shot[edge],shot[edge])
+            local["director_cut_measure"]=measured
         per = copy.deepcopy(cache["perception"])
         os.makedirs(work, exist_ok=True)
         np.save(os.path.join(work, "colour.npy"), arr, allow_pickle=False)

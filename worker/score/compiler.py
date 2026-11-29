@@ -7022,13 +7022,6 @@ def compile_once(text, index, work_dir, bin_items, tray, faces, sid, owner, seed
     seal(ctx)
     flash_gate(ctx)            # it can take a negative off a shot, and a word's ink reads that shot
     place_waiting_words(ctx)
-    hook = ctx.index.get("first_film_hook")
-    if hook and not any("big" in i["id"].split(".") and i.get("role") == "big"
-                        and i["f"][0] < ctx.fps for i in ctx.items):
-        stop = min(ctx.dur_f, round(1.5 * ctx.fps),
-                   min((i["f"][0] for i in ctx.items if i["f"][0] > 0 and
-                        i.get("role") == "big"), default=ctx.dur_f))
-        display(ctx, "hook.big", hook, 0, stop, {"seat": [.5, .28], "size": .067, "pool": .55})
     build_captions(ctx)
     yield_to_display(ctx)
     build_sound(ctx)
@@ -7039,6 +7032,16 @@ def compile_once(text, index, work_dir, bin_items, tray, faces, sid, owner, seed
     type_traffic(ctx)
     keepout_sweep(ctx)
     flash_gate(ctx)
+    # The last picture and type passes can remove the planned opening.
+    # Place the Scout's title on the surviving footage, then clear captions
+    # against that actual interval before serializing the programme.
+    hook = ctx.index.get("first_film_hook")
+    if hook and not any(i.get("role") == "big" and i["f"][0] < ctx.fps and
+                        any(part.startswith("big") for part in i["id"].split("."))
+                        for i in ctx.items):
+        stop = min(ctx.dur_f, round(1.5 * ctx.fps))
+        display(ctx, "hook.big", hook, 0, stop, {"seat": [.5, .28], "size": .067, "pool": .55})
+        yield_to_display(ctx)
     return ctx
 
 
@@ -7135,6 +7138,8 @@ def compile_score(text, index=None, work_dir=None, bin_items=None, tray=None, fa
     baked = (ctx.index.get("director_cut_measure") or {}).get("baked_dissolves")
     if ctx.index.get("first_film") and baked:
         picture_cuts.cut_dissolves(l1, baked, ctx.src_dur, ctx.index["video"].get("fps") or ctx.fps)
+    if ctx.index.get("first_film"):
+        picture_cuts.align_source_spans(l1, ctx.index.get("director_cut_measure"))
     m["source_guard"] = source_guard.apply(l1, ctx.index, ctx.perc, views=ctx.views)
     if ctx.index.get("first_film"):
         chapters = {}

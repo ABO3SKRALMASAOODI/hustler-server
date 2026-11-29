@@ -7,6 +7,7 @@ This does not modify the stored project index or interpret any words.
 import copy
 import os
 import subprocess
+import time
 
 import cv2
 import numpy as np
@@ -195,6 +196,64 @@ def cut_dissolves(l1, spans, source_duration, source_fps):
     l1["items"] = out
 
 
+def native_cut_times(path, record, budget=8.):
+    """Recover the timestamp of the incoming decoded frame at each sampled cut."""
+    if not record or "native_cuts" in record or not record.get("cuts"):
+        return record
+    cuts = record["cuts"]
+    radius = min(.16, 1.25 / max(1., record.get("fps", FPS)))
+    until = time.monotonic() + budget
+    cap = cv2.VideoCapture(os.fspath(path))
+    edges = []
+    try:
+        for k, cut in enumerate(cuts):
+            if time.monotonic() >= until or not cap.isOpened():
+                break
+            lo = max(0., cut-radius, (cuts[k-1]+cut)/2 if k else 0.)
+            hi = min(cut+radius, (cut+cuts[k+1])/2 if k+1<len(cuts) else cut+radius)
+            if not cap.set(cv2.CAP_PROP_POS_MSEC, max(0.,lo-.08)*1000):
+                continue
+            prev = None
+            peak, best = 0., None
+            for _ in range(128):
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                t = cap.get(cv2.CAP_PROP_POS_MSEC)/1000
+                if t > hi:
+                    break
+                small = cv2.resize(frame, (64,48), interpolation=cv2.INTER_AREA)
+                if t >= lo and prev is not None:
+                    delta = float(cv2.absdiff(small,prev).mean())
+                    if delta > peak:
+                        peak,best = delta,t
+                prev = small
+            if best is not None:
+                edges.append([cut, round(best,6)])
+    finally:
+        cap.release()
+    exact = dict(edges)
+    return dict(record, cuts=[exact.get(t,t) for t in cuts], native_cuts=edges)
+
+
+def align_source_spans(l1, record):
+    """Apply the measured source edge while the output frames remain fixed."""
+    edges=(record or {}).get("native_cuts") or []
+    if not edges:
+        return
+    tolerance=min(.05, .5/max(1.,record["fps"]))
+    for item in l1.get("items") or []:
+        span=item.get("src")
+        if item.get("pic")!="main" or not span or len(span)!=2:
+            continue
+        fixed=[]
+        for t in span:
+            sampled,native=min(edges,key=lambda pair:min(abs(t-pair[0]),abs(t-pair[1])))
+            fixed.append(native if min(abs(t-sampled),abs(t-native)) <= tolerance else t)
+        if fixed[1]>fixed[0] or span[1]==span[0]:
+            item["src"]=fixed
+
+
 def measure(path, video, timeout=12.0):
     dur = float(video['duration']); W, H = int(video['width']), int(video['height'])
     fps = min(FPS, MAX_FRAMES / max(dur, 1.0))
@@ -210,10 +269,10 @@ def measure(path, video, timeout=12.0):
     frames = np.frombuffer(raw[:n*w*h*3], np.uint8).reshape(n, h, w, 3)
     cuts, flashes = boundaries(frames, fps)
     soft = soft_transitions(frames, fps)
-    return dict(method='judge3_pixel_cuts', fps=fps, frames=n, cuts=cuts, flashes=flashes,
+    return native_cut_times(path, dict(method='judge3_pixel_cuts', fps=fps, frames=n, cuts=cuts, flashes=flashes,
                 soft_transitions=soft, baked_dissolves=baked_dissolves(frames, fps, soft),
                 blank_intervals=[[a, min(b, dur)] for a, b in blank_intervals(frames, fps)
-                                 if a < dur])
+                                 if a < dur]))
 
 
 def refine(index, path):
