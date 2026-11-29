@@ -99,6 +99,13 @@ def user_text(idx, sess, per):
         lines.append("No speech.")
     import source_typography
     evidence = source_typography.observations(idx)
+    screen_rows = [r["evidence_id"] for r in (idx.get("visual_storyboard") or {}).get("evidence") or []
+                   if r.get("evidence_id") and r.get("dense_ui") and r.get("visible_text")]
+    if idx.get("first_film") and screen_rows:
+        lines.append("For these screen observations, return reading_focus as an array of "
+                     "{id, point:[x,y]} using normalized source coordinates. Point inside the line "
+                     "of chat or the dialog control that carries this beat. A portrait close-up will "
+                     "keep that complete measured line visible. Observation IDs: " + json.dumps(screen_rows))
     if len(evidence) >= 3:
         lines.append("Also return source_typography in the same JSON object. "
                      + source_typography.SYSTEM.replace(

@@ -192,13 +192,16 @@ def test_finished_wordless_first_cut_can_adopt_an_already_completed_repair(monke
 
 def test_pixel_demo_uses_the_speaker_and_then_the_same_picture_in_blocks(tmp_path):
     from score import compiler, lower
-    ctx = SimpleNamespace(index={"first_film_pixel_words":[2]}, wf_any={2:25}, fps=25)
+    ctx = SimpleNamespace(index={"first_film_pixel_words":[2,2]}, wf_any={2:25}, fps=25)
     film = {"spine":[{"f":[0,75],"src":[10.,13.]}], "fps":25, "frame":[180,320],
-            "items":[{"id":"abstract", "k":"shot", "f":[0,75], "pic":"stock","src":[0.,3.]}]}
+            "items":[{"id":"abstract", "k":"shot", "f":[0,75], "pic":"stock","src":[0.,3.], "op":[1.]*75},
+                     {"id":"flash", "k":"flash", "f":[20,22], "mode":"fill", "rect":[0.,0.,1.,1.]}]}
     compiler._source_pixel_demo(ctx, film)
     shots = [it for it in film["items"] if it["k"]=="shot"]
     demo = shots[1]
     assert [it["pic"] for it in shots] == ["stock","main","stock"]
+    assert not any(it["id"] == "flash" for it in film["items"])
+    assert len(shots[-1]["op"]) == shots[-1]["f"][1] - shots[-1]["f"][0]
     assert demo["src"] == pytest.approx([10+f/25 for f in demo["f"]])
     assert all(a["f"][1] == b["f"][0] for a,b in zip(shots,shots[1:]))
     fx, _, _ = lower.lower_flashes(film, lower.Bake(str(tmp_path)), {})
@@ -228,3 +231,12 @@ def test_audio_replan_uses_its_original_base_and_respects_intervening_edits():
     assert ctx.first_cut_previous_plan == plan
     assert not first_cut._start_audio_replan(ctx,SimpleNamespace(run=run),job,{"id":7},payload)
     assert writes == [8]
+
+def test_chat_focus_keeps_the_read_line_full_bleed_under_a_wider_heading():
+    from score.source_guard import reading_window
+    row = {"visible_text":"Chat header and message", "dense_ui":True,
+           "text_geometry":[[.1,.1,.85,.15],[.43,.42,.66,.45]]}
+    window = reading_window(row, .316, [], focus=[.51,.435])
+    assert 0 <= window[0] <= .43 < .66 <= window[2] <= 1
+    assert 0 <= window[1] <= .42 < .45 <= window[3] <= 1
+    assert reading_window(row,.316,[],focus=[.9,.9]) == reading_window(row,.316,[])

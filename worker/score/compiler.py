@@ -6317,7 +6317,7 @@ STAGE = {"shot": 0, "card": 1, "flash": 2, "word": 3}
 
 def _source_pixel_demo(ctx, l1):
     """Demonstrate a Scout-named word using the same recognisable take before and after."""
-    for word in ctx.index.get("first_film_pixel_words") or []:
+    for word in dict.fromkeys(ctx.index.get("first_film_pixel_words") or []):
         f = ctx.wf_any.get(word)
         if f is None:
             continue
@@ -6334,24 +6334,18 @@ def _source_pixel_demo(ctx, l1):
             lo, hi = shot["f"]
             if hi <= a or lo >= b or shot.get("k") != "shot":
                 # The resolution change supplies the transition on this picture.
-                if shot.get("k") == "flash" and a <= lo < change and not shot.get("rect") and (
-                        shot.get("mode") == "burn" or (shot.get("mode") == "fill" and shot.get("c") == "#FFFFFF")):
-                    continue
+                if shot.get("k") == "flash" and a <= lo < change:
+                    full_frame = shot.get("rect") in (None, [0., 0., 1., 1.])
+                    white = (shot.get("c") or "#FFFFFF").upper() in ("#FFFFFF", "#FFF")
+                    if full_frame and (shot.get("mode") == "burn" or (shot.get("mode") == "fill" and white)):
+                        continue
                 items.append(shot)
                 continue
-            for left, right in ((lo,min(a,hi)), (max(b,lo),hi)):
-                if right <= left:
-                    continue
-                part = dict(shot, id=f"{shot['id']}.f{left}", f=[left,right])
-                if "src" in shot:
-                    s,e = shot["src"]
-                    part["src"] = [s+(e-s)*(n-lo)/(hi-lo) for n in (left,right)]
-                crop = shot.get("crop")
-                if crop and isinstance(crop[0], list):
-                    part["crop"] = crop[left-lo:right-lo]
-                items.append(part)
+            for left, right in ((lo, min(a, hi)), (max(b, lo), hi)):
+                if right > left:
+                    items.append(sub_item(shot, left, right, f"{shot['id']}.f{left}"))
         start = source_at(span, a, ctx.fps)
-        end = min(span["src"][1], start+(b-a)/ctx.fps)
+        end = min(span["src"][1], source_at(span, b, ctx.fps))
         key = f"source_demo{word}"
         items.append({"id":key, "k":"shot", "pic":"main", "f":[a,b],
                       "src":[start,end], "crop": [0.,0.,1.,1.]})

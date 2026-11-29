@@ -199,7 +199,7 @@ def _named_detail(item, views, rects, ratio, shots, boxes):
     return True
 
 
-def reading_window(row, ratio, subject, view=None):
+def reading_window(row, ratio, subject, view=None, focus=None):
     """Frame a measured line or named detail with its adjacent lines and subjects."""
     lines = printed_lines({"text": row.get("text_geometry")})
     if not lines or not row.get("visible_text") or ratio >= 1:
@@ -209,6 +209,16 @@ def reading_window(row, ratio, subject, view=None):
     lines = [b for b in lines if b[2]-b[0] > 1.4*(b[3]-b[1])]
     if not lines:
         return None
+    if (row.get("dense_ui") and isinstance(focus, (tuple, list)) and len(focus) == 2
+            and all(type(coord) in (int, float) and 0 <= coord <= 1 for coord in focus)):
+        x, y = focus
+        # Only use a complete measured line at this point. A coarse model point
+        # in the gutter must not push the camera onto a neighbouring panel.
+        under = [line for line in lines if line[0]-.012 <= x <= line[2]+.012
+                 and line[1]-.012 <= y <= line[3]+.012]
+        if under:
+            line = min(under, key=lambda b: abs((b[1]+b[3])/2-y))
+            return enclosing_window([line, *subject], ratio, minimum=min(.22, ratio))
     target = view or max(lines, key=lambda b: b[2]-b[0])
     cx = (target[0]+target[2])/2
     if row.get("dense_ui"):
@@ -368,7 +378,8 @@ def apply(l1, index, perception, *, views=None):
             subjects.extend(box for sample in samples if start <= sample["t"] < end
                             for box in _boxes(sample))
             talking_head = bool(index.get("words") and scene.get("faces") and not scene.get("dense_ui"))
-            crop = None if talking_head else reading_window(scene, ratio, subjects, region)
+            focus = (index.get("first_film_reading_focus") or {}).get(scene.get("evidence_id"))
+            crop = None if talking_head else reading_window(scene, ratio, subjects, region, focus)
             if crop:
                 frames = item.get("f") or []
                 if scene.get("dense_ui") and len(frames) == 2 and frames[1]-frames[0] >= 8:

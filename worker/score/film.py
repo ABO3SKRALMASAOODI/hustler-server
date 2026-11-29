@@ -1151,6 +1151,10 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
 
     ctx.first_cut_screen_label = (sc or {}).get("screen_label")
     index = scout.printed_spellings(index, sc)
+    focus = (sc or {}).get("reading_focus")
+    if isinstance(focus, list):
+        index = dict(index, first_film_reading_focus={r["id"]: r.get("point") for r in focus
+                     if isinstance(r, dict) and isinstance(r.get("id"), str)})
     demos = (sc or {}).get("source_pixelation_words")
     if isinstance(demos, list):
         index = dict(index, first_film_pixel_words=[w for w in demos if type(w) is int and 0 <= w < len(index.get("words") or [])])
