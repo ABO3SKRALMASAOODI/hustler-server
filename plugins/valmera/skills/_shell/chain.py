@@ -298,7 +298,7 @@ def seg_durs(words, n):
 def footage(ctx, script, durs=None, W=1080, H=1920, anchors=None, preserve_source=False, shot_s=None, line_max=None, per=None,
             out_name="footage", lines=None, avoid=None, strict_lines=False, motion_first=False, alloc=None, reassign_lost=False,
             verify=None, whole_first=False, keep_sources=False, want_voices=False, scout_motion=False, hear_s=None, source_only=False,
-            native_pixels=False, look_itself=False):
+            native_pixels=False, look_itself=False, optional=False):
     """Real footage per line (worker/footage, through footage.seam's workflow scope): supply/footage/ with
     footage.json (clips per line, each with its source URL, channel and time range for the credits) and
     clips/*.mp4. None when VALMERA_FOOTAGE=0 or when the engine could not run (logged, never a stop).
@@ -314,6 +314,7 @@ def footage(ctx, script, durs=None, W=1080, H=1920, anchors=None, preserve_sourc
     the run's supply, which the shell deletes with the run. want_voices: real voices looked for (--want-voices).
     native_pixels (with preserve_source; a caller that frames clips full bleed itself, the podcast shorts): each clip
     keeps its source's own pixels (FOOTAGE_NATIVE_PIXELS=1) instead of being fitted inside the portrait frame.
+    optional: the caller has a picture source to use if acquisition fails.
     look_itself: the engine's look passes only frames of the subject itself or the line's own action, never a studio
     talking about it (FOOTAGE_LOOK_ITSELF=1)."""
     if os.environ.get("VALMERA_FOOTAGE", "1") == "0":
@@ -392,12 +393,12 @@ def footage(ctx, script, durs=None, W=1080, H=1920, anchors=None, preserve_sourc
             r = subprocess.run(cmd, cwd=brand.worker_dir(), env=env, capture_output=True, text=True, timeout=3600)
         ctx.log_raw(r.stdout[-4000:] + r.stderr[-2000:])
     except subprocess.SubprocessError as e:
-        if os.environ.get('CODEX_PROXY_LOCAL')=='1':
+        if not optional and os.environ.get('CODEX_PROXY_LOCAL')=='1':
             raise RuntimeError('footage acquisition interrupted; preserve its originals and inspect the failure before resuming') from e
         ctx.log(f"footage skipped: {str(e)[:300]}")
         return None
     if r.returncode != 0 or not os.path.exists(rec):
-        if os.environ.get('CODEX_PROXY_LOCAL')=='1':
+        if not optional and os.environ.get('CODEX_PROXY_LOCAL')=='1':
             raise RuntimeError(f'footage acquisition stopped ({r.returncode}); inspect its logged error before spending quota on replacement research')
         ctx.log(f"footage skipped: exit {r.returncode}")
         return None

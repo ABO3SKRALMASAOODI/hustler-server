@@ -2629,7 +2629,7 @@ def external_footage(ctx, script, pack, durs, anchors, reel_kw, spend):
             lend_subjects(fscript["script"],{i:external})
         ctx.log(f"Footage subjects from the film and upload: {[(i,[r['name'] for r in rows]) for i,rows in subjects.items()]}")
     search_lines = [i for i, seg in enumerate(fscript["script"]["segments"]) if seg.get("pictures")]
-    foot = chain.footage(ctx, fscript, durs, anchors=anchors, lines=search_lines, **W3.footage_kw(reel_kw)) if search_lines else None
+    foot = chain.footage(ctx, fscript, durs, anchors=anchors, lines=search_lines, optional=True, **W3.footage_kw(reel_kw)) if search_lines else None
     passes = [("footage", foot)] if foot else []
     covered = {ln["i"] for ln in (foot or {}).get("lines") or [] if ln.get("clips")}
     missing = [i for i in search_lines if i not in covered]
@@ -2639,7 +2639,7 @@ def external_footage(ctx, script, pack, durs, anchors, reel_kw, spend):
         for n in fscript["script"].get("named") or []:
             queries = n.get("video_searches") or []
             n["video_searches"] = list(dict.fromkeys([*queries, n.get("must_show") or n["name"]]))
-        foot2 = chain.footage(ctx, fscript, durs, anchors=anchors, lines=missing, out_name="footage_plain",
+        foot2 = chain.footage(ctx, fscript, durs, anchors=anchors, lines=missing, out_name="footage_plain", optional=True,
                               avoid=[os.path.join(sup_dir, "footage", "footage.json")], **W3.footage_kw(reel_kw))
         if foot2:
             passes.append(("footage_plain", foot2))

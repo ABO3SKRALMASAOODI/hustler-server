@@ -708,6 +708,7 @@ def test_verified_export_titles_fill_their_own_anchors_and_only_missing_lines_re
     request, report = P.external_footage(SimpleNamespace(supply=str(tmp_path), log=lambda msg: None),
                                          script, pack, [], {}, {}, [])
     assert [lines for lines, _ in calls] == [[0, 1, 2, 3], [1, 2, 3]]
+    assert all(options["optional"] for _, options in calls)
     assert calls[1][1]["avoid"] == [str(tmp_path / "footage/footage.json")]
     assert request["script"]["segments"][5]["pictures"] == []
     assert report["clips"] == report["lines"] == 2

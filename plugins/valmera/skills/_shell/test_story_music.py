@@ -73,6 +73,22 @@ def test_footage_passes_the_faster_pace_only_when_asked(tmp_path, monkeypatch):
     assert c[c.index("--lines") + 1] == "3,7" and c[c.index("--out") + 1].endswith("footage2") and "--avoid" in c
 
 
+def test_recording_backed_film_can_continue_when_external_footage_is_unavailable(tmp_path, monkeypatch):
+    import warm_film_tools
+    monkeypatch.setattr(warm_film_tools, "enabled", False)
+    monkeypatch.setenv("CODEX_PROXY_LOCAL", "1")
+    monkeypatch.setenv("VALMERA_FOOTAGE", "1")
+    stopped = SimpleNamespace(returncode=1, stdout="", stderr="provider connection lost")
+    monkeypatch.setattr(chain.subprocess, "run", lambda *args, **kw: stopped)
+    logs = []
+    ctx = SimpleNamespace(run_dir=str(tmp_path), supply=str(tmp_path), tmp=str(tmp_path),
+                          workflow="wf2", run_id="r", log=logs.append, log_raw=logs.append)
+    assert chain.footage(ctx, {}, optional=True) is None
+    assert "provider connection lost" in logs
+    with pytest.raises(RuntimeError, match="footage acquisition stopped"):
+        chain.footage(ctx, {})
+
+
 def test_story_joints_from_the_beats_and_a_real_voice(tmp_path):
     sys.path[:0] = [str(Path(__file__).parent.parent / "valmera-stories")]
     import wf3
