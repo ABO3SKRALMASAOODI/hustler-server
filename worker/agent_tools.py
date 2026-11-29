@@ -94,6 +94,7 @@ import visual
 import visual_index
 import quality_verifier
 import question_need
+import cut_rhythm
 import tool_dialect
 import tool_outcome as tool_outcome_mod
 import tool_retry
@@ -32499,6 +32500,12 @@ TOOLS = {
                        "start": {"type": "number"},
                        "end": {"type": "number"},
                        "native_resolution": {"type": "boolean", "description": "Keep width up to 1920px: each time is its own full-detail image (no contact sheet)."}}),
+    "set_cut_rhythm": (cut_rhythm.set_cut_rhythm,
+        "Build a chronological recap at a requested shot rhythm and finished length in ONE write. "
+        "Pass important story_ranges in source seconds, or use the whole original. Selects real "
+        "windows from indexed shots. Lay the explanation voiceover over the resulting sequence.",
+        {"target_s": {"type": "number"}, "shot_s": {"type": "number"},
+         "story_ranges": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}}),
     "keep_segments": (keep_segments, "REPLACE the keep list (SOURCE "
                       "[[start,end],...]); new cut edges land audio-safe. "
                       "Everything else is cut. Use only for "
@@ -35119,7 +35126,7 @@ TOOL_DOMAINS = {
         "get_kept_transcript", "get_shots", "get_editorial_map",
         "find_visual_moments",
         "find_silences",
-        "keep_segments", "cut_range", "cut_output_range", "restore_range",
+        "keep_segments", "set_cut_rhythm", "cut_range", "cut_output_range", "restore_range",
         "cut_silences", "remove_filler_words", "reset_edit", "set_speed",
         "remove_speed",
     },
@@ -35278,6 +35285,7 @@ REQUIRED_ARGS = {
     "look_at_asset": ["asset_key"],
     "compare_uploaded_media": ["asset_keys"],
     "apply_edit_batch": ["base_version", "operations", "operation_id"],
+    "set_cut_rhythm": ["target_s", "shot_s"],
     "keep_segments": ["segments"],
     "cut_range": ["start", "end"],
     "restore_range": ["start", "end"],
@@ -35386,7 +35394,7 @@ REQUIRED_ARGS = {
 # is a version diff line (write_edl's "EDL vX -> vY: ..." format).
 # fetch_url is here for the capabilities digest; its success is tracked
 # separately via ctx.urls_fetched (it creates an asset the agent then places).
-WRITE_TOOLS = {"apply_edit_batch", "keep_segments", "cut_range", "cut_output_range",
+WRITE_TOOLS = {"apply_edit_batch", "set_cut_rhythm", "keep_segments", "cut_range", "cut_output_range",
                "add_motion_graphic", "set_motion_graphic", "remove_motion_graphic",
                "set_typography_scene", "remove_typography_scene",
                "set_picture_card", "remove_picture_card",
