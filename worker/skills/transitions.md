@@ -52,6 +52,8 @@ elevated", "more premium", "smoother", "more professional"). What makes an
 edit read as elevated is the CUT, chosen well, far more than an effect on
 every join. The choices, with what each measurably does:
 
+For an unobtrusive transition pass, call `set_transitions(style="smooth")`. It measures the outgoing and incoming pictures and the beat at each join. Use its per-join result to choose the preview times. An explicitly requested effect can then be placed at the particular join that needs it.
+
 - Motivated hard cut — the default. 0 frames of overlap: each picture is
   whole on every frame. Cut ON the beat (`get_audio_analysis` beats) or ON
   an action (a hand lands, a head turns, a door closes) and it reads as

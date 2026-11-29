@@ -12354,9 +12354,10 @@ def _dissolve_at_cuts(ctx, duration_s, scope, style="dissolve", start=None,
         return ("REJECTED: duration_s must be a number of seconds "
                 f"({TRANSITION_MIN_S:g}-{TRANSITION_MAX_S:g}).")
     out = punctuation_tools.set_junction(
-        ctx, style, cuts="every" if scope == "every_cut" else "scene",
+        ctx, style, cuts=(scope if style == "smooth" else
+                          "every" if scope == "every_cut" else "scene"),
         duration=d, start=start, end=end)
-    if not out.startswith("EDL") and not (style == "smooth" and out.startswith("NO CHANGE")):
+    if style == "smooth" or not out.startswith("EDL"):
         return out
     edl = dict(ctx.latest_edl()["json"])
     fx = dict(edl.get("effects") or {})
