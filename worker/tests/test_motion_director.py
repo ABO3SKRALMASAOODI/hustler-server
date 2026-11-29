@@ -56,6 +56,21 @@ def test_auto_motion_distributes_stress_and_varies_magnitude(monkeypatch):
     assert "instead of clustering" in out
 
 
+def test_new_emphasis_pass_fills_the_open_sections_of_a_long_performance(monkeypatch):
+    words = [_word("speaker", t) for t in (3, 12, 22, 32, 43, 64, 83, 102)]
+    ctx = _Ctx(words)
+    existing = {"id": "zm1", "start": 2.9, "end": 4.0, "strength": .1}
+    ctx.latest_edl = lambda: {"json": {"keep": [[0, 120]], "effects": {"zooms": [existing]}}}
+    monkeypatch.setattr(agent_tools, "_get_perception", lambda _ctx: {})
+    monkeypatch.setattr(agent_tools.perception, "word_stress", lambda _p, _w: [1, .95, .9, .85, .7, .6, .5, .4])
+    monkeypatch.setattr(agent_tools, "_face_at_source_moments", lambda *_args: {})
+    agent_tools.punch_in_on_emphasis(ctx, count=3)
+    zooms = ctx.written["effects"]["zooms"]
+    assert zooms[0] == existing
+    assert [int(z["start"] // 40) for z in zooms[1:]] == [0, 1, 2]
+    assert zooms[1]["start"] > existing["end"] + 6
+
+
 def test_explicit_motion_values_remain_authoritative(monkeypatch):
     words = [_word(f"word{i}", at)
              for i, at in enumerate((2.0, 8.0, 15.0, 22.0))]

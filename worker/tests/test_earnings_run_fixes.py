@@ -140,7 +140,7 @@ def test_repeated_phrases_and_a_repeat_the_cut_made_are_found():
         K4563, W4563, ducks=[(2547.2, 2547.4)]) if h["text"] == "we we"]
 
 
-def test_verification_blocks_a_repeated_phrase_and_advises_a_stutter():
+def test_verification_distinguishes_a_cut_duplicate_from_the_original_performance():
     import quality_verifier as qv
     edl = {"keep": [list(k) for k in K4563]}
     rows = qv._repeat_findings(edl, {"words": W4563})
@@ -148,7 +148,9 @@ def test_verification_blocks_a_repeated_phrase_and_advises_a_stutter():
     assert codes == ["repeated_phrase", "repeated_phrase", "speaker_stutter"]
     blocking = [r for r in rows if qv.is_blocking(r)]
     assert {r["evidence"]["repeat"]["text"] for r in blocking} == {
-        "you don't you don't", "to be to be"}
+        "to be to be"}
+    assert any(r["evidence"].get("repeat", {}).get("text") == "you don't you don't"
+               and r["severity"] == "advisory" for r in rows)
     assert any("the cut repeats it" in r["message"] for r in blocking)
     stutter = next(r for r in rows if r["code"] == "speaker_stutter")
     assert not qv.is_blocking(stutter) and "we we" in stutter["message"]
