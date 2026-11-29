@@ -131,3 +131,20 @@ def test_sfx_purpose_is_durable_optional_editorial_provenance():
     assert "cursor confirms the primary action"[:32] in \
         schemas.describe_edl(validated, 10.0)
     assert "purpose" in agent_tools.TOOLS["add_sfx"][2]
+
+
+def test_placement_context_uses_the_picture_at_the_candidate_time():
+    from types import SimpleNamespace
+    import agent_tools
+    import director
+    ctx = SimpleNamespace(
+        edit_plan=director.create_blueprint(steps=["Follow the talk"], sequence_map=[
+            dict(anchor="door closes", visual="visible latch", sound="metal click",
+                 source_start_s=2., source_end_s=3.),
+            dict(anchor="steady speech", visual="speaker at lectern", sound="room tone",
+                 source_start_s=8., source_end_s=10.)]),
+        latest_edl=lambda: {"json": {"keep": [[0., 12.]]}})
+    talk = agent_tools._sound_design_context(ctx, 9.)
+    assert "speaker at lectern" in talk and "metal click" not in talk
+    gap = agent_tools._sound_design_context(ctx, 5.)
+    assert "original sound" in gap and "metal click" not in gap

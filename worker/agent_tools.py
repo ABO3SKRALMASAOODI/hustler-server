@@ -8108,34 +8108,41 @@ def _sound_design_context(ctx, at=None):
     matched through the current cut/speed map rather than guessed.
     """
     plan = director.normalize_blueprint(getattr(ctx, "edit_plan", None))
-    if not plan:
-        return ""
+    plan = plan or {}
     rows = plan.get("sequence_map") or []
-    matched = []
-    if at is not None and rows:
-        try:
-            edl = ctx.latest_edl()["json"]
-            tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [],
-                          edl.get("speed") or [])
-            target = float(at)
-            for row in rows:
-                if row.get("source_start_s") is None:
-                    continue
-                spans = tl.span_to_out(float(row["source_start_s"]),
-                                       float(row["source_end_s"]))
-                if any(start - .25 <= target <= end + .25
-                       for start, end in spans):
-                    matched.append(row)
-        except (KeyError, TypeError, ValueError):
-            matched = []
-    sequence = director.sequence_block(
-        dict(plan, sequence_map=matched or rows),
-        include=("anchor", "purpose", "sound"), max_rows=12)
+    matched = rows
+    event = ""
+    if at is not None:
+        matched = []
+        target = float(at)
+        edl = ctx.latest_edl()["json"]
+        block = next((b for b in timeline_mod.program_blocks(edl)
+                      if b["out_start"] <= target < b["out_end"]), None)
+        if block:
+            key = block.get("asset_key")
+            if block["kind"] == "insert":
+                sec = (float(block.get("clip_start_s") or 0)
+                       + (target - block["out_start"]) * block["rate"])
+                event = f"Picture at {target:g}s: {block['media']} insert {block['id']}."
+            else:
+                tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [],
+                              edl.get("speed") or [])
+                sec = tl.out_to_src(target)
+                event = f"Picture at {target:g}s: main footage."
+            if sec is not None:
+                matched = [row for row in rows
+                           if (row.get("source_asset_key") or None) == key
+                           and row.get("source_start_s") is not None
+                           and row["source_start_s"] <= sec < row["source_end_s"]]
+        if not matched:
+            event += " No planned picture event is identified here. Consider the original sound."
+    sequence = director.sequence_block(dict(plan, sequence_map=matched), max_rows=12)
     parts = [
+        event.strip(),
+        sequence.replace("\n", " | "),
         director.decision_block(plan).replace("\n", " | "),
         str(plan.get("sfx_direction") or "").strip(),
         str(plan.get("objective") or plan.get("intent") or "").strip(),
-        sequence.replace("\n", " | "),
     ]
     return " | ".join(dict.fromkeys(part for part in parts if part))[:2200]
 
