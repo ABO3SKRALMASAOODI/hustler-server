@@ -691,6 +691,8 @@ def card_piece(it, p, q):
         v = it.get(k)
         if isinstance(v, list) and len(v) == n and (k != "crop" or (v and isinstance(v[0], list))):
             out[k] = v[p - a:q - a]
+        elif isinstance(v, list) and v and p > a and k != "crop":
+            out[k] = [v[-1]]        # a list of another length played once, on the first piece; later pieces hold its end
     return out
 
 

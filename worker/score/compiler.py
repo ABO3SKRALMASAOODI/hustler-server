@@ -5379,6 +5379,8 @@ def raw_picture(ctx, it, kind, where):
     'dict', ceiling) and the customer's First cut was lost; the documented "bin:2" was never registered."""
     pic = it.get("pic")
     first = pic[0] if isinstance(pic, list) and pic else pic
+    if isinstance(first, dict) and first.get("src") == "plate" and "plate" not in first:
+        first = "plate"                 # {"src": "plate"} names the plate, as the string does
     if isinstance(first, dict):
         first = {**first, "src": _raw_ref_text(first.get("src"))} if first.get("src") is not None else dict(first)
     else:
@@ -5388,9 +5390,8 @@ def raw_picture(ctx, it, kind, where):
         return None                     # a card with no picture is its flat plate (bake.card), as it always was
     if first == "plate":
         return None
-    if isinstance(first, str) and first.startswith("own:"):
-        asset_for(ctx, first)           # another L1 key, written as it lowers: registered, the item as written
-        return None
+    if isinstance(first, str) and first.startswith("own:") and asset_for(ctx, first) is not None:
+        return None                     # another L1 key, written as it lowers: registered, the item as written
     if not readable and it.get("plate") not in (None, "", [], {}):
         return {"kind": "plate", "plate": plate_of(ctx, it["plate"])}    # a shot written as a colour field is that field
     if not readable:
@@ -5458,6 +5459,12 @@ def raw_card_geometry(it):
             it["s"] = v
     it["x"] = _raw_motion(it.get("x"), 0.5)
     it["y"] = _raw_motion(it.get("y"), 0.42)
+    n = it["f"][1] - it["f"][0]
+    for k in ("x", "y", "op", "rot", "s"):
+        v = it.get(k)
+        if isinstance(v, list) and len(v) != n and n > 0:
+            # one value per frame of the card: a short list holds its last value, a long one is cut
+            it[k] = (v + [v[-1]] * n)[:n]
     for k in ("rot", "op"):
         if k in it:
             v = _raw_motion(it[k], None)
@@ -5496,7 +5503,8 @@ def raw_frames(f):
     out = []
     for v in vals[:2]:
         try:
-            out.append(float(v))
+            v = float(v)
+            out.append(v if math.isfinite(v) else None)
         except (TypeError, ValueError):
             out.append(None)
     a = out[0] if out else None
@@ -5506,15 +5514,12 @@ def raw_frames(f):
 
 def raw_length(ctx, d):
     """`d` in frames, or in seconds when written "1.5s"; two frames where it cannot be read."""
-    if isinstance(d, str) and d.strip().endswith("s"):
-        try:
-            return max(1, int(round(float(d.strip()[:-1]) * ctx.fps)))
-        except ValueError:
-            return 2
+    sec = isinstance(d, str) and d.strip().endswith("s")
     try:
-        return max(1, int(round(float(d)))) if d is not None and not isinstance(d, bool) else 2
+        v = float(d.strip()[:-1]) * ctx.fps if sec else (float(d) if d is not None and not isinstance(d, bool) else None)
     except (TypeError, ValueError):
-        return 2
+        v = None
+    return max(1, int(round(v))) if v is not None and math.isfinite(v) and v < 10 ** 7 else 2
 
 
 def crop_path(v):

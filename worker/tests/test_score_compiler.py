@@ -792,6 +792,45 @@ def test_raw_items_read_loose_times(when, kind):
     assert x1 and all(isinstance(i["f"][0], int) and i["f"][1] > i["f"][0] for i in x1)
 
 
+@pytest.mark.parametrize("motion", [{"op": [0, 0.5, 1]}, {"x": [0.3, 0.5, 0.7]}])
+def test_a_short_motion_list_on_a_card_of_the_take_plays_once_not_at_every_cut(motion):
+    from types import SimpleNamespace
+    from score import lower
+    item = {"k": "item", "kind": "card", "id": "x1", "at": "w5..w25", "pic": "main", "w": 0.6, "h": 0.4, **motion}
+    r = compile_(CUT_VOICE + json.dumps(item) + "\n", talk_index(33.0))
+    check(r)
+    ovs = sorted((o for o in lower.lower_cards(r.l1, os.getcwd(), SimpleNamespace(locals={}), {}) if o["id"].split(".j")[0] == "cd.x1"),
+                 key=lambda o: o["start"])
+    assert len(ovs) >= 2
+    key = "opacity" if "op" in motion else "x"
+    later = [o.get(key, 1.0 if key == "opacity" else None) for o in ovs[1:]]
+    want = 1.0 if key == "opacity" else 0.7
+    assert all((v if not isinstance(v, list) else v[0]["v"]) == want for v in later)     # held at its end, never replayed
+
+
+@pytest.mark.parametrize("when", [{"f": ["inf", 70]}, {"f": [60, "inf"]}, {"f": 1e400}, {"f": "nan"}, {"at": "w5", "d": 1e400}, {"at": "w5", "d": "infs"}])
+def test_raw_items_with_non_finite_times_never_take_the_film_down(when):
+    item = {"k": "item", "kind": "shot", "id": "x1", "pic": "bin:2", **when}
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n' + json.dumps(item).replace("Infinity", "1e400") + "\n", talk_index(33.0))
+    x1 = [i for i in r.l1["items"] if str(i["id"]).split(".")[0] == "x1"]
+    assert all(isinstance(i["f"][0], int) and i["f"][1] > i["f"][0] for i in x1)
+
+
+def test_raw_shot_of_an_unknown_cut_out_shows_the_take_like_a_beat():
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n'
+                 '{"k":"item","kind":"shot","id":"x1","at":"w5..w15","pic":"own:foo","src":2.0}\n', talk_index(33.0))
+    check(r)
+    assert all(i["pic"] == "main" for i in r.l1["items"] if str(i["id"]).split(".")[0] == "x1")
+
+
+@pytest.mark.parametrize("kind", ["shot", "card"])
+def test_a_picture_written_as_src_plate_is_the_plate(kind):
+    item = {"k": "item", "kind": kind, "id": "x1", "at": "w5..w15", "pic": {"src": "plate"}, "plate": "#00FF00", "w": 0.6, "h": 0.4}
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n' + json.dumps(item) + "\n", talk_index(33.0))
+    x1 = [i for i in r.l1["items"] if str(i["id"]).split(".")[0] == "x1"]
+    assert x1 and all(i.get("pic") in ("plate", None) and i["plate"]["c0"] == "#00FF00" for i in x1)
+
+
 def test_governed_raw_shot_named_by_the_last_look_gives_way_to_the_take(monkeypatch):
     monkeypatch.setattr(S, "GOVERN", True)
     head = '{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n{"k":"item","kind":"shot","id":"x1","at":"w5..w15","pic":"bin:2"}\n'
