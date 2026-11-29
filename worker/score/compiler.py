@@ -5394,6 +5394,29 @@ def run_raw(ctx, lines):
                 it["v"] = "a"
             it.setdefault("role", "big")
             it.setdefault("on", it["f"][0])
+        if kind in ("shot", "card") and not isinstance(it.get("pic"), str):
+            # A raw item may name its source using the same reference as a
+            # beat. Resolve it before any consumer reads the L1 asset key.
+            ref = parse_pic(ctx, it.get("pic"), raw["id"])
+            if isinstance(ref, list):
+                ref = next(iter(ref), None)
+            ref = ref or parse_pic(ctx, "main", raw["id"])
+            w = max(2, round(ctx.W * float(it.get("w") or 1)))
+            h = max(2, round(ctx.H * float(it.get("h") or 1)))
+            spans = follow_spine(ctx, a, z) if ref.get("sync") and ref.get("k") is None else []
+            pieces = []
+            for i, (lo, hi, s0, s1) in enumerate(spans or [(a, z, None, None)]):
+                fields = picture_fields(ctx, None, ref, lo, hi, W=w, H=h,
+                                        src=[s0, s1] if s0 is not None else it.get("src"))
+                piece = dict(it, **fields)
+                piece.update(f=[lo, hi], id=it["id"] if not i else f"{it['id']}.j{i}")
+                pieces.append(piece)
+            if kind == "shot":
+                carve(ctx, a, z, pieces)
+            else:
+                for piece in pieces:
+                    ctx.add(piece)
+            continue
         if kind == "shot":
             carve(ctx, it["f"][0], it["f"][1], [it])
             continue
