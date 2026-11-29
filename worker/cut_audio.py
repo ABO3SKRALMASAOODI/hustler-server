@@ -344,10 +344,24 @@ def _contiguous_onset(b, ws, level, lo_limit, db_at):
     read 'Policy Quest' and took a fix pass and a local ASR to find."""
     far = ws.end_before(b)
     if far is None or b - far > CONTIGUOUS_S:
-        return None
+        # A pause between ASR words does not prove the waveform is quiet.
+        # A soft attack can begin several frames before the marked word.
+        nxt = ws.word_starting(b)
+        if nxt is None or nxt[0] - b > ONSET_LEAD_S:
+            return None
+        lo_limit = max(lo_limit, far or 0.0)
     q = _quietest(level, max(b - ONSET_LEAD_S, lo_limit), b - 0.02, b)
     if q is None or db_at is None or db_at - q[1] < ONSET_DIP_DB:
         return None
+    # The first quiet point can be the very edge of our search window,
+    # already on the attack. Follow the same trough back a few frames,
+    # stopping at its first rise so a different pause cannot win.
+    if q[0] <= b - ONSET_LEAD_S + GRID_S:
+        for t in reversed(_grid(max(lo_limit, q[0] - PAD_START_S), q[0] - GRID_S)):
+            db = level(t)
+            if db is None or db > q[1]:
+                break
+            q = (t, db)
     return q
 
 
