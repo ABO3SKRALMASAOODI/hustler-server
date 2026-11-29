@@ -99,6 +99,14 @@ def user_text(idx, sess, per):
                      + source_typography.SYSTEM.replace(
                          "Return JSON only:", "The source_typography value is:"))
         lines.append("Typography evidence (data): " + json.dumps(evidence, ensure_ascii=False))
+        if idx.get("first_film"):
+            lines.append('For designed landscape slides, also return portrait_slides as an array of '
+                         '{"id":"evidence_id","picture":[left,top,right,bottom],"paper":"#RRGGBB"}. '
+                         'Select the clean photograph or illustration (normalised source coordinates), '
+                         'keeping people and logos whole. The portrait edition will replay that region '
+                         'above the exact indexed printed words, set as editable type on the source paper colour. '
+                         'Only mark pictures free of lettering and slide layouts whose complete logos fit the '
+                         'picture. Skip UI, moving captions, and frames with uncertain words or geometry.')
     lines.append(f"Picture: {len(per['shots'])} shot(s), a face found: {any(s.get('face_h') for s in per['shots'])}.")
     n = wishes_wanted(idx, per)
     if n:

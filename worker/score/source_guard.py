@@ -367,6 +367,8 @@ def apply(l1, index, perception, *, views=None):
                             for box in _boxes(sample))
             crop = reading_window(scene, ratio, subjects, region)
             if crop:
+                if crop[1] < 0 and not scene.get("dense_ui") and index.get("first_film_slides"):
+                    item["slide_evidence"] = scene.get("evidence_id")
                 frames = item.get("f") or []
                 if scene.get("dense_ui") and len(frames) == 2 and frames[1]-frames[0] >= 8:
                     item["crop"] = reading_move(crop, ratio, frames[1]-frames[0], l1.get("fps") or 30,

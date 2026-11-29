@@ -322,3 +322,47 @@ def test_overlay_animated_scale_keeps_its_clock_in_cropped_proof():
     assert anim_value(scale, 0) == pytest.approx(anim_value(curve, .1), abs=.001)
     assert anim_value(scale, .367) == pytest.approx(anim_value(curve, .467), abs=.001)
     assert all(a["t"] < b["t"] for a, b in zip(scale, scale[1:]))
+
+
+def test_short_pictures_on_either_side_of_a_spoken_cut_keep_their_own_camera():
+    from score.lower import shot_runs
+
+    parts = [(180, 203), (203, 205), (205, 207), (207, 290)]
+    shots = [{"id": str(a), "f": [a, b]} for a, b in parts]
+    runs = shot_runs(shots, 6, {205})
+    assert [(item["id"], start, end) for item, start, end, _ in runs] == [
+        ("180", 180, 205), ("207", 205, 290)]
+
+
+def test_landscape_slide_rebuild_uses_its_own_video_and_editable_print(tmp_path):
+    from score import lower, source_slides
+
+    row = {"evidence_id": "slide", "representative_t": 21.5,
+           "visible_text": "Critical thinking. | Practical solutions."}
+    layout = {"id": "slide", "picture": [.58, .11, .90, .74], "paper": "#102030"}
+    ctx = SimpleNamespace(index={"visual_storyboard": {"evidence": [row]},
+                                 "first_film_slides": [layout]}, voices={}, dna={})
+    shot = {"k": "shot", "id": "factory", "f": [0, 90], "src": [20, 23.2],
+            "pic": "main", "crop": [0, -1, 1, 2], "slide_evidence": "slide"}
+    film = {"fps": 30, "dur_f": 90, "frame": [1080, 1920], "items": [shot],
+            "voices": {"a": {"font": "Anton-Regular.ttf", "px": 80}},
+            "assets": {"main": {"path": "source.mp4", "kind": "video", "w": 1920, "h": 1080}}}
+    assert source_slides.compose(ctx, film)[0]["evidence_id"] == "slide"
+    assert shot["pic"] == "plate" and shot["plate"]["c0"] == layout["paper"]
+    photo, = lower.lower_cards(film, str(tmp_path), lower.Bake(str(tmp_path)), {})
+    assert photo["source_crop"] == layout["picture"] and photo["asset_key"] == "main"
+    assert photo["source_start_s"] == 20 and photo["rate"] == pytest.approx(3.2 / 3.)
+    text = lower.lower_texts(film, {})
+    assert [item["text"] for item in text] == ["Critical thinking.", "Practical solutions."]
+    assert all(item["start"] == 0 and item["end"] == 3 for item in text)
+
+
+def test_zoom_anchor_projects_the_measured_offcentre_reading_column():
+    from score.lower import zoom_of
+
+    box = [.3815, .2915, .7985, .7085]
+    z = zoom_of({"crop": box}, 0, 30, 30, "column")
+    point = z["path"][0]
+    travel = 1 - 1/(1 + point["s"])
+    assert travel * point["cx"] == pytest.approx(box[0], abs=1e-4)
+    assert travel * point["cy"] == pytest.approx(box[1], abs=1e-4)

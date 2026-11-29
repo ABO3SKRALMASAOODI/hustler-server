@@ -1143,6 +1143,8 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
     _stage(rec, "scout", t)
 
     ctx.first_cut_screen_label = (sc or {}).get("screen_label")
+    if isinstance((sc or {}).get("portrait_slides"), list):
+        index = dict(index, first_film_slides=sc["portrait_slides"])
     index = scout.printed_spellings(index, sc)
     hook = (sc or {}).get("hook_title") or ctx.first_cut_screen_label
     if isinstance(hook, str) and hook.strip():

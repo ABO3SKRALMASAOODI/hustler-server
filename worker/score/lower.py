@@ -332,8 +332,22 @@ def on_spine(l1, it, fps):
 
 # ------------------------------------------------------------------ pictures
 
-def shot_runs(shots, n_min):
-    """Shots to runs of at least n_min frames. A run takes the picture of its longest shot, first on a tie."""
+def shot_runs(shots, n_min, cut_frames=()):
+    """Merge short pictures on their own side of a source cut when both sides can stand alone."""
+    start = 0
+    groups = []
+    for i, shot in enumerate(shots):
+        edge = shot["f"][0]
+        if (i and edge in cut_frames and edge - shots[start]["f"][0] >= n_min
+                and shots[-1]["f"][1] - edge >= n_min):
+            groups.append(shots[start:i])
+            start = i
+    groups.append(shots[start:])
+    return [run for group in groups for run in _picture_runs(group, n_min)]
+
+
+def _picture_runs(shots, n_min):
+    """A run takes the picture of its longest shot, first on a tie."""
     runs, cur = [], []
     for s in shots:
         cur.append(s)
@@ -428,8 +442,15 @@ def zoom_of(it, a, b, fps, zid, win=(0.0, 0.0, 1.0, 1.0)):
     pts = []
     for i in ix:
         c = crops[i]
-        pts.append({"f": round(i / max(n - 1, 1), 4), "cx": round((c[0] + c[2]) / 2, 4), "cy": round((c[1] + c[3]) / 2, 4),
-                    "s": round(max(1 / max(c[2] - c[0], 1e-3) - 1, 0.0), 4)})
+        visible = min(1., max(.001, c[2] - c[0]))
+        travel = 1. - visible
+        # Renderer anchors are the fraction of available pan travel.
+        # A crop centred at .59, width .417, starts at .3815, so its
+        # anchor is .3815/.583. Passing .59 crops off the reading column.
+        cx = min(1., max(0., c[0]/travel)) if travel > 1e-6 else .5
+        cy = min(1., max(0., c[1]/travel)) if travel > 1e-6 else .5
+        pts.append({"f": round(i / max(n - 1, 1), 4), "cx": round(cx, 4),
+                    "cy": round(cy, 4), "s": round(1./visible - 1., 4)})
     return {"id": zid, "start": r2(a / fps), "end": r2(b / fps), "strength": max(p["s"] for p in pts) or 0.0001, "mode": "path", "path": pts, "ease": "linear"}
 
 
@@ -451,7 +472,10 @@ def lower_pictures(l1, work, bake, rep):
     overlays, zooms, fx, clips = [], [], [], []
     shots = sorted((i for i in l1["items"] if i.get("k") == "shot"), key=lambda i: i["f"][0])
     n_min = int(math.ceil(OV_MIN_S * fps - 1e-6))
-    runs = shot_runs(shots, n_min)
+    spine = l1.get("spine") or []
+    cuts = {right["f"][0] for left, right in zip(spine, spine[1:])
+            if abs(right["src"][0] - left["src"][1]) > 1e-4}
+    runs = shot_runs(shots, n_min, cuts)
     rep["shots"], rep["picture_runs"] = len(shots), len(runs)
     win, rep["frame"] = base_window(l1)
     for it, a, b, merged in runs:
@@ -644,6 +668,8 @@ def lower_cards(l1, work, bake, rep):
             c = still_crop(it)
             if c:
                 ov["source_crop"] = c
+            if it.get("rate") is not None and abs(it["rate"] - 1.) > .001:
+                ov["rate"] = it["rate"]
             rep["video_cards_plain"] = rep.get("video_cards_plain", 0) + 1
         for name, key_ in (("x", "x"), ("y", "y"), ("op", "opacity"), ("rot", "rotation")):
             v = it.get(name)

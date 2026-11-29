@@ -1955,6 +1955,12 @@ def settled_take(ctx, ref, asset, src, n, rng, a, crop):
         held = [round(v, 5) for v in plain] == [round(v, 5) for v in crop]
         if not held and ref.get("_flip"):
             crop = take_crop(ctx, {**ref, "_flip": None}, asset, src, n, rng, at=a)
+            if isinstance(crop[0], (list, tuple)):
+                # The unstepped crop follows the subject. Its frame samples
+                # belong to this span and cannot be reused on a later beat.
+                ctx.run_crops[key] = None
+                ctx.flip_runs[key[1]] = False
+                return keep_marks_whole(ctx, crop, src, asset, W, H)
             closer = crop[2] - crop[0] < fit[2] - fit[0] - 1e-4
             ctx.run_crops[key] = keep_marks_whole(ctx, crop, src, asset, W, H) if closer else None
         else:
@@ -7199,6 +7205,9 @@ def compile_score(text, index=None, work_dir=None, bin_items=None, tray=None, fa
                 item["f"][1] = min(item["f"][1], following)
             following = min(i["f"][0] for i in group)
         l1["items"] = [i for i in l1["items"] if not i.get("chapter") or i["f"][1] > i["f"][0]]
+    if ctx.index.get("first_film_slides"):
+        from . import source_slides
+        m["native_slides"] = source_slides.compose(ctx, l1)
     m["final_type_clearance"] = final_type_clearance(ctx, l1)
     for key in m["final_type_clearance"]["unresolved"]:
         ctx.find(
