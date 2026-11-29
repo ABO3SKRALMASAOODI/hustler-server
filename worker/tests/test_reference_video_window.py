@@ -47,7 +47,8 @@ def test_window_is_placed_once_with_original_audio_and_timing(tmp_path, monkeypa
     ctx.db = SimpleNamespace(run=data)
     monkeypatch.setattr(videorestyle.config, "VIDEO_RESTYLE_MODEL", "")
     monkeypatch.setattr(videorestyle.config, "VIDEO_RESTYLE_USD_PER_SECOND", "")
-    assert agent_tools._tool_disabled("restyle_video")
+    assert not videorestyle.available()
+    assert not agent_tools._tool_disabled("restyle_video")
     monkeypatch.setattr(videogen, "video_gen_available", lambda: True)
     monkeypatch.setattr(videorestyle.config, "VIDEO_RESTYLE_MODEL", "fixture/video-to-video/edit")
     monkeypatch.setattr(videorestyle.config, "VIDEO_RESTYLE_USD_PER_SECOND", "0.01")
@@ -83,6 +84,44 @@ def test_window_is_placed_once_with_original_audio_and_timing(tmp_path, monkeypa
     pixel = subprocess.check_output(["ffmpeg","-v","error","-ss","1.5","-i",out,"-frames:v","1",
                                      "-vf","scale=1:1","-pix_fmt","rgb24","-f","rawvideo","-"])
     assert pixel[2] > max(pixel[:2]) + 125
+
+
+def test_uploaded_look_moves_over_original_sound_without_a_provider(tmp_path, monkeypatch):
+    import subprocess
+    from audio_qc import _mono
+    from w0b_probe import make_source
+    from w1d_support import render
+    from tools_ext import depth_tools
+    ctx = _Ctx(W=160, H=96, duration=4)
+    ctx.project_id, ctx.workdir = 7, str(tmp_path)
+    ref = tmp_path/"reference.png"
+    photo = np.zeros((96, 160, 3), dtype=np.uint8)
+    photo[:, :, 2] = 208
+    photo[20:60, 25:65] = (255, 224, 32)
+    Image.fromarray(photo).save(ref)
+    asset = {"id": 1, "kind": "image_ref", "storage_key": "look"}
+    ctx.db = SimpleNamespace(run=lambda fn, *args: asset if fn is db.asset_by_key else None)
+    monkeypatch.setattr(videorestyle.config, "VIDEO_RESTYLE_MODEL", "")
+    monkeypatch.setattr(depth_tools, "_unavailable", lambda _: "")
+    src = make_source(str(tmp_path/"source.mp4"), w=160, h=96, dur=4)
+    ctx.proxy_path = lambda: src
+    ctx.index["video"].update(fps=25, duration=4)
+    baseline, out = str(tmp_path/"baseline.mp4"), str(tmp_path/"delivery.mp4")
+    render(ctx.edl, src, baseline, idx=ctx.index, duration=4)
+    message = videorestyle.restyle(ctx, "Show the attached look.", "look", 0, 4)
+    assert "animated photograph" in message
+    videorestyle.restyle(ctx, "Show the attached look.", "look", 0, 4)
+    assert len(ctx.edl["fx"]) == 1 and ctx.edl["fx"][0]["source"]["asset_key"] == "look"
+    duration, report = render(ctx.edl, src, out, idx=ctx.index, duration=4, asset_locals={"look":str(ref)})
+    assert abs(duration - 4.) < .06 and report[0]["rung"] == "full"
+    assert np.corrcoef(_mono(baseline, 4), _mono(out, 4))[0,1] > .999
+    pictures = []
+    for at in (.25, 3.75):
+        raw = subprocess.check_output(["ffmpeg","-v","error","-ss",str(at),"-i",out,"-frames:v","1",
+                                       "-vf","scale=160:96","-pix_fmt","rgb24","-f","rawvideo","-"])
+        pictures.append(np.frombuffer(raw,np.uint8).reshape(96,160,3))
+    assert all(frame[48,85,2] > 160 for frame in pictures)
+    assert np.any(np.abs(pictures[0].astype(float) - pictures[1]) > 60)
 
 
 def test_restyle_resumes_confirmed_queue_and_preserves_uncertain_submission(monkeypatch):
