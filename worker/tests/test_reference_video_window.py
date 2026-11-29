@@ -88,6 +88,7 @@ def test_window_is_placed_once_with_original_audio_and_timing(tmp_path, monkeypa
 
 def test_uploaded_look_moves_over_original_sound_without_a_provider(tmp_path, monkeypatch):
     import subprocess
+    import edit_batch
     from audio_qc import _mono
     from w0b_probe import make_source
     from w1d_support import render
@@ -100,7 +101,11 @@ def test_uploaded_look_moves_over_original_sound_without_a_provider(tmp_path, mo
     photo[20:60, 25:65] = (255, 224, 32)
     Image.fromarray(photo).save(ref)
     asset = {"id": 1, "kind": "image_ref", "storage_key": "look"}
-    ctx.db = SimpleNamespace(run=lambda fn, *args: asset if fn is db.asset_by_key else None)
+    def read(fn, *args):
+        if fn is edit_batch.project_media_keys:
+            return {"look"}
+        return asset if fn is db.asset_by_key else None
+    ctx.db = SimpleNamespace(run=read)
     monkeypatch.setattr(videorestyle.config, "VIDEO_RESTYLE_MODEL", "")
     monkeypatch.setattr(depth_tools, "_unavailable", lambda _: "")
     src = make_source(str(tmp_path/"source.mp4"), w=160, h=96, dur=4)
