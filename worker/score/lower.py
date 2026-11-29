@@ -608,6 +608,7 @@ def lower_cards(l1, work, bake, rep):
     fps, W, H = float(l1["fps"]), l1["frame"][0], l1["frame"][1]
     assets = l1.get("assets") or {}
     out = []
+    taken = {f"cd.{i['id']}" for i in l1["items"] if i.get("k") == "card"}
     for it in (i for i in l1["items"] if i.get("k") == "card"):
         a, b = it["f"]
         if (b - a) / fps < OV_MIN_S:
@@ -622,7 +623,15 @@ def lower_cards(l1, work, bake, rep):
             rep["video_cards_on_voice"] = rep.get("video_cards_on_voice", 0) + 1
             for k, (p, q, t0) in enumerate(runs):
                 piece = card_piece(it, p, q)
-                ov = {"id": f"cd.{it['id']}" + (f".j{k}" if k else ""), "start": r2(p / fps), "duration_s": r2((q - p) / fps),
+                oid = f"cd.{it['id']}"
+                if k:
+                    oid = f"cd.{it['id']}.j{k}"
+                    while oid in taken:                  # a card the Score named like a piece keeps its own id
+                        oid += "_"
+                    taken.add(oid)
+                # each piece ends where the next starts, on the same 0.01 s grid: no frame without the card, none twice
+                start, end = r2(p / fps), r2(q / fps)
+                ov = {"id": oid, "start": start, "duration_s": round(end - start, 2),
                       "asset_key": it["pic"], "kind": "video", "scale": round(float(it.get("w", 0.5)), 4), "source_start_s": r2(t0)}
                 c = still_crop(piece)
                 if c:
@@ -661,11 +670,12 @@ def card_runs(l1, it, fps):
             runs.append([p, q, source_at(s, p, fps)])
     if len(runs) < 2 or runs[0][0] != a or runs[-1][1] != b or any(x[1] != y[0] for x, y in zip(runs, runs[1:])):
         return None
+    span = lambda r: r2(r[1] / fps) - r2(r[0] / fps)           # as the overlay will be timed
     merged = []
     for r in runs:
-        if merged and (r[1] - r[0]) / fps < OV_MIN_S:
+        if merged and span(r) < OV_MIN_S:
             merged[-1][1] = r[1]
-        elif merged and (merged[-1][1] - merged[-1][0]) / fps < OV_MIN_S:
+        elif merged and span(merged[-1]) < OV_MIN_S:
             merged[-1] = [merged[-1][0], r[1], max(0.0, r[2] - (r[0] - merged[-1][0]) / fps)]
         else:
             merged.append(r)
@@ -700,6 +710,8 @@ def card_motion(ov, it, fps):
     if animated(s) and "scale" in ov:
         base = ov["scale"]
         ov["scale"] = [{"t": k["t"], "v": round(k["v"] * base, 4)} for k in curve(s, fps)]
+    elif isinstance(s, list) and s and "scale" in ov and isinstance(ov["scale"], (int, float)):
+        ov["scale"] = round(ov["scale"] * float(s[0]), 4)      # a settled stretch of a card keeps its settled size
     ov["z_index"] = int(min(max(2 + int(it.get("z", 0)), -1000), 1000))
     return ov
 

@@ -584,7 +584,7 @@ def test_raw_card_without_a_picture_stays_its_plate():
     r = compile_(txt, idx)
     check(r)
     x1 = next(i for i in r.l1["items"] if i["id"] == "x1")
-    assert x1.get("pic") is None and x1["plate"] == {"c0": "#FF0000"}
+    assert x1.get("pic") is None and x1["plate"]["c0"] == "#FF0000"
 
 
 CUT_VOICE = '{"k":"film","fps":30,"drop":["10-14","18-19"]}\n{"k":"b","id":"a0","w":"0-60"}\n'
@@ -714,6 +714,91 @@ def test_a_card_of_the_take_cuts_with_the_voice_when_it_is_lowered():
         assert abs(o["source_start_s"] - lower.source_at(s, f, fps)) < 0.05
     assert abs(sum(o["duration_s"] for o in ovs) - (card["f"][1] - card["f"][0]) / fps) < 0.05
     assert all(o["duration_s"] >= lower.OV_MIN_S - 1e-6 for o in ovs)
+    ovs.sort(key=lambda o: o["start"])
+    assert all(round(x["start"] + x["duration_s"], 2) == y["start"] for x, y in zip(ovs, ovs[1:]))   # no frame without it, none twice
+
+
+def test_a_settling_card_of_the_take_keeps_its_settled_size_after_a_speech_edit():
+    from types import SimpleNamespace
+    from score import lower
+    txt = CUT_VOICE.replace('{"k":"b","id":"a0","w":"0-60"}', '{"k":"b","id":"a0","w":"0-60","do":[{"g":"card","pic":"main","at":"w5..w25","w":0.6,"h":0.4}]}')
+    r = compile_(txt, talk_index(33.0))
+    card = next(i for i in r.l1["items"] if i["k"] == "card")
+    ovs = sorted((o for o in lower.lower_cards(r.l1, os.getcwd(), SimpleNamespace(locals={}), {}) if o["id"].split(".j")[0] == f"cd.{card['id']}"),
+                 key=lambda o: o["start"])
+    assert len(ovs) >= 2
+    end = lambda o: o["scale"][-1]["v"] if isinstance(o["scale"], list) else o["scale"]
+    assert all(abs(end(o) - end(ovs[0])) < 0.01 for o in ovs[1:])     # no jump back to the landing size at a cut
+
+
+def test_card_piece_ids_never_collide_with_a_card_the_score_named(tmp_path):
+    from PIL import Image
+    from score import lower
+    (tmp_path / "bin").mkdir()
+    Image.new("RGB", (64, 48), "#336699").save(tmp_path / "bin" / "2.jpg")
+    items = [{"k": "item", "kind": "card", "id": "x1", "at": "w5..w25", "pic": "main", "w": 0.7, "h": 0.5},
+             {"k": "item", "kind": "card", "id": "x1.j1", "at": "w30..w40", "pic": "bin:2", "w": 0.5, "h": 0.4}]
+    r = compile_(CUT_VOICE + "".join(json.dumps(i) + "\n" for i in items), talk_index(33.0))
+    ids = [o["id"] for o in lower.lower_cards(r.l1, str(tmp_path), lower.Bake(str(tmp_path)), {})]
+    assert len(ids) == len(set(ids)) and "cd.x1.j1" in ids
+
+
+def test_raw_shot_written_as_a_colour_field_is_that_field():
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n'
+                 '{"k":"item","kind":"shot","id":"x1","at":"w5..w25","plate":{"c0":"#FF0000","c1":"#FF0000"}}\n', talk_index(33.0))
+    check(r)
+    x1 = next(i for i in r.l1["items"] if i["id"] == "x1")
+    assert x1["pic"] == "plate" and x1["plate"]["c0"] == "#FF0000"
+
+
+def test_raw_shot_keeps_a_written_camera_path():
+    path = [[0.1 * k / 59, 0.1 * k / 59, 0.6 + 0.1 * k / 59, 0.6 + 0.1 * k / 59] for k in range(60)]
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n'
+                 + json.dumps({"k": "item", "kind": "shot", "id": "x1", "f": [100, 160], "pic": "main", "src": [3, 5], "crop": path}) + "\n", talk_index(33.0))
+    check(r)
+    x1 = next(i for i in r.l1["items"] if i["id"] == "x1")
+    assert len(x1["crop"]) == len(path) and all(abs(a - b) < 1e-3 for r1, r2 in zip(x1["crop"], path) for a, b in zip(r1, r2))
+
+
+@pytest.mark.parametrize("item", [
+    {"kind": "shot", "pic": "plate", "treat": "archive"},
+    {"kind": "shot", "pic": "plate", "src": 2.0},
+    {"kind": "shot", "pic": "plate", "plate": "#FF0000"},
+    {"kind": "shot", "pic": "bin:2", "grade": "warm"},
+    {"kind": "card", "plate": "#FF0000"},
+    {"kind": "card", "pic": "bin:2", "z": "top", "s": [1, "a"]},
+    {"kind": "card", "pic": "plate", "w": "0.6", "h": "0.3"},
+    {"kind": "card", "pic": "bin:2"},
+])
+@pytest.mark.parametrize("govern", [False, True])
+def test_raw_items_drawn_as_written_compile_and_lower(monkeypatch, tmp_path, item, govern):
+    from PIL import Image
+    from score import lower
+    monkeypatch.setattr(S, "GOVERN", govern)
+    (tmp_path / "bin").mkdir()
+    Image.new("RGB", (64, 48), "#336699").save(tmp_path / "bin" / "2.jpg")
+    txt = ('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60","type":"0-60"}\n'
+           + json.dumps({"k": "item", "id": "x1", "at": "w5..w15", "for": "w6", **item}) + "\n")
+    r = compile_(txt, talk_index(33.0))
+    lower.lower_cards(r.l1, str(tmp_path), lower.Bake(str(tmp_path)), {})
+
+
+@pytest.mark.parametrize("when", [{"f": ["60.5", "70"]}, {"f": [60, "70.2"]}, {"f": [60]}, {"f": 60}, {"at": "w5", "d": "2s"}])
+@pytest.mark.parametrize("kind", ["shot", "flash"])
+def test_raw_items_read_loose_times(when, kind):
+    item = {"k": "item", "kind": kind, "id": "x1", "pic": "bin:2", "mode": "fill", "c": "#FFFFFF", **when}
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n' + json.dumps(item) + "\n", talk_index(33.0))
+    x1 = [i for i in r.l1["items"] if str(i["id"]).split(".")[0] == "x1"]
+    assert x1 and all(isinstance(i["f"][0], int) and i["f"][1] > i["f"][0] for i in x1)
+
+
+def test_governed_raw_shot_named_by_the_last_look_gives_way_to_the_take(monkeypatch):
+    monkeypatch.setattr(S, "GOVERN", True)
+    head = '{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n{"k":"item","kind":"shot","id":"x1","at":"w5..w15","pic":"bin:2"}\n'
+    for cut in ('{"k":"cut","id":"x1"}', '{"k":"cut","id":"*"}'):
+        r = compile_(head + cut + "\n", talk_index(33.0))
+        x1 = [i for i in r.l1["items"] if str(i["id"]).split(".")[0] == "x1"]
+        assert x1 and all(i["pic"] == "main" for i in x1)
 
 
 @pytest.mark.parametrize("pic", ["", [], 5, True, "plate"])
@@ -723,7 +808,7 @@ def test_raw_card_with_no_readable_picture_is_its_plate(pic):
                  + json.dumps({"k": "item", "kind": "card", "id": "x1", "at": "w5..w9", "pic": pic, "plate": {"c0": "#FF0000"},
                                "x": 0.5, "y": 0.5, "w": 0.6, "h": 0.3}) + "\n", idx)
     x1 = next(i for i in r.l1["items"] if i["id"] == "x1")
-    assert x1.get("pic") == (pic if pic == "plate" else None) and x1["plate"] == {"c0": "#FF0000"} and "src" not in x1
+    assert x1.get("pic") == (pic if pic == "plate" else None) and x1["plate"]["c0"] == "#FF0000" and "src" not in x1
     hash(x1.get("pic"))
 
 
