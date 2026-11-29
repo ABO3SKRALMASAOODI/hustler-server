@@ -594,7 +594,7 @@ def build(ctx, request, history=None, edl=None):
             want = req.get("description") or req["quote"]
             current.append({"said": req["quote"], "want": want, "pass": want,
                             "kind": {"preserve": "keep", "inspect": "answer"}.get(req.get("action"), "edit")})
-    ledger = settle(dict(value, asks=current), edl, usage)
+    ledger = settle(dict(value, asks=current), edl, usage, source_keys={r["key"] for r in own})
     ledger["previous"] = list(decisions.values())
     if ledger["previous"]:
         print("[asks] prior asks: " + ", ".join(
@@ -604,7 +604,7 @@ def build(ctx, request, history=None, edl=None):
     return ledger
 
 
-def settle(value, edl, usage=None):
+def settle(value, edl, usage=None, source_keys=()):
     """The model's reading becomes the ledger. Ids are renumbered; a change whose items don't resolve
     in the digest is an ordinary edit, since nothing named exists to patch."""
     _text, items = digest(edl)
@@ -613,8 +613,7 @@ def settle(value, edl, usage=None):
         if not isinstance(a, dict):
             continue
         a = {k: a.get(k) for k in ("said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices", "write_tool", "source_assets")}
-        a["source_assets"] = [key for key in (a.get("source_assets") or [])
-                              if any(row["key"] == key for row in own)]
+        a["source_assets"] = [key for key in (a.get("source_assets") or []) if key in source_keys]
         a["id"] = f"a{n}"
         a["kind"] = a["kind"] if a["kind"] in ("film", "change", "edit", "keep", "answer") else "edit"
         a["span"] = a["span"] if a["span"] in ("whole", "part") else "part"
