@@ -55,6 +55,7 @@ from security_config import database_credential_status, secret_ok
 _DATABASE_HEALTH_TTL_S = 30
 _database_health_cache = {}
 _database_health_lock = threading.Lock()
+_database_health_refreshing = set()
 
 _DEFAULT_CORS_ORIGINS = (
     "https://valmera.io",
@@ -85,49 +86,85 @@ def cors_allowed_origins():
     return origins
 
 
-def database_runtime_status(dsn):
-    """Bounded, cached reachability/schema status with no error disclosure."""
-    fingerprint = hashlib.sha256(str(dsn or "").encode()).hexdigest()
-    now = time.monotonic()
-    cached = _database_health_cache.get(fingerprint)
-    if cached and now - cached[0] < _DATABASE_HEALTH_TTL_S:
-        return cached[1]
-
-    with _database_health_lock:
-        now = time.monotonic()
-        cached = _database_health_cache.get(fingerprint)
-        if cached and now - cached[0] < _DATABASE_HEALTH_TTL_S:
-            return cached[1]
-        conn = None
-        try:
-            conn = psycopg2.connect(
-                dsn,
-                connect_timeout=3,
-                options=("-c default_transaction_read_only=on "
-                         "-c statement_timeout=3000"),
+def _probe_database_runtime(dsn):
+    conn = None
+    try:
+        conn = psycopg2.connect(
+            dsn,
+            connect_timeout=3,
+            options=("-c default_transaction_read_only=on "
+                     "-c statement_timeout=3000"),
+        )
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT " + ", ".join(
+                    "to_regclass(%s)" for _ in DATABASE_REQUIRED_RELATIONS),
+                tuple("public." + name
+                      for name in DATABASE_REQUIRED_RELATIONS),
             )
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT " + ", ".join(
-                        "to_regclass(%s)" for _ in DATABASE_REQUIRED_RELATIONS),
-                    tuple("public." + name
-                          for name in DATABASE_REQUIRED_RELATIONS),
-                )
-                relations = cur.fetchone()
-            status = ("ready" if relations
-                      and all(relation is not None for relation in relations)
-                      else "schema_incomplete")
-        except Exception:
-            status = "unreachable"
-        finally:
-            if conn is not None:
-                conn.close()
-        if len(_database_health_cache) >= 4:
+            relations = cur.fetchone()
+        return ("ready" if relations
+                and all(relation is not None for relation in relations)
+                else "schema_incomplete")
+    except Exception:
+        return "unreachable"
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _store_database_runtime(fingerprint, status):
+    with _database_health_lock:
+        if (fingerprint not in _database_health_cache
+                and len(_database_health_cache) >= 4):
             oldest = min(_database_health_cache,
                          key=lambda key: _database_health_cache[key][0])
             _database_health_cache.pop(oldest, None)
         _database_health_cache[fingerprint] = (time.monotonic(), status)
-        return status
+        _database_health_refreshing.discard(fingerprint)
+
+
+def _refresh_database_runtime(fingerprint, dsn):
+    try:
+        status = _probe_database_runtime(dsn)
+    except Exception:
+        status = "unreachable"
+    _store_database_runtime(fingerprint, status)
+
+
+def database_runtime_status(dsn):
+    """Bounded, cached reachability/schema status with no error disclosure.
+
+    29 Nov 2026 outage: /healthz re-probed every route inline once its 30 s
+    cache expired, under one global lock. A slow route (the unused pool, 3 s
+    connect timeout) held every health request behind it, Render's 5 s
+    health check timed out, the instance was marked failed and customers got
+    Render 502s for about four minutes. Now only the very first probe of a
+    route runs inline; an expired status is answered at once from the last
+    known value while one background thread per route refreshes it.
+    """
+    fingerprint = hashlib.sha256(str(dsn or "").encode()).hexdigest()
+    cached = _database_health_cache.get(fingerprint)
+    if cached and time.monotonic() - cached[0] < _DATABASE_HEALTH_TTL_S:
+        return cached[1]
+    if cached:
+        with _database_health_lock:
+            start = fingerprint not in _database_health_refreshing
+            if start:
+                _database_health_refreshing.add(fingerprint)
+        if start:
+            try:
+                threading.Thread(
+                    target=_refresh_database_runtime,
+                    args=(fingerprint, dsn),
+                    name="healthz-db-probe", daemon=True).start()
+            except Exception:
+                with _database_health_lock:
+                    _database_health_refreshing.discard(fingerprint)
+        return cached[1]
+    status = _probe_database_runtime(dsn)
+    _store_database_runtime(fingerprint, status)
+    return status
 
 
 def _configured_app_secret():

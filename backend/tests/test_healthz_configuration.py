@@ -295,3 +295,43 @@ def test_database_runtime_probe_is_read_only_bounded_and_cached(
     assert len(calls) == 1
     assert calls[0][1] == tuple(
         "public." + name for name in app_module.DATABASE_REQUIRED_RELATIONS)
+
+
+def test_expired_database_status_never_blocks_the_health_request(
+        monkeypatch, _database_runtime_ready):
+    """29 Nov 2026: an inline re-probe of a slow route timed out Render's 5 s
+    health check. An expired status answers at once; one refresh runs behind."""
+    import threading
+
+    import app as app_module
+
+    app_module._database_health_cache.clear()
+    app_module._database_health_refreshing.clear()
+    release = threading.Event()
+    probes = []
+
+    def slow_probe(dsn):
+        probes.append(dsn)
+        release.wait(5)
+        return "ready"
+
+    monkeypatch.setattr(app_module, "_probe_database_runtime", slow_probe)
+    dsn = _safe_database_url("stale-probe-password")
+    fingerprint = hashlib.sha256(dsn.encode()).hexdigest()
+    app_module._database_health_cache[fingerprint] = (
+        app_module.time.monotonic() - 3600, "unreachable")
+
+    import time as _time
+    started = _time.monotonic()
+    assert _database_runtime_ready(dsn) == "unreachable"
+    assert _database_runtime_ready(dsn) == "unreachable"
+    assert _time.monotonic() - started < 1
+    release.set()
+    for _ in range(100):
+        if app_module._database_health_cache[fingerprint][1] == "ready":
+            break
+        _time.sleep(0.02)
+    assert app_module._database_health_cache[fingerprint][1] == "ready"
+    assert len(probes) == 1
+    assert fingerprint not in app_module._database_health_refreshing
+    assert _database_runtime_ready(dsn) == "ready"
