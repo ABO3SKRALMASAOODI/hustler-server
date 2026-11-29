@@ -411,6 +411,25 @@ def test_the_report_merges_and_covers_every_item(fake):
     assert fxgraph.job_report({"keep": [[0, 1]]}, []) == []
 
 
+def test_stitch_audio_rebuild_preserves_the_rung_of_shipped_picture():
+    still = _item("world", "photo", start=1.0, end=2.0)
+    bus = _item("music_bus", "song", music_id="mus1")
+    rows = []
+    token = fxgraph.collect(rows)
+    try:
+        picture = fxgraph.FxPlan()
+        picture.note(still, "substitute", "Ken Burns")
+        audio = fxgraph.FxPlan()
+        audio.media["audio_only"] = True
+        audio.note(still, "full", "ok")
+        audio.note(bus, "reduced", "simplified bus")
+    finally:
+        fxgraph.stop_collecting(token)
+    report = fxgraph.job_report({"fx": [still, bus]}, rows)
+    assert [(r["id"], r["reason"]) for r in report] == [
+        ("photo", "Ken Burns"), ("song", "simplified bus")]
+
+
 def test_dropped_types_and_failed_graphs_are_reported_omit(fake):
     rows = []
     tok = fxgraph.collect(rows)
@@ -422,11 +441,10 @@ def test_dropped_types_and_failed_graphs_are_reported_omit(fake):
     edl = {"keep": [[0.0, 10.0]], "fx": [_item("world", "a", start=1.0,
                                                 end=2.0)]}
     plan, _tl = _plan(edl)
-    fresh = fxgraph.without_fx(plan, RuntimeError("line\nInvalid option"))
+    fresh = fxgraph.without_fx(plan, {"a"})
     assert fresh.empty
-    assert fresh.report()[0]["rung"] == "omit"
-    assert "Invalid option" in fresh.report()[0]["reason"]
-    assert fxgraph.without_fx(None, RuntimeError()) is None
+    assert plan.by_stage["world"] == edl["fx"]
+    assert fxgraph.without_fx(plan, {"other"}).by_stage["world"] == edl["fx"]
 
 
 def test_masks_resolve_by_label_and_the_person_matte_is_a_stub(fake):

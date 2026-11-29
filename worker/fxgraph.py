@@ -487,7 +487,10 @@ class FxPlan:
         row = _row(item, rung, reason, est_ms)
         self.notes.append(row)
         self.rungs[item.get("id")] = rung
-        _emit([row])
+        # Stitching rebuilds programme audio after drawing or copying picture.
+        # Its pruned picture graph contributes no frames to the delivered film.
+        if not self.media.get("audio_only") or item.get("stage") == "music_bus":
+            _emit([row])
         return row
 
     def rung(self, item):
