@@ -8801,7 +8801,7 @@ def _fx_run(cmd, fx_box, rebuild, cancelled_cb, cache_fragment=False, **run_kw):
                     if not eligible(exc):
                         raise
                     continue
-                plan.note(item, "omit", f"{a/fps:.2f}-{b/fps:.2f}s: {error}")
+                plan.note(item, "omit", f"{a/fps:.2f}-{b/fps:.2f}s rendered without it: {error}")
                 return
             raise media.MediaError(f"could not encode FX window {a/fps:g}-{b/fps:g}s: {error}")
 
