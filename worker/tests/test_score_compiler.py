@@ -558,6 +558,45 @@ def test_raw_item_compiles_with_anchors():
     assert it["f"][1] > it["f"][0]
 
 
+@pytest.mark.parametrize("kind", ["shot", "card"])
+@pytest.mark.parametrize("pic", ["bin:2", {"src": "bin:2"}, ["bin:2"], [{"src": "bin:2"}]])
+def test_raw_item_picture_resolves_like_a_beat(kind, pic):
+    # p6329, 28 Nov: a Director raw item named its picture as an object, which reached the lowering as a dict key
+    # (TypeError: unhashable type: 'dict') and lost the customer's First cut. The documented string form was never
+    # registered either. Every form resolves the way a beat's pic does.
+    idx = talk_index(33.0)
+    item = {"k": "item", "kind": kind, "id": "x1", "at": "w5..w9", "pic": pic, "x": 0.5, "y": 0.42}
+    if kind == "card":
+        item.update(w=0.7, h=0.5)
+    txt = '{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-20"}\n' + json.dumps(item) + "\n"
+    r = compile_(txt, idx)
+    check(r)
+    x1 = next(i for i in r.l1["items"] if i["id"] == "x1")
+    assert x1["pic"] == "bin:2" and "bin:2" in r.l1["assets"]
+    assert x1.get("crop")
+    hash(x1["pic"])
+
+
+def test_raw_card_without_a_picture_stays_its_plate():
+    idx = talk_index(33.0)
+    txt = ('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-20"}\n'
+           '{"k":"item","kind":"card","id":"x1","at":"w5..w9","plate":{"c0":"#FF0000"},"x":0.5,"y":0.5,"w":0.6,"h":0.3}\n')
+    r = compile_(txt, idx)
+    check(r)
+    x1 = next(i for i in r.l1["items"] if i["id"] == "x1")
+    assert x1.get("pic") is None and x1["plate"] == {"c0": "#FF0000"}
+
+
+def test_raw_shot_of_the_take_follows_the_voice_and_keeps_its_written_crop():
+    idx = talk_index(33.0)
+    txt = ('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-20"}\n'
+           '{"k":"item","kind":"shot","id":"x1","at":"w5..w9","pic":{"src":"main","crop":[0.2,0.2,0.7,0.7]}}\n')
+    r = compile_(txt, idx)
+    check(r)
+    pieces = [i for i in r.l1["items"] if i["k"] == "shot" and (i["id"] == "x1" or i["id"].startswith("x1.j"))]
+    assert pieces and all(p["pic"] == "main" and len(p["src"]) == 2 for p in pieces)
+
+
 # -- meter --------------------------------------------------------------------
 
 def test_meter_reads_blanks_and_the_ceiling():

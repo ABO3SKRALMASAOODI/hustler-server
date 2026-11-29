@@ -5394,16 +5394,29 @@ def run_raw(ctx, lines):
                 it["v"] = "a"
             it.setdefault("role", "big")
             it.setdefault("on", it["f"][0])
-        if kind in ("shot", "card") and not isinstance(it.get("pic"), str):
-            # A raw item may name its source using the same reference as a
-            # beat. Resolve it before any consumer reads the L1 asset key.
-            ref = parse_pic(ctx, it.get("pic"), raw["id"])
-            if isinstance(ref, list):
-                ref = next(iter(ref), None)
-            ref = ref or parse_pic(ctx, "main", raw["id"])
+        pic = it.get("pic")
+        if kind == "card" and pic is None:
+            pic = "plate"                       # a card with no picture is its flat plate (bake.card), as it always was
+        if isinstance(pic, str) and pic.startswith("own:"):
+            asset_for(ctx, pic)                 # an L1 asset key written as it lowers: registered, the item as written
+        if kind in ("shot", "card") and pic != "plate" and not (isinstance(pic, str) and pic.startswith("own:")):
+            # A raw item names its picture in the same words as a beat: "bin:2" (the documented form), "main@k1",
+            # "view:x", a set, an object {"src": ...} or a list of them. Each is resolved the way a beat's is, so the
+            # asset is registered and src and crop are filled before anything reads the L1 key. p6329, 28 Nov: an
+            # object here reached the lowering as a dict key (TypeError: unhashable type: 'dict') and the customer's
+            # First cut was lost; a string "bin:2" was never registered and the item failed validation.
+            framing = {k: it[k] for k in ("crop", "cam", "treat", "look", "zoom", "rate", "step") if k in it}
+            first = pic[0] if isinstance(pic, list) and pic else pic
+            if isinstance(first, str):
+                first = {"src": first}
+            if isinstance(first, dict):
+                first = {**framing, **first}     # framing written on the item rides on its picture, as on a beat's pic
+            refs = parse_pics(ctx, first, raw["id"])
+            ref = refs[0] if refs else parse_pic(ctx, "main", raw["id"])
             w = max(2, round(ctx.W * float(it.get("w") or 1)))
             h = max(2, round(ctx.H * float(it.get("h") or 1)))
-            spans = follow_spine(ctx, a, z) if ref.get("sync") and ref.get("k") is None else []
+            own_src = isinstance(it.get("src"), list) and len(it["src"]) == 2
+            spans = follow_spine(ctx, a, z) if ref.get("sync") and ref.get("k") is None and not own_src else []
             pieces = []
             for i, (lo, hi, s0, s1) in enumerate(spans or [(a, z, None, None)]):
                 fields = picture_fields(ctx, None, ref, lo, hi, W=w, H=h,
