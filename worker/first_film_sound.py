@@ -97,7 +97,8 @@ def level(sounds, voice, fps, shift_db=0.0, *, speaks=True, bed=None):
         vp = peak_power(v[a:b], sound.AR, min(.4, max(1, b-a)/sound.AR))
         # Level the transient that actually lands on the picture. The
         # recording's loudest 50 ms can be a second, unrelated hit later.
-        peak_s = float(sound.library()[it["s"]].get("hit_s") or 0)
+        meta = sound.library()[it['s']]
+        peak_s = float(meta.get('hit_s') or meta.get('peak_s') or 0)
         pos = max(0, round((peak_s - float(it.get("trim_s") or 0)) * sound.AR))
         transient = raw[max(0, pos - sound.AR//12):pos + sound.AR//8]
         sp = peak_power(transient, sound.AR, .05)
@@ -139,10 +140,7 @@ def level(sounds, voice, fps, shift_db=0.0, *, speaks=True, bed=None):
         # owns the combined peak. Do not clip or synthesize the recording.
         headroom = -1 - 20 * math.log10(max(peak, 1e-9))
         gain = round(min(12.0, headroom, max(float(it.get('db', -30)), wanted)), 1)
-        # Explicitly softer authored cues stay soft unless they are part of
-        # the automatic hierarchy. All generated body/tick cues are levelled.
-        if it.get('tier') or it.get('layer') == 'lead' or it.get('for') == 'counter':
-            it['db'] = gain
+        it['db'] = gain
         if background_db is not None:
             actual = 10 * math.log10(sp) + float(it["db"])
             room = max(0., background_db + BACKGROUND_DB.get(it.get("tier"), 7.) - actual)
@@ -274,6 +272,57 @@ def rendered_accents(path, cues):
             found.append({"role": sound_library.get(sid)["role"], "at": sound_library.hit_at(cue),
                           "over_residual_db": round(over, 1)})
     return found
+
+
+def recorded_cue_windows(sounds, paths, programme, knots, source_gain):
+    """Set the embedded music level at each played recording's strongest 50 ms."""
+    import subprocess
+    import sound_library
+    rate = 12000
+    width = rate // 20
+    bed = np.fromfile(programme, np.float32)
+    out = []
+    for idx, item, duration in sounds:
+        start = float(item["at"])
+        offset = float(item.get("offset_s") or 0.)
+        sid = sound_library.id_for_key(item["storage_key"])
+        meta = sound_library.get(sid) if sid else {}
+        available = max(0., len(bed) / rate - start)
+        span = min(float(item.get("dur_s") or available), available)
+        peak = float((meta or {}).get("peak_s") or 0.) - offset
+        known = bool(meta) and 0 <= peak < span
+        left = max(0., peak - .025) if known else 0.
+        seconds = min(.05 if known else span, span - left)
+        if seconds <= 0:
+            out.append((idx, item, duration))
+            continue
+        # Some single-packet FLAC ticks seek to EOF even at input -ss 0.
+        # Decode their packet before trimming on the audio output clock.
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", paths[item["storage_key"]],
+               "-ss", str(offset + left), "-t", str(seconds),
+               "-vn", "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"]
+        ref = np.frombuffer(subprocess.check_output(cmd, timeout=12), np.float32)
+        if not len(ref):
+            out.append((idx, item, duration))
+            continue
+        if len(ref) > width:
+            sums = np.r_[0., np.cumsum(np.square(ref, dtype=np.float64))]
+            k = int(np.argmax(sums[width:] - sums[:-width]))
+            ref = ref[k:k+width]
+            left += k / rate
+        on = start + left
+        s = round(on * rate)
+        source = bed[max(0, s-rate//40):s+len(ref)+rate//40]
+        if len(source):
+            leveller = float(np.interp(on, *zip(*knots))) if knots else 0.
+            music_db = 10 * math.log10(max(1e-12, np.mean(source**2))) + source_gain + leveller
+            cue_db = 10 * math.log10(max(1e-12, np.sum(ref**2)/width)) + float(item.get("gain_db", -6.))
+            # Allow for mono/stereo centre pan and AAC transient coding.
+            depth = min(30., max(float(item.get("source_duck_db") or 0.), music_db + 10. - cue_db))
+            if depth > .5:
+                item = dict(item, _recorded_cue=(on, on + len(ref)/rate, depth))
+        out.append((idx, item, duration))
+    return out
 
 
 def delivery_music_windows(music, sounds, paths):

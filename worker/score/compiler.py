@@ -4005,6 +4005,39 @@ def span_seated(ctx, iid, text, a, z, opt):
     return opt
 
 
+def clear_title_origin(rect, obstacles):
+    """Nearest rectangle of this size which clears print, faces and other titles."""
+    width, height = rect[2] - rect[0], rect[3] - rect[1]
+    gap = .008
+    y_min, y_max = .025, .97 - height
+    x_min, x_max = .02, .98 - width
+    if y_min > y_max or x_min > x_max:
+        return None
+    obstacles = sorted(obstacles, key=lambda box: box[0])
+    candidates = {clamp(rect[1], y_min, y_max), y_min, y_max}
+    for _, top, _, bottom in obstacles:
+        candidates.update((top - height - gap, bottom + gap))
+    best = None
+    for y in sorted(candidates):
+        if not y_min <= y <= y_max:
+            continue
+        left = x_min
+        # The final sentinel closes the last unobstructed horizontal interval.
+        for x1, top, x2, bottom in obstacles + [[1., -1., 1., 2.]]:
+            if bottom + gap <= y or y + height + gap <= top:
+                continue
+            right = min(x_max, x1 - gap - width)
+            if left <= right:
+                x = clamp(rect[0], left, right)
+                proposal = ((x - rect[0])**2 + (y - rect[1])**2, x, y)
+                if best is None or proposal < best:
+                    best = proposal
+            left = max(left, x2 + gap)
+            if left > x_max:
+                break
+    return best[1:] if best else None
+
+
 def display(ctx, iid, text, a, z, opt, b=None):
     """Display type: fits the frame, sits on a seat, lands on its own clock. Returns its rect."""
     W, H = ctx.W, ctx.H
@@ -4116,6 +4149,17 @@ def display(ctx, iid, text, a, z, opt, b=None):
     n = z - a
     out_rect = [x0 - block_w / 2, y_top, x0 + block_w / 2, y_top + block_h]
     asked = (ctx.devices.get(iid) or ctx.devices.get(iid.rsplit(".", 1)[0]) or {}).get("bound")
+    if ctx.index.get("first_film") and not asked:
+        obstacles = mark_rects(ctx, a, z) + [KEEPOUT]
+        obstacles += [r for lo, hi, r, *_ in ctx.blocks if lo < z and a < hi]
+        for f in sorted({a,(a+z)//2,z-1}):
+            obstacles += head_rects(ctx,shot_at(ctx,f))
+        if any(rects_touch(out_rect,q) for q in obstacles):
+            place = clear_title_origin(out_rect, obstacles)
+            if place is not None:
+                x, y_top = place
+                x0 = x + block_w / 2
+                out_rect = [x, y_top, x + block_w, y_top + block_h]
     if ctx.governed and not asked and on_print(out_rect, mark_rects(ctx, a, z)) >= ON_PRINT:
         # P6: the upload's own words are the picture's. Type that ends on them makes both unreadable, and where it
         # ends is read after every move: p5572's RELIEF was solved to a clear seat above the creator's caption,
@@ -7040,7 +7084,10 @@ def compile_once(text, index, work_dir, bin_items, tray, faces, sid, owner, seed
                         any(part.startswith("big") for part in i["id"].split("."))
                         for i in ctx.items):
         stop = min(ctx.dur_f, round(1.5 * ctx.fps))
-        display(ctx, "hook.big", hook, 0, stop, {"seat": [.5, .28], "size": .067, "pool": .55})
+        for width,size in ((.86,.067),(.57,.053),(.38,.044)):
+            if display(ctx, "hook.big", hook, 0, stop,
+                       {"seat":[.5,.28], "fit":width, "size":size, "pool":.55}):
+                break
         yield_to_display(ctx)
     return ctx
 

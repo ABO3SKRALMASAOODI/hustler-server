@@ -7272,10 +7272,11 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         alabel = "arecordedmusic"
     for j, (_, item, _) in enumerate(sfx_inputs or []):
         depth = item.get("source_duck_db")
-        if depth:
+        if depth or item.get("_recorded_cue"):
             import sound_library
             at = sound_library.hit_at(item)
-            env = measured_duck([(at, at+.09)], -depth, ramp=.09)
+            left, right, depth = item.get("_recorded_cue") or (at, at+.09, depth)
+            env = measured_duck([(max(0., left-.045), right+.025)], -depth, ramp=.09)
             parts.append(f"[{alabel}]{env}[cuebg{j}]")
             alabel = f"cuebg{j}"
     duck_wins = merge_spans(
@@ -8184,7 +8185,7 @@ def _dialogue_gain(build, input_args, workdir, expected_s, preview,
 
 
 def _dialogue_reading(build, input_args, workdir, expected_s, preview,
-                      cancelled_cb=None, speech=None):
+                      cancelled_cb=None, speech=None, cue_source=None):
     """Measure the program's dialogue bed: {"knots", "content"}. knots are
     the dialogue_level knots that level it, or None — nothing to level
     (silence, too little speech, only room tone), or the measurement failed,
@@ -8205,9 +8206,15 @@ def _dialogue_reading(build, input_args, workdir, expected_s, preview,
               f"{str(e)[:160]})", flush=True)
         return {"knots": None, "content": None}
     path = os.path.join(workdir, f"dialogue-{uuid.uuid4().hex[:12]}.txt")
-    graph += f";[ac]{dialogue_level.probe_chain(path)}[adlg]"
+    tap = "ac"
+    if cue_source:
+        graph += ";[ac]asplit[aclevels][acmeter]"
+        tap = "aclevels"
+    graph += f";[{tap}]{dialogue_level.probe_chain(path)}[adlg]"
     cmd = ["ffmpeg", "-y", "-hide_banner", "-nostats", *input_args,
            *_graph_args(graph, workdir), "-map", "[adlg]", "-f", "null", "-"]
+    if cue_source:
+        cmd.extend(["-map", "[acmeter]", "-ac", "1", "-ar", "12000", "-f", "f32le", cue_source])
     try:
         _render_media_run(cmd, timeout=_render_ffmpeg_timeout(preview,
                                                               expected_s),
@@ -9482,10 +9489,27 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     if not discard_audio \
             and master_loudness(edl, info["width"], info["height"]) == "social":
         spoken = _program_speech(index, tl)
-        reading = _dialogue_reading(
-            _graph, main_input_args + extra_inputs, workdir,
-            tl.out_duration, preview, cancelled_cb=cancelled_cb,
-            speech=spoken)
+        recorded_gain = (edl.get("master") or {}).get("recorded_music_gain_db")
+        cue_source = (os.path.join(workdir, f"cue-source-{uuid.uuid4().hex}.pcm")
+                      if sfx_inputs and recorded_gain is not None and not spoken else None)
+        try:
+            reading = _dialogue_reading(
+                _graph, main_input_args + extra_inputs, workdir,
+                tl.out_duration, preview, cancelled_cb=cancelled_cb,
+                speech=spoken, **({"cue_source": cue_source} if cue_source else {}))
+            if cue_source and os.path.isfile(cue_source):
+                import first_film_sound
+                try:
+                    sfx_inputs = first_film_sound.recorded_cue_windows(
+                        sfx_inputs, mix_paths, cue_source, reading["knots"], recorded_gain)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    print(f"[render] using scored cue windows: {type(exc).__name__}", flush=True)
+        finally:
+            if cue_source:
+                try:
+                    os.unlink(cue_source)
+                except FileNotFoundError:
+                    pass
         dialogue_gain = reading["knots"]
         ambient_bed = reading["content"] is False
         _note_ambient(edl, out_path, ambient_bed and not music_inputs

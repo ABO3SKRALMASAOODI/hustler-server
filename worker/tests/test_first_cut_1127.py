@@ -400,3 +400,43 @@ def test_unspaced_script_dictionary_words_and_code_switched_asr_boundaries():
     assert [w["w"] for w in script_words.timed(rows, "th")] == ["ถึง", "คมชัด", "a", "part", "of", "it"]
     assert script_words.join_tokens(["コーヒー", "を", "飲む"]) == "コーヒーを飲む"
     assert script_words.join_tokens(["我们，", "他们"]) == "我们，他们"
+
+
+def test_hook_can_fit_beside_hud_after_centered_seats_fail():
+    from score.compiler import clear_title_origin, rects_touch
+    hud = [[0., 0., .47, 1.], [.81, 0., 1., 1.], [0., .83, 1., 1.]]
+    assert clear_title_origin([.15,.4,.85,.49],hud) is None
+    x,y = clear_title_origin([.35,.4,.65,.49],hud)
+    assert all(not rects_touch([x,y,x+.3,y+.09], box) for box in hud)
+
+
+def test_embedded_music_ducks_at_actual_recording_peak(tmp_path):
+    import subprocess
+    import numpy as np
+    import first_film_sound
+    rate = 12000
+    source = tmp_path / "source.pcm"
+    np.full(rate*2,.22,np.float32).tofile(source)
+    effect = tmp_path / "cue.wav"
+    clock = np.arange(rate)/rate
+    cue = np.where((clock >= .6) & (clock < .66),.01*np.sin(2*np.pi*700*clock),0.)
+    subprocess.run(["ffmpeg","-v","error","-f","f32le","-ar",str(rate),"-ac","1","-i","pipe:0",str(effect)],
+                   input=cue.astype(np.float32).tobytes(),check=True)
+    item = {"at":.5,"storage_key":"custom","gain_db":0.}
+    _, mixed, _ = first_film_sound.recorded_cue_windows([(1,item,1.)],{"custom":str(effect)},source,[], -12.)[0]
+    left,right,depth = mixed["_recorded_cue"]
+    assert 1.095 <= left < 1.12 and right-left >= .049 and depth > 20
+
+
+def test_single_packet_library_tick_is_measured_on_the_programme(tmp_path):
+    import numpy as np
+    import first_film_sound, sound_library
+    source = tmp_path / "source.pcm"
+    np.full(24000,.2,np.float32).tofile(source)
+    row = sound_library.get("tick_1")
+    key = f"sfx/1/lib-tick_1-{row['sha'][:10]}.flac"
+    cue = {"at":.5, "storage_key":key, "gain_db":-12.}
+    _, mixed, _ = first_film_sound.recorded_cue_windows(
+        [(1,cue,None)], {key:sound_library.path("tick_1")}, source, [], -5.)[0]
+    left,right,depth = mixed["_recorded_cue"]
+    assert left == .5 and right > left and depth > 6.
