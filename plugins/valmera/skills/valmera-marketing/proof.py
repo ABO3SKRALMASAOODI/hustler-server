@@ -2131,8 +2131,9 @@ def product_crop(record_path, rec, t):
     fy = float(fr.get("focus_y") if fr.get("focus_y") is not None else 0.5)
     for k in fr.get("focus_track") or []:
         if float(k.get("t0", 0)) <= t < float(k.get("t1", 0)) and (k.get("mode") or "crop") == "crop":
-            fx = float(k.get("x", fx))
-            fy = float(k.get("y", fy))
+            fx = float(k["x"]) if k.get("x") is not None else fx
+            fy = float(k["y"]) if k.get("y") is not None else fy
+            break
     x0 = min(max(fx - cw / 2, 0.0), 1.0 - cw)
     y0 = min(max(fy - ch / 2, 0.0), 1.0 - ch)
     return [round(x0, 4), round(y0, 4), round(x0 + cw, 4), round(y0 + ch, 4)]

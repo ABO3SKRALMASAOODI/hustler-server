@@ -185,13 +185,17 @@ def test_the_before_knows_the_exports_own_crop_of_the_upload(tmp_path):
     focus, the focus track overriding it in its seconds (kids-bold-v, measured by template match: x 0.478-0.794)."""
     import json
     os.makedirs(tmp_path / "edl")
-    frame = dict(mode="crop", ratio="9:16", focus_x=0.636, focus_y=0.2, focus_track=[dict(x=0.9, y=0.2, t0=4.5, t1=6.5, mode="crop")])
+    frame = dict(mode="crop", ratio="9:16", focus_x=0.636, focus_y=0.2, focus_track=[
+        dict(x=0.9, y=None, t0=4.5, t1=6.5, mode="crop"),
+        dict(x=None, y=0.0, t0=6.5, t1=8.0, mode="crop"),
+    ])
     (tmp_path / "edl" / "v005.json").write_text(json.dumps(dict(frame=frame)))
     rec = dict(upload=dict(w=1920, h=1080), exports=[dict(tag="final", edl_version=5)])
     path = str(tmp_path / "record.json")
     x0, y0, x1, y1 = P.product_crop(path, rec, 2.0)
     assert abs(x0 - 0.4778) < 1e-3 and abs(x1 - 0.7942) < 1e-3 and (y0, y1) == (0.0, 1.0)
     assert P.product_crop(path, rec, 5.0)[2] == 1.0                # the track's seconds: pushed to the right edge
+    assert P.product_crop(path, rec, 7.0) == [x0, y0, x1, y1]     # a vertical-only aim retains the base horizontal focus
     (tmp_path / "edl" / "v005.json").write_text(json.dumps(dict(frame=dict(mode="fit", ratio="9:16"))))
     assert P.product_crop(path, rec, 2.0) is None                  # a fitted export has no crop to push into
 
