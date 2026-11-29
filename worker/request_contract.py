@@ -120,7 +120,7 @@ a change that removes it (relative_to=source_footage), never a lock on it.
 current_edit_origin says current_edl began as an automatic first cut: the product
 cut and reframed the upload by itself and the customer never asked for that cut.
 customer_requests_since counts what they typed after it. Read what their words
-protect. Words about the video they uploaded, their existing or whole video, or
+protect. Source pixel dimensions identify the picture. An instruction to restore its shape preserves the framing and aspect at the delivery resolution. Record a pixel-exact requirement when the customer specifies one. Words about the video they uploaded, their existing or whole video, or
 its scene order, cut, format or length as they made it, are a promise about the
 upload, not a lock on the first cut: use relative_to=source_footage, set
 timing_policy=edit and list cuts and frame_ratio in changed_lanes so the edit can

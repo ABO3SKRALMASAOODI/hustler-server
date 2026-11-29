@@ -29741,13 +29741,30 @@ def punch_in_on_emphasis(ctx, count=None, strength=None):
                            motion_motif, beat_number))
     candidates.sort(key=lambda row: (-row[0], row[2]))
     spacing = max(1.4, min(6.0, prog / max(1.0, n * 1.6)))
-    picked = []          # score, word, program_t0, source_mid, motif, beat
-    for row in candidates:
-        if len(picked) >= n:
-            break
-        if any(abs(row[2] - old[2]) < spacing for old in picked):
-            continue
-        picked.append(row)
+    # Select a stressed word in each part of the programme before filling
+    # extra places. Another pass can then address gaps between existing moves.
+    existing = (edl.get("effects") or {}).get("zooms") or []
+    occupied = [(float(z.get("start") or 0), float(z.get("end") or 0))
+                for z in existing]
+    eligible = [row for row in candidates if not any(
+        start - spacing < row[2] < end + spacing for start, end in occupied)]
+    picked = []
+    sections = set()
+    width = max(spacing, prog / max(1, min(n, len(eligible))))
+    for distribute in (True, False):
+        for row in eligible:
+            if len(picked) >= n:
+                break
+            section = int(row[2] / width)
+            if distribute and section in sections:
+                continue
+            if any(abs(row[2] - old[2]) < spacing for old in picked):
+                continue
+            picked.append(row)
+            sections.add(section)
+    if candidates and not eligible and occupied:
+        return (f"The existing {len(occupied)} camera moves already cover the "
+                "available vocal accents. Their spans are in get_edl.")
     if not picked:
         return ("No stressed words survive the current cut "
                 "— nothing was written. Place zooms by hand with add_zoom "
