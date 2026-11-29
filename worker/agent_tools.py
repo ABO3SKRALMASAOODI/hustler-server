@@ -25957,6 +25957,10 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
             # actual mix without asking a second model to listen on the
             # editor's behalf.
             aq = result.get("audio_qc") or {}
+            if aq.get("layers"):
+                from audio_qc import describe_layers
+                levels = describe_layers(row.get("json") or {}, aq["layers"])
+                note += " AUDIO CHECK, stems measured against the rest of this render: " + json.dumps(levels, ensure_ascii=False)
             # Scoped to the request: a silent or quiet mix the customer asked
             # for ("strip all original audio"), an EDL silent by design (no
             # music supplied, the original muted) or a level lowered on
@@ -29007,6 +29011,7 @@ def _declared_mix_state(ctx, edl):
         return asset_record(key)[2]
 
     def music_record(item):
+        from schemas import is_ambience_bed
         asset, meta, label = asset_record(item.get("storage_key"))
         evidence_input = dict(meta)
         evidence_input.setdefault("downloaded_sha256", asset.get("sha256"))
@@ -29062,6 +29067,8 @@ def _declared_mix_state(ctx, edl):
                               and authored_span is not None
                               else source_coverage)
         return {"id": item.get("id"),
+                "kind": "recorded ambience" if is_ambience_bed(item) else "music",
+                "control_lane": "music",
                 "storage_key": item.get("storage_key"),
                 "file": label,
                 "window": [start, end],
