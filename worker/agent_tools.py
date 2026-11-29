@@ -94,6 +94,7 @@ import visual
 import visual_index
 import quality_verifier
 import question_need
+import upload_assembly
 import tool_dialect
 import tool_outcome as tool_outcome_mod
 import tool_retry
@@ -33095,6 +33096,15 @@ TOOLS = {
                       "mode": {"type": "string",
                                "enum": ["auto", "crop", "pad", "pad_blur"]},
                       "follow": {"type": "boolean"}}),
+    "assemble_uploads": (upload_assembly.assemble_uploads,
+        "Build a NEW sequence across the named original and uploaded clips or stills, replacing "
+        "the picture timeline. Place the soundtrack first. Pass the desired finished length, "
+        "canvas ratio and each subject's source time from the visual comparison. Uses every upload, "
+        "measured picture detail, faces and motion, and cuts to the soundtrack's beat grid.",
+        {"sources": {"type":"array","items":{"type":"object","properties":{
+            "asset_key":{"type":"string"},"subject_at_s":{"type":"number"}},
+            "required":["asset_key"]}}, "target_s":{"type":"number"},
+         "shot_s":{"type":"number"}, "ratio":{"type":"string","enum":list(CANVAS_DIMS)}}),
     "start_media_sequence": (
         start_media_sequence,
         "Start a NEW media-only sequence from one uploaded video clip or image, "
@@ -35158,7 +35168,7 @@ TOOL_DOMAINS = {
     },
     "media": {
         "list_assets", "compare_uploaded_media", "look_at_asset", "fetch_url",
-        "start_media_sequence", "insert_media", "set_insert_window",
+        "assemble_uploads", "start_media_sequence", "insert_media", "set_insert_window",
         "move_insert", "remove_insert",
         "add_overlay", "move_overlay", "set_overlay_motion",
         "remove_overlay", "compose_panels",
@@ -35278,6 +35288,7 @@ REQUIRED_ARGS = {
     "look_at_asset": ["asset_key"],
     "compare_uploaded_media": ["asset_keys"],
     "apply_edit_batch": ["base_version", "operations", "operation_id"],
+    "assemble_uploads": ["sources", "target_s"],
     "keep_segments": ["segments"],
     "cut_range": ["start", "end"],
     "restore_range": ["start", "end"],
@@ -35386,7 +35397,7 @@ REQUIRED_ARGS = {
 # is a version diff line (write_edl's "EDL vX -> vY: ..." format).
 # fetch_url is here for the capabilities digest; its success is tracked
 # separately via ctx.urls_fetched (it creates an asset the agent then places).
-WRITE_TOOLS = {"apply_edit_batch", "keep_segments", "cut_range", "cut_output_range",
+WRITE_TOOLS = {"assemble_uploads", "apply_edit_batch", "keep_segments", "cut_range", "cut_output_range",
                "add_motion_graphic", "set_motion_graphic", "remove_motion_graphic",
                "set_typography_scene", "remove_typography_scene",
                "set_picture_card", "remove_picture_card",
