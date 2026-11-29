@@ -11,10 +11,12 @@ import subprocess
 
 def authored(edl):
     captions = edl.get('captions') or {}
+    settings = captions if isinstance(captions, dict) else {}
+    items = captions if isinstance(captions, list) else settings.get('items') or []
     return {
         'text_items': len(edl.get('texts') or []),
-        'caption_items': len(captions.get('items') or []),
-        'captions_enabled': captions.get('enabled', False),
+        'caption_items': len(items),
+        'captions_enabled': bool(items or settings.get('enabled') or settings.get('mode') == 'from_transcript'),
         'motion_graphics': len(edl.get('motion') or []),
         'camera_moves': len((edl.get('effects') or {}).get('zooms') or []),
         'basis': 'timeline declarations; source-burned text and in-shot motion are not counted',

@@ -352,3 +352,11 @@ def test_place_scenes_through_the_real_writers_makes_a_valid_narrated_canvas(mon
     assert [v['asset_key'] for v in edl['voiceover']] == ['music/1/nar.mp3']
     assert out.startswith('PLACED 3 of 3 scene(s); EDL v1 -> v5; the programme is now 20.0s.')
     assert 'still has no picture' not in out
+
+
+def test_manual_and_transcript_caption_shapes_keep_the_delivery_receipt():
+    import mcp_craft
+    manual=mcp_craft.authored({"captions":[{"start":.2,"end":.8,"text":"หนึ่ง"}]})
+    assert manual["caption_items"] == 1 and manual["captions_enabled"]
+    automatic=mcp_craft.authored({"captions":{"mode":"from_transcript"}})
+    assert automatic["caption_items"] == 0 and automatic["captions_enabled"]
