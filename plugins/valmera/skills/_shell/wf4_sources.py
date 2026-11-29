@@ -16,7 +16,7 @@ def story_arc(script, *, cited=False):
         final = script.get("script") or {}
         segs = final.get("segments") or []
         beats = (script.get("spine") or {}).get("beats") or {}
-        facts = {row["id"]: row for row in final.get("facts") or []}
+        facts = {row["id"]: row for row in final.get("facts") or [] if row.get("id")}
         lines = []
         for label, role in (("Setup", "hook"), ("Turn", "turn"), ("Payoff", "payoff")):
             index = (beats.get(role) or {}).get("line")

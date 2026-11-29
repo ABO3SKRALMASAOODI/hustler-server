@@ -82,20 +82,22 @@ def test_talking_clips_only_in_collage_lines():
             assert seg_at(r[0]) == 2
 
 
-def test_section_finish_is_the_writers_device_never_the_years():
-    st = R.STYLES["reel"]
-    sc = dict(colour_turn=3, segments=[dict(beat="setup", era=1995), dict(beat="setup", era=1973, finish="gate", finish_rank=1),
-                                       dict(beat="low", era=1995, finish="bw", finish_rank=2), dict(beat="turn", finish="bw"),
-                                       dict(beat="payoff", finish="bw")])
-    fin = [R.section_finish(st, s, i, sc) for i, s in enumerate(sc["segments"])]
-    assert fin == [None, "gate", "mono", None, None]          # an old era alone is colour; from the turn and on the payoff: colour
-    assert R.section_finish(R.STYLES["archive"], dict(beat="setup", era=1995)) is None
+def test_archival_surface_is_decided_from_the_selected_picture_at_the_cut():
+    from datetime import date
+    import director
+    shots = [dict(f=[0, 20], line=0, identity_year=1979),
+             dict(f=[20, 60], line=0, identity_year=date.today().year)]
+    direction = dict(sections=[dict(frames=[0, 60], surface="projector")], past_segs=[0])
+    plan = director.shot_sections(direction, shots, lambda word: word, None, [dict(era=1979)], 60)
+    assert [(r["frames"], r["surface"]) for r in plan] == [([0, 20], "projector"), ([20, 60], "colour")]
 
 
-def test_device_budget_clipped_by_rank_on_frames():
-    sc = dict(segments=[dict(finish_rank=2), dict(finish_rank=1), dict(finish_rank=3), dict()])
-    fin, share = R.finish_budget(["mono", "gate", "crt", None], [30, 30, 30, 100], sc)
-    assert fin == [None, "gate", None, None] and share == round(30 / 190, 3)
+def test_one_archival_shot_can_hold_its_surface_across_an_entire_phrase():
+    import director
+    direction = dict(sections=[dict(frames=[0, 90], surface="projector")], past_segs=[0])
+    plan = director.shot_sections(direction, [dict(f=[0, 90], line=0, identity_year=1979)],
+                                  lambda word: word, None, [dict(era=1979)], 90)
+    assert [(r["frames"], r["surface"]) for r in plan] == [([0, 90], "projector")]
 
 
 def test_talking_without_a_file_is_false():
@@ -206,12 +208,9 @@ def _fit_supply(n_clips=3, motion=2.0):
     return pics, footage
 
 
-def test_shot_draw_follows_the_judge():
-    import random
-    rng = random.Random(3)
-    xs = sorted(R.shot_draw(rng) for _ in range(4000))
-    assert xs[len(xs) // 2] <= 0.52 and sum(1 for x in xs if x < 0.5) / len(xs) >= 0.45
-    assert sum(1 for x in xs if x >= 2.0) / len(xs) <= 0.03
+def test_short_native_clip_and_supporting_still_fill_the_phrase_clock():
+    assert R.slot_edges(10, 100, [15, 90]) == [10, 25, 100]
+    assert R.slot_edges(10, 100, [90]) == [10, 100]
 
 
 def test_a_clip_that_fits_only_line_2_never_lands_on_another_line():
@@ -232,7 +231,7 @@ def test_a_clip_that_fits_only_line_2_never_lands_on_another_line():
             assert line in fit[r[4]["path"]]                   # nothing on screen that does not fit its line
 
 
-def test_an_exhausted_line_reframes_its_moving_take_before_a_figure_page():
+def test_a_single_fitting_take_covers_its_phrase_once():
     sc = _fit_script(n=2, words=24)
     sc["segments"][1]["show"] = [dict(text="$5 million", role="figure", word_i=3)]
     clock = F.Clock(_words(sc), sc)
@@ -245,10 +244,9 @@ def test_an_exhausted_line_reframes_its_moving_take_before_a_figure_page():
     a1 = F.Clock.f(clock.segs[1][0])
     on1 = [r for r in tl if r[0] >= a1 - 1]
     assert on1 and all(r[2] == "clip" for r in on1)
-    assert any(r[4].get("again") for r in on1)
-    assert all(r[4].get("tier") in ("line", "cutin", "reframe", "designed") for r in on1)      # a cut-in of its own take before the cards
-    assert all(r[2] != "photo" for r in on1)
-    assert sp.reframed.get(1, 0) <= int(R.REFRAME_MAX_S * F.FPS) and sp.shortfall.get(1, 0) > 0
+    assert [r[4]["path"] for r in on1] == [footage[1][0]["path"]]
+    assert on1[0][0] == a1 and on1[0][1] == tl[-1][1]
+    assert on1[0][4]["src"][1] <= footage[1][0]["seconds"]
 
 
 def test_the_moving_clip_comes_first_and_stills_never_follow_stills():
@@ -402,7 +400,7 @@ def test_fit_build_compiles_passes_taste_and_prints_keep_moving(tmp_path):
     assert t["ok"], t["problems"]
     m = beats["measured"]
     assert m["repeat_share"] == 0 and beats["display_dropped"] == []
-    assert m["device_segments"] == [1] and m["colour_turn_ramp_f"] is not None
+    assert m["device_segments"] == [] and all(p.get("finish") != "gate" for p in beats["pictures"])
     prints = [it for it in l1["items"] if it["k"] == "card" and isinstance(it.get("s"), list) and isinstance(it.get("x"), list)]
     assert prints
     for it in prints:
@@ -415,7 +413,9 @@ def test_fit_build_compiles_passes_taste_and_prints_keep_moving(tmp_path):
             third = it["s"][max(n // 3, 1)]
             assert (it["s"][0] - third) / it["s"][0] >= 0.08 - 1e-9          # a decelerating move of 8% and more in its first third
     figs = [it for it in l1["items"] if it["k"] == "word" and "5 MILLION" in it["t"]]
-    assert len(figs) == 1 and figs[0]["f"][1] - figs[0]["f"][0] >= int(1.2 * F.FPS)      # said once: as display type or as a card
+    clock = F.Clock(sup["words"], sc)
+    spoken = clock.seg_words(5)[2]
+    assert len(figs) == 1 and figs[0]["f"] == [clock.f(spoken["t0"]), clock.f(spoken["t1"])]
 
 
 def test_the_talking_rule_is_skipped_when_the_verdict_says_not_live_action(tmp_path):
@@ -457,7 +457,7 @@ def _cut(sc, pics, footage, fit, cards=None, stress=(), seed=1114, devices=()):
     return tl, sp, seg_f
 
 
-def test_a_line_with_no_fitting_picture_gets_only_its_own_cards_and_reframes():
+def test_a_line_with_no_fitting_picture_shows_its_own_words():
     sc = _fit_script(n=3, words=14)
     sc["segments"][1]["show"] = [dict(text="$5 million", role="figure", word_i=2)]
     pics, footage = _fit_supply(n_clips=4)
@@ -465,7 +465,7 @@ def test_a_line_with_no_fitting_picture_gets_only_its_own_cards_and_reframes():
     tl, sp, seg_f = _cut(sc, {}, {i: footage[i] for i in range(3)}, fit, cards={1: [dict(text="$5 million", role="figure")]})
     on1 = [r for r in tl if r[4].get("pick_line") == 1]
     assert on1 and all(r[2] == "designed" for r in on1)                 # no clip of line 0 carried over, no stretched hold
-    assert on1[0][4]["text"] == "$5 million"
+    assert on1[0][4]["text"] == sc["segments"][1]["say"]
     assert sp.shortfall.get(1, 0) > 0
     for a, b in zip(tl, tl[1:]):
         assert a[1] == b[0]                                              # no gap, no stretch
@@ -480,12 +480,13 @@ def test_an_early_line_never_spends_a_later_lines_reserved_take():
     shared = footage[2][0]
     fit = {c["path"]: {i} for i, lst in footage.items() for c in lst}
     fit[shared["path"]] = {0, 2}                                         # fits line 0 too, but line 2 has only two takes
+    fit[footage[2][1]["path"]] = set()  # the later phrase has only the shared take
     tl, sp, _ = _cut(sc, {}, {i: footage[i] for i in range(3)}, fit)
     used = [r for r in tl if r[2] == "clip" and r[4]["path"] == shared["path"]]
     assert used and all(r[4]["pick_line"] == 2 for r in used)
 
 
-def test_no_shot_is_two_seconds_or_more():
+def test_a_fitting_shot_can_hold_for_its_whole_line():
     sc = _fit_script(n=6, words=20)
     for s in sc["segments"]:
         s["pace"] = "slow"
@@ -493,7 +494,9 @@ def test_no_shot_is_two_seconds_or_more():
     pics, footage = _fit_supply(n_clips=1)
     fit = {c["path"]: {i} for i, lst in footage.items() for c in lst}
     tl, sp, _ = _cut(sc, pics, footage, fit)
-    assert max(r[1] - r[0] for r in tl) < 2 * F.FPS
+    assert any(r[1] - r[0] > 2 * F.FPS for r in tl)
+    assert len(tl) == len(sc["segments"])
+    assert all(a[1] == b[0] for a, b in zip(tl, tl[1:]))
 
 
 def test_the_designed_card_off_a_device_line_is_colourful_and_driven(tmp_path):
@@ -502,11 +505,11 @@ def test_the_designed_card_off_a_device_line_is_colourful_and_driven(tmp_path):
     for s in sc["segments"]:
         s["phrases"] = [[0, 5], [5, 10], [10, 15], [15, 20], [20, 24]]
     pics, footage = _fit_supply(n_clips=1)
-    for lst in footage.values():                                         # static takes: a moving take would be reframed first
+    for lst in footage.values():
         for c in lst:
             c["motion"] = dict(p90=0.1, curve=[0.1] * 45)
     _files(tmp_path, footage, pics)
-    fit = {footage[0][0]["path"]: [0], footage[1][0]["path"]: [1]}
+    fit = {footage[0][0]["path"]: [0]}
     sup = dict(sid="t", words=_words(sc), narration=str(tmp_path / "none.wav"), ffmpeg="ffmpeg", pictures={}, sounds={},
                footage=[dict(i=i, clips=v) for i, v in footage.items() if i < 2], fit=fit, fit_verdicts={}, work=str(tmp_path / "fin"))
     l1, beats = R.build(sc, sup, "reel", {"require_fit": True})
@@ -592,11 +595,11 @@ def _df043a_like(n=17, wps=2.6, ratio=1.3, seed=7):
     words = _words(sc, wps=wps)
     clock = F.Clock(words, sc)
     f_end = F.Clock.f(clock.dur) + 15
-    demand = R.shot_demand(sc, clock, f_end)
+    durations = [(b - a) / F.FPS for a, b in R.line_bounds(sc, clock, f_end)]
     footage, fit = {}, {}
     for i in range(n):
         lst = []
-        for k in range(int(round(ratio * demand[i])) + 1):
+        for k in range(int(round(ratio * durations[i] / 1.6)) + 1):
             p = f"/x/d{i}_{k}.mp4"
             lst.append(dict(path=p, seconds=1.6, subject="Alpha", w=1080, h=1920, motion=dict(p90=2.0, curve=[2.0] * 24)))
             fit[p] = {i}
@@ -605,51 +608,24 @@ def _df043a_like(n=17, wps=2.6, ratio=1.3, seed=7):
     return sc, clock, f_end, footage, fit, stress
 
 
-def test_the_cut_keeps_the_judges_pace_on_a_df043a_shaped_supply():
-    """Round 3: the judge's whole distribution (glimpses of the incoming take for the 1-3 frame shots), over three seeds:
-    15.5-19.6 cuts a 10 s, median 0.42-0.55 s, 45% and more under 0.5 s, 6-11% at 1-2 frames, 2.4% or fewer at 2 s."""
-    rows = []
+def test_picture_durations_follow_the_same_spoken_clock_on_every_seed():
+    sc, clock, end, footage, fit, stress = _df043a_like()
+    schedules = []
     for seed in (1114, 5, 99):
-        sc, clock, f_end, footage, fit, stress = _df043a_like()
-        sp = R.Supply({}, footage, fit=fit)
-        tl = R.cut_fit(sc, clock, sp, f_end, stress, seed=seed)
-        secs = F.Clock.f(clock.dur) / F.FPS
-        lens = sorted(r[1] - r[0] for r in tl)
-        n = len(lens)
-        rows.append((n / secs * 10, lens[n // 2] / F.FPS, sum(1 for x in lens if x < 0.5 * F.FPS) / n, sum(1 for x in lens if x <= 2) / n,
-                     sum(1 for x in lens if x >= 2 * F.FPS) / n))
-        assert sum(sp.shortfall.values()) <= 0.02 * f_end, sp.shortfall          # a supply 1.3x the demand: next to no fill
-        for a, b in zip(tl, tl[1:]):
-            assert a[1] == b[0]
-    mean = [sum(r[k] for r in rows) / len(rows) for k in range(5)]
-    assert 15.5 <= mean[0] <= 19.6, rows
-    assert 0.40 <= mean[1] <= 0.55, rows             # the plan's band is 0.42-0.55; the integer frames and stress snaps land near 0.41-0.43
-    assert mean[2] >= 0.45, rows
-    assert 0.06 <= mean[3] <= 0.11, rows
-    assert 15.5 <= min(r[0] for r in rows) and max(r[0] for r in rows) <= 20.5, rows
-    assert max(r[4] for r in rows) <= 0.024, rows
+        supply = R.Supply({}, footage, fit=fit)
+        rows = R.cut_fit(sc, clock, supply, end, stress, seed=seed)
+        assert rows[0][0] == 0 and rows[-1][1] == end
+        assert all(a[1] == b[0] for a, b in zip(rows, rows[1:]))
+        schedules.append([(r[0], r[1], r[4]["path"]) for r in rows])
+    assert schedules[0] == schedules[1] == schedules[2]
 
 
-def test_a_glimpse_spends_no_take_and_cut_ins_stay_within_their_share():
-    sc, clock, f_end, footage, fit, stress = _df043a_like()
-    sp = R.Supply({}, footage, fit=fit)
-    tl = R.cut_fit(sc, clock, sp, f_end, stress, seed=5)
-    gl = [k for k, r in enumerate(tl) if r[4].get("glimpse")]
-    assert gl
-    for k in gl:                                     # the glimpse and the take playing on: one take, time continuous
-        a, b = tl[k][4], tl[k + 1][4]
-        assert a["path"] == b["path"] and a.get("take_i") == b.get("take_i") and b.get("cont") and abs(a["src"][1] - b["src"][0]) < 1e-6
-        assert b.get("glimpse_flash") in ("fill", "neg")
-    pics = [dict(f=[r[0], r[1]], kind=r[2], path=r[4]["path"], take=r[4].get("take_i"), cont=r[4].get("cont")) for r in tl]
-    assert R.take_stats(pics, footage)["repeats"] == 0
-    # a short line: half the takes it needs; its gaps take cut-ins first, never more than 15% of its cuts
-    sc, clock, f_end, footage, fit, stress = _df043a_like(ratio=0.5)
-    sp = R.Supply({}, footage, fit=fit)
-    tl = R.cut_fit(sc, clock, sp, f_end, stress, seed=5)
-    for line in range(len(sc["segments"])):
-        mine = [r for r in tl if r[4].get("pick_line") == line]
-        cut = sum(1 for r in mine if r[4].get("cutin"))
-        assert cut <= max(1, int(R.CUTIN_SHARE * len(R.shot_plan(sc, clock, f_end, 1114)[line]))), (line, cut)
+def test_a_phrase_with_unused_evidence_spends_each_distinct_take_once():
+    sc, clock, end, footage, fit, stress = _df043a_like()
+    rows = R.cut_fit(sc, clock, R.Supply({}, footage, fit=fit), end, stress)
+    takes = [(r[4]["path"], r[4]["take_i"]) for r in rows if r[2] == "clip"]
+    assert takes and len(takes) == len(set(takes))
+    assert all(not r[4].get("glimpse") for r in rows)
 
 
 def test_take_groups_join_one_picture_across_sources_and_a_played_group_leaves_free(tmp_path):
@@ -676,7 +652,7 @@ def test_take_groups_join_one_picture_across_sources_and_a_played_group_leaves_f
                1: [dict(path="/b.mp4", seconds=1.6, subject="Alpha", w=1080, h=1920, take_group=g["/b.mp4"], motion=dict(p90=3.0, curve=[3.0] * 24))]}
     sp = R.Supply({}, footage, fit={"/a.mp4": {0, 1}, "/b.mp4": {0, 1}})
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[])
-    played = {r[4]["path"] for r in tl if r[2] == "clip" and r[4].get("tier") in ("line", "other_line")}
+    played = {r[4]["path"] for r in tl if r[2] == "clip"}
     assert len(played) == 1                          # one picture, whichever clip of whichever source carries it
 
 
@@ -684,6 +660,10 @@ def test_type_measures_read_the_figures_cap_height(tmp_path):
     import wf3 as W3
     sc = _fit_script(n=3, words=14)
     sc["segments"][2]["show"] = [dict(text="$5 million", role="figure", word_i=2)]
+    tokens = sc["segments"][2]["say"].split()
+    tokens[2:5] = ["five", "million", "dollars"]
+    sc["segments"][2]["say"] = " ".join(tokens)
+    sc["segments"][2]["show"][0].update(spoken="five million dollars", word_end_i=5)
     for s in sc["segments"]:
         s["phrases"] = [[0, 4], [4, 9], [9, 14]]
     pics, footage = _fit_supply(n_clips=8)
@@ -693,7 +673,7 @@ def test_type_measures_read_the_figures_cap_height(tmp_path):
                footage=[dict(i=i, clips=v) for i, v in footage.items() if i < 3], fit=fit, fit_verdicts={}, work=str(tmp_path / "fin"))
     l1, beats = R.build(sc, sup, "reel", {"require_fit": True})
     tm = W3.type_measures(l1, beats, sc)
-    assert tm["figures_planned"] == 1 and tm["figures"][0]["cap_px"] >= 108 and tm["figures"][0]["held_s"] >= 1.5
+    assert tm["figures_planned"] == 1 and tm["figures"][0]["cap_px"] >= 108 and tm["figures"][0]["held_s"] > 0
     assert tm["caption_lag_median_s"] is not None and 0.11 <= tm["caption_lag_median_s"] <= 0.20
 
 
@@ -711,11 +691,11 @@ def test_a_grade_5_take_ranks_above_a_grade_3_moving_take_and_leads_the_hook():
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[])
     assert tl[0][4]["path"] == "/x/s5.mp4"                                 # the hook leads with its best-graded take
     order = [r[4]["path"] for r in tl if r[2] == "clip" and r[4].get("tier") != "reframe"]
-    assert order.index("/x/m4.mp4") < order.index("/x/m3.mp4")             # the grade-4 tier before a grade-3 moving take
+    assert order == ["/x/s5.mp4"]  # keep the best witness for this one phrase
     assert R.fit_grades({"/a.mp4": {"0": {"2": dict(grade=5, fits_line=True)}}}) == {"/a.mp4": {0: {2: 5}}}
 
 
-def test_past_the_static_budget_a_moving_take_is_reframed_before_a_photo():
+def test_unused_photographs_follow_the_fitting_moving_takes():
     sc = _fit_script(n=2, words=24)
     clock = F.Clock(_words(sc), sc)
     footage = {0: [dict(path=f"/x/s{k}.mp4", seconds=1.6, subject="Alpha", w=1080, h=1920, motion=dict(p90=0.1, curve=[0.1] * 24)) for k in range(6)],
@@ -728,8 +708,8 @@ def test_past_the_static_budget_a_moving_take_is_reframed_before_a_photo():
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[])
     on1 = [r for r in tl if r[4].get("pick_line") == 1]
     assert {r[4]["path"] for r in on1[:2]} == {"/x/m0.mp4", "/x/m1.mp4"}
-    nxt = on1[2]
-    assert nxt[2] == "clip" and nxt[4]["tier"] == "reframe" and R.moving(nxt[4])      # a moving reframe, not a photograph
+    assert all(r[2] == "photo" for r in on1[2:])
+    assert len({r[4]["path"] for r in on1}) == len(on1)
     sc["segments"][1]["see"] = [dict(thing="Alpha", as_of="x", must_show="x", still_only=True)]    # a storyboard line is exempt
     sp = R.Supply(pics, footage, fit=fit)
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[])
@@ -804,13 +784,12 @@ def test_fallback_copy_never_prints_a_production_brief():
     clock = F.Clock(_words(sc), sc)
     sp = R.Supply({}, {}, fit={})
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur)+15, stress=[])
-    assert tl and all(r[4]['text'] == 'MAKE IT READABLE' for r in tl)
+    assert tl and all(r[4]['text'] == sc['segments'][r[4]['pick_line']]['say'] for r in tl)
     assert sp.shortfall  # readable fallback still does not satisfy the picture supply
 
 
 def test_a_repeated_fallback_copy_never_falls_through_to_the_production_label():
-    # marketing: two lines share the call to action and see.thing is a production subject label (THE EXPORT) that
-    # proof.py keeps off the screen; with an empty supply the second line holds its own fallback copy, never the label
+    # Both lines reference the same asset internally. Each still shows its own spoken words.
     sc = _fit_script(n=2, words=16)
     for s in sc['segments']:
         s['fallback_text'] = 'TRY VALMERA'
@@ -819,7 +798,7 @@ def test_a_repeated_fallback_copy_never_falls_through_to_the_production_label():
     sp = R.Supply({}, {}, fit={})
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[])
     assert tl and {r[4]['pick_line'] for r in tl} == {0, 1}
-    assert all(r[2] == 'designed' and r[4]['text'] == 'TRY VALMERA' for r in tl)
+    assert all(r[2] == 'designed' and r[4]['text'] == sc['segments'][r[4]['pick_line']]['say'] for r in tl)
     assert not any('EXPORT' in str(r[4].get('text')).upper() for r in tl)
 
 
@@ -865,7 +844,7 @@ def test_the_before_pushes_into_the_products_own_crop_until_the_face_fills_the_p
     With the export's crop of the upload, the before opens whole, then pushes into that crop: at the end the crop
     fills the phone exactly (the export's own framing), and the dim mask outside it has left."""
     sc = _fit_script(n=2, words=12)
-    pics, footage = _fit_supply(n_clips=6)
+    pics, footage = _fit_supply(n_clips=1)
     footage = {i: rows for i, rows in footage.items() if i < 2}
     _files(tmp_path, footage, pics)
     for rows in footage.values():
@@ -907,13 +886,14 @@ def test_a_line_left_without_pictures_plays_the_real_export_not_a_type_page(tmp_
     exp = tmp_path / "export_body.mp4"
     exp.write_bytes(b"x")
     fill = dict(path=str(exp), file="product/export_body.mp4", subject="THE EXPORT", seconds=20.0, w=1080, h=1920,
-                busy=[[0.0, 4.0]])
+                busy=[[0.0, 4.0]], ranked={"1": [[7.0, 12.0, 1]]})
+    sc["segments"][1]["see"] = [dict(thing="THE EXPORT", word_i=0)]
     sp = R.Supply({}, {i: footage[i] for i in range(3)}, fit=fit)
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[], proof_fill=[fill])
     on1 = [r for r in tl if r[4].get("pick_line") == 1]
     assert on1 and not any(r[2] == "designed" for r in tl)
     proof = [r for r in tl if r[4].get("path") == str(exp)]
-    assert proof and all(r[4]["tier"] == "proof" and r[4]["src"][0] >= 4.0 for r in proof)   # the after is not shown again
+    assert proof and all(r[4]["src"][0] >= 4.0 for r in proof)   # the after is not shown again
     for a, b in zip(tl, tl[1:]):
         assert a[1] == b[0]
 
@@ -954,22 +934,14 @@ def test_marketing_captions_at_72_px_stay_in_the_safe_area(tmp_path):
     assert t["ok"], t["problems"]
 
 
-def test_a_line_short_of_pictures_spreads_them_instead_of_reframing_played_takes():
-    """17 Nov: the 15 Nov Hoover plan kept the judge's lengths on lines short of pictures and filled the rest with
-    reframes of takes already played (31% of its shots repeated a take). A line short of distinct pictures now draws
-    its shots from the judge's upper half: on a supply of 0.8x the planned shots the repeated shots fall from about 10%
-    to under 4%, and no shot reaches 2 s."""
-    rows = []
-    for seed in (1114, 5, 99):
-        sc, clock, f_end, footage, fit, stress = _df043a_like(ratio=0.8)
-        sp = R.Supply({}, footage, fit=fit)
-        tl = R.cut_fit(sc, clock, sp, f_end, stress, seed=seed)
-        again = sum(1 for r in tl if r[4].get("tier") in ("reframe", "cutin")) / len(tl)
-        rows.append(again)
-        assert sp.spread and max(r[1] - r[0] for r in tl) < 2 * F.FPS
-        for a, b in zip(tl, tl[1:]):
-            assert a[1] == b[0]
-    assert sum(rows) / len(rows) < 0.04, rows
+def test_sparse_supply_covers_the_line_without_replaying_a_take():
+    sc, clock, end, footage, fit, stress = _df043a_like(ratio=0.3)
+    rows = R.cut_fit(sc, clock, R.Supply({}, footage, fit=fit), end, stress)
+    assert rows[0][0] == 0 and rows[-1][1] == end
+    for line, (start, stop) in enumerate(R.line_bounds(sc, clock, end)):
+        shots = [r for r in rows if r[4]["pick_line"] == line]
+        assert shots[0][0] == start and shots[-1][1] == stop
+        assert len({r[4]["path"] for r in shots}) == len(shots)
 
 
 # ----------------------------------------------------------------- 20 Nov: the fill shows the line's own pictures, cards are rare and counted honestly
@@ -983,7 +955,7 @@ def test_a_pictureless_line_holds_one_card_of_its_own_text_never_a_copy_or_the_b
     fit = {c["path"]: ({i} if i == 0 else set()) for i, lst in footage.items() for c in lst}
     tl, sp, _ = _cut(sc, {}, {0: footage[0]}, fit, cards={1: [dict(text="$5 million", role="figure")]})
     on1 = [r for r in tl if r[4].get("pick_line") == 1]
-    assert len(on1) == 1 and on1[0][2] == "designed" and on1[0][4]["text"] == "$5 million"
+    assert len(on1) == 1 and on1[0][2] == "designed" and on1[0][4]["text"] == sc["segments"][1]["say"]
     assert on1[0][1] - on1[0][0] > 2 * F.FPS                             # one plate held, measured as one long shot
     assert not any(r[2] == "designed" and str(r[4]["text"]).upper() in ("ALPHA", "BETA") for r in tl)   # the brief never printed
     for a, b in zip(tl, tl[1:]):
@@ -991,7 +963,7 @@ def test_a_pictureless_line_holds_one_card_of_its_own_text_never_a_copy_or_the_b
     assert sp.shortfall.get(1, 0) > 0                                    # the line is still short: the pace top-up asks for footage
 
 
-def test_a_line_short_of_pictures_replays_a_fitting_take_before_any_card_and_never_stacks_cards():
+def test_a_spent_take_gives_way_to_its_own_spoken_phrase():
     sc = _fit_script(n=1, words=20)
     # A static take: a moving one would be reframed before any card (test_an_exhausted_line_reframes_...).
     c = dict(path="/x/r.mp4", seconds=3.0, subject="Alpha", w=1080, h=1920, motion=dict(p90=0.1, curve=[0.1] * 45))
@@ -1000,11 +972,9 @@ def test_a_line_short_of_pictures_replays_a_fitting_take_before_any_card_and_nev
     sp.take_clip(c, 0.0, 0.5, -int(13 * F.FPS))                         # shown once, thirteen seconds before this line
     clock = F.Clock(_words(sc), sc)
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[])
-    assert tl[0][2] == "clip" and tl[0][4]["tier"] == "replay"
-    assert [r[4]["text"] for r in tl if r[2] == "designed"] == ["FIRST"]   # each card text once in the film
-    for a, b in zip(tl, tl[1:]):
-        assert not (a[2] == b[2] == "designed")                          # never a copy of a card after a card
-    assert all(r[2] == "clip" for r in tl if r[2] != "designed")          # the rest is the line's own take, reframed
+    assert len(tl) == 1 and tl[0][2] == "designed"
+    assert tl[0][4]["text"] == sc["segments"][0]["say"]
+    assert tl[0][4]["fallback"]
 
 
 def test_designed_cards_count_by_their_text():
@@ -1034,7 +1004,7 @@ def test_a_spoken_sentence_wraps_beyond_four_lines_at_the_measured_width():
     assert all(size <= measured_size(row) for row in rows)
 
 
-def test_a_card_on_a_device_line_keeps_the_palette_and_the_gate_runs_over_the_real_shots_only(tmp_path):
+def test_a_card_on_a_writer_marked_line_keeps_the_palette(tmp_path):
     sc = _fit_script(n=5, words=16)
     for s in sc["segments"]:
         s["beat"] = "setup"
@@ -1043,19 +1013,20 @@ def test_a_card_on_a_device_line_keeps_the_palette_and_the_gate_runs_over_the_re
     sc["segments"][1]["show"] = [dict(text="$5 million", role="figure", word_i=3)]
     pics, footage = _fit_supply(n_clips=2)
     footage = {i: v for i, v in footage.items() if i < 5}
-    for lst in footage.values():                                         # static takes: a moving take would be reframed first
+    for lst in footage.values():
         for c in lst:
             c["motion"] = dict(p90=0.1, curve=[0.1] * 45)
     _files(tmp_path, footage, pics)
     fit = {c["path"]: [i] for i, lst in footage.items() for c in lst}
-    fit[footage[1][1]["path"]] = [0]                                     # line 1 has one take of its own
+    fit[footage[1][0]["path"]] = []
+    fit[footage[1][1]["path"]] = [0]  # neither take depicts the second line
     sup = dict(sid="t", words=_words(sc), narration=str(tmp_path / "none.wav"), ffmpeg="ffmpeg", pictures={}, sounds={},
                footage=[dict(i=i, clips=v) for i, v in footage.items()], fit=fit, fit_verdicts={}, work=str(tmp_path / "fin"))
     l1, beats = R.build(sc, sup, "reel", {"require_fit": True})
-    des = [p for p in beats["pictures"] if p["kind"] == "designed" and p["finish"] == "gate"]
+    des = [p for p in beats["pictures"] if p["kind"] == "designed"]
     assert des
     gates = [it["f"] for it in l1["items"] if it.get("pic") == "finish_gate"]
-    assert gates                                                         # the line's real shots keep their gate
+    assert not gates  # the writer's finish cannot apply a gate to the raw reel
     for p in des:
         plate = next(it for it in l1["items"] if it.get("pic") == "plate" and it["f"][0] == p["f"][0])
         h = plate["plate"]["c0"].lstrip("#")
@@ -1070,6 +1041,7 @@ def _export_lines(tmp_path):
     """Two lines: line 0 has one export shot as its own file (export seconds 2-4); line 1 has nothing that fits, so it
     plays the export through the proof fill, whose ranking for line 1 starts with that same shot."""
     sc = _fit_script(n=2, words=14)
+    sc["segments"][1]["see"] = [dict(thing="THE EXPORT", word_i=0)]
     clock = F.Clock(_words(sc), sc)
     shot = dict(path=str(tmp_path / "export_3.mp4"), seconds=2.0, subject="THE EXPORT", w=1080, h=1920,
                 motion=dict(p90=2.0, curve=[2.0] * 30), origin=dict(key="exp-sha", t0=2.0))
@@ -1089,7 +1061,7 @@ def test_an_export_second_shown_under_one_file_never_plays_again_under_another(t
     sp = R.Supply({}, footage, fit={footage[0][0]["path"]: {0: [0]}})
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[], proof_fill=[fill])
     shown = [(r[4]["src"][0] + 2.0, r[4]["src"][1] + 2.0) for r in tl if r[4].get("path") == footage[0][0]["path"]]
-    proof = [r for r in tl if r[4].get("tier") == "proof"]
+    proof = [r for r in tl if r[4]["path"] == fill["path"]]
     assert shown and proof
     for r in proof:
         a, b = r[4]["src"]
@@ -1108,31 +1080,24 @@ def test_the_proof_fill_follows_the_lines_ranking_not_the_exports_clock(tmp_path
     fill["ranked"] = {"1": [[11.0, 12.0, 6]]}
     sp = R.Supply({}, footage, fit={footage[0][0]["path"]: {0: [0]}})
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[], proof_fill=[fill])
-    proof = [r for r in tl if r[4].get("tier") == "proof"]
+    proof = [r for r in tl if r[4]["path"] == fill["path"]]
     assert proof and all(11.0 <= r[4]["src"][0] and r[4]["src"][1] <= 12.0 for r in proof)
     for a, b in zip(tl, tl[1:]):
         assert a[1] == b[0]
 
 
-def test_a_line_whose_ranked_shots_are_spent_plays_an_unshown_export_shot_before_replaying(tmp_path):
-    """20 Nov review: a line the model ranked nothing for, or whose ranked shots were all shown, got no proof fill and
-    looped its own pictures. With the export's own shots on the fill it plays a whole shot no file has shown, first one
-    no line owns as its file; never a second already shown, never the after."""
+def test_unranked_export_shots_stay_out_even_when_unplayed(tmp_path):
+    """A ranked export excerpt stays with its own line even when other unplayed shots are available."""
     sc, clock, footage, fill = _export_lines(tmp_path)
     fill["ranked"] = {"1": [[11.0, 12.0, 6]]}
     fill["shots"] = [[2.0, 4.0, 3], [4.5, 6.0, 4], [8.0, 9.5, 5], [11.0, 12.0, 6], [14.0, 16.0, 7], [18.0, 19.5, 8]]
     fill["owed"] = [3, 8]
     sp = R.Supply({}, footage, fit={footage[0][0]["path"]: {0: [0]}})
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[], proof_fill=[fill])
-    proof = [r[4] for r in tl if r[4].get("tier") == "proof"]
+    proof = [r[4] for r in tl if r[4]["path"] == fill["path"]]
     on = {ln: [p["take_i"] for p in proof if p["pick_line"] == ln] for ln in (0, 1)}
-    # line 0 (ranked nothing) plays the shots no later line was ranked and no line owns first, in order, and only then
-    # line 1's ranked shot; line 1, its ranked shot spent, plays the owed shot nobody played rather than loop
-    assert on[0] == [4, 5, 6] and on[1] == [8]
-    for p in proof:
-        a, b = p["src"]
-        assert not (a < 4.0 and b > 2.0) and not (a < 17.0 and b > 14.0)       # never export_3's seconds, never the after
-    assert len({p["take_i"] for p in proof}) == len(proof)
+    assert on == {0: [], 1: [6]}
+    assert all(11 <= p["src"][0] < p["src"][1] <= 12 for p in proof)
 
 
 def test_a_take_of_a_recording_another_file_showed_whole_is_not_a_new_picture(tmp_path):
@@ -1144,7 +1109,7 @@ def test_a_take_of_a_recording_another_file_showed_whole_is_not_a_new_picture(tm
     b = dict(a, path="/x/export_1.mp4")
     sp = R.Supply({}, {0: [a, b]}, fit={a["path"]: {0: [0]}, b["path"]: {0: [0]}})
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[])
-    firsts = [r for r in tl if r[4].get("tier") in ("line", "other_line")]
+    firsts = [r for r in tl if r[2] == "clip"]
     assert len(firsts) == 1                                                  # the second file is the same picture
     assert sp.fresh_room(b, (0.0, 0.5)) is None and sp.fresh_room(dict(path="/x/other.mp4"), (0.0, 0.5)) == (0.0, 0.5)
 

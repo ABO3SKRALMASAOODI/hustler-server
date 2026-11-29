@@ -1945,7 +1945,11 @@ def build(script, sup, style_id, direction=None):
         ink_ = pal["ink"]
         for j, text_line in enumerate(text_lines):
             offset = (j - (len(text_lines) - 1) / 2) * line_step
-            P.word([f0, f1], text_line, vk, 0.5, [r4(y + offset) for y in ys], ink_, 1.0, align="c", z=3,
+            center = 0.5
+            if max(ys) + offset > 0.55:
+                width = P.R.width(vk, text_line) / W
+                center = min(center, F.RAIL_X - width * (0.5 + DESIGNED_SCALE))
+            P.word([f0, f1], text_line, vk, center, [r4(y + offset) for y in ys], ink_, 1.0, align="c", z=3,
                    blur=bl, role="big", stroke=dict(w=3.0, c="#0B0A09"), s=sc_)
         if rec.get("small") and rec.get("big"):
             vs = f"dsp_cards{f0}"
