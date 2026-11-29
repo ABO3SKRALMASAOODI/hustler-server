@@ -70,16 +70,14 @@ class Reached(Exception):
 
 
 def to_the_writer(monkeypatch):
-    """The script runs to the visual inventory, which hands back what it was given."""
+    """Capture the recording and receipts that reach story planning."""
     seen = {}
     monkeypatch.setattr(P, "able_cards", lambda ctx: [dict(id="reel")])
     monkeypatch.setattr(P, "spoken", lambda rec, ex: ("up words", ["export words"]))
-    monkeypatch.setattr(P, "hook_beat", lambda rec, path: None)
-
-    def prepare(ctx, idea, rc, *a):
+    def plan(ctx, idea, rec, rc, export):
         seen.update(rc=rc, idea=idea)
         raise Reached
-    monkeypatch.setattr(P.VI, "prepare", prepare)
+    monkeypatch.setattr(P, "proof_plan", plan)
     return seen
 
 
@@ -169,7 +167,8 @@ def test_the_clean_check_after_a_follow_up_is_chosen_and_the_film_carries_both_s
     assert [a["text"] for a in rc["asks"]] == [S1, F1] and rc["asks"][1]["follow_up"]
     assert [e["sha256"] for e in rc["exports"]] == ["sha-1", "sha-final"]
     assert P.typed_line(rc) == f"{S1} / {F1}"
-    assert P.format_of(dict(idea_full=dict(seen["idea"], format="showcase")), {"format": "showcase"}) == "tutorial"
+    assert seen["idea"]["follow_ups"] == [F1]
+    assert P.format_of(dict(idea_full=seen["idea"]), {"format": "showcase"}) == "showcase"
 
 
 def test_two_short_follow_ups_move_to_the_next_idea(tmp_path, monkeypatch):
@@ -204,6 +203,32 @@ def test_a_resumed_run_reuses_the_recorded_follow_up_and_never_types_it_again(tm
     assert [f["typed"] for f in seen["rc"]["follow_ups"]] == [F1]
 
 
+def test_resumed_partial_export_passes_only_observed_changes_to_the_story(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    ctx = Ctx(tmp_path)
+    rec = a_record(ctx, "i0", [S1, F1])
+    ex = rec["exports"][-1]
+    path = Path(ex["file"])
+    path.parent.mkdir()
+    path.touch()
+    chk = dict(a_check(False, ex["sha256"], defects=["caption punctuation"]), export=ex)
+    chk["elements"].append(dict(asked="repair every caption", visible=False))
+    record = str(path.parent.parent / "record.json")
+    P.jsave(str(tmp_path / "script_state.json"), dict(i0=dict(ok=False, check=chk, record=record)))
+    monkeypatch.setattr(P, "able_cards", lambda ctx: [dict(id="reel")])
+    monkeypatch.setattr(P, "spoken", lambda *args: ("raw words", "export words"))
+    def plan(ctx, idea, rec, receipts, export):
+        assert [e["asked"] for e in receipts["visible"]] == ["pictures"]
+        assert receipts["unconfirmed"] == [chk["elements"][-1]]
+        assert receipts["defects"] == ["caption punctuation"]
+        assert export["sha256"] == ex["sha256"]
+        raise Reached
+    monkeypatch.setattr(P, "proof_plan", plan)
+    with pytest.raises(Reached):
+        P.script(ctx, dict(ideas=[idea()]))
+
+
 def test_a_resumed_session_that_ended_before_its_record_is_driven_fresh(tmp_path, monkeypatch):
     """A session that stopped mid-way left turns of a project the stack took down: the next session starts clean."""
     ctx = Ctx(tmp_path)
@@ -228,7 +253,7 @@ def test_a_resumed_session_that_ended_before_its_record_is_driven_fresh(tmp_path
             return 0
     monkeypatch.setattr(P.subprocess, "Popen", Proc)
     monkeypatch.setattr(P.subprocess, "run", lambda *a, **k: None)
-    rec = P.record(ctx, idea(), "i0", S1)
+    rec = P.record(ctx, idea(source_sentence_range=[0, 2]), "i0", S1)
     row = specs[0]["sessions"][0]
     assert [a.get("live", False) for a in row["asks"]] == [False, True, True] and row["follow_ups"]["dir"] == live
     assert rec["asks"][0]["text"] == S1
@@ -249,7 +274,7 @@ def test_receipts_and_the_audit_carry_every_typed_sentence(tmp_path, monkeypatch
     segs[-1]["show"] = ["VALMERA.IO"]
     segs[5]["say"] = f"I typed {S1}"
     sc = dict(segments=segs, proof=dict(before_after=2, after_after=5))
-    assert any("follow-up" in p for p in P.script_problems(sc, S1, rc))
+    assert any(F1 in p for p in P.script_problems(sc, S1, rc))
     segs[5]["say"] = f"I typed {S1} then {F1}"
     assert not any("follow-up" in p or "typed sentence" in p for p in P.script_problems(sc, S1, rc))
     assert P.form_words(rc) == P.FORM["words"][1] + len(F1.split())

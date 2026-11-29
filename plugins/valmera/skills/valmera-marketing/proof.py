@@ -1219,7 +1219,8 @@ def receipts(rec, chk, ask_text):
                 upload=dict(seconds=rec["upload"]["dur"], w=rec["upload"]["w"], h=rec["upload"]["h"], sha256=rec["upload"]["sha256"]),
                 export=dict(seconds=ex["dur"], w=ex["w"], h=ex["h"], sha256=ex["sha256"], edl_version=ex.get("edl_version")),
                 visible=[dict(asked=e.get("asked"), how=e.get("how"), seconds=e.get("seconds"),
-                              **{k: e[k] for k in ("caption_line", "caption_y") if e.get(k) is not None}) for e in chk.get("elements") or []],
+                              **{k: e[k] for k in ("caption_line", "caption_y") if e.get(k) is not None}) for e in chk.get("elements") or [] if e.get("visible")],
+                unconfirmed=[e for e in chk.get("elements") or [] if not e.get("visible")], defects=chk.get("defects") or [],
                 looks=chk.get("looks"), product=dict(name="Valmera", url="valmera.io", be_sha=rec.get("be_sha"), fe_sha=rec.get("fe_sha"),
                                                      edit_model=rec.get("models"), recorded_at=rec.get("recorded_at"),
                                                      stack="local Gauntlet stack, synthetic account", account=rec.get("account")),
@@ -1422,6 +1423,8 @@ and show why the editor needs this particular change. Place the whole before aft
 the speaker's recording plays once. Say what was actually typed (including each follow-up), then
 let the export make its point in the speaker's own voice. Keep the CTA to one line over the end card.
 Use the source title, upload_says and verified receipts. Attribute the claim to the speaker.
+Show the changes listed as visible. Describe any limits that affect the comparison. A typed request
+is something the editor asked for; describe its outcome from the recording.
 Write from THE UPLOAD, THE EXPORT and the supplied picture inventory. Show the real Studio composer, sent request, result and site photographs on their corresponding words.
 For showcase use the recording's own pictures, Studio and site. Speak all numbers in words.
 
@@ -1479,6 +1482,7 @@ def script(ctx, ideas_out):
     # idea whose last follow-up is still short gives way to the next idea
     tries = [(ii, idea, (idea.get("asks") or [""])[0], ((idea.get("must_see") or [[]])[0] or [])) for ii, idea in enumerate(ideas_out["ideas"][:3])]
     chosen = None
+    recorded = None
     for ii, idea, ask_text, must in tries:
         tag = k = f"i{ii}"
         old = stt.get(tag, {}).get("check") or {}
@@ -1494,8 +1498,8 @@ def script(ctx, ideas_out):
                 stt[tag] = dict(product_failures=n)
                 jsave(keep, stt)
                 old = {}
-            else:
-                continue                 # checked by this check and not shown: never shown
+            elif not prior.get("exports"):
+                continue
         rec = record(ctx, idea, k, ask_text)
         asks = asks_of(rec) or [ask_text]
         ask_text = asks[0]
@@ -1514,13 +1518,17 @@ def script(ctx, ideas_out):
                         product_failures=int(stt.get(tag, {}).get("product_failures") or 0), asks=asks, turns=turns_of(ctx, rec))
         jsave(keep, stt)
         ctx.log(f"recording {tag}: {'shown' if chk['ok'] else 'not shown'} after {len(asks)} typed: {chk.get('why') or chk.get('looks')}")
+        if len(asks) > 1:
+            idea = dict(idea, follow_ups=asks[1:])
+        candidate = (idea, ask_text, rec, chk, tag)
         if chk["ok"]:
-            if len(asks) > 1:       # the film says and shows every sentence; the studio photographs show only the first
-                idea = dict(idea, follow_ups=asks[1:])
-            chosen = (idea, ask_text, rec, chk, tag)
+            chosen = candidate
             break
+        if recorded is None and os.path.isfile((chk.get("export") or {}).get("file") or ""):
+            recorded = candidate
+    chosen = chosen or recorded
     if not chosen:
-        raise RuntimeError("no recording delivered what its sentence asked, visibly: " + "; ".join(
+        raise RuntimeError("no recorded export available: " + "; ".join(
             f"{v['check'].get('why')}" for v in stt.values() if isinstance(v, dict) and v.get("check")))
     idea, ask_text, rec, chk, tag = chosen
     card = able.get(idea["style"]) or next(iter(able.values()))
