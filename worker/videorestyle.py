@@ -123,7 +123,7 @@ def _save_asset(conn, project, key, clip_bytes, duration, model, start, end):
                               "generated": True, "source_window": [start, end]})
 
 
-def restyle(ctx, instruction, reference_asset_key, start, end):
+def restyle(ctx, instruction, reference_asset_key, start, end, clock="auto"):
     import agent_tools as tools
     import db
     import storage
@@ -135,6 +135,19 @@ def restyle(ctx, instruction, reference_asset_key, start, end):
     instruction = str(instruction or "").strip()
     edl = ctx.latest_edl()["json"]
     timeline = Timeline(edl.get("keep") or [], edl.get("inserts") or [], edl.get("speed"))
+    source_duration = float(((getattr(ctx,"index",None) or {}).get("video") or {}).get("duration")
+                            or getattr(ctx, "duration", 0) or 0.)
+    if clock == "source" or (clock == "auto" and timeline.out_duration + .05 < float(end) <= source_duration + .05):
+        left, right = max(0., float(start)), min(source_duration, float(end))
+        kept = sum(max(0., min(b, right) - max(a, left)) for a,b in edl.get("keep") or [])
+        restored = ""
+        if kept + .005 < right - left:
+            restored = tools.restore_range(ctx, left, right, snap_to_words=False)
+            edl = ctx.latest_edl()["json"]
+            timeline = Timeline(edl.get("keep") or [], edl.get("inserts") or [], edl.get("speed"))
+        windows = timeline.span_to_out(left, right)
+        receipts = [restyle(ctx, instruction, reference_asset_key, a, b, clock="programme") for a,b in windows]
+        return "\n".join(filter(None, [restored, *receipts])) or f"The original contains no footage at {left:g}–{right:g}s."
     a, b = max(0.0, float(start)), min(float(end), timeline.out_duration)
     if not instruction or b <= a:
         return "Supply a visual change and a window with moving footage on the programme."
@@ -144,11 +157,12 @@ def restyle(ctx, instruction, reference_asset_key, start, end):
         ident = "ref_" + hashlib.sha256(f"{key}|{a:.3f}|{b:.3f}".encode()).hexdigest()[:15]
         placed = next((i for i in edl.get("fx") or [] if i.get("id") == ident
                        and i.get("kind") == "ken_burns" and (i.get("source") or {}).get("asset_key") == key
+                       and (i.get("move") or {}).get("fit") == "contain"
                        and abs(i["start"] - a) < .01 and abs(i["end"] - b) < .01), None)
         if placed:
             return f"The reference photograph already covers {a:g}–{b:g}s with camera motion ({ident})."
         result = add_depth_effect(ctx, "ken_burns", start=a, end=b, asset_key=key,
-                                  amount=.15, id=ident)
+                                  move={"path":"push_in", "amount":.15, "fit":"contain"}, id=ident)
         if result.startswith("UNAVAILABLE:"):
             result = tools.add_overlay(ctx, key, a, duration_s=b-a, fit="cover")
             if result.startswith("EDL "):

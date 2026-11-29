@@ -33389,12 +33389,15 @@ TOOLS = {
                                    "enum": ["16:9", "9:16", "1:1",
                                             "4:3", "3:4"]}}),
     "restyle_video": (videorestyle.restyle, "Change the appearance of a subject in moving footage using a project reference "
-                      "image. Supply the visual instruction, the reference image key and a start and end in programme seconds. "
+                      "image. Supply the visual instruction, the reference image key and a time window. Source clock "
+                      "restores that original interval before replacing its picture. Auto uses this if the requested "
+                      "endpoint is on the original beyond the first cut. Programme uses the current cut. "
                       "Preserves programme audio and duration. With a configured video editor it restyles the moving "
                       "source. Otherwise it places the uploaded look as a full-frame photograph with camera motion "
                       "and reports that treatment. Use look_at_asset to compare the reference with the original.",
                       {"instruction": {"type": "string"}, "reference_asset_key": {"type": "string"},
-                       "start": {"type": "number"}, "end": {"type": "number"}}),
+                       "start": {"type": "number"}, "end": {"type": "number"},
+                       "clock": {"type":"string", "enum":["auto","source","programme"]}}),
     "generate_video": (generate_video, "Generate a VIDEO clip with AI — real "
                         "moving footage. To show a reference character or look in the moving film, animate the reference, "
                        "then add_overlay over the original window, keeping its sound and duration. Animate an "

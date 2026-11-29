@@ -588,9 +588,26 @@ def render_ken_burns(img, W, H, n, move, writer, centre=(0.5, 0.5)):
     amount = float((move or {}).get("amount") or 0.35)
     ez = (move or {}).get("ease") or "in_out"
     base = cover_crop(img, W, H, centre=centre, margin=1.0 + 0.12 * amount)
+    contain = (move or {}).get("fit") == "contain"
+    if contain:
+        background = cv2.GaussianBlur(base, (0, 0), max(2., min(W,H) / 32))
+        background = cv2.convertScaleAbs(background, alpha=.68)
+        h, w = img.shape[:2]
+        fit = min(W/w, H/h)
     for i in range(n):
         p = ease(i / max(1, n - 1), ez)
         m = layer_affine(path, amount * 0.8, 0.5, p, W, H)
+        if contain:
+            # Fit the original photograph throughout the move. A portrait
+            # programme must keep the subjects at both sides of a wide still.
+            scale = fit * min(1., float(m[0,0]) / (1. + .12 * amount))
+            cx, cy = m @ np.float32([W / 2., H / 2., 1.])
+            left = np.clip(cx - w*scale/2, 0, max(0., W - w*scale))
+            top = np.clip(cy - h*scale/2, 0, max(0., H - h*scale))
+            placement = np.float32([[scale, 0., left], [0., scale, top]])
+            writer.write(cv2.warpAffine(img, placement, (W,H), dst=background.copy(),
+                                        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_TRANSPARENT))
+            continue
         writer.write(cv2.warpAffine(base, m, (W, H), flags=cv2.INTER_LINEAR,
                                     borderMode=cv2.BORDER_REFLECT))
 

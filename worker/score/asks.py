@@ -129,6 +129,11 @@ def _label(lane, it, names=None):
     named = f" [{name}]" if name else ""
     if lane == "fx" and it.get("type") == "broll":
         return f"cutaway {_t(it.get('start'))}-{_t(it.get('end'))} s, intended subject {str(it.get('moment') or '')[:100]}"
+    if lane == "fx" and it.get("type") == "depth" and it.get("kind") in ("ken_burns","parallax"):
+        key = (it.get("source") or {}).get("asset_key")
+        if key:
+            return (f"replacement picture from project photograph {key}, {it['kind']} camera motion, "
+                    f"{_t(it.get('start'))}-{_t(it.get('end'))} s. Audio follows the programme mix.")
     if lane == "volume":
         return f"source gain {_t(it.get('start'))}-{_t(it.get('end'))} s: {it.get('gain_db')} dB"
     if lane == "texts":
@@ -1227,6 +1232,45 @@ def preview_fingerprint(preview):
                                      separators=(",", ":")).encode()).hexdigest()
 
 
+def reference_comparison_frames(ctx, edl, preview, keys):
+    """Show the underlying original at the same moment as the delivered replacement."""
+    if not keys or not preview:
+        return []
+    import agent_tools, db, media
+    from timeline import Timeline
+    timeline = Timeline(edl.get("keep") or [], edl.get("inserts") or [], edl.get("speed"))
+    duration = min(float(preview.get("duration_s") or timeline.out_duration), timeline.out_duration)
+    if duration <= 0:
+        return []
+    spans = [(float(it["start"]), float(it["end"])) for it in edl.get("fx") or []
+             if (it.get("source") or {}).get("asset_key") in keys and it.get("end") is not None]
+    spans += [(float(it["start"]), float(it["start"]) + float(it["duration_s"]))
+              for it in edl.get("overlays") or [] if it.get("asset_key") in keys]
+    times = sorted({max(0., min(duration - .025, (a+b)/2)) for a,b in spans}) or [duration/2]
+    pairs = []
+    try:
+        asset = ctx.db.run(db.find_render_asset, ctx.project_id, "preview", preview.get("edl_version"))
+        if not asset:
+            return []
+        folder = os.path.join(ctx.workdir, "reference_frames", str(asset["id"]))
+        os.makedirs(folder, exist_ok=True)
+        rendered = agent_tools._asset_local_path(ctx, asset)
+        for t in (times if len(times) < 3 else [times[0], times[-1]]):
+            src = timeline.out_to_src(t)
+            if src is None:
+                continue
+            for origin, path, at, label in (
+                ("source",ctx.proxy_path(),src,f"ORIGINAL VIDEO before the edit, source {src:.2f}s"),
+                ("render",rendered,t,f"DELIVERED PREVIEW at the corresponding programme time {t:.2f}s")):
+                dest = os.path.join(folder, f"{origin}_{at:.3f}.jpg")
+                if not os.path.isfile(dest):
+                    media.frame_at(path,at,dest,width=640)
+                pairs.append((dest,label))
+    except Exception as exc:
+        print(f"[asks] reference comparison at the source clock: {type(exc).__name__}", flush=True)
+    return pairs
+
+
 def composite_detail_frames(ctx, edl, preview):
     """A contact-sheet tile cannot prove a moving matte keeps a shirt whole.
 
@@ -1324,6 +1368,8 @@ def check(ctx, ledger, reply_text, edl, preview=None, changes="", fixed=None):
                 "No rendered frames: judge from the numbers and the reply." if not preview else ""])
             pages = frame_pages(ctx, preview) if preview else []
             pages += composite_detail_frames(ctx, edl, preview)
+            keys = {k for a in todo for k in a.get("source_assets") or []}
+            pages += reference_comparison_frames(ctx, edl, preview, keys)
         content = [{"type": "text", "text": "\n".join([
             f"Customer's language: {ledger.get('lang') or 'en'}",
             "Asks:\n" + "\n".join(f"{a['id']} [{a['kind']}, check by {a['how']}] said: {json.dumps(a['said'], ensure_ascii=False)}; "
@@ -1335,7 +1381,7 @@ def check(ctx, ledger, reply_text, edl, preview=None, changes="", fixed=None):
         from . import patch
         for asset in patch._own_media(ctx, edl, True):
             if asset.get("frame"):
-                content.extend([{"type": "text", "text": f"SOURCE UPLOAD #{asset['n']} {asset['name']}, key {asset['key']}. Reference evidence ONLY, not proof it is in the rendered film."},
+                content.extend([{"type": "text", "text": f"SEPARATE CUSTOMER UPLOAD #{asset['n']} {asset['name']}, key {asset['key']}. Compare its appearance with the original video and with the actual delivery, each labeled separately."},
                                 llm.image_part(asset["frame"])])
         for local, label in pages:
             content.append({"type": "text", "text": label})
