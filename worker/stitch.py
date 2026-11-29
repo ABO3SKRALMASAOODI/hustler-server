@@ -883,7 +883,6 @@ def window_edl(edl, tl, w0, w1, keep_audio=False, fps=None,
     # shorter standalone EDL, which validate_edl rejects (the live failure was
     # a 4.79s overlay inside the 2.60s left in its proof piece). Clip the
     # element and its local animation curves to the bytes the piece contains.
-    from schemas import clip_anim
     overlays = []
     piece_dur = w1 - w0
     for item in e.get("overlays") or []:
@@ -905,9 +904,10 @@ def window_edl(edl, tl, w0, w1, keep_audio=False, fps=None,
             shifted["entrance"] = None
         if clipped_end < original_end - 0.001:
             shifted["exit"] = None
-        for prop in ("x", "y", "scale", "rotation", "opacity"):
-            if prop in shifted:
-                shifted[prop] = clip_anim(shifted[prop], clipped_dur)
+        if left_trim > 1e-9 or clipped_end < original_end - 1e-9:
+            for prop in ("x", "y", "scale", "rotation", "opacity"):
+                if prop in shifted:
+                    shifted[prop] = _slice_local_anim(shifted[prop], left_trim, left_trim + clipped_dur)
         # A tracked screen has its own time-indexed camera geometry. The
         # changed-section planner normally contains it whole; if the hard
         # budget ever clips one, omitting the partial proof is safer than

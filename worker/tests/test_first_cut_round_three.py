@@ -290,3 +290,35 @@ def test_library_tick_gets_music_space_on_its_played_transient(tmp_path):
                                                     {key:sound_library.path("click_8"),"song":str(bed)})
     [(at,depth)]=tracks[0][1]["_cue_windows"]
     assert 1.<=at<1.05 and depth>=6.
+
+
+def test_quiet_song_is_identified_across_independent_passages_under_voice(monkeypatch):
+    import numpy as np
+    from score import sound
+    from first_film_sound import rendered_bed
+    rng=np.random.default_rng(3819)
+    shape=(16*sound.AR,1)
+    song=rng.normal(0,.012,shape).astype(np.float32)
+    other=rng.normal(0,.012,shape).astype(np.float32)
+    voice=rng.normal(0,.225,shape).astype(np.float32)
+    files={"song":song,"other":other,"player":song+voice}
+    monkeypatch.setattr(sound,"pcm",lambda path,rate,ch,dur=None:files[path][:round(dur*rate)])
+    track={"start":0.,"end":16.}
+    assert rendered_bed("player",track,"song",16.)
+    assert not rendered_bed("player",track,"other",16.)
+
+
+def test_overlay_animated_scale_keeps_its_clock_in_cropped_proof():
+    from schemas import anim_value, clip_anim
+    from stitch import window_edl
+    from timeline import Timeline
+
+    curve = [{"t": 0, "v": .5}, {"t": .267, "v": .7}, {"t": .6, "v": .9}]
+    assert clip_anim(curve, .267) == curve[:2]
+    edl = {"keep": [[0, 3]], "overlays": [{"id": "card", "start": .4,
+            "duration_s": .6, "scale": curve}]}
+    part = window_edl(edl, Timeline(edl["keep"]), .5, .867, keep_audio=True)
+    scale = part["overlays"][0]["scale"]
+    assert anim_value(scale, 0) == pytest.approx(anim_value(curve, .1), abs=.001)
+    assert anim_value(scale, .367) == pytest.approx(anim_value(curve, .467), abs=.001)
+    assert all(a["t"] < b["t"] for a, b in zip(scale, scale[1:]))

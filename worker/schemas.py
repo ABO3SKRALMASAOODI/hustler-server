@@ -411,7 +411,8 @@ def clip_anim(v, new_dur):
             else incoming.ease) if incoming is not None else None
     if ease:
         kf["ease"] = ease
-    kept.append(kf)
+    if not kept or round(_t(kept[-1]), 3) < kf["t"]:
+        kept.append(kf)
     if len(kept) < 2:
         return kf["v"]
     return kept

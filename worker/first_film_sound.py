@@ -236,7 +236,42 @@ def rendered_bed(path, track, reference, duration):
         if any(abs(delay - previous) <= .002 for previous in delays):
             return True
         delays.append(delay)
-    return False
+
+    # Loud speech masks short hits in the waveform. Integrate independently
+    # matched passages on the same sample clock before deciding the bed was
+    # too quiet to identify. Off-lag correlations estimate the noise in
+    # each passage, including its own narration and background sounds.
+    width = min(round(1.4*rate), (round((b-a)*rate) - 2*round(.04*rate)) // 3)
+    margin = round(.04*rate)
+    if width < round(.25*rate):
+        return False
+    traces = []
+    windows = []
+    starts = np.linspace(round(a*rate)+margin, round(b*rate)-width-margin,
+                         min(10, max(3, int((b-a)*rate/width))), dtype=int)
+    for start in starts:
+        offset = round(song_offset*rate) + start - round(a*rate)
+        if track.get("loop"):
+            offset %= len(song)
+        ref = song[offset:offset+width]
+        obs = played[start-margin:start+width+margin]
+        if len(ref)!=width or len(obs)!=width+2*margin or np.mean(ref**2)<1e-10:
+            continue
+        corr = cv2.matchTemplate(np.diff(obs, axis=0), np.diff(ref, axis=0),
+                                 cv2.TM_CCORR_NORMED).ravel()
+        noise = max(.003, float(np.std(corr)))
+        traces.append((corr - np.median(corr))/noise)
+        windows.append((ref,obs))
+    if len(traces)<3:
+        return False
+    votes = np.stack(traces)
+    lag = int(np.median(votes,axis=0).argmax())
+    support = 0
+    for trace,(ref,obs) in zip(traces,windows):
+        gain = float(np.sum(obs[lag:lag+width]*ref)/np.sum(ref**2))
+        if trace[lag]>=5. and gain>0. and np.mean((gain*ref)**2)>=1e-6:
+            support += 1
+    return support >= max(3, math.ceil(len(windows)/2))
 
 
 def rendered_accents(path, cues):
@@ -325,9 +360,14 @@ def recorded_cue_windows(sounds, paths, programme, knots, source_gain):
         if len(source):
             leveller = float(np.interp(on, *zip(*knots))) if knots else 0.
             music_db = 10 * math.log10(max(1e-12, np.mean(source**2))) + source_gain + leveller
-            cue_db = 10 * math.log10(max(1e-12, np.sum(ref**2)/width)) + float(item.get("gain_db", -6.))
-            # Allow for mono/stereo centre pan and AAC transient coding.
-            depth = min(30., max(float(item.get("source_duck_db") or 0.), music_db + 10. - cue_db))
+            rms_db = 10 * math.log10(max(1e-12, np.sum(ref**2)/width))
+            cue_db = rms_db + float(item.get("gain_db", -6.))
+            crest = 20 * math.log10(max(1e-9, float(np.max(abs(ref))))) - rms_db
+            # High-crest clicks lose transient level at the common peak
+            # limiter. Reserve that space on the embedded bed too.
+            reserve = min(16., max(0., crest - 6.))
+            depth = min(30., max(float(item.get("source_duck_db") or 0.) + reserve,
+                                 music_db + 10. + reserve - cue_db))
             if depth > .5:
                 item = dict(item, _recorded_cue=(on, on + len(ref)/rate, depth))
         out.append((idx, item, duration))
