@@ -76,6 +76,8 @@ def _aligned(rows, lang, text):
         # Preserve explicit Latin ASR words. ICU supplies dictionary
         # boundaries only where the writing system omits spaces.
         text = join_tokens(compact)
+    else:
+        text = join_tokens(text.split())
     ends = list(itertools.accumulate(map(len, compact)))
     out, pos = [], 0
     units = []

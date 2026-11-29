@@ -939,6 +939,41 @@ def opening_window(moved, s0, e0, prog, hold_min=0.0):
     return (0.0, round(min(prog, end), 2))
 
 
+def slide_members(edl, aligned=True):
+    """Link the compiler's printed lines and picture to their native slide page."""
+    pages = {o["id"][3:]: o for o in edl.get("overlays") or []
+             if (o.get("id") or "").startswith("ov.") and o.get("kind") == "image"}
+    members = {}
+    for item in [*(edl.get("texts") or []), *(edl.get("overlays") or [])]:
+        ident = item.get("id") or ""
+        if ident.startswith("cd.") and ident.endswith(".photo"):
+            key = ident[3:-6]
+        elif ident.startswith("tx.") and ".print." in ident:
+            key = ident[3:].split(".print.", 1)[0]
+        else:
+            continue
+        page = pages.get(key)
+        if page is None:
+            continue
+        start = item["start"]
+        end = item["end"] if "end" in item else start + item["duration_s"]
+        if not aligned or (abs(start - page["start"]) < .011 and
+                           abs(end - page["start"] - page["duration_s"]) < .011):
+            members[ident] = page["id"]
+    return members
+
+
+def seat_slide_item(item, page):
+    duration = page["duration_s"]
+    if "end" in item:
+        item["end"] = round(page["start"] + duration, 6)
+    else:
+        if item.get("kind") == "video" and duration != item["duration_s"]:
+            item["rate"] = (item.get("rate") or 1.) * item["duration_s"] / duration
+        item["duration_s"] = duration
+    item["start"] = page["start"]
+
+
 def remap_program_items(edl, old_tl, new_tl):
     """Re-anchor every program-time collection after the program's time base
     changed — a keep write, a speed write, or ANY insert add/move/resize/
@@ -1258,6 +1293,8 @@ def remap_program_items(edl, old_tl, new_tl):
     # A lowered source picture and its camera are one visual piece. Keep
     # that attachment only while the two still share their authored edges.
     old_cameras = {z.get("id"): z for z in fx.get("zooms") or []}
+    slide_parts = slide_members(edl)
+    slide_pages = {}
     picture_cameras = {}
     for o in edl.get("overlays") or []:
         oid = o.get("id") or ""
@@ -1771,6 +1808,8 @@ def remap_program_items(edl, old_tl, new_tl):
         old_prog_ov = round(old_tl.out_duration, 2)
         for ov in edl["overlays"]:
             ov = dict(ov)
+            if ov.get("id") in slide_parts:
+                continue  # attached to its page below, including when that page is removed
             if not ov.get("screen"):
                 start = float(ov.get("start", 0))
                 d0 = float(ov.get("duration_s", 0))
@@ -1954,6 +1993,14 @@ def remap_program_items(edl, old_tl, new_tl):
                     for prop in ("x", "y", "scale", "rotation", "opacity"):
                         if isinstance(ov.get(prop), list):
                             ov[prop] = clip_anim(ov[prop], dur)
+        if slide_parts:
+            slide_pages = {o["id"]: o for o in kept_ov if o.get("id") in slide_parts.values()}
+            for o in edl["overlays"]:
+                page = slide_pages.get(slide_parts.get(o.get("id")))
+                if page:
+                    member = dict(o)
+                    seat_slide_item(member, page)
+                    kept_ov.append(member)
         edl["overlays"] = kept_ov
     if edl.get("texts"):
         # A text carrying anchor_insert does not live in program time at all
@@ -1966,6 +2013,12 @@ def remap_program_items(edl, old_tl, new_tl):
         kept_tx = []
         for tx in edl["texts"]:
             tx = dict(tx)
+            if tx.get("id") in slide_parts:
+                page = slide_pages.get(slide_parts[tx["id"]])
+                if page:
+                    seat_slide_item(tx, page)
+                    kept_tx.append(tx)
+                continue
             behind = tx.get("behind")
             if behind:
                 # CONTENT-anchored, and it has to be: the mask is pixels of

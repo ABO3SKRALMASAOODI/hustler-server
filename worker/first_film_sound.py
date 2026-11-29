@@ -274,48 +274,97 @@ def rendered_bed(path, track, reference, duration):
     return support >= max(3, math.ceil(len(windows)/2))
 
 
-def rendered_accents(path, cues):
-    """Match library attacks to the delivered audio, including the first sample."""
+def encoded_cue_levels(path, cues, paths):
+    """Fit each played recording to the simultaneous AAC samples around its crest."""
+    import cv2
     import subprocess
     import sound_library
-    import cv2
-    from score import sound
-    rate = sound.AR
+    rate = 16000
+    width = rate // 20
+
+    def pcm(file, offset=0., length=None):
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", "-i", file]
+        if offset:
+            cmd += ["-ss", str(offset)]
+        if length:
+            cmd += ["-t", str(length)]
+        cmd += ["-vn", "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"]
+        return np.frombuffer(subprocess.check_output(cmd, timeout=30), np.float32)
+
+    if not cues:
+        return []
+    mix = pcm(path)
     found = []
-    for cue in cues:
-        sid = sound_library.id_for_key(cue["storage_key"])
-        if not sid:
+    for n, cue in enumerate(cues):
+        key = cue["storage_key"]
+        sid = sound_library.id_for_key(key)
+        file = paths.get(key) or (sound_library.path(sid) if sid else None)
+        if not file:
             continue
-        at = float(cue.get("at") or 0)
-        offset = float(cue.get("offset_s") or 0)
-        start = max(0., sound_library.hit_at(cue)-at-.04)
-        length = min(.12, float(cue.get("dur_s") or (start+.12))-start)
-        if length < .05:
+        offset = float(cue.get("offset_s") or 0.)
+        at = float(cue.get("at") or 0.)
+        available = len(mix)/rate-at
+        if available <= 0:
             continue
-        ref = sound.sample_pcm(sid)[round((offset+start)*rate):round((offset+start+length)*rate)]
-        if len(ref) < rate//20 or np.mean(ref**2) < 1e-8:
+        ref = pcm(file, offset, min(cue.get("dur_s") or available, available))
+        if len(ref) < rate//50:
             continue
-        lo = max(0., at+start-.045)
-        seek = ["-ss", str(lo)] if lo > 0 else []
-        cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", path,
-               "-t", str(length+.09), "-vn", "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"]
-        raw = np.frombuffer(subprocess.check_output(cmd, timeout=8), np.float32)
-        if len(raw) < len(ref):
+        meta = sound_library.get(sid) if sid else {}
+        peak = float((meta or {}).get("peak_s") or 0.) - offset
+        if meta and 0 <= peak < len(ref)/rate:
+            attack = max(0, min(len(ref)-width, round(peak*rate)-width//2))
+        else:
+            energy = np.r_[0., np.cumsum(ref.astype(float)**2)]
+            w = min(len(ref), width)
+            attack = int(np.argmax(energy[w:]-energy[:-w]))
+        r = ref[attack:attack+width]
+        t = at + attack/rate
+        lo = max(0, int((t-.07)*rate))
+        band = mix[lo:int((t+.12)*rate)]
+        ref_power = float(np.dot(r,r))
+        if ref_power < 1e-9 or len(band) < len(r):
             continue
-        ref = np.asarray(ref, np.float32).reshape(-1, 1)
-        corr = cv2.matchTemplate(raw.reshape(-1, 1), ref, cv2.TM_CCORR_NORMED)
-        k = int(corr.argmax())
-        if corr[k, 0] < .75:
-            continue
-        x = raw[k:k+len(ref)]
-        r = ref[:, 0]
-        fitted = r * (np.dot(x, r) / np.dot(r, r))
-        power = float(np.mean(fitted**2))
-        over = 10 * math.log10(max(power, 1e-12) / max(float(np.mean((x-fitted)**2)), 1e-12))
-        if power > 1e-5 and over >= 3:
-            found.append({"role": sound_library.get(sid)["role"], "at": sound_library.hit_at(cue),
-                          "over_residual_db": round(over, 1)})
+        matches = cv2.matchTemplate(band.reshape(-1,1), r.reshape(-1,1), cv2.TM_CCORR_NORMED)
+        i = int(matches.argmax())
+        x = band[i:i+len(r)]
+        fitted = r * max(0., float(np.dot(x,r))/ref_power)
+        signal = float(np.mean(fitted**2))
+        residual = float(np.mean((x-fitted)**2))
+        over = 10*math.log10(max(signal,1e-12)/max(residual,1e-12))
+        found.append({"index": n, "role": (meta or {}).get("role") or cue.get("purpose"),
+                      "at": sound_library.hit_at(cue), "attack": t,
+                      "over_residual_db": round(over, 1), "power": signal})
     return found
+
+
+def rendered_accents(path, cues):
+    return [r for r in encoded_cue_levels(path, cues, {}) if r["power"] > 1e-5 and r["over_residual_db"] >= 3]
+
+
+def make_cue_space(sounds, music, levels):
+    """Correct weak encoded cues in the narrow interval in which the attack plays."""
+    fixed = list(sounds)
+    tracks = list(music)
+    for row in levels:
+        deficit = 7.5 - row["over_residual_db"]
+        if deficit <= 1.5:
+            continue
+        n = row["index"]
+        idx, original, duration = fixed[n]
+        item = dict(original)
+        at = row["attack"]
+        # Preserve transient headroom by lowering the simultaneous programme.
+        old = item.get("_recorded_cue") or (at, at+.05, item.get("source_duck_db") or 0.)
+        item["_recorded_cue"] = (min(old[0], at), max(old[1], at+.05), min(36., old[2]+deficit))
+        item["gain_db"] = min(12., float(item.get("gain_db") or 0.) + min(4., deficit/2))
+        fixed[n] = idx, item, duration
+        for j,(mi, track, length) in enumerate(tracks):
+            if track["start"] <= at < track["end"]:
+                windows = list(track.get("_cue_windows") or [])
+                previous = max((db for t,db in windows if abs(t-at)<.1), default=0.)
+                windows.append((at, min(36., previous+deficit)))
+                tracks[j] = mi, dict(track, _cue_windows=windows), length
+    return fixed, tracks
 
 
 def recorded_cue_windows(sounds, paths, programme, knots, source_gain):

@@ -1269,7 +1269,7 @@ def screen_follow(ctx, steps, started, run, spend, hook_end):
 ACTION_FPS = 4.0
 
 
-def _rgb_frames(path, a, b, fps=ACTION_FPS, width=160):
+def _rgb_frames(path, a, b, fps=ACTION_FPS, width=160, deadline=None):
     import numpy as np
     try:
         probe = subprocess.run(
@@ -1282,7 +1282,7 @@ def _rgb_frames(path, a, b, fps=ACTION_FPS, width=160):
             ["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{a:.3f}", "-t",
              f"{max(0.3, b - a):.3f}", "-i", path, "-an", "-vf",
              f"fps={fps},scale={width}:{h}", "-f", "rawvideo", "-pix_fmt",
-             "rgb24", "-"], capture_output=True, timeout=120).stdout
+             "rgb24", "-"], capture_output=True, timeout=_remaining(deadline, 120)).stdout
     except Exception:
         return None
     n = len(raw) // (width * h * 3)
@@ -1361,7 +1361,7 @@ def action_follow(ctx, steps, started, run):
     """Crop a landscape explainer to 9:16 and make the crop follow the
     action inside each shot (follow.plan's restraint: still while the
     action stays in the window, an eased glide when it leaves). Returns
-    True when the crop was written."""
+    True when the measured follow path was written."""
     import follow
     import schemas
     res = run(ctx, steps, "auto_reframe", {"ratio": "9:16", "mode": "crop",
@@ -1373,18 +1373,20 @@ def action_follow(ctx, steps, started, run):
         edl = dict(ctx.latest_edl()["json"])
         path = ctx.proxy_path()
     except Exception:
-        return True
+        return False
     video = (ctx.index or {}).get("video") or {}
     try:
         ww = (9 / 16.0) / (float(video["width"]) / float(video["height"]))
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
-        return True
+        return False
     if not 0.1 < ww < 0.95:
-        return True
+        return False
     keep = [tuple(map(float, k)) for k in edl.get("keep") or []]
-    spans = action_spans(ctx.index, path, keep, ww)
+    from first_cut import config, _RENDER_RESERVE_S
+    deadline = started + config.FIRST_CUT_MAX_S - _RENDER_RESERVE_S
+    spans = action_spans(ctx.index, path, keep, ww, deadline=deadline)
     if not spans:
-        return True
+        return False
     frame = dict(edl.get("frame") or {})
     frame["follow"] = spans[:schemas.FOLLOW_MAX_SPANS] \
         if hasattr(schemas, "FOLLOW_MAX_SPANS") else spans
@@ -1397,10 +1399,10 @@ def action_follow(ctx, steps, started, run):
     except Exception as exc:  # noqa: BLE001 — the static crop stands
         steps.append({"tool": "action_follow", "ok": False,
                       "note": f"{type(exc).__name__}: {str(exc)[:140]}"})
-    return True
+    return steps[-1]["ok"]
 
 
-def action_spans(index, path, keep, ww):
+def action_spans(index, path, keep, ww, deadline=None):
     """Frame.follow spans (one per shot the keep touches) that keep a crop
     window of width ``ww`` on the action of ``keep``'s footage; [] when
     nothing could be measured. Shared by the First cut's action_follow and
@@ -1418,7 +1420,9 @@ def action_spans(index, path, keep, ww):
         if not kept:
             continue
         a, b = kept[0][0], kept[-1][1]
-        frames = _rgb_frames(path, a, b)
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        frames = _rgb_frames(path, a, b, deadline=deadline)
         if frames is None:
             continue
         boxes = action_boxes(frames, ww)

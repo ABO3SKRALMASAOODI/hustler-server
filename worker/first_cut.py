@@ -3862,47 +3862,25 @@ def bound_to_source_screen(ctx, index_row, workdir):
     return True
 
 
-def _plan_landed_audio(ctx, worker_db, job, project, workdir):
-    """Measure the same soundtrack that the customer will hear."""
-    import indexer
-    import media
-    import perception
-    import storage
-    from score import perceive
-    original = worker_db.run(dbx.latest_asset, project["id"], "original") or {}
-    meta = original.get("meta") or {}
-    key = original.get("storage_key")
-    if not (meta.get("client_proxy_key") and key and meta.get("source_has_audio") is not False):
-        return
-    if not storage.exists(key):
-        return
-    source = storage.presign_get(key)
-    if not (meta.get("source_has_audio") or media.probe(source)["has_audio"]):
-        return
-    wav = os.path.join(workdir, "landed-audio.wav")
-    proxy = os.path.join(workdir, "planning-with-audio.mp4")
-    media.extract_wav(source, wav, limit_s=ctx.duration)
-    words, sentences, lang = indexer._transcribe_wav(job["id"], wav, ctx.duration, [])
-    silences = indexer._detect_silences(job["id"], wav, ctx.duration, [])
-    idx = dict(ctx.index, words=[w.model_dump() for w in words],
-               sentences=[s.model_dump() for s in sentences], language=lang,
-               silences=[s.model_dump() if hasattr(s, "model_dump") else s for s in silences],
-               video=dict(ctx.index["video"], has_audio=True))
-    idx["perception"] = perception.analyze_audio(wav)
-    prepared = idx.get("director_preparation")
-    if prepared:
-        idx["director_preparation"] = dict(prepared, perception=dict(
-            prepared.get("perception") or {}, audio=perceive.audio_facts(wav, True)))
-    ctx.index = idx
-    ctx.first_cut_original_audio = True
-    ctx._cut_sound = wav
-    # The visual planner also reads the programme soundtrack directly.
-    # Reuse the downloaded picture and the already extracted audio.
-    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", ctx.proxy_path(),
-                    "-i", wav, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
-                    "-c:a", "aac", "-t", str(ctx.duration), proxy],
-                   check=True, timeout=60, capture_output=True)
-    ctx._proxy_local = proxy
+def _start_audio_replan(ctx, worker_db, job, project, payload):
+    """Restore the saved upload under the same version check as the timeline write."""
+    current = ctx.latest_edl() or {}
+    receipt = payload.get("mutation_receipt") or {}
+    resumed = (receipt.get("job_id") == job["id"] and receipt.get("committed")
+               and receipt.get("before_version") == payload["replan_version"]
+               and receipt.get("after_version") == current.get("version"))
+    if current.get("version") != payload["replan_version"] and not resumed:
+        return False
+    previous = payload.get("previous_plan") or {}
+    base = worker_db.run(dbx.get_edl_version, project["id"], previous.get("base_version") or 1)
+    if not base:
+        raise RuntimeError("Original first-cut starting version is unavailable")
+    from schemas import edl_signature
+    ctx.apply_score(base["json"], "Plan the upload again with its indexed soundtrack", previous_row=current)
+    if edl_signature(ctx.latest_edl()["json"]) != edl_signature(base["json"]):
+        raise RuntimeError("Could not restore the first-cut starting version")
+    ctx.first_cut_previous_plan = previous
+    return True
 
 
 def run(worker_db, job, project, index_row):
@@ -3925,7 +3903,7 @@ def run(worker_db, job, project, index_row):
     ctx.first_cut_db, ctx.first_cut_session = worker_db, session_id
     if getattr(ctx, "index", None) and not payload.get("url"):
         ctx.upload_duration = ctx.duration
-        if payload.get("replan_version") is not None and (ctx.latest_edl() or {}).get("version") != payload["replan_version"]:
+        if payload.get("replan_version") is not None and not _start_audio_replan(ctx, worker_db, job, project, payload):
             return {"status": "superseded", "billable": False}
         import script_words
         ctx.index = script_words.first_cut_index(ctx.index)
@@ -4015,11 +3993,6 @@ def run(worker_db, job, project, index_row):
                     ctx, worker_db, url, started,
                     _message_text(worker_db, payload.get("message_id")))
             else:
-                if getattr(ctx, "index", None) and (ctx.index.get("video") or {}).get("has_audio") is False:
-                    try:
-                        _plan_landed_audio(ctx, worker_db, job, project, workdir)
-                    except Exception as exc:
-                        print(f"[first_cut] provisional soundtrack: {type(exc).__name__}", flush=True)
                 # The Director's film (worker/score; app_kv.director, off
                 # by default): None means it is off, out of scope or fell,
                 # and the chain runs exactly as before.
@@ -4187,6 +4160,9 @@ def run(worker_db, job, project, index_row):
             else "blocked", "billable": False,
             "edl_version": (latest or {}).get("version"),
             "first_cut": meta["first_cut"],
+            "planning_state": {"base_version": (start_edl or {}).get("version"),
+                               "scout": getattr(ctx, "first_cut_scout_result", None),
+                               "score": getattr(ctx, "first_cut_score_text", None)},
             "trial_usd": round(spend["usd"], 6),
             "credits_charged": 0.0}
 

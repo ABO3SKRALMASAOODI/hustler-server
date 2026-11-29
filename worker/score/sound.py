@@ -2372,6 +2372,20 @@ def design(l1, work=None, index=None, perc=None, asks=None, src=None, supply=Non
         report.setdefault("screen", {})["placement"] = "screen"
     if (index or {}).get("first_film"):
         import first_film_sound
+        # A long visual passage can have one opening impact and no accents on its
+        # subsequent picture changes. Use the actual picture edit as the cue clock.
+        if D/fps >= 20:
+            placed = [s["event_f"] for s in sounds]
+            for ev in events:
+                if ev["kind"] not in ("picture", "page", "cut") or ev.get("designed"):
+                    continue
+                f = ev["f"]
+                if min((abs(f-at) for at in placed), default=f) < 7*fps or D-f < fps:
+                    continue
+                sid = "whoosh_soft_1" if ev["kind"] == "picture" else "tick_1"
+                if sid in library():
+                    sounds.append(_item(f"edit{f}", sid, f, fps, -14., ev, "turn", "single"))
+                    placed.append(f)
         sounds, proof = first_film_sound.level(sounds, voice, fps, shift, speaks=bool(speaks))
         report["foreground"] = proof
         from .bed import own_track

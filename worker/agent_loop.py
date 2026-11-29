@@ -1948,6 +1948,12 @@ def run_agent_job(worker_db, job):
         import first_cut
         original = worker_db.run(dbx.latest_asset, job["project_id"],
                                  "original")
+        meta = (original or {}).get("meta") or {}
+        if meta.get("proxy_audio_repair") == "queued" and meta.get("source_has_audio") is not False:
+            repair = worker_db.run(dbx.live_index_job, job["project_id"], original["id"])
+            if repair:
+                raise dbx.PrerequisitePending("Preparing the upload's soundtrack",
+                                              waiting_on=repair.get("id"))
         index_row = (original and original.get("sha256")
                      and worker_db.run(dbx.get_index_by_sha,
                                        original["sha256"])) or None

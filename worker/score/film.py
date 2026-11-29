@@ -1134,7 +1134,14 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
     source_typography.refresh_index(ctx, worker_db, original.get("sha256"))
     index = ctx.index
     try:
-        sc = scout.run(work, index, sess, per, min(deadline - 60.0, time.monotonic() + flags.SCOUT_S), model=cfg["models"]["scout"])
+        previous = getattr(ctx, "first_cut_previous_plan", {})
+        sc = previous.get("scout")
+        if sc:
+            with open(os.path.join(work, "scout.json"), "w") as saved:
+                json.dump(sc, saved, ensure_ascii=False)
+        else:
+            sc = scout.run(work, index, sess, per, min(deadline - 60.0, time.monotonic() + flags.SCOUT_S), model=cfg["models"]["scout"])
+        ctx.first_cut_scout_result = sc
     except call.Refused:
         raise
     except Exception as exc:  # noqa: BLE001 - DESIGN 3.5: scope film, no asks, the whole source
@@ -1144,6 +1151,9 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
 
     ctx.first_cut_screen_label = (sc or {}).get("screen_label")
     index = scout.printed_spellings(index, sc)
+    demos = (sc or {}).get("source_pixelation_words")
+    if isinstance(demos, list):
+        index = dict(index, first_film_pixel_words=[w for w in demos if type(w) is int and 0 <= w < len(index.get("words") or [])])
     hook = (sc or {}).get("hook_title") or ctx.first_cut_screen_label
     if isinstance(hook, str) and hook.strip():
         index = dict(index, first_film_hook=hook.strip())
@@ -1203,10 +1213,13 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
     index = ctx.index
     with open(os.path.join(work, "index.json"), "w") as f:
         json.dump(index, f, ensure_ascii=False)
+    if getattr(ctx, "first_cut_previous_plan", {}).get("score"):
+        index = dict(index, previous_visual_score=ctx.first_cut_previous_plan["score"])
     brief.build(work, index, sess, per, sc, grid)
     try:
         comp, text, usage = direct.direct(work, index, sc, deadline-supply.CHECK_S, model=cfg["models"]["direct"], effort=cfg["effort"]["direct"],
                                           budget_usd=cfg["film_usd"], spent_usd=0.0)
+        ctx.first_cut_score_text = text
     except call.Late as exc:
         raise Fall("direct", f"late: {exc}")
     except call.Refused as exc:

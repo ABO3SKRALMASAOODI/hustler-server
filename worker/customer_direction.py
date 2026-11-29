@@ -77,12 +77,17 @@ def _digest(path):
     return _file_digest(st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, path)
 
 
+DIRECTION_PLATE_VERSION = 2  # Bump for renderer or direction palette changes.
+
+
 def materialize(edl, index, source, work, preview, locals_, patches, cancelled):
     """Produce temporary local plates below captions and above the picture.
     The parent renderer owns these files and the original audio/master."""
     import renderer
     import stitch
+    import config
     from scene import segments
+    from scene.compile import ENGINE_VERSION, shaders_sha
 
     clean = dict(edl)
     moments = clean.pop("direction")
@@ -95,6 +100,7 @@ def materialize(edl, index, source, work, preview, locals_, patches, cancelled):
         source_hash = _digest(source)
         geometry = renderer._composition_geometry(clean, source, preview)
         dependencies = {k: _digest(v) for k, v in {**(patches or {}), **local}.items()}
+        versions = [config.PIPELINE_VERSION, ENGINE_VERSION, shaders_sha(), DIRECTION_PLATE_VERSION]
         cache = segments.cache_dir()
     except Exception:
         pass  # a cache or probe failure still attempts the normal render
@@ -112,7 +118,7 @@ def materialize(edl, index, source, work, preview, locals_, patches, cancelled):
                         if fx.get("stage") not in {"pre_captions", "over_type"}]
         cached = None
         if cache:
-            contents = [window, group, a, b, geometry, source_hash, dependencies,
+            contents = [versions, window, group, a, b, geometry, source_hash, dependencies,
                         index, preview, renderer._PREVIEW_QUALITY.get()]
             signature = hashlib.sha256(json.dumps(contents, sort_keys=True, default=str).encode()).hexdigest()
             cached = segments.seg_path(cache, signature, "direction-v1")

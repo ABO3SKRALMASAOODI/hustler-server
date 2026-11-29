@@ -1140,6 +1140,11 @@ def build_spine(ctx):
     where the source is continuous. First-film audio keeps exact source edges;
     its picture clock is quantised cumulatively to whole frames."""
     runs = []
+    if ctx.index.get("first_film") and ctx.beats and ctx.beats[-1].ws:
+        last = ctx.beats[-1].ws[-1]
+        end = next((b for a,b in ctx.sents.values() if a <= last <= b), last)
+        if last < end < len(ctx.words):
+            ctx.beats[-1].ws = [*ctx.beats[-1].ws, *range(last+1, end+1)]
     for b in ctx.beats:
         if b.ws:
             cur = [b.ws[0]]
@@ -2676,7 +2681,7 @@ def seen_rows(ctx, pic, t):
                     any(a <= t < b for a, b in r.get("covered_ranges") or [])]
             if same:
                 row = min(same, key=lambda r: abs(r["representative_t"] - t))
-                if row.get("visible_text"):
+                if row.get("visible_text") or row.get("dense_ui"):
                     boxes.extend(printed_lines({"text": row.get("text_geometry") or []}))
         if ctx.faces:
             near = min(ctx.faces, key=lambda r: abs(r["t"] - t))
@@ -2976,6 +2981,18 @@ def final_type_clearance(ctx, l1):
             s = shot_at(final, f)
             if s:
                 obstacles += taste._heads_near(final, s, f) + marks_of(final, s, f)
+                if ctx.index.get("first_film") and (s.get("reading_move") or s.get("source_full_frame")):
+                    # The sharp reading surface includes UI panels, small print and controls
+                    # between detected glyphs. Use the fitted margins for the entire lockup.
+                    crop = s.get("crop")
+                    if crop:
+                        if isinstance(crop[0], (list, tuple)):
+                            crop = crop[min(f-s["f"][0], len(crop)-1)]
+                        if crop[1] < 0 or crop[3] > 1:
+                            obstacles.append([0., max(0., -crop[1]/(crop[3]-crop[1])),
+                                              1., min(1., (1-crop[1])/(crop[3]-crop[1]))])
+                for card in cards_at(final, f):
+                    obstacles.extend(marks_of(final, card, f))
         if not ctx.index.get("first_film") and not any(rects_touch(r, q) for q in obstacles):
             continue
         obstacles += [bounds(ms) for k, ms, b, e in rows if k != key and a < e and b < z]
@@ -3462,7 +3479,7 @@ def yield_to_display(ctx):
             if b["f"][0] >= z or b["f"][1] <= a:
                 continue
             shown = set(spoken_tokens(b["t"]))
-            if ctx.index.get("first_film") or (said and sum(1 for q in said if q in shown) * 2 >= len(said)):
+            if said and sum(1 for q in said if q in shown) * 2 >= len(said):
                 cut = b["f"][0] if cut is None else min(cut, b["f"][0])
         if cut is None:
             continue
@@ -3485,16 +3502,13 @@ def yield_to_display(ctx):
 def reflow_x(ctx, c, row, parts, ons, i, a, shift):
     """The line re-centres each time a word lands, one x per frame."""
     W = ctx.W
-    gap_em = float(cap_cfg(ctx).get("gap", 0.28))
     out = []
+    word_x = next(pos for j, pos, _ in row if j == i)
     for f in range(a, c["off"]):
-        on = [(j, ww) for j, _, ww in row if ons[j] <= f]
-        total = sum(ww for _, ww in on) + sum(gap_em * ctx.voices[parts[j][1]]["px"] for j, _ in on[1:])
-        x = W / 2 - total / 2 + shift
-        for j, ww in on:
-            if j == i:
-                break
-            x += ww + gap_em * ctx.voices[parts[j][1]]["px"]
+        visible = [(left, left + width) for j, left, width in row if ons[j] <= f]
+        left = min(box[0] for box in visible)
+        right = max(box[1] for box in visible)
+        x = W / 2 + word_x - (left + right) / 2 + shift
         out.append(x / W)
     if len(set(out)) == 1:
         return out[0]
@@ -4820,8 +4834,9 @@ def counter_text(fmt, v, whole, sep=False):
     return out if fmt else num  # A literal format is complete; only fields insert digits.
 
 
-def number_chapters(items):
+def number_chapters(items, first_film=False):
     """Count surviving chapter gestures in film order, including split runs."""
+    single = first_film and len({it["chapter"][0] for it in items if it.get("chapter")}) == 1
     ordinals = {}
     for item in sorted(items, key=lambda row: row["f"][0]):
         marker = item.pop("chapter", None)
@@ -4837,7 +4852,8 @@ def number_chapters(items):
             old_prefix = prefix + counter_text(field.group(), old, True)
             existing = item["t"][:len(old_prefix)]
             if existing.casefold() == old_prefix.casefold():
-                item["t"] = existing[:len(prefix)] + counter_text(field.group(), number, True) + item["t"][len(old_prefix):]
+                rest = item["t"][len(old_prefix):]
+                item["t"] = rest.lstrip(" .:–—-") if single else existing[:len(prefix)] + counter_text(field.group(), number, True) + rest
 
 
 @gesture("counter", 'from to at step fmt("DIA {n}", "{n:02d}") size seat font. Digits step hard, slowing at the end', lower="text")
@@ -6299,6 +6315,50 @@ def sub_extend(s, q):
 STAGE = {"shot": 0, "card": 1, "flash": 2, "word": 3}
 
 
+def _source_pixel_demo(ctx, l1):
+    """Demonstrate a Scout-named word using the same recognisable take before and after."""
+    for word in ctx.index.get("first_film_pixel_words") or []:
+        f = ctx.wf_any.get(word)
+        if f is None:
+            continue
+        span = next((s for s in l1["spine"] if s["f"][0] <= f < s["f"][1]), None)
+        if span is None:
+            continue
+        a = max(span["f"][0], f-round(.28*ctx.fps))
+        b = min(span["f"][1], f+round(.95*ctx.fps))
+        change = max(f, a+round(.24*ctx.fps))
+        if b-change < .25*ctx.fps:
+            continue
+        items = []
+        for shot in l1["items"]:
+            lo, hi = shot["f"]
+            if hi <= a or lo >= b or shot.get("k") != "shot":
+                # The resolution change supplies the transition on this picture.
+                if shot.get("k") == "flash" and a <= lo < change and not shot.get("rect") and (
+                        shot.get("mode") == "burn" or (shot.get("mode") == "fill" and shot.get("c") == "#FFFFFF")):
+                    continue
+                items.append(shot)
+                continue
+            for left, right in ((lo,min(a,hi)), (max(b,lo),hi)):
+                if right <= left:
+                    continue
+                part = dict(shot, id=f"{shot['id']}.f{left}", f=[left,right])
+                if "src" in shot:
+                    s,e = shot["src"]
+                    part["src"] = [s+(e-s)*(n-lo)/(hi-lo) for n in (left,right)]
+                crop = shot.get("crop")
+                if crop and isinstance(crop[0], list):
+                    part["crop"] = crop[left-lo:right-lo]
+                items.append(part)
+        start = source_at(span, a, ctx.fps)
+        end = min(span["src"][1], start+(b-a)/ctx.fps)
+        key = f"source_demo{word}"
+        items.append({"id":key, "k":"shot", "pic":"main", "f":[a,b],
+                      "src":[start,end], "crop": [0.,0.,1.,1.]})
+        items.append({"id":key+".pixels", "k":"flash", "mode":"mosaic", "f":[change,b]})
+        l1["items"] = sorted(items, key=lambda i: (i["f"][0], STAGE.get(i["k"],9), i.get("z",0), i["id"]))
+
+
 def to_l1(ctx):
     items = []
     for it in ctx.shots + ctx.items:
@@ -6310,6 +6370,8 @@ def to_l1(ctx):
     out = {"l1": 1, "sid": ctx.sid, "seed": ctx.seed, "fps": ctx.fps, "frame": [ctx.W, ctx.H], "dur_f": ctx.dur_f,
            "assets": rf(ctx.assets), "spine": rf(ctx.spine), "voices": rf(ctx.voices), "film": rf(ctx.film_out),
            "items": items, "sound": rf(ctx.sound)}
+    if ctx.index.get("first_film"):
+        out["first_film"] = True
     for saved, span in zip(out["spine"], ctx.spine):
         if "at_s" in span:
             saved["at_s"] = round(span["at_s"], 6)
@@ -7200,8 +7262,24 @@ def compile_score(text, index=None, work_dir=None, bin_items=None, tray=None, fa
         picture_cuts.cut_dissolves(l1, baked, ctx.src_dur, ctx.index["video"].get("fps") or ctx.fps)
     if ctx.index.get("first_film"):
         picture_cuts.align_source_spans(l1, ctx.index.get("director_cut_measure"))
+    if ctx.index.get("first_film_pixel_words"):
+        _source_pixel_demo(ctx, l1)
     m["source_guard"] = source_guard.apply(l1, ctx.index, ctx.perc, views=ctx.views)
     if ctx.index.get("first_film"):
+        # A final display arrives early enough to read while its closing shot plays.
+        last_beat = ctx.beats[-1] if ctx.beats else None
+        if last_beat:
+            words = [it for it in l1["items"] if it.get("role") == "big"
+                     and it["f"][0] >= last_beat.pf0 and it["f"][1] >= ctx.dur_f-1]
+            for it in words:
+                needed = min(round(1.5*ctx.fps), ctx.dur_f-last_beat.pf0)
+                advance = max(0, needed - (ctx.dur_f-it["f"][0]))
+                if advance:
+                    for prop in ("x", "y", "op", "s", "blur"):
+                        if isinstance(it.get(prop), list) and it[prop]:
+                            it[prop] += [it[prop][-1]] * advance
+                    it["f"] = [it["f"][0]-advance, it["f"][1]]
+                    it["on"] = it["f"][0]
         chapters = {}
         for item in l1["items"]:
             if item.get("chapter"):
@@ -7223,7 +7301,7 @@ def compile_score(text, index=None, work_dir=None, bin_items=None, tray=None, fa
     if ctx.mends:
         m["mended_type"] = mend_type(ctx, l1)
     m["final_type_contrast"] = final_type_contrast(ctx, l1)
-    number_chapters(l1["items"])
+    number_chapters(l1["items"], bool(ctx.index.get("first_film")))
     from . import picture_cuts
     m["selected_source_blanks"] = picture_cuts.selected_blanks(l1, ctx.index)
     for blank in m["selected_source_blanks"]:

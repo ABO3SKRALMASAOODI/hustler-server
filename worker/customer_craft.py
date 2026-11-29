@@ -122,8 +122,7 @@ def rows(properties):
 
 TOOLS = {
     "plan_piece": (plan_piece, "Re-cut the piece by story: pass keep=[[source start, source end], ...] in playing order to "
-                   "apply a new selection, or call it without keep to read the footage, words and story proposals. "
-                   "A creative request arrives with its plan already applied; use this to change that cut.",
+                   "apply a new selection, or call it without keep to read the footage, words and story proposals.",
                    {"brief": S, "start": N, "end": N, "keep": {"type": "array", "items": {"type": "array", "items": N}}}),
     "direct": (direct, "Place palette devices (glitch hits, type runs, colour blooms, negatives, tears, freezes, "
                "chapters and more) on story beats of the current cut, in output seconds; reuse a beat's id to "

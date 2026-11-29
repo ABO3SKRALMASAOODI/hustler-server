@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -9521,21 +9522,37 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
                       and not vo_inputs)
     graph = _graph(dialogue_gain=dialogue_gain, ambient_bed=ambient_bed)
 
+    expected_out_s = program_render_s(tl, fps) + music_tail_ext(edl, tl.out_duration) + outro_s
+
+    def _audio_cmd(g, destination=out_path):
+        return ["ffmpeg", "-y", *main_input_args, *extra_inputs,
+                *_graph_args(g, workdir), "-map", "[aout]",
+                "-c:a", "aac", "-b:a", "128k" if preview else "192k",
+                "-t", f"{expected_out_s:.3f}", "-movflags", "+faststart",
+                "-progress", "pipe:1", "-nostats", destination]
+
+    if (not discard_audio and not render_fragment and sfx_inputs
+            and (edl.get("master") or {}).get("measure_cue_bed")):
+        import first_film_sound
+        with tempfile.TemporaryDirectory(dir=workdir) as audition:
+            proof = os.path.join(audition, "master.m4a")
+            try:
+                for _ in range(2):
+                    media.run(_audio_cmd(_prune_graph_to_audio(graph), proof),
+                              cancelled_cb=cancelled_cb, expected_out_s=expected_out_s)
+                    levels = first_film_sound.encoded_cue_levels(
+                        proof, [item for _, item, _ in sfx_inputs], mix_paths)
+                    if all(r["over_residual_db"] >= 6 for r in levels):
+                        break
+                    sfx_inputs, music_inputs = first_film_sound.make_cue_space(sfx_inputs, music_inputs, levels)
+                    graph = _graph(dialogue_gain=dialogue_gain, ambient_bed=ambient_bed)
+            except (OSError, subprocess.SubprocessError, media.MediaError) as exc:
+                if cancelled_cb and cancelled_cb():
+                    raise
+                print(f"[render] master audition: {type(exc).__name__}", flush=True)
+
     if audio_only:
-        # The same graph the full render would run, minus every chain the
-        # audio does not need. Unconsumed inputs are probed but never
-        # decoded, so the video pipeline's whole cost (the reason previews
-        # were slow) drops away and this finishes in seconds.
         graph = _prune_graph_to_audio(graph)
-        expected_out_s = (program_render_s(tl, fps)
-                          + music_tail_ext(edl, tl.out_duration) + outro_s)
-        def _audio_cmd(g):
-            return ["ffmpeg", "-y", *main_input_args, *extra_inputs,
-                    *_graph_args(g, workdir), "-map", "[aout]",
-                    "-c:a", "aac", "-b:a", "128k" if preview else "192k",
-                    "-t", f"{expected_out_s:.3f}",
-                    "-movflags", "+faststart",
-                    "-progress", "pipe:1", "-nostats", out_path]
         _fx_run(_audio_cmd(graph), fx_box,
                 lambda: _audio_cmd(_prune_graph_to_audio(
                     _graph(dialogue_gain=dialogue_gain, ambient_bed=ambient_bed))),
@@ -9741,6 +9758,39 @@ def _picture_gap(path):
     if video is None or audio is None:
         return None
     return round(audio - video, 3)
+
+
+def fitted_window_share(edl, video, width, height, fps, duration):
+    """Fraction of content frames exposing the fitted source's blurred margin."""
+    if not video.get("width") or not video.get("height") or not fps or not duration:
+        return None
+    import numbers
+    aspect = (width / height) * (video["height"] / video["width"])
+    count = max(1, first_frame_at(duration, fps))
+    zooms = (edl.get("effects") or {}).get("zooms") or []
+    frame = edl.get("frame") or {}
+    # Paint only opaque full-frame picture layers, in their actual stacking order.
+    ratios = [aspect if frame.get("mode") == "pad_blur" else None] * count
+    for o in sorted(edl.get("overlays") or [], key=lambda o: o.get("z_index") or 0):
+        if o.get("fit") not in {"cover", "source_blur"} or o.get("scale") not in (None, 1.):
+            continue
+        opacity = o.get("opacity")
+        if opacity is not None and (not isinstance(opacity, numbers.Real) or opacity < .98):
+            continue
+        crop = o.get("source_crop") or [0, 0, 1, 1]
+        ratio = aspect * (crop[3]-crop[1]) / (crop[2]-crop[0]) if o["fit"] == "source_blur" else None
+        a = min(count, max(0, first_frame_at(o["start"], fps)))
+        b = min(count, max(a, first_frame_at(o["start"] + o["duration_s"], fps)))
+        ratios[a:b] = [ratio] * (b-a)
+    windowed = 0
+    for n, ratio in enumerate(ratios):
+        if ratio is None:
+            continue
+        zoom, cx, cy = zoom_state_at(zooms, n/fps, duration)
+        band = (1-min(ratio,1/ratio))/2
+        left = (1-1/zoom)*(cy if ratio<1 else cx)
+        windowed += left < band-.007 or left+1/zoom > 1-band+.007
+    return windowed/count
 
 
 def picture_qc(edl_json, index, out_path, out_info, variant, want_wm,
@@ -11332,11 +11382,7 @@ def _run_render_job(worker_db, job):
         if variant == "preview" and _PREVIEW_QUALITY.get() != "approval":
             proxy = worker_db.run(dbx.latest_asset, project_id, "proxy")
             if proxy:
-                provisional_audio = ((original.get("meta") or {}).get("client_proxy_key")
-                                     and (original.get("meta") or {}).get("proxy_audio_repair") in ("waiting", "queued")
-                                     and (index.get("video") or {}).get("has_audio") is False)
-                if not provisional_audio or not storage.exists(original["storage_key"]):
-                    src_asset = proxy
+                src_asset = proxy
         elif (original.get("meta") or {}).get("upload_state") == "pending" and not storage.exists(original["storage_key"]):
             # Proxy-first upload: the original is registered but its bytes are
             # still in flight. /render/final refuses this with a percentage, so
@@ -12166,6 +12212,11 @@ def _run_render_job(worker_db, job):
                                                          audio_qc_res, out_dur)
                         if first_film:
                             import first_film_sound
+                            craft_report["window_share"] = fitted_window_share(
+                                edl_row["json"], (index or {}).get("video") or {},
+                                out_info["width"], out_info["height"], float(out_info["fps"]),
+                                min(out_dur, Timeline(edl_row["json"].get("keep") or [],
+                                    edl_row["json"].get("inserts") or [], edl_row["json"].get("speed")).out_duration))
                             craft_report["audible_accents"] = first_film_sound.rendered_accents(
                                 out_local, edl_row["json"].get("sfx") or [])
                             for track in edl_row["json"].get("music") or []:

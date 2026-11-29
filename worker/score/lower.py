@@ -466,6 +466,44 @@ def still_crop(it):
     return None if full(c) else [round(float(x), 4) for x in c]
 
 
+def align_spine_pictures(edl, fps):
+    """Share cut ticks with the assembled base, including spliced opening shots."""
+    from timeline import Timeline
+    tl = Timeline(edl["keep"], edl.get("inserts") or [], edl.get("speed") or [])
+    starts = [(t, a, b) for t, (a, b) in zip(tl.offsets, tl.segs)]
+    cuts = [t for t, _, _ in starts if t > 0]
+    pictures = sorted((o for o in edl["overlays"] if o["id"].startswith("ov.")),
+                      key=lambda o: o["start"])
+    cameras = {z["id"]: z for z in (edl.get("effects") or {}).get("zooms") or []}
+    def boundary(t):
+        nearest = min(cuts, key=lambda edge: abs(edge-t), default=t)
+        return nearest if abs(nearest-t) <= .5/fps+.005 else t
+
+    previous_end = 0.
+    for picture in pictures:
+        start = picture["start"]
+        duration = picture["duration_s"]
+        end = start + duration
+        start, end = boundary(start), boundary(end)
+        if end <= start:
+            continue
+        source = picture.get("source_start_s")
+        if source is not None and picture["asset_key"] == "main" and not picture.get("hold"):
+            source_end = source + duration * (picture.get("rate") or 1.)
+            if start - previous_end >= 1/fps:
+                base = tl.out_to_src(start)
+                current = next(((a,b) for t,a,b in reversed(starts) if t <= start), None)
+                if base is not None and current and current[0] - .06 <= source < base < source_end <= current[1]+.06:
+                    source = picture["source_start_s"] = round(base, 6)
+            rate = (source_end-source)/(end-start)
+            if abs(rate-(picture.get("rate") or 1.)) > 1e-6:
+                picture["rate"] = rate
+        picture["start"], picture["duration_s"] = start, round(end-start, 6)
+        if (camera := cameras.get("z." + picture["id"][3:])) is not None:
+            camera["start"], camera["end"] = start, end
+        previous_end = end
+
+
 def lower_pictures(l1, work, bake, rep):
     fps, W, H = float(l1["fps"]), l1["frame"][0], l1["frame"][1]
     assets = l1.get("assets") or {}
@@ -507,7 +545,7 @@ def lower_pictures(l1, work, bake, rep):
             ov.update(asset_key=key, kind=asset["kind"])
             if asset["kind"] == "video":
                 t0, t1 = (it.get("src") or [0, 0])[:2]
-                ov["source_start_s"] = r2(t0)
+                ov["source_start_s"] = round(t0, 6)
                 # The output run can be longer than this source interval
                 # (including merged short shots). Keep its authored pacing
                 # without reading into the next source scene under this crop.
@@ -625,7 +663,7 @@ def spine_probes(l1, runs, rep):
             continue
         t0, t1 = (it.get("src") or [0, 0])[:2]
         ov = {"id": f"pn.{it['id']}"[:60], "asset_key": "main", "kind": "video", "start": r2(a / fps), "duration_s": dur,
-              "fit": "cover", "source_start_s": r2(t0), "source_crop": [round(float(v), 4) for v in win]}
+              "fit": "cover", "source_start_s": round(t0, 6), "source_crop": [round(float(v), 4) for v in win]}
         if dur > 0 and t1 > t0 and abs((t1 - t0) - dur) > .005:
             ov["rate"] = (t1 - t0) / dur
         out.append(ov)
@@ -664,7 +702,7 @@ def lower_cards(l1, work, bake, rep):
             ov.update(asset_key=key, kind="image", scale=round(width, 4))
         else:
             bake.locals[it["pic"]] = os.path.join(work, asset["path"])
-            ov.update(asset_key=it["pic"], kind="video", scale=round(float(it.get("w", 0.5)), 4), source_start_s=r2((it.get("src") or [0])[0]))
+            ov.update(asset_key=it["pic"], kind="video", scale=round(float(it.get("w", 0.5)), 4), source_start_s=round((it.get("src") or [0])[0], 6))
             c = still_crop(it)
             if c:
                 ov["source_crop"] = c
@@ -719,6 +757,11 @@ def lower_flashes(l1, bake, rep):
             else:
                 fx.append(burn_hit(f"fl.{it['id']}"[:80], a, fps))
                 rep["burns_as_light"] = rep.get("burns_as_light", 0) + 1
+        elif mode == "mosaic":
+            rect = rect_mid(r) or [0., 0., 1., 1.]
+            fx.append({"id": f"fl.{it['id']}"[:80], "type": "region", "effect": "pixelate",
+                       "region": {"shape": "rect", "box": list(rect)}, "scale": 1.0,
+                       "stage": "pre_captions", "start": a/fps, "end": b/fps})
         elif mode in ACCENT:
             item = {"id": f"fl.{it['id']}"[:80], "type": "accent", "kind": ACCENT[mode], "stage": "pre_captions", "start": r2(a / fps), "end": r2(b / fps)}
             if item["end"] <= item["start"]:
@@ -738,6 +781,8 @@ def lower_flashes(l1, bake, rep):
                 ink = (it.get("c") or "#FFFFFF").upper()
                 item = {"id": f"fl.{it['id']}"[:80], "type": "accent", "stage": "pre_captions", "start": r2(a / fps), "end": r2(b / fps),
                         "intensity": round(min(float(rect_mid([it.get("a", 1)]) if isinstance(it.get("a"), list) else it.get("a", 1)), 1.0), 3)}
+                if l1.get("first_film") and ink in ("#FFFFFF", "#FFF"):
+                    item["stage"] = "over_type"
                 item.update({"kind": "white_hit"} if ink in ("#FFFFFF", "#FFF") else {"kind": "colour_hit", "colour": ink})
                 if item["end"] <= item["start"]:
                     item["end"] = r2(item["start"] + 1 / fps)
@@ -1360,6 +1405,16 @@ def lower(l1, work):
     edl["sfx"] = [s for s in edl["sfx"] if float(s["at"]) <= lim - 0.05]       # validate_edl: a sound within 0.05 s of the end renders nothing
     if "flash_modes_dropped" in rep:
         rep["flash_modes_dropped"] = dict(rep["flash_modes_dropped"])
+    if l1.get("first_film"):
+        align_spine_pictures(edl, fps)
+        edl["effects"]["fade_out_s"] = max(edl["effects"].get("fade_out_s") or 0., min(.3, prog/8))
+    from timeline import slide_members, seat_slide_item
+    members = slide_members(edl, aligned=False)
+    if members:
+        pages = {o["id"]: o for o in edl["overlays"]}
+        for it in edl["overlays"] + edl["texts"]:
+            if it["id"] in members:
+                seat_slide_item(it, pages[members[it["id"]]])
     rep["counts"] = {k: len(edl[k]) for k in ("keep", "inserts", "overlays", "texts", "vectors", "fx", "sfx", "captions")}
     rep["counts"]["zooms"] = len(zooms)
     rep["locals"] = {k: os.path.relpath(v, work) if v.startswith(os.path.abspath(work)) else v for k, v in bake.locals.items()}

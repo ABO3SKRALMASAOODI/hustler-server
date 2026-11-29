@@ -703,7 +703,7 @@ class ToolContext:
     def end_call_edl_cache(self):
         self._call_edl_cache = None
 
-    def apply_score(self, new_edl_dict, change_desc):
+    def apply_score(self, new_edl_dict, change_desc, *, previous_row=None):
         """The Director's one write (score.film). validate_edl, the cut-edge repair, music
         provenance, the web-sound repair and mono_policy run exactly as on every write; the
         request brief's notes skip it (write_edl, ``scoring``)."""
@@ -711,17 +711,19 @@ class ToolContext:
         self._score_write = True
         self._executing_tool = "apply_score"
         try:
+            if previous_row is not None:
+                return self.write_edl(new_edl_dict, change_desc, previous_row=previous_row)
             return self.write_edl(new_edl_dict, change_desc)
         finally:
             self._score_write = False
             self._executing_tool = prev_tool
 
-    def write_edl(self, new_edl_dict, change_desc):
+    def write_edl(self, new_edl_dict, change_desc, *, previous_row=None):
         """Validate + append a new version. Returns the diff line, a NO
         CHANGE notice when the result is byte-identical to the current
         version (no version row is created), or a REJECTED message on
         validation failure."""
-        prev = self.latest_edl()
+        prev = previous_row if previous_row is not None else self.latest_edl()
         if not self._states_seen:
             # Seed with the state the turn STARTED in, or undoing every edit
             # back to the beginning would read as progress.
@@ -6698,7 +6700,9 @@ def _unmatched_caption_fixes(ctx, edl, rules):
                       edl.get("speed") or [])
         base = caplib._mark_insert_breaks(
             caplib.kept_program_words(ctx.index or {}, tl), tl)
-        variants = [base, caplib.rejoin_split_words(base)]
+        from script_words import timed
+        joined = caplib.rejoin_split_words(base)
+        variants = [base, joined, timed(joined, (ctx.index or {}).get("language"))]
     except Exception:  # noqa: BLE001 — a receipt never fails the write
         return []
     out = []

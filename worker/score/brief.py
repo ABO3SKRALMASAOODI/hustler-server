@@ -686,13 +686,16 @@ def film_text(work, idx, sess, per, x, scout, styles, cards, bin_items=None, spe
             out.append("Customer, verbatim: " + json.dumps(p["text"], ensure_ascii=False))
     else:
         out.append("The customer uploaded and typed nothing.")
+    if idx.get("previous_visual_score"):
+        out.append("Adapt this earlier visual plan to the recovered words, sentence endings and soundtrack. "
+                   + str(idx["previous_visual_score"]))
     if idx.get("first_film"):
-        out.append("In the first second place a hook title on the action. Keep its setup, the promised action itself and its landing. Cut walks, menus and filler. End the title "
+        out.append("In the first second place a hook title on the action. Use one continuous source interval through the promised action, from anticipation through contact and landing. Compress repeated movement and static screens to the change the viewer needs. End the title "
                    "at its shot boundary. Name each chapter with words beside its number. Give it one centred seat clear of picture "
                    "text. Write the opening and the last beat together: when a measured time, "
                    "quantity or resolution pays off in a counter, establish that same fact in "
                    "the hook. Count from a meaningful start as one formatted value over footage, then hold the exact final value on a sharp payoff shot for 1.5 seconds. "
-                   "Use a hard cut between faces. Select clean source frames either side of a "
+                   "End at a complete sentence or the visible resolution, with a short sound tail. Illustrate changes in resolution by holding a recognisable source picture before a flash gesture with mode:mosaic on that same picture. Use a hard cut between faces. Select clean source frames either side of a "
                    "baked transition. For a desktop, name the relevant dialog or reading column "
                    "as a source view for the shot, using its measured bounds. Rebuild wide title slides using their exact printed words in native portrait type and their source colours. Preserve logos as complete images.")
     if idx.get("first_film") and not idx.get("words"):

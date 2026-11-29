@@ -440,6 +440,32 @@ def _claude_trial_indexed(worker_db, job, scope):
               f"{(got or {}).get('reason', 'error')}", flush=True)
 
 
+def _repair_proxy_sound(worker_db, job, asset, workdir):
+    """Publish the existing proxy picture with its original audio before analysis."""
+    proxy = worker_db.run(dbx.latest_asset, job["project_id"], "proxy")
+    if not proxy:
+        return None
+    key = f"proxies/{job['project_id']}/{asset['id']}-audio.mp4"
+    local = os.path.join(workdir, "repaired-proxy.mp4")
+    if proxy["storage_key"] == key:
+        storage.download_to(key, local)
+        return local
+    media.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-i",
+               storage.presign_get(proxy["storage_key"]), "-i",
+               storage.presign_get(asset["storage_key"]), "-map", "0:v:0",
+               "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-movflags",
+               "+faststart", "-t", str(proxy["duration_s"]), local],
+              cancelled_cb=lambda: _cancelled(worker_db))
+    info = media.probe(local)
+    if not info.get("has_audio"):
+        raise RuntimeError("Muxed preview is missing its soundtrack")
+    storage.upload_file(local, key, "video/mp4")
+    worker_db.run(dbx.insert_asset, job["project_id"], "proxy", key,
+                  bytes_=os.path.getsize(local), duration_s=info["duration"],
+                  width=info["width"], height=info["height"], fps=info["fps"])
+    return local
+
+
 def _finish_proxy_audio(worker_db, job, asset, from_client_proxy, info):
     if from_client_proxy and not info.get("has_audio"):
         worker_db.run(dbx.repair_proxy_audio_on_arrival, job["project_id"], job["user_id"], asset["id"])
@@ -603,15 +629,18 @@ def run_index_job(worker_db, job):
     stream_prepared = {}
     stream_stop = threading.Event()
 
+    repaired_proxy = None
+
     def prepare_stream(src, facts, kbps):
         nonlocal stream_pool
         stream_pool = futures.ThreadPoolExecutor(max_workers=2)
-        stream_prepared["proxy"] = stream_pool.submit(
-            clock.timed, "stream_proxy_s", media.make_proxy,
-            src, os.path.join(workdir, "proxy.mp4"), facts["fps"], facts["vfr"],
-            facts["has_audio"], duration=facts["duration"],
-            maxrate_kbps=kbps, limit_s=facts.get("limit_s"),
-            cancelled_cb=lambda: stream_stop.is_set() or _cancelled(worker_db))
+        if not repaired_proxy:
+            stream_prepared["proxy"] = stream_pool.submit(
+                clock.timed, "stream_proxy_s", media.make_proxy,
+                src, os.path.join(workdir, "proxy.mp4"), facts["fps"], facts["vfr"],
+                facts["has_audio"], duration=facts["duration"],
+                maxrate_kbps=kbps, limit_s=facts.get("limit_s"),
+                cancelled_cb=lambda: stream_stop.is_set() or _cancelled(worker_db))
         if facts["has_audio"]:
             def prepare_audio():
                 if sound_recorder is not None:
@@ -634,6 +663,13 @@ def run_index_job(worker_db, job):
 
     try:
         warnings_pre = []
+        if job["payload"].get("repair_proxy_audio") and not job["payload"].get("duration_drift"):
+            try:
+                repaired_proxy = _repair_proxy_sound(worker_db, job, asset, workdir)
+            except Exception as exc:
+                if _cancelled(worker_db):
+                    raise
+                warnings_pre.append(f"Rebuilding the preview from the original after {type(exc).__name__}")
         if from_client_proxy:
             # 1'. Pull the browser's proxy and adopt it as ours.
             raw = os.path.join(workdir, "client_proxy_raw.mp4")
@@ -733,7 +769,7 @@ def run_index_job(worker_db, job):
                 and not (cached.get("json") or {}).get("visual_storyboard_pending") \
                 and cached.get("pipeline_version", 1) == \
                 config.PIPELINE_VERSION and _index_has_tiles(cached["json"]):
-            ready_proxy = src if from_client_proxy else None
+            ready_proxy = src if from_client_proxy else repaired_proxy
             if "proxy" in stream_prepared:
                 stream_prepared["proxy"].result()
                 ready_proxy = os.path.join(workdir, "proxy.mp4")
@@ -827,7 +863,9 @@ def run_index_job(worker_db, job):
                 _lane_progress("picture", 0.60)
             else:
                 proxy_local = os.path.join(workdir, "proxy.mp4")
-                if "proxy" in stream_prepared:
+                if repaired_proxy:
+                    proxy_local = repaired_proxy
+                elif "proxy" in stream_prepared:
                     clock.timed("stream_proxy_wait_s", stream_prepared["proxy"].result)
                 else:
                     clock.timed(

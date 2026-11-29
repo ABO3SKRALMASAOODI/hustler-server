@@ -82,6 +82,11 @@ def user_text(idx, sess, per):
                      + json.dumps(sess["ledger"], ensure_ascii=False))
     said = f", speech language {idx.get('language')}" if words else ", no speech"
     lines.append(f"Upload: {per['dur']:.1f} s, {per['W']}x{per['H']}, {len(per['shots'])} shot(s){said}.")
+    if words and idx.get("first_film"):
+        lines.append("For an abstract change in image quality, describe the transformation of an identifiable subject. "
+                     "When seeing the upload itself lose resolution would illustrate the spoken idea, return "
+                     "source_pixelation_words as an array of the first spoken word IDs for those demonstrations. "
+                     "Each plays the clear source picture before lowering its resolution. Stock wishes cover other subjects.")
     if words:
         lines.append("Transcript, id:word, ? marks low machine confidence, one line per sentence with its start second:")
         for s in idx.get("sentences") or []:

@@ -150,3 +150,18 @@ def test_an_unknown_duration_sentinel_is_not_a_49710_hour_video():
     real = (b"\x00\x00\x00\x00" + struct.pack(">II", 0, 0)
             + struct.pack(">I", 1000) + struct.pack(">I", 5500))
     assert abs(mp4probe._mvhd_duration(real) - 5.5) < 1e-9
+
+
+@pytest.mark.parametrize("handlers,want", [([b"vide"], False), ([b"vide", b"soun"], True), ([], None)])
+def test_audio_handler_reads_only_track_headers(handlers, want):
+    from types import SimpleNamespace
+    def box(kind, data):
+        return (8+len(data)).to_bytes(4, "big") + kind + data
+    tracks = [box(b"trak", box(b"mdia", box(b"hdlr", bytes(8)+handler))) for handler in handlers]
+    obj = box(b"mdat", bytes(50000)) + box(b"moov", b"".join(tracks))
+    calls = []
+    def read(key, start, size):
+        calls.append(size)
+        return obj[start:start+size]
+    assert mp4probe.audio_of_key(SimpleNamespace(get_range_at=read), "movie", len(obj)) is want
+    assert sum(calls) < 256

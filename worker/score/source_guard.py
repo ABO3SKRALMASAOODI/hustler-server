@@ -357,6 +357,8 @@ def apply(l1, index, perception, *, views=None):
         readings = [r for r in board if any(sh["start"] <= r["representative_t"] < sh["end"]
                                              for sh in overlaps)]
         scene = min(readings, key=lambda r: abs(r["representative_t"] - mid), default=None)
+        if scene and item.get("k") == "shot" and not scene.get("dense_ui") and index.get("first_film_slides"):
+            item["slide_evidence"] = scene.get("evidence_id")
         if scene and item.get("k") == "shot" and not detail:
             view = (views or {}).get(str(item.get("view"))) or {}
             region = view.get("box") if view.get("t0", end+1) <= mid <= view.get("t1", -1) else None
@@ -365,10 +367,9 @@ def apply(l1, index, perception, *, views=None):
             # frame can miss a speaker who enters during the kept interval.
             subjects.extend(box for sample in samples if start <= sample["t"] < end
                             for box in _boxes(sample))
-            crop = reading_window(scene, ratio, subjects, region)
+            talking_head = bool(index.get("words") and scene.get("faces") and not scene.get("dense_ui"))
+            crop = None if talking_head else reading_window(scene, ratio, subjects, region)
             if crop:
-                if crop[1] < 0 and not scene.get("dense_ui") and index.get("first_film_slides"):
-                    item["slide_evidence"] = scene.get("evidence_id")
                 frames = item.get("f") or []
                 if scene.get("dense_ui") and len(frames) == 2 and frames[1]-frames[0] >= 8:
                     item["crop"] = reading_move(crop, ratio, frames[1]-frames[0], l1.get("fps") or 30,
@@ -380,7 +381,7 @@ def apply(l1, index, perception, *, views=None):
                 report.append({"id": item["id"], "source": [start, end],
                                "reason": "measured_reading_window", "crop": crop})
                 continue
-        if not detail and scene is None and text_needs_fit(perception, start, end, w, h, samples):
+        if not detail and not boxes and scene is None and text_needs_fit(perception, start, end, w, h, samples):
             # Lowering already supports a source rectangle extending past
             # the canvas: the on-spine source is fitted over its blurred
             # backdrop. Do not override that geometry with a saliency crop.

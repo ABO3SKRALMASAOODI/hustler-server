@@ -282,7 +282,11 @@ def first_cut_summary(preview, source_seconds=None, source_video=None):
     source = source_video or {}
     if ((source.get("width") or 0) > (source.get("height") or 0) > 0
             and 0 < (preview.get("width") or 0) < (preview.get("height") or 0)):
-        facts.append("I reframed the landscape footage for a portrait screen")
+        window = (preview.get("craft_report") or {}).get("window_share")
+        if window is not None and window >= .01:
+            facts.append(f"The picture plays in a window over a blurred backdrop for {round(100*window)}% of the cut")
+        else:
+            facts.append("I reframed the landscape footage for a portrait screen")
     if seconds and source_seconds and round(source_seconds) > seconds + 1:
         facts.append(f"I cut the {round(source_seconds)} seconds of footage to {seconds} seconds")
     elif seconds:
