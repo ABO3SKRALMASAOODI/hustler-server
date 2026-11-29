@@ -33,6 +33,31 @@ def context():
     return ctx
 
 
+def test_contract_sees_the_supplied_picture_before_reading_a_replacement(monkeypatch, tmp_path):
+    from score import patch
+    ctx = context()
+    ctx.semantic_contract = None
+    ctx.verification_request = ctx.user_message = "Put the look from my picture over the original."
+    frame = tmp_path / "supplied.jpg"
+    frame.write_bytes(b"test image")
+    key = "images/project/look.jpg"
+    photo = {"kind": "image_ref", "key": key, "frame": str(frame)}
+    monkeypatch.setattr(patch, "_own_media", lambda *args, **kwargs: [photo])
+    captured = {}
+
+    def compile_call(_ctx, _name, _schema, _system, evidence):
+        captured.update(evidence)
+        return {"mode": "edit", "requirements": [{"action": "change", "description": ctx.user_message,
+                 "source_ref": 0}], "changed_lanes": ["overlays"], "timing_policy": "edit",
+                "output_count": 1, "music_requested": False}
+
+    monkeypatch.setattr(rc, "_call", compile_call)
+    brief = rc.ensure(ctx)
+    assert brief["requirements"][0]["quote"] == ctx.user_message
+    assert captured["uploaded_pictures"] == [{"kind": "image_ref", "key": key}]
+    assert captured["upload_frames"] == [(key, str(frame))]
+
+
 def test_preservation_is_not_an_instruction_to_add_captions():
     ctx = context()
     before = ctx.latest_edl()["json"]
