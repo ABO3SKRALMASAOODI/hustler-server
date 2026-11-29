@@ -28319,6 +28319,21 @@ def _normalize_tool_call(name, args, dialect=True):
             and "duration" in args and "duration_s" not in args:
         args["duration_s"] = args.pop("duration")
         notes.append("duration -> duration_s")
+    if name == "look_at_asset" and "asset_key" not in args:
+        # The editor can pass a group of upload keys in the same array
+        # field it used for its preceding get_edl read.
+        for field in ("asset_keys", "sections"):
+            keys = args.get(field)
+            if isinstance(keys, list) and keys and all(
+                    isinstance(key, str) and key.strip() for key in keys):
+                args.pop(field)
+                if len(keys) == 1:
+                    args["asset_key"] = keys[0]
+                else:
+                    name = "compare_uploaded_media"
+                    args["asset_keys"] = keys
+                notes.append(f"reading {len(keys)} named upload(s)")
+                break
     read_tools.main_asset_alias(name, args, notes)
     # Recipe ids may still be an explicit {"$ref": "alias"} object during
     # preflight. Canonicalize concrete strings only; the reference resolver
@@ -32479,7 +32494,7 @@ TOOLS = {
     "look_at_asset": (look_at_asset, "YOUR OWN EYES on an UPLOADED clip or "
                       "image, or a finished RENDER (storage_key from "
                       "list_assets; kind='render' lists past previews/"
-                      "finals). Same contract as look_at: pass times=[...] "
+                      "finals). For a still, pass just asset_key. For exact video frames pass times=[...] "
                       "(seconds into the clip) and the frames arrive as one "
                       "labeled picture you read yourself, with the same "
                       "tenths grid for reading positions. THE way to choose "
@@ -35589,7 +35604,7 @@ _COMPACT_CONTRACTS = {
         "beats. Uploads: look_at_asset."),
     "look_at_asset": (
         "Inspect an uploaded IMAGE or VIDEO by its exact asset_key from list_assets. "
-        "Times are relative to that source. For audio use get_audio_analysis; "
+        "A still needs only asset_key. For several stills call compare_uploaded_media(asset_keys=[...]). Video times are source seconds. For audio use get_audio_analysis; "
         "for edited output use render_preview then look_at."),
     "enhance_video": (
         "PICTURE QUALITY, not a look: 'make it clearer / sharper / 2k'. "
