@@ -36,8 +36,9 @@ def test_eye_patch_is_measured_on_source_even_if_render_lost_face():
 
 def test_failed_truth_rewrite_never_sends_done(monkeypatch):
     monkeypatch.setattr(asks, "_call", lambda *a, **k: (_ for _ in ()).throw(RuntimeError()))
-    verdict = {"asks": [{"id": "a1", "state": "not_done", "seen": "dancers darkened", "line": "The background change is unfinished."}]}
-    assert asks.true_reply(NS(), {"asks": []}, verdict, "Done!") == "The background change is unfinished."
+    verdict = {"asks": [{"id": "a1", "state": "not_done", "seen": "dancers darkened", "line": "The reply does not mention the background."}]}
+    ledger = {"asks": [], "partial_status": "The background change is unfinished."}
+    assert asks.true_reply(NS(), ledger, verdict, "Done!") == ledger["partial_status"]
 
 
 def test_stale_check_cannot_back_completion():
