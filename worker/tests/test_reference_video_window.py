@@ -113,10 +113,13 @@ def test_uploaded_look_moves_over_original_sound_without_a_provider(tmp_path, mo
     ctx.index["video"].update(fps=25, duration=4)
     baseline, out = str(tmp_path/"baseline.mp4"), str(tmp_path/"delivery.mp4")
     render(ctx.edl, src, baseline, idx=ctx.index, duration=4)
+    ctx.edl["keep"] = [[.75, 3.25]]
+    ctx.clamp = lambda value: agent_tools.read_tools.clamp_seconds(ctx.duration, value)
     message = videorestyle.restyle(ctx, "Show the attached look.", "look", 0, 4)
     assert "animated photograph" in message
     videorestyle.restyle(ctx, "Show the attached look.", "look", 0, 4)
     assert len(ctx.edl["fx"]) == 1 and ctx.edl["fx"][0]["source"]["asset_key"] == "look"
+    assert ctx.edl["keep"] == [(0.,4.)] or ctx.edl["keep"] == [[0.,4.]]
     duration, report = render(ctx.edl, src, out, idx=ctx.index, duration=4, asset_locals={"look":str(ref)})
     assert abs(duration - 4.) < .06 and report[0]["rung"] == "full"
     assert np.corrcoef(_mono(baseline, 4), _mono(out, 4))[0,1] > .999
@@ -127,6 +130,25 @@ def test_uploaded_look_moves_over_original_sound_without_a_provider(tmp_path, mo
         pictures.append(np.frombuffer(raw,np.uint8).reshape(96,160,3))
     assert all(frame[48,85,2] > 160 for frame in pictures)
     assert np.any(np.abs(pictures[0].astype(float) - pictures[1]) > 60)
+    from score import asks
+    assert "replacement picture from project photograph look" in asks.digest(ctx.edl)[0]
+    ctx.db.run = lambda fn, *args: {"id": 5} if fn is db.find_render_asset else read(fn, *args)
+    monkeypatch.setattr(agent_tools, "_asset_local_path", lambda *_: out)
+    evidence = asks.reference_comparison_frames(ctx,ctx.edl,{"edl_version":3,"duration_s":4.},{"look"})
+    assert len(evidence) == 2 and "ORIGINAL VIDEO" in evidence[0][1] and "DELIVERED PREVIEW" in evidence[1][1]
+
+
+def test_portrait_camera_move_keeps_both_edges_of_a_reference_photo():
+    import depth_fx
+    photo = np.zeros((90, 160, 3), dtype=np.uint8)
+    photo[:, :15] = (242, 20, 20)
+    photo[:, -15:] = (20, 242, 20)
+    frames = []
+    depth_fx.render_ken_burns(photo, 96, 160, 3, {"fit":"contain","path":"push_in","amount":.15},
+                             SimpleNamespace(write=frames.append))
+    for frame in frames:
+        row = frame[80]
+        assert np.any(row[:,0] > 215) and np.any(row[:,1] > 215)
 
 
 def test_restyle_resumes_confirmed_queue_and_preserves_uncertain_submission(monkeypatch):
