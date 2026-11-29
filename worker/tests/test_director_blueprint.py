@@ -876,6 +876,8 @@ def test_uploaded_media_comparison_batches_every_asset_and_returns_plan_ids(
             fake, key, f"compare-sha-{number}", 6.0,
             [{"id": f"shot-{number}", "start": 0.0, "end": 6.0}])
         fake.assets[key]["id"] = number
+        if number == 1:
+            fake.assets[key]["kind"] = "original"
 
     calls = []
 

@@ -3092,7 +3092,7 @@ def compare_uploaded_media(ctx, asset_keys, question="", samples_per_asset=4):
     assets = []
     for key in keys:
         asset, err = _resolve_media_asset(
-            ctx, key, ("video_clip", "image_ref"))
+            ctx, key, ("original", "video_clip", "image_ref"))
         if err:
             return err + " No comparison was run, so the candidate set remains complete."
         assets.append(asset)
@@ -3126,7 +3126,7 @@ def compare_uploaded_media(ctx, asset_keys, question="", samples_per_asset=4):
 
     def decode(plan):
         asset = plan["asset"]
-        if asset["kind"] == "video_clip":
+        if asset["kind"] in ("original", "video_clip"):
             indexed = comparison_evidence.indexed_frames(
                 plan["index"], plan["times"], os.path.join(
                     ctx.workdir, 'comparison_' + hashlib.sha256(
