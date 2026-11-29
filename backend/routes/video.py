@@ -5285,6 +5285,18 @@ def post_message(user_id, project_id, data=None):
                 if trial_url_job:
                     concierge = None
 
+        elif defer_until_index and not indexed:
+            # Persist the acknowledgment beside the saved user message. The
+            # index worker only consumes unhandled user IDs, once, on ready.
+            text_wait = ("Your video is being analyzed. Your edit will start "
+                         "as soon as it is ready." if original else
+                         "Your edit request is saved. It will start as soon "
+                         "as your upload finishes analysis.")
+            cur.execute("""INSERT INTO chat_messages (session_id, role, content, meta)
+                           VALUES (%s, 'assistant', %s, %s)""",
+                        (p["chat_session_id"], text_wait, Json({
+                            "kind": "index_wait", "request_message_id": message_id})))
+
         elif indexed:
             # A free-trial turn runs on the Claude lane in the executors and
             # needs no OpenAI key here; without the Claude lane the worker
@@ -5361,7 +5373,10 @@ def post_message(user_id, project_id, data=None):
         # The catalog reader uses the Flask application context, which the
         # background concierge thread does not inherit.
         from routes.mcp import _catalog
-        catalog = _catalog() or {}
+        try:
+            catalog = _catalog() or {}
+        except psycopg2.Error:
+            catalog = {}
         concierge["edit_tools"] = sorted({
             spec["function"]["name"] for spec in catalog.get("tools", ())
             if (spec.get("function") or {}).get("name")
