@@ -275,7 +275,7 @@ def test_clipped_ease_zoom_preserves_its_boundary_strength():
      2.1, 3.0, [2.1, 2.25, 2.4, 2.7, 2.95], 0.002),
     ({"id": "push", "start": 2.0, "end": 10.0, "strength": 0.8,
       "mode": "push_in", "cx": 0.75, "cy": 0.3},
-     4.0, 8.0, [4.0, 4.5, 6.0, 7.25, 8.0], 0.002),
+     4.0, 8.0, [4.0, 4.5, 6.0, 7.25, 8.0 - 1 / 30], 0.002),
     ({"id": "path", "start": 2.0, "end": 10.0, "strength": 0.25,
       "mode": "path", "ease": "cubic_in_out",
       "path": [
@@ -299,6 +299,8 @@ def test_clipped_zoom_matches_full_program_frames(
         actual = renderer.zoom_state_at(
             [clipped], absolute_t - w0, w1 - w0)
         assert actual == pytest.approx(expected, abs=tolerance)
+    # At the exclusive out-point the next piece owns the camera.
+    assert renderer.zoom_state_at([clipped], w1 - w0, w1 - w0) == (1.0, 0.5, 0.5)
     schemas.validate_edl(window, duration=30.0)
 
 
