@@ -493,6 +493,8 @@ LEDGER_SCHEMA = {
 }
 
 LEDGER_SYSTEM = """You read what a customer typed to a video editor and list each thing they asked for: the ask ledger. You don't edit anything.
+The upload's shape, framing and displayed content can be preserved at a different encoding resolution. Source pixel dimensions describe the input. Set a pixel-exact pass condition only when the customer's words specify that size. Keep the entire original performance when the ask preserves the whole recording, including repetitions spoken in the source. For a livelier visual rhythm on a preserved recording, use picture and sound accents over the intact source.
+
 
 Read the contract alongside the customer's words. Resolve a short answer against the last question the editor asked. Account for each earlier ask in previous. Carry unfinished work through complaints, clarifications and track selections. Reopen a completed ask if the customer disputes the result. Drop an unfinished ask when the customer withdraws or supersedes it. Include every carried or reopened ask in asks. Distinguish the requested outcome from whatever happens to be on the timeline now.
 
@@ -763,7 +765,7 @@ def editor_note(ledger, done_by=None):
             + (f" If it can't be done: {a['otherwise']}" if a.get("otherwise") else "")
             for a in ledger["asks"]]
     head = ("\n\nASK LEDGER: each thing the customer asked for and how it will be checked on the "
-            "rendered film before your reply goes out. Read each want alongside the customer's words and the current film. Do every one; an ask you can't do, say so plainly.\n")
+            "rendered film before your reply goes out. When a whole upload is to be preserved, keep its original performance, including the speaker's own repeated words. Rhythm can come from camera, cutaways and sound while all the source plays. Read each want alongside the customer's words and the current film. Do every one; an ask you can't do, say so plainly.\n")
     tail = ""
     if done_by:
         tail = "\n" + done_by
@@ -808,6 +810,8 @@ CHECK_SCHEMA = {
 }
 
 CHECK_SYSTEM = """You check a finished video edit against the customer's asks, one by one. You see frames of the rendered film with their times, the edit's measured numbers, what changed in this request, and the reply the editor wrote.
+preview_raster_before_export describes the working viewing copy. render_size and export describe delivery. For a request to keep the original shape, compare aspect, crop and visible composition, allowing normal even-pixel encoder rounding. An exact pixel requirement comes from the customer. Judge dynamic rhythm from the placement, variety and visible impact of the moves and cutaways. A camera-movement percentage alone supplies no target density.
+
 
 Work the same way every time, so the same film always gets the same verdict. For each ask, first write seen: what the numbers, the frames or the reply show for it. Then rests_on: list every evidence source used, including both numbers and frames for a measured format with visible subject framing. Then state, from that evidence alone:
 - done: the pass condition is met on the numbers or the frames (for an answer ask, the reply answers the question).
@@ -1203,8 +1207,9 @@ def measured(edl, shots=None, source_s=None, preview=None, index=None):
         "upload_seconds": round(float(source_s), 1) if source_s else None,
         "upload_kept_share": round(kept / float(source_s), 3) if source_s else None,
         "upload_kept_in_order": all(float(keep[i][0]) >= float(keep[i - 1][0]) for i in range(1, len(keep))),
-        "render_size": ([preview.get("width"), preview.get("height")] if preview.get("width")
-                        else output_size(edl, index)),
+        "render_size": export_size(edl, index).get("size"),
+        "preview_raster_before_export": ([preview["width"], preview["height"]]
+                                        if preview.get("width") and preview.get("height") else None),
         "rendered_seconds": preview.get("duration_s"),
         "export": export_size(edl, index),
         "shots_measured": len(shots),
@@ -1584,7 +1589,7 @@ def repair_note(ledger, verdict, extra=""):
                  "ones that serve the request.\n" + "\n".join(bad))
     if extra:
         head += "\n" + extra
-    return (head + "\nBuild on the parts the current film already delivers. If the exact technique is unavailable, keep the closest requested result in the film and describe what it actually shows. Do the remaining work on the current version and render: the check reads the new render "
+    return (head + "\nA source-length ask keeps the speaker's performance. An edit-created repeat can be repaired at the join. Source restarts belong to the original unless the customer requested speech cleanup. Build on the parts the current film already delivers. If the exact technique is unavailable, keep the closest requested result in the film and describe what it actually shows. Do the remaining work on the current version and render: the check reads the new render "
                    "again, and you keep going until the film does what was asked. Only an ask that no tool "
                    "can do at all goes in the reply, with the reason. When the measurements show there is "
                    "nothing of the kind the ask wants removed (0.0 s of dead air, no filler words), the film "
