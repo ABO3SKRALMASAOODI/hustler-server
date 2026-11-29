@@ -1278,7 +1278,7 @@ def check(ctx, ledger, reply_text, edl, preview=None, changes="", fixed=None):
             # The customer said what to do when it can't be done (say why, make nothing in its place),
             # and the check saw exactly that: two facts, combined here, never one free answer.
             state, seen = "done", "their alternative was taken: " + seen
-        row = {"id": a["id"], "state": state, "seen": seen[:400], "line": str(r.get("line") or "")[:300]}
+        row = {"id": a["id"], "state": state, "seen": seen[:400], "line": _reply_prose(r.get("line"))[:300]}
         row["fulfilled_by"] = [str(i) for i in r.get("fulfilled_by") or []]
         if r.get("full_length") is True:
             row["full_length"] = True
@@ -1373,6 +1373,13 @@ def unmoved_note(ledger, verdict):
             "all stays open, with the reason in one clause.")
 
 
+def _reply_prose(value):
+    """Render model-written paragraphs while preserving paths and Unicode."""
+    text = str(value or "").strip().replace(r"\n\n", "\n\n")
+    return "\n".join(line.rstrip().removesuffix("  ','").rstrip()
+                     for line in text.split("\n"))
+
+
 def reply_block(ledger, verdict):
     """What the customer reads under the editor's reply: each ask, done or not, in their language
     (the check wrote the lines). Only when something is open: a reply that met every ask needs no list."""
@@ -1437,7 +1444,7 @@ def true_reply(ctx, ledger, verdict, reply_text):
         return reply_text
     want = {a["id"]: a for a in (ledger or {}).get("asks") or []}
     content = "\n".join([
-        "The reply:\n" + json.dumps(str(reply_text)[:6000], ensure_ascii=False),
+        "The reply:\n" + str(reply_text)[:6000],
         "What the checker saw on the rendered film, per ask:\n" + ("\n".join(
             f"{r['id']} [{r['state']}] asked: {json.dumps(str((want.get(r['id']) or {}).get('said') or '')[:160], ensure_ascii=False)}; "
             f"seen: {r['seen']}" for r in rows) or "nothing"),
@@ -1456,7 +1463,7 @@ def true_reply(ctx, ledger, verdict, reply_text):
         return fallback()
     if ledger is not None:
         ledger.setdefault("checks", []).append({"edl_version": "reply", "usage": u, "open": []})
-    fixed = str(value.get("reply") or "").strip()
+    fixed = _reply_prose(value.get("reply"))
     wrong = [str(w)[:200] for w in value.get("wrong") or [] if str(w).strip()]
     missing = [str(w)[:200] for w in value.get("missing") or [] if str(w).strip()]
     if (wrong or missing) and not fixed:
