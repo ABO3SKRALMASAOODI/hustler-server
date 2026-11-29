@@ -539,7 +539,9 @@ def one_mix(work, l1, index=None):
                     voice_power = np.mean(voice[:end][mask] ** 2)
                     bed_power = np.mean(song_ar[:end][mask] ** 2)
                     if voice_power > 1e-9 and bed_power > 1e-9:
-                        song *= min(1., np.sqrt(voice_power / (10 * bed_power)))
+                        # Keep two dB of summing and encode headroom over the
+                        # ten-dB speech-to-music delivery target.
+                        song *= min(1., np.sqrt(voice_power / (10**1.2 * bed_power)))
             sounds, foreground = first_film_sound.level(
                 sounds, voice, fps, shift, speaks=speaks, bed=MU.to_ar(song)[:n_ar])
             AU.make_cue_space(song, [(float(s["event_f"]) / fps, s["music_duck_db"])

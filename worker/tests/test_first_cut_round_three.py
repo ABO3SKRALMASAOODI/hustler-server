@@ -243,3 +243,50 @@ def test_native_frame_time_replaces_coarse_shot_boundary(tmp_path):
     picture_cuts.align_source_spans({"items":[shot]},rec)
     assert abs(shot["src"][0]-31/60)<.001
     assert shot["src"][1]==.9
+
+
+def test_music_receipt_uses_one_sample_clock_for_aac_passages(monkeypatch):
+    import numpy as np
+    from score import sound
+    from first_film_sound import rendered_bed
+    rng = np.random.default_rng(1148)
+    rate = sound.AR
+    bed = rng.normal(0,.03,(8*rate,1)).astype(np.float32)
+    voice = rng.normal(0,.10,bed.shape).astype(np.float32)
+    reads = []
+    def pcm(path, rate, ch, t0=None, dur=None):
+        reads.append((path,t0))
+        assert not t0
+        return (bed + voice if path=="player" else bed)[:round(dur*rate)]
+    monkeypatch.setattr(sound,"pcm",pcm)
+    assert rendered_bed("player",{"start":0.,"end":8.},"track",8.)
+    assert len(reads)==2
+
+
+def test_pieces_of_a_speakers_shot_hold_the_same_full_bleed_face_crop():
+    from score.source_guard import face_path
+    faces=[{"t":1., "face":[.42,.15,.58,.55]},
+           {"t":1.4,"person":[.24,.10,.78,.97]},
+           {"t":2.,"face":[.46,.18,.61,.56]}]
+    path=face_path(faces,0.,3.,.32)
+    assert path(1.39)==path(1.4)==path(1.9)
+    left,top,right,bottom=path(1.4)
+    assert top==0. and bottom==1. and left<=.42 and right>=.61
+
+
+def test_library_tick_gets_music_space_on_its_played_transient(tmp_path):
+    import numpy as np, subprocess
+    import first_film_sound, sound_library
+    bed=tmp_path/"bed.wav"
+    rate=12000
+    wave=.15*np.sin(2*np.pi*440*np.arange(rate*2)/rate)
+    subprocess.run(["ffmpeg","-v","error","-f","f32le","-ar",str(rate),"-ac","1","-i","pipe:0",str(bed)],
+                   input=wave.astype(np.float32).tobytes(),check=True)
+    row=sound_library.get("click_8")
+    key=f"sfx/1/lib-click_8-{row['sha'][:10]}.flac"
+    cue={"at":1.,"storage_key":key,"gain_db":0.}
+    song={"start":0.,"end":2.,"storage_key":"song","gain_db":0.}
+    tracks=first_film_sound.delivery_music_windows([(1,song,2.)],[(2,cue,None)],
+                                                    {key:sound_library.path("click_8"),"song":str(bed)})
+    [(at,depth)]=tracks[0][1]["_cue_windows"]
+    assert 1.<=at<1.05 and depth>=6.

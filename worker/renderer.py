@@ -6995,7 +6995,12 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                          f":ow=rotw({rad:.4f}):oh=roth({rad:.4f})")
         first_frame = first_frame_at(o_start, fps)
         end_frame = first_frame_at(o_start + o_dur, fps)
-        chain.append(f"fps={fps}:start_time=0,settb=AVTB,setpts=floor((N+{first_frame}-.5)/{fps:.9f}/TB)")
+        chain.append(f"fps={fps}:start_time=0")
+        if item["kind"] == "image":
+            # The demuxer's bounded still can end before framesync samples
+            # its final enabled frame. The integer gate owns the handoff.
+            chain.append("tpad=stop_mode=clone:stop=2")
+        chain.append(f"settb=AVTB,setpts=floor((N+{first_frame}-.5)/{fps:.9f}/TB)")
         parts.append(f"[{ov_src}]{','.join(chain)}[ovp{j}]")
         # position: keyframed fractions of the MAIN frame, center-anchored.
         # Slide entrance/exit rides the position expression (quadratic ease

@@ -230,6 +230,48 @@ def enclosing_window(boxes, ratio, minimum):
     return [x, y, x+width, y+height]
 
 
+def face_path(samples, shot_start, shot_end, ratio):
+    """Measured faces on a source-shot clock shared by every piece of that shot."""
+    from bisect import bisect_left
+    rows = {}
+    for sample in samples:
+        t = sample["t"]
+        if not shot_start <= t < shot_end:
+            continue
+        faces = list(sample.get("faces") or [])
+        if sample.get("face"):
+            faces.append(sample["face"])
+        faces = _boxes({"faces": faces})
+        if faces:
+            rows.setdefault(t, []).extend(faces)
+    if not rows:
+        return None
+    times = sorted(rows)
+    def frame(boxes):
+        left = min(b[0] for b in boxes)
+        right = max(b[2] for b in boxes)
+        if right - left > ratio:
+            return enclosing_window(boxes, ratio, minimum=ratio)
+        x = min(1.-ratio, max(0., (right+left-ratio)/2))
+        return [x, 0., x+ratio, 1.]
+    windows = [frame(rows[t]) for t in times]
+    all_faces = [box for boxes in rows.values() for box in boxes]
+    stationary = frame(all_faces)
+    def at(t):
+        i = bisect_left(times, t)
+        left = max(0, i-1)
+        right = min(i, len(times)-1)
+        if min(abs(t-times[left]), abs(t-times[right])) > 1.5:
+            return None
+        if stationary[1] == 0.:
+            return stationary
+        if left == right or times[right] - times[left] > 3.:
+            return windows[min((left, right), key=lambda k:abs(times[k]-t))]
+        u = (t-times[left])/(times[right]-times[left])
+        return [a+(b-a)*u for a,b in zip(windows[left], windows[right])]
+    return at
+
+
 def reading_move(target, ratio, count, fps, elapsed=0):
     """Ease in from a little context. Every intermediate window contains the line."""
     width = target[2] - target[0]
@@ -269,6 +311,10 @@ def apply(l1, index, perception, *, views=None):
         end_limit += .01
     board = [r for r in (index.get("visual_storyboard") or {}).get("evidence", [])
              if r.get("representative_t") is not None and "visible_text" in r]
+    from bisect import bisect_right
+    measure = index.get("director_cut_measure") or (index.get("director_preparation") or {}).get("cut_measure") or {}
+    cuts = sorted({float(pair[1]) for pair in measure.get("native_cuts") or []})
+    faces_by_shot = {}
     report = []
     for item in l1.get("items") or []:
         if item.get("pic") != "main" or not item.get("src"):
@@ -352,6 +398,19 @@ def apply(l1, index, perception, *, views=None):
             for n in range(count):
                 t = start + (end-start) * ((n + .5) / count if track else .5)
                 shot = next((sh for sh in overlaps if sh["start"] <= t < sh["end"]), None)
+                if scene and shot and ratio < 1. and item.get("k") == "shot":
+                    cut = bisect_right(cuts, t)
+                    lo = max(shot["start"], cuts[cut-1] if cut else shot["start"])
+                    hi = min(shot["end"], cuts[cut] if cut < len(cuts) else shot["end"])
+                    key = (lo, hi, ratio)
+                    if key not in faces_by_shot:
+                        faces_by_shot[key] = face_path(samples, lo, hi, ratio)
+                    follow = faces_by_shot[key]
+                    window = follow(t) if follow else None
+                    if window is not None:
+                        points.append(window)
+                        reason = "local_subject_crop"
+                        continue
                 local = [s for s in samples if shot and shot["start"] <= s["t"] < shot["end"]
                          and abs(s["t"]-t) <= .75 and (_boxes(s) or s.get("focus"))]
                 nearby = sorted(local, key=lambda s: (not bool(_boxes(s)), abs(s["t"]-t)))

@@ -206,28 +206,37 @@ def rendered_bed(path, track, reference, duration):
         return False
     rate = sound.AR
     length = min(.4, (b-a)/4)
+    # Independent input seeks on AAC can land on different packet clocks.
+    # Decode each bounded excerpt from its start once, then compare samples
+    # on one clock. Only two time-locked waveform matches establish the bed.
+    song_offset = float(track.get("offset_s") or 0)
+    song = sound.pcm(reference, rate, 1, dur=song_offset + b - a + .05)
+    played = sound.pcm(path, rate, 1, dur=b + .05)
+    width = round(length * rate)
+    if len(song) < width or len(played) < width:
+        return False
     delays = []
-    for u in (.2, .7):
-        t = a + (b-a-length)*u
-        offset = float(track.get("offset_s") or 0) + t-a
-        # These short reads stay run-local; no extra media fetch or separation pass.
-        ref = sound.pcm(reference, rate, 1, t0=offset, dur=length)
-        actual = sound.pcm(path, rate, 1, t0=max(0., t-.04), dur=length+.08)
-        if len(ref) < .1*rate or len(actual) < len(ref) or np.mean(ref**2) < 1e-9:
-            return False
-        # Compare changes of waveform, so two independent passages of
-        # low-frequency noise cannot match solely through shared bass energy.
+    for fraction in (.2, .7, .35, .85):
+        t = a + (b - a - length) * fraction
+        ref_start = round((song_offset + t - a) * rate)
+        if track.get("loop"):
+            ref_start %= len(song)
+        ref = song[ref_start:ref_start + width]
+        first = max(0, round((t - .04) * rate))
+        actual = played[first:round((t + length + .04) * rate)]
+        if len(ref) != width or len(actual) < width or np.mean(ref**2) < 1e-9:
+            continue
         corr = cv2.matchTemplate(np.diff(actual, axis=0), np.diff(ref, axis=0),
                                  cv2.TM_CCORR_NORMED)
         k = int(corr.argmax())
-        gain = float(np.sum(actual[k:k+len(ref)]*ref) / np.sum(ref**2))
-        # Two independent time-locked matches distinguish a quiet bed
-        # under speech from incidental spectral similarity.
-        delays.append(k / rate - min(.04, t))
-        if (float(corr[k, 0]) < .12 or abs(delays[-1] - delays[0]) > .002
-                or gain <= 0 or np.mean((gain*ref)**2) < 1e-6):
-            return False
-    return True
+        gain = float(np.sum(actual[k:k+width] * ref) / np.sum(ref**2))
+        if float(corr[k, 0]) < .12 or gain <= 0 or np.mean((gain * ref)**2) < 1e-6:
+            continue
+        delay = (first + k) / rate - t
+        if any(abs(delay - previous) <= .002 for previous in delays):
+            return True
+        delays.append(delay)
+    return False
 
 
 def rendered_accents(path, cues):
@@ -330,9 +339,12 @@ def delivery_music_windows(music, sounds, paths):
     import subprocess
     import sound_library
     rate = 12000
-    def decode(path, start, length):
+    def decode(path, start, length, recording=False):
+        # Short FLAC recordings may have only one packet. Output-side
+        # trimming retains it even when the attack is near its beginning.
         seek = ["-ss", f"{start:.6f}"] if start > 0 else []
-        cmd = ["ffmpeg", "-v", "error", "-nostdin", *seek, "-i", path, "-t", f"{length:.6f}", "-vn", "-ac", "1",
+        before, after = ([], seek) if recording else (seek, [])
+        cmd = ["ffmpeg", "-v", "error", "-nostdin", *before, "-i", path, *after, "-t", f"{length:.6f}", "-vn", "-ac", "1",
                "-ar", str(rate), "-f", "f32le", "-"]
         return np.frombuffer(subprocess.check_output(cmd, timeout=10), np.float32)
 
@@ -341,21 +353,30 @@ def delivery_music_windows(music, sounds, paths):
         sid = sound_library.id_for_key(cue["storage_key"])
         if not sid:
             continue
-        at = sound_library.hit_at(cue)
-        pos = max(0., at-float(cue.get("at") or 0))
-        left = max(0., pos-.06)
-        length = min(pos+.12, float(cue.get("dur_s") or (pos+.12))) - left
-        if length <= 0:
+        offset = float(cue.get("offset_s") or 0.)
+        meta = sound_library.get(sid)
+        available = max(0., float(meta.get("duration_s") or 0.) - offset)
+        duration = min(float(cue.get("dur_s") or available), available)
+        if duration <= 0:
             continue
-        path = paths[cue["storage_key"]]
-        wave = decode(path, float(cue.get("offset_s") or 0)+left, length)
-        power = peak_power(wave, rate, .05)
-        if power:
-            hits.append((at, 10*math.log10(power) + float(cue.get("gain_db", -6))))
+        peak = max(0., float(meta.get("peak_s") or 0.) - offset)
+        left = max(0., min(max(0., duration-.05), peak-.025))
+        span = min(.05, duration-left)
+        wave = decode(paths[cue["storage_key"]], offset+left, span, recording=True)
+        if not len(wave):
+            continue
+        power = np.sum(wave.astype(float)**2) / (rate*.05)
+        if power > 1e-12:
+            level = 10*math.log10(power)
+            crest = 20*math.log10(max(1e-9, float(np.max(abs(wave))))) - level
+            # The mastered peak is limited. A narrow click loses more of
+            # its 50 ms energy than a sustained cue at equal input level.
+            headroom = min(16., max(0., crest - 6.))
+            hits.append((float(cue["at"])+left, level + float(cue.get("gain_db", -6)), headroom))
     result = []
     for idx, track, duration in music:
         windows = []
-        for at, level_db in hits:
+        for at, level_db, headroom in hits:
             if not track["start"] <= at < track["end"]:
                 continue
             offset = float(track.get("offset_s") or 0)
@@ -368,7 +389,7 @@ def delivery_music_windows(music, sounds, paths):
             power = peak_power(wave, rate, .05)
             if power > 1e-10:
                 bed_db = 10*math.log10(power) + float(track.get("gain_db", -18))
-                depth = min(18., bed_db + 8. - level_db)
+                depth = min(24., bed_db + 9. + headroom - level_db)
                 if depth > .5:
                     windows.append((at, round(depth, 1)))
         result.append((idx, dict(track, _cue_windows=windows), duration))
