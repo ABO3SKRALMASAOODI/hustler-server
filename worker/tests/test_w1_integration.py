@@ -102,7 +102,7 @@ def test_static_and_card_regions_are_handed_out_on_every_graph_build():
     assert regions.card_pad(second, item, card, "region") is not None
 
 
-def test_a_failed_graph_retries_with_composites_drawn_plain():
+def test_a_failed_graph_retries_with_composites_drawn_plain(monkeypatch):
     """1C review: a render whose only devices are motion composites never
     retried when its graph failed (the fx plan was empty), so a composite
     could fail a whole render. The retry plan now draws them plain and
@@ -118,9 +118,18 @@ def test_a_failed_graph_retries_with_composites_drawn_plain():
                            workdir=None, media={"src_path": "/x.mp4"})
     assert plan.empty and plan.has_composites and not plan.no_composites
     assert plan.edl is edl and plan.media["src_path"] == "/x.mp4"
-    fresh = fxgraph.without_fx(plan, RuntimeError("boom"))
+    import renderer
+    box = [plan]
+    retries = []
+    def render(cmd, **kwargs):
+        if not box[0].no_composites:
+            raise renderer.media.MediaError("failed composite")
+        retries.append(box[0])
+    monkeypatch.setattr(renderer, "_render_media_run", render)
+    renderer._fx_run(["[vout]"], box, lambda: ["[vout]"], None)
+    fresh, = retries
     assert fresh is not plan and fresh.no_composites
-    assert [r["id"] for r in fresh.notes] == ["m1"]
+    assert [(r["id"], r["rung"]) for r in fresh.notes] == [("m1", "substitute")]
     clip = SimpleNamespace(x=10, y=20)
     plain, comp = [], []
     motion_layer.overlay_clip(plain, "v", 3, dict(edl["motion"][1]), clip,
@@ -128,11 +137,7 @@ def test_a_failed_graph_retries_with_composites_drawn_plain():
     motion_layer.overlay_clip(comp, "v", 3, dict(edl["motion"][0]), clip,
                               25.0, "t", plan=fresh)
     assert comp == plain
-    # nothing to strip: the plan passes through untouched, as before
-    bare = fxgraph.prepare({"motion": [edl["motion"][1]]},
-                           tl=SimpleNamespace(out_duration=5.0), W=1080,
-                           H=1920, fps=25.0, preview=True, workdir=None)
-    assert fxgraph.without_fx(bare, RuntimeError("x")) is bare
+    assert box[0] is plan and not plan.no_composites
 
 
 def test_a_cut_that_drops_a_graphic_takes_its_letter_devices_with_it():
