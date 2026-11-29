@@ -233,7 +233,8 @@ def test_pending_original_serves_proxy_draft_but_keeps_final_blocked(monkeypatch
                                  "audio_peak_v": 1}}
             if fn is db.get_index_by_sha: return {"json": {}}
             raise AssertionError(fn)
-    monkeypatch.setattr(renderer.storage, "exists", lambda _: True)
+    # Only the proxy and its cached draft have landed.
+    monkeypatch.setattr(renderer.storage, "exists", lambda key: key != "original")
     for name in ["outro_current", "shaping_current", "transitions_current",
                  "music_tail_current", "watermark_current",
                  "_audio_model_review_cache_compatible"]:

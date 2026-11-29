@@ -296,6 +296,6 @@ def first_cut_summary(preview, source_seconds=None, source_video=None):
         facts.append("There’s a music bed under the footage")
     accents = sound.get("audible_accents") or []
     if accents:
-        cue = accents[0]
-        facts.append(f"You can hear the {cue['role']} at {cue['at']:.2f} seconds")
+        heard = [f"the {cue['role']} at {cue['at']:.2f} seconds" for cue in accents[:2]]
+        facts.append("You can hear " + " and ".join(heard))
     return ". ".join(facts) or "Your edit is ready"

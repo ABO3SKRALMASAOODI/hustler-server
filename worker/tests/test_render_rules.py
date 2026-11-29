@@ -115,7 +115,7 @@ def test_every_rule_is_a_real_integer_version():
 # The cache compares fingerprints itself; the backend hears a change only
 # through CAPTION_FP_VERSION. Changed the fingerprint? Bump
 # config.CAPTION_FP_VERSION and record the new digest and version here.
-CAPTION_FP_LITERALS = ("bd1a6dda54558a42", 1)
+CAPTION_FP_LITERALS = ("3c5845d2cd06f2db", 2)
 
 
 def test_a_caption_fingerprint_change_bumps_its_rule():

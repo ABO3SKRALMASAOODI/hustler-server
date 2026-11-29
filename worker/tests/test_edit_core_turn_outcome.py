@@ -255,7 +255,7 @@ def test_a_receipted_span_that_is_not_loaded_is_named_by_its_jobs():
             "cut 5.0s") in text
 
 
-def test_p5744_the_first_cut_reply_names_the_sound_effects_it_laid(monkeypatch, tmp_path):
+def test_p5744_the_first_cut_reply_names_the_sound_effects_in_the_player(monkeypatch, tmp_path):
     """p5744: the first cut kept the walk whole and its sound design laid a riser and an impact,
     but the reply said the film played "with its own sound"; the customer then called them
     "two sound effects that were in the original". The reply now names what the cut laid."""
@@ -299,14 +299,15 @@ def test_p5744_the_first_cut_reply_names_the_sound_effects_it_laid(monkeypatch, 
     def render_cut(c, steps, picked):
         # first_film_sound.chain's write (p5744 v2-v3), then the preview of it
         state.update(version=3, json=dict(P5744_V3))
-        c.last_preview = {"edl_version": 3, "duration_s": 11.23}
+        c.last_preview = {"edl_version": 3, "duration_s": 11.23, "craft_report": {
+            "audible_accents": [{"role":"riser", "at":.67}, {"role":"impact", "at":1.98}]}}
         return "ok"
     monkeypatch.setattr(first_cut, "_render_cut", render_cut)
     first_cut.run(Db(), {"id": 2, "user_id": 3, "project_id": 1, "payload": {}},
                   {"id": 1, "chat_session_id": 9}, {"json": P5744_INDEX})
     text = said[-1][2]
-    assert text.startswith("Here's your first cut: an 11-second vertical version: kept whole")
-    assert "2 sound effects added: a riser at 0.67 s and an impact at 1.98 s" in text
+    assert "The cut runs 11 seconds" in text
+    assert "You can hear the riser at 0.67 seconds and the impact at 1.98 seconds" in text
     assert "its own sound" not in text
 
 
