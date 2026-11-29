@@ -793,6 +793,7 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
                         f"{', '.join(ids[:10])}"
                         f"{', ...' if len(ids) > 10 else ''}); those cuts "
                         "are hard cuts again")
+    original = edl
     keep_ops, baked = [], _baked_cuts(ctx)
     if not edl.get("split_keep_boundaries"):
         # An upload that is already a montage (p5520, a slideshow) arrives as
@@ -842,6 +843,14 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
                     targets.append(near)
         elif mode == "every":
             targets = list(all_cuts)
+        elif mode == "media" and smooth:
+            import timeline
+            blocks = timeline.program_blocks(edl)
+            edges = {a["out_end"] for a, b in zip(blocks, blocks[1:])
+                     if "insert" in (a["kind"], b["kind"])}
+            targets = [cut for cut in all_cuts if cut[0] in edges]
+            if not targets:
+                return "No inserted media joins in this part of the program."
         elif mode == "scene":
             targets = _scene_cuts(ctx, edl, all_cuts, baked)
             if not targets:
@@ -874,6 +883,22 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
         JUNCTION_DURATION.get(style, 0.4)
     d = min(max(d, 0.04), 2.0)
     measured = _smooth_durations(ctx, edl, targets, fps, d) if smooth else None
+    global_style = (original.get("effects") or {}).get("transition")
+    if smooth and global_style:
+        import timeline
+        before = timeline.program_blocks(original)
+        after = timeline.program_blocks(edl)
+        old_edges = {before[k]["out_end"]
+                     for k in timeline.transition_junctions(original, ctx.index)}
+        targeted = {t for t, _, _ in targets}
+        remaining_edges = old_edges - targeted
+        retained = [k for k, block in enumerate(after[:-1])
+                    if block["out_end"] in remaining_edges]
+        if old_edges & targeted or keep_ops:
+            global_style = dict(global_style, junctions=retained) if retained else None
+            keep_ops.append({"action": "upsert", "layer": "effects",
+                             "value": {"transition": global_style}})
+
     items = []
     for t, _s, bind in targets:
         if measured is not None:
@@ -929,9 +954,11 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
     if len(items) > 10:
         where += f", ... {items[-1]['at']:g}"
     if smooth:
+        blend_times = ", ".join(f"{t:g}s" for t in sorted(measured)[:10])
+        detail = f" (first at {blend_times})" if blend_times else ""
         return w.commit(ctx, ops, f"Measured {len(targets)} joins: "
-                        f"{len(measured)} short tonal dissolves, "
-                        f"{len(targets) - len(measured)} hard cuts.")
+                        f"{len(measured)} short tonal dissolves{detail}, "
+                        f"{len(targets) - len(measured)} hard cuts")
     out = w.commit(ctx, ops, f"set_junction: {style} ({len(items)} of "
                    f"{len(all_cuts)} cuts, {d:g}s each) at {where}s"
                    + (f" (replaced {', '.join(removed[:6])}"
