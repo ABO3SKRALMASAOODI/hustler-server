@@ -9961,17 +9961,25 @@ def _job_cached_source(storage_key, workdir):
 
 def _pending_original_aliases(edl_json, original, src_asset, src_local,
                               exists=None):
-    """{original key: local proxy} while a preview renders from the proxy
-    because the original's bytes are not in storage yet.
+    """{original key: local proxy} whenever a preview renders from the proxy
+    and the edit's windows name the project's own original.
 
     Tickets #1851-#1853/#1857 (p6329, 26 Nov): a slow link sent the upload
     proxy-first, and the Director's First cut drew 59 cutaway windows whose
     asset_key is the project's own original. The main source had already
     switched to the proxy, but every window fetched the original's key, which
     was still uploading: HeadObject 404 on the approval render, the proof and
-    the user's preview. The proxy is the same footage on the same clock, so a
-    window names the same pictures on it; once the original lands this is
-    empty and the windows read it as before.
+    the user's preview.
+
+    Ticket #77 (p6406, job 140821, 29 Nov): with the original landed, a draft
+    preview of a 9:16 cut on a 1.29 GB 2160x3840 upload opened that 4K
+    original over HTTPS once per cutaway window (six at once) beside the
+    proxy main input; the decoders' frames exceeded the slot and the kernel
+    OOM-killed the encode, so the agent stripped 27 overlays and the sound
+    effects just to get a render. The proxy is the same footage on the same
+    clock at the preview's size, so a preview's windows always read it;
+    finals (src_asset is the original) still read the original.
+    ``exists`` is kept for callers; the alias no longer depends on it.
     """
     if not original or not src_asset or not src_local:
         return {}
@@ -9986,13 +9994,7 @@ def _pending_original_aliases(edl_json, original, src_asset, src_local,
         named = False
     if not named:
         return {}
-    pending = (original.get("meta") or {}).get("upload_state") == "pending"
-    if not pending:
-        try:
-            pending = not (exists or storage.exists)(key)
-        except Exception:
-            pending = False
-    return {key: src_local} if pending else {}
+    return {key: src_local}
 
 
 def _stream_cloudflare_source(asset):
@@ -11485,8 +11487,8 @@ def _run_render_job(worker_db, job):
             asset_locals.update(_pending_original_aliases(
                 edl_row["json"], original, src_asset, src_local))
             if asset_locals:
-                print(f"[render {job_id}] the original is still uploading: "
-                      "windows that name it read the proxy", flush=True)
+                print(f"[render {job_id}] preview: windows that name the "
+                      "original read the proxy", flush=True)
         if proof_only:
             out_dur, requested_ranges, changed_ranges, mapped_verify_times = \
                 _render_changed_sections(

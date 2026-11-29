@@ -44,14 +44,24 @@ def test_a_pending_original_named_by_a_window_reads_the_local_proxy(tmp_path):
     assert got == {ORIGINAL: str(proxy)}
 
 
-def test_nothing_is_aliased_once_the_original_is_readable(tmp_path):
+def test_a_landed_original_named_by_a_window_still_reads_the_proxy(tmp_path):
+    """Ticket #77 (p6406, job 140821): a draft preview opened the landed
+    1.29 GB 4K original once per cutaway window and was OOM-killed. A
+    preview's windows read the local proxy whether or not the original landed.
+    """
     proxy = tmp_path / "proxy.mp4"
     proxy.write_bytes(b"x")
-    src_asset = {"storage_key": "proxies/6329/8e5f.mp4"}
+    src_asset = {"storage_key": "proxies/6406/8e5f.mp4"}
     landed = renderer._pending_original_aliases(
         _edl(), _original("ready"), src_asset, str(proxy),
         exists=lambda k: True)
-    assert landed == {}
+    assert landed == {ORIGINAL: str(proxy)}
+
+
+def test_nothing_is_aliased_when_it_should_not_be(tmp_path):
+    proxy = tmp_path / "proxy.mp4"
+    proxy.write_bytes(b"x")
+    src_asset = {"storage_key": "proxies/6329/8e5f.mp4"}
     # The render reads the original itself (approval, final): no alias.
     assert renderer._pending_original_aliases(
         _edl(), _original(), {"storage_key": ORIGINAL}, str(proxy)) == {}
