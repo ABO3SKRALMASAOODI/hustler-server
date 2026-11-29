@@ -945,6 +945,11 @@ def source_voice_gain(edl, t):
                       if v["start"] <= t <= v["end"])
 
 
+def is_ambience_bed(item):
+    """Fetched sound recordings use the SFX object namespace even when looped on the music lane."""
+    return isinstance(item, dict) and str(item.get("storage_key") or "").partition("/")[0] == "sfx"
+
+
 def source_gain_stretches(edl):
     """Combined dialogue-stem and volume gain on each kept source interval."""
     spans = sounding_volume(edl)

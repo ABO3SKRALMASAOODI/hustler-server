@@ -25,8 +25,8 @@ def test_upright_picture_keeps_the_input_raster_and_reaches_the_render(tmp_path,
     ctx.edl["keep"] = [[0, 2]]
 
     def read_sheet(_ctx, _name, _schema, _system, parts, **kwargs):
-        assert any(p.get("type") == "image_url" for p in parts)
-        return {"source_turn": -90, "keep_source_canvas": True, "asks": [
+        assert sum(p.get("type") == "image_url" for p in parts) == 4
+        return {"upright_view": "B", "correct_orientation": True, "keep_source_canvas": True, "asks": [
             {"kind": "edit", "said": "Make it upright and keep the source resolution."}]}, {}
 
     monkeypatch.setattr(asks, "_call", read_sheet)

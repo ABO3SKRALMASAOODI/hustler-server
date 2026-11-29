@@ -351,6 +351,27 @@ def matched_layer(mix, source, start, duration, rate=8000):
             "span_s": round(count/rate, 3)}
 
 
+def describe_layers(edl, measurements):
+    """Join measured stems to their actual recording and the gain control that placed them."""
+    from schemas import is_ambience_bed
+    items = {(lane, item.get("id")): item for lane in ("music", "sfx")
+             for item in edl.get(lane) or [] if isinstance(item, dict)}
+    described = []
+    for row in measurements or []:
+        lane = row.get("lane") or row.get("kind")
+        item = items.get((lane, row.get("id"))) or {}
+        row = dict(row, lane=lane, kind="recorded ambience" if lane == "music" and is_ambience_bed(item) else lane)
+        if item:
+            row.update(purpose=item.get("purpose"), storage_key=item.get("storage_key"), gain_db=item.get("gain_db"))
+            if row.get("relative_db") is not None and row["kind"] == "music" and item.get("gain_db") is not None:
+                # Fixed programme, linear gain: a dB of stem gain changes its
+                # level against the residual programme by the same amount.
+                row["gain_db_for_bed_10_db_under_programme"] = round(max(-60, min(12,
+                    item["gain_db"] - 10 - row["relative_db"])), 1)
+        described.append(row)
+    return described
+
+
 def layer_levels(path, edl, duration, resolve):
     """Measure music and SFX on their output clock using their actual source files."""
     rows = []
@@ -373,7 +394,7 @@ def layer_levels(path, edl, duration, resolve):
         except (subprocess.SubprocessError, OSError, ValueError) as exc:
             row["measurement_error"] = type(exc).__name__
         rows.append(row)
-    return rows
+    return describe_layers(edl, rows)
 
 
 def summary_line(qc):

@@ -89,6 +89,23 @@ def test_only_the_customer_can_supply_the_alternative(monkeypatch, written):
     assert ask["want"] == (want if written else request)
 
 
+def test_ambient_sound_beds_are_heard_and_counted_as_sound_effects():
+    edl = {"keep": [[0, 12]], "music": [
+        {"id": "mus1", "storage_key": "sfx/1/w.mp3", "start": 0, "end": 12, "purpose": "shore waves", "gain_db": -18},
+        {"id": "mus2", "storage_key": "music/1/song.mp3", "start": 0, "end": 12, "gain_db": -18}],
+        "sfx": [{"id": "sx1", "at": 4, "storage_key": "sound:pop", "dur_s": 1}]}
+    preview = {"audio_qc": {"layers": [{"id": "mus1", "kind": "music", "relative_db": -18.9},
+                                       {"id": "mus2", "kind": "music", "relative_db": 11.4}]}}
+    f = asks.facts(edl, preview)
+    assert f["sound_effects"] == 2
+    assert [m["id"] for m in f["music"]] == ["mus2"]
+    assert f["recorded_ambience"][0]["purpose"] == "shore waves"
+    assert "shore waves" in " ".join(asks.sound_layers(edl))
+    wave, song = f["measured_audio_layers"]
+    assert wave["kind"] == "recorded ambience" and wave["lane"] == "music"
+    assert song["gain_db_for_bed_10_db_under_programme"] == -39.4
+
+
 def test_the_ledger_is_one_model_call(monkeypatch):
     seen = {}
 
