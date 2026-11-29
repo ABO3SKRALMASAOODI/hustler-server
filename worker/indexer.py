@@ -910,7 +910,7 @@ def run_index_job(worker_db, job):
                     try:
                         from score import preparation
                         prep_index = VideoIndex(
-                            video=VideoInfo(duration=info["duration"], fps=info["fps"],
+                            video=VideoInfo(display_rotation=info.get("display_rotation"), duration=info["duration"], fps=info["fps"],
                                             width=info["width"], height=info["height"],
                                             has_audio=info["has_audio"],
                                             vfr_normalized=info["vfr"]),
@@ -1082,7 +1082,7 @@ def run_index_job(worker_db, job):
         # 9. Assemble + persist the index
         speakers = len({w.speaker for w in words if w.speaker is not None})
         index = VideoIndex(
-            video=VideoInfo(duration=info["duration"], fps=info["fps"],
+            video=VideoInfo(display_rotation=info.get("display_rotation"), duration=info["duration"], fps=info["fps"],
                             width=info["width"], height=info["height"],
                             has_audio=info["has_audio"],
                             vfr_normalized=info["vfr"]),
@@ -1373,7 +1373,7 @@ def _run_clip_index(worker_db, job, asset):
 
         speakers = len({w.speaker for w in words if w.speaker is not None})
         index = VideoIndex(
-            video=VideoInfo(duration=info["duration"], fps=info["fps"] or 0.0,
+            video=VideoInfo(display_rotation=info.get("display_rotation"), duration=info["duration"], fps=info["fps"] or 0.0,
                             width=info["width"], height=info["height"],
                             has_audio=info["has_audio"],
                             vfr_normalized=bool(streamed_source and info["vfr"])),

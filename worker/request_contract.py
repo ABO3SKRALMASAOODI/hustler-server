@@ -147,6 +147,12 @@ Logo visibility and semantic visual coverage remain requirements even when no
 single EDL lane can express them (lanes=[]). A request to change one element
 does not freeze every other lane. Do not turn 'no generic effects' into a ban
 on all effects. Use output_count only for explicitly separate deliverables.
+Read the extent of a continuous treatment from its stated boundaries. An
+unqualified request to freeze the screen while the soundtrack plays asks for
+one held picture over that soundtrack. A freeze on a named reaction, caption
+or beat is local to that moment. Choosing the picture does not set the hold's
+duration. Record a return to moving footage only when the customer asks for a
+local effect or gives its end.
 A request that seems unclear or conflicting is still read, never parked: the
 latest words win over older ones, and between readings of the same message
 record the most plausible one with mode=edit, naming in the requirement's
