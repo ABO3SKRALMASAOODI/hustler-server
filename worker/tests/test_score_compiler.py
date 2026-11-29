@@ -659,6 +659,63 @@ def test_raw_items_with_loose_fields_still_compile(it):
         check(r)
 
 
+@pytest.mark.parametrize("item", [
+    {"kind": "shot", "f": [60.0, 70.0], "pic": "bin:2", "for": "w6"},
+    {"kind": "shot", "f": [60.0, 64.0], "pic": "main", "op": [1, .5, .5, 1]},
+    {"kind": "card", "f": [60.5, 70.2], "pic": "bin:2", "w": .6, "h": .4},
+    {"kind": "card", "f": ["60", "70"], "pic": "bin:2", "w": .6, "h": .4},
+])
+@pytest.mark.parametrize("govern", [False, True])
+def test_raw_items_on_loose_frames_are_placed_on_whole_frames(monkeypatch, item, govern):
+    monkeypatch.setattr(S, "GOVERN", govern)
+    idx = talk_index(33.0)
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n'
+                 + json.dumps({"k": "item", "id": "x1", **item}) + "\n", idx)
+    x1 = [i for i in r.l1["items"] if str(i["id"]).split(".")[0] == "x1"]
+    assert x1 or (govern and item["kind"] == "card")        # the governor drops a card no line earned; it never crashes
+    assert all(isinstance(i["f"][0], int) and isinstance(i["f"][1], int) for i in x1)
+
+
+@pytest.mark.parametrize("loose", [
+    {"x": "center"}, {"rot": "-2deg"}, {"radius": "small"}, {"shadow": {"dy": "a"}}, {"shadow": True},
+    {"border": 2}, {"border": True}, {"op": "half"}, {"pic": "plate", "x": None, "y": None},
+])
+@pytest.mark.parametrize("govern", [False, True])
+def test_raw_cards_with_loose_geometry_compile_and_lower(monkeypatch, tmp_path, loose, govern):
+    from PIL import Image
+    from score import lower
+    monkeypatch.setattr(S, "GOVERN", govern)
+    (tmp_path / "bin").mkdir()
+    Image.new("RGB", (64, 48), "#336699").save(tmp_path / "bin" / "2.jpg")
+    item = {"k": "item", "kind": "card", "id": "x1", "at": "w5..w15", "for": "w6", "pic": "bin:2", "w": .6, "h": .4, **loose}
+    item = {k: v for k, v in item.items() if v is not None}
+    r = compile_('{"k":"film","fps":30}\n{"k":"b","id":"a0","w":"0-60"}\n' + json.dumps(item) + "\n", talk_index(33.0))
+    cards = [i for i in r.l1["items"] if i["id"] == "x1"]
+    if cards:
+        ov = lower.lower_cards(r.l1, str(tmp_path), lower.Bake(str(tmp_path)) if hasattr(lower, "Bake") else None, {})
+        assert any(o["id"] == "cd.x1" for o in ov)
+
+
+def test_a_card_of_the_take_cuts_with_the_voice_when_it_is_lowered():
+    from types import SimpleNamespace
+    from score import lower
+    idx = talk_index(33.0)
+    item = {"k": "item", "kind": "card", "id": "x1", "at": "w5..w25", "pic": {"src": "main", "crop": [0.0, 0.6, 1.0, 0.9]}, "w": 0.9, "h": 0.2,
+            "x": 0.5, "y": 0.8}
+    r = compile_(CUT_VOICE + json.dumps(item) + "\n", idx)
+    check(r)
+    card, = [i for i in r.l1["items"] if i["k"] == "card" and i["id"] == "x1"]
+    ovs = [o for o in lower.lower_cards(r.l1, os.getcwd(), SimpleNamespace(locals={}), {}) if o["id"].split(".j")[0] == "cd.x1"]
+    assert len(ovs) >= 2                                            # the voice was cut inside the card: so is the card
+    fps = r.l1["fps"]
+    for o in ovs:
+        f = round(o["start"] * fps)
+        s = next(s for s in r.l1["spine"] if s["f"][0] <= f < s["f"][1])
+        assert abs(o["source_start_s"] - lower.source_at(s, f, fps)) < 0.05
+    assert abs(sum(o["duration_s"] for o in ovs) - (card["f"][1] - card["f"][0]) / fps) < 0.05
+    assert all(o["duration_s"] >= lower.OV_MIN_S - 1e-6 for o in ovs)
+
+
 @pytest.mark.parametrize("pic", ["", [], 5, True, "plate"])
 def test_raw_card_with_no_readable_picture_is_its_plate(pic):
     idx = talk_index(33.0)

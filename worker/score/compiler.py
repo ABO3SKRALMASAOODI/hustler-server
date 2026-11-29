@@ -5423,6 +5423,64 @@ def _raw_src(v):
     return None, None
 
 
+def _raw_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _raw_motion(v, default):
+    """A number, or a list of numbers one per frame; anything else is the default."""
+    if _raw_num(v):
+        return float(v)
+    if isinstance(v, (list, tuple)) and v and all(_raw_num(x) for x in v):
+        return [float(x) for x in v]
+    return default
+
+
+RAW_SHADOW = {"dx": 0.006, "dy": 0.01, "blur": 0.02, "a": 0.5}      # make_card's own shadow
+RAW_BORDER = {"w": 0.012, "c": "#FFFFFF"}                         # and its border
+
+
+def raw_card_geometry(it):
+    """A raw card's geometry in the numbers the lowering draws with. A value it cannot read takes make_card's
+    default, so a loose field on the Director's card never takes the film down (lower_cards and bake.card read
+    x, y, rot, op, radius, shadow and border as numbers)."""
+    for k, dv in (("w", 0.5), ("h", 0.5)):                       # lower_cards' own default size
+        if k in it and _raw_fraction(it[k], None) is None:
+            it[k] = dv
+    it["x"] = _raw_motion(it.get("x"), 0.5)
+    it["y"] = _raw_motion(it.get("y"), 0.42)
+    for k in ("rot", "op"):
+        if k in it:
+            v = _raw_motion(it[k], None)
+            if v is None:
+                it.pop(k)
+            else:
+                it[k] = v
+    if "radius" in it:
+        r = it["radius"]
+        if _raw_num(r) and 0 <= r < 0.5:
+            it["radius"] = float(r)
+        else:
+            it.pop("radius")
+    if "shadow" in it:
+        sh = it["shadow"]
+        if isinstance(sh, dict):
+            sh = {k: float(v) for k, v in sh.items() if k in RAW_SHADOW and _raw_num(v)}
+            it["shadow"] = {**RAW_SHADOW, **sh}
+        elif sh is True:
+            it["shadow"] = dict(RAW_SHADOW)
+        else:
+            it.pop("shadow")
+    if "border" in it:
+        bd = it["border"]
+        if isinstance(bd, dict) and _raw_num(bd.get("w")):
+            it["border"] = {"w": float(bd["w"]), "c": bd.get("c") if isinstance(bd.get("c"), str) else RAW_BORDER["c"]}
+        elif bd is True or (_raw_num(bd) and 0 < bd < 0.2):
+            it["border"] = dict(RAW_BORDER, w=float(bd) if _raw_num(bd) and bd is not True else RAW_BORDER["w"])
+        else:
+            it.pop("border")
+
+
 def place_raw_picture(ctx, it, kind, ref, a, z):
     """A raw shot goes where a beat's shot of the same picture goes (emit_ref: a shot of the voice crosses a jump
     in the spine as a jump cut and stays in lip sync, main@kN follows the voice inside its shot). A raw card is one
@@ -5446,9 +5504,6 @@ def place_raw_picture(ctx, it, kind, ref, a, z):
         carve(ctx, a, z, [{**sub_item(full, s["f"][0], s["f"][1], s["id"]), **s} for s in shots])
         return
     w, h = _raw_fraction(it.get("w"), 0.5), _raw_fraction(it.get("h"), 0.5)      # lower_cards' own default size
-    for k, v in (("w", w), ("h", h)):
-        if k in base and _raw_fraction(base[k], None) is None:
-            base[k] = v                 # a size the lowering cannot read is the card's default size
     src = None
     if t0 is not None:
         src = [t0, t1 if t1 is not None else t0 + n / ctx.fps]
@@ -5505,20 +5560,18 @@ def run_raw(ctx, lines):
                 it["v"] = "a"
             it.setdefault("role", "big")
             it.setdefault("on", it["f"][0])
+        if kind == "card":
+            raw_card_geometry(it)
         if kind in ("shot", "card"):
             # the item's `for` is the line a camera step on the take answers, as a beat pic's `for` is
             ref = raw_picture(ctx, dict(it, **({"for": raw["for"]} if raw.get("for") is not None else {})), kind, raw["id"])
             if ref is not None:
-                place_raw_picture(ctx, it, kind, ref, a, z)
+                place_raw_picture(ctx, it, kind, ref, it["f"][0], it["f"][1])      # the frames as normalised above
                 continue
             # drawn as written: its key is one word every later pass can read (a list or object here was the crash)
             pic = it.get("pic")
             first = pic[0] if isinstance(pic, list) and pic else pic
             it["pic"] = first if isinstance(first, str) and first.strip() else None
-            if kind == "card":
-                for k, dv in (("w", 0.5), ("h", 0.5)):     # lower_cards' own default size
-                    if k in it and _raw_fraction(it[k], None) is None:
-                        it[k] = dv
         if kind == "shot":
             carve(ctx, it["f"][0], it["f"][1], [it])
             continue

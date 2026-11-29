@@ -614,6 +614,21 @@ def lower_cards(l1, work, bake, rep):
             rep["cards_too_short"] = rep.get("cards_too_short", 0) + 1
             continue
         asset = assets.get(it.get("pic"))
+        runs = card_runs(l1, it, fps) if asset is not None and asset.get("kind") == "video" else None
+        if runs:
+            # a card of the take that starts where the voice is stays with the voice: one overlay per stretch of
+            # the spine, so across a speech edit it cuts with the voice (p6329's subtitle strip ran 43 s behind)
+            bake.locals[it["pic"]] = os.path.join(work, asset["path"])
+            rep["video_cards_on_voice"] = rep.get("video_cards_on_voice", 0) + 1
+            for k, (p, q, t0) in enumerate(runs):
+                piece = card_piece(it, p, q)
+                ov = {"id": f"cd.{it['id']}" + (f".j{k}" if k else ""), "start": r2(p / fps), "duration_s": r2((q - p) / fps),
+                      "asset_key": it["pic"], "kind": "video", "scale": round(float(it.get("w", 0.5)), 4), "source_start_s": r2(t0)}
+                c = still_crop(piece)
+                if c:
+                    ov["source_crop"] = c
+                out.append(card_motion(ov, piece, fps))
+            continue
         ov = {"id": f"cd.{it['id']}", "start": r2(a / fps), "duration_s": r2((b - a) / fps)}
         if asset is None or asset.get("kind") == "image":
             key, width = bake.card(it, W, H, work, asset)
@@ -625,23 +640,68 @@ def lower_cards(l1, work, bake, rep):
             if c:
                 ov["source_crop"] = c
             rep["video_cards_plain"] = rep.get("video_cards_plain", 0) + 1
-        for name, key_ in (("x", "x"), ("y", "y"), ("op", "opacity"), ("rot", "rotation")):
-            v = it.get(name)
-            if v is None:
-                continue
-            if animated(v):
-                ov[key_] = curve(v, fps)
-            else:
-                v = v[0] if isinstance(v, (list, tuple)) else v
-                if not (name == "op" and float(v) >= 0.999) and not (name == "rot" and not v):
-                    ov[key_] = float(v)
-        s = it.get("s")
-        if animated(s) and "scale" in ov:
-            base = ov["scale"]
-            ov["scale"] = [{"t": k["t"], "v": round(k["v"] * base, 4)} for k in curve(s, fps)]
-        ov["z_index"] = int(min(max(2 + int(it.get("z", 0)), -1000), 1000))
-        out.append(ov)
+        out.append(card_motion(ov, it, fps))
     return out
+
+
+CARD_LISTS = ("x", "y", "op", "rot", "s", "crop")
+
+
+def card_runs(l1, it, fps):
+    """A card of the upload whose first frame shows what the spine plays there, cut where the spine is cut:
+    [(a, b, source_start_s)], or None when the card is not on the voice or never crosses a cut. A stretch too
+    short for an overlay plays on from the one before it."""
+    a, b = it["f"]
+    if it.get("pic") != "main" or not isinstance(it.get("src"), (list, tuple)) or not on_spine(l1, it, fps):
+        return None
+    runs = []
+    for s in sorted(l1.get("spine") or [], key=lambda s: s["f"][0]):
+        p, q = max(a, s["f"][0]), min(b, s["f"][1])
+        if q > p:
+            runs.append([p, q, source_at(s, p, fps)])
+    if len(runs) < 2 or runs[0][0] != a or runs[-1][1] != b or any(x[1] != y[0] for x, y in zip(runs, runs[1:])):
+        return None
+    merged = []
+    for r in runs:
+        if merged and (r[1] - r[0]) / fps < OV_MIN_S:
+            merged[-1][1] = r[1]
+        elif merged and (merged[-1][1] - merged[-1][0]) / fps < OV_MIN_S:
+            merged[-1] = [merged[-1][0], r[1], max(0.0, r[2] - (r[0] - merged[-1][0]) / fps)]
+        else:
+            merged.append(r)
+    return [tuple(r) for r in merged] if len(merged) > 1 else None
+
+
+def card_piece(it, p, q):
+    """The frames [p, q) of a card, its per-frame lists cut to match."""
+    a, b = it["f"]
+    n = b - a
+    out = dict(it, f=[p, q])
+    for k in CARD_LISTS:
+        v = it.get(k)
+        if isinstance(v, list) and len(v) == n and (k != "crop" or (v and isinstance(v[0], list))):
+            out[k] = v[p - a:q - a]
+    return out
+
+
+def card_motion(ov, it, fps):
+    """A card overlay's position, opacity, rotation, scale and depth from its item."""
+    for name, key_ in (("x", "x"), ("y", "y"), ("op", "opacity"), ("rot", "rotation")):
+        v = it.get(name)
+        if v is None:
+            continue
+        if animated(v):
+            ov[key_] = curve(v, fps)
+        else:
+            v = v[0] if isinstance(v, (list, tuple)) else v
+            if not (name == "op" and float(v) >= 0.999) and not (name == "rot" and not v):
+                ov[key_] = float(v)
+    s = it.get("s")
+    if animated(s) and "scale" in ov:
+        base = ov["scale"]
+        ov["scale"] = [{"t": k["t"], "v": round(k["v"] * base, 4)} for k in curve(s, fps)]
+    ov["z_index"] = int(min(max(2 + int(it.get("z", 0)), -1000), 1000))
+    return ov
 
 
 # ------------------------------------------------------------------ flashes
