@@ -54,7 +54,7 @@ def prepare(items, edl, width, height, fps, workdir, fetch, input_args,
     # Keep the original enable bounds. A frame-grid timestamp rounded to
     # decimal text can be a fraction of a nanosecond later than that frame
     # and incorrectly expose the base picture for one frame after a gap.
-    windows = [(a/fps, b/fps) for a, b, owner in pieces if owner is not None]
+    windows = [(a, b) for a, b, owner in pieces if owner is not None]
     try:
         for n, (a, b, owner) in enumerate(pieces):
             duration = (b-a)/fps
@@ -85,7 +85,7 @@ def prepare(items, edl, width, height, fps, workdir, fetch, input_args,
                 chain += look_chain(edl, float(item['start']), dur)
                 # Grade/texture clocks above remain relative to the authored
                 # shot, including a shot partially hidden by a later layer.
-                elapsed = (a - round(float(item['start'])*fps)) / fps
+                elapsed = (a - first_frame_at(item['start'], fps)) / fps
                 chain += [f'setpts=PTS-{elapsed:.9f}/TB']
             # Overlay framesync holds the preceding source frame. Nearest
             # rounding can advance a VFR source across an internal cut.

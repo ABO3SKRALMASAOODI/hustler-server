@@ -6843,7 +6843,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         if item.get('_cover_windows') is not None:
             # This internal input already contains the authored per-shot
             # crop and look. Gaps expose the original picture, never black.
-            enabled = '+'.join(f'gte(n,{first_frame_at(a,fps)})*lt(n,{first_frame_at(b,fps)})'
+            enabled = '+'.join(f'gte(n,{a})*lt(n,{b})'
                                for a, b in item['_cover_windows']) or '0'
             # Like a normal cutaway, keep its last frame through a
             # fractional-rate framesync handoff. EOF must not reveal the
