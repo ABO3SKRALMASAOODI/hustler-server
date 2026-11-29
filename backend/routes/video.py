@@ -494,7 +494,7 @@ def _parse_act(raw):
 
 
 def _concierge_reply(stage, history, attachments, index_error=None,
-                     can_act=False, tray_count=0):
+                     can_act=False, tray_count=0, edit_tools=()):
     """LLM-authored reply for chat while no indexed main video exists yet.
     stage: 'indexing' | 'index_failed' | 'no_video'.
 
@@ -555,8 +555,10 @@ def _concierge_reply(stage, history, attachments, index_error=None,
         made_from = ("AI-generated and/or uploaded"
                      if (_image_gen_enabled() or _video_gen_enabled())
                      else "uploaded")
-        state = ("No main video is uploaded yet — but they do NOT need one to "
-                 "start. The studio is a blank canvas: they build a program "
+        state = ("No main video has finished arriving at the server yet. The user may "
+                 "already be transferring it. For a request about incoming footage, "
+                 "confirm the saved brief will run when analysis finishes. They can also "
+                 "start on a blank canvas: they build a program "
                  f"from {made_from} images, clips and sounds, "
                  "in any order, and can add a main video whenever they want "
                  "(or never).")
@@ -593,120 +595,14 @@ def _concierge_reply(stage, history, attachments, index_error=None,
         "You have not edited, rendered, analyzed or looked at anything "
         "yet — never claim or imply that you did.",
     ]
-    if stage == "no_video":
-        # Transcript-based editing and speed ramps are the two things that
-        # genuinely need a main video (both address its source timeline);
-        # everything else is available now, once content is on the canvas,
-        # or never.
-        facts.append(
-            "Once a video WITH SPEECH is in the program, transcript-based "
-            "editing also unlocks: cutting silences and bad takes, word-timed "
-            "captions (including karaoke), censoring on-screen text, and "
-            "speed ramps / slow motion (speed changes address the main "
-            "video's own timeline, so they need one). Once any visual "
-            "content is on the canvas you can also layer image or clip "
-            "overlays over it (picture-in-picture, a corner logo — silent, "
-            "not motion-tracked) and text / motion-graphics templates. "
-            "Regardless, you canNOT do true crossfades that overlap two "
-            "shots' footage, motion-track a sticker or graphic onto a "
-            "moving object, place text behind the subject, choose a "
-            "different transition style per cut, or use custom uploaded "
-            "fonts (there is a built-in font menu)"
-            + ("" if _video_gen_enabled() else
-               ", and you canNOT generate moving VIDEO footage")
-            + ". If they ask about something not covered here, say you're not "
-            "sure it's supported rather than promising it.")
-        if _url_fetch_enabled():
-            facts.append(
-                "They can bring their video by pasting its LINK into this "
-                "chat instead of uploading (YouTube, Vimeo, TikTok, "
-                "Instagram, X, Twitch, Loom, a Google Drive or Dropbox FILE "
-                "link, or a direct .mp4/.mov link): it is imported as their "
-                "main video and analyzed automatically. Never say links "
-                "can't be imported. A shared FOLDER link (Google Drive or "
-                "Dropbox folder) has no single video in it: ask them to paste "
-                "each file's own link, or to upload the files.")
-    else:
-        # The can-do list is EXHAUSTIVE by contract (the closing sentence
-        # says so), so every round-35 capability the agent actually has must
-        # appear here or the concierge actively denies it — the same
-        # two-surfaces-disagreeing failure the provider gates prevent.
-        facts.append(
-            "Once a video is ready you can: cut silences and bad takes, add "
-            "word-timed captions (including karaoke word-pop styles), add "
-            "background music or voiceover (music can duck smoothly under "
-            "speech, dipping and swelling with the voice), use ONLY the "
-            "sound of a video they upload — a TikTok, Reel or YouTube "
-            "download works as the song and its picture never appears in "
-            "the edit, so they never have to convert it to an audio file "
-            "themselves, drop one-shot "
-            "sound effects (whooshes, impacts, risers, clicks, dings) on "
-            "exact moments"
-            + (" — real recorded sounds found on the web on demand"
-               if _sfx_search_enabled() else " from the user's uploads")
-            + ", change playback speed on chosen parts of the video (speed "
-            "ramps, timelapse, slow motion — slow motion repeats frames, so "
-            "below about 0.6x it visibly steps rather than staying fluid), "
-            "overlay uploaded images or clips on top of the video as "
-            "picture-in-picture, b-roll or a logo (video overlays are "
-            "silent, and overlays do not track moving objects), add text "
-            "and motion-graphics templates (title, subtitle, lower third, "
-            "callout, big number, quote, chapter) with entrance/exit "
-            "animations including typewriter — or none at all for an "
-            "instant appear/disappear, zooms (including smooth Ken "
-            "Burns style and punch-ins aimed at a chosen spot in the "
-            "frame), transitions at every cut in 7 styles (dip to black or "
-            "white, whip left/right, zoom punch, glitch, flash), fades, "
-            "color-grade presets plus continuous custom color controls "
-            "(exposure, contrast, saturation, temperature, tint), windowed "
-            "finishing effects (film grain, vignette, glow, chromatic "
-            "aberration, dream blur, VHS, flash, camera shake), analyze "
-            "the real audio's beat grid and the speaker's vocal stress to "
-            "align cuts to the music's beat, punch in on emphasized words "
-            "and lay an automatic sound-design pass, apply a whole "
-            "coordinated look in one request, master the final mix to the "
-            "-14 LUFS social loudness target, vertical/square/portrait "
-            "reframing, blur/pixelate/black-out a fixed region to censor "
-            "burned-in usernames, watermarks or on-screen text, and splice "
-            "uploaded clips or images into the video full-frame"
-            + (", record a live WEBSITE as real video from its address — "
-               "either a scrolling pan of the page or a driven walkthrough "
-               "with a visible cursor clicking through the product, which "
-               "gets cut into a showcase with the clicks zoomed and sounded"
-               if _web_record_enabled() else "")
-            + (", and download a video, song or image from a LINK they paste "
-               "(direct file links and YouTube/TikTok/Vimeo/SoundCloud pages) "
-               "and put it straight into the edit"
-               if _url_fetch_enabled() else "")
-            + (", and generate short AI video clips by animating an uploaded still image. "
-               "This is NEW animation, not original-motion character replacement. A checked "
-               "clip can replace the picture over existing speech without extending the edit"
-               if _video_gen_enabled() else "")
-            + ((", and generate images with AI from a text description"
-                + (", or by restyling a frame of their video or an uploaded "
-                   "image (e.g. giving a character a new hairstyle)"
-                   if _image_edit_enabled() else "")
-                + " — which get spliced in as full-frame still moments. You "
-                  "canNOT: "
-                + ("" if _image_edit_enabled() else
-                   "restyle or edit an existing frame or photo (only generate a "
-                   "fresh image from a description), ")
-                + ("generate or alter MOVING footage (AI images land as "
-                   "still-frame moments, not tracked effects), do"
-                   if not _video_gen_enabled() else "do"))
-               if _image_gen_enabled() else
-               (". You canNOT: generate still images from nothing, do"
-                if _video_gen_enabled() else
-                ". You canNOT: generate footage or images from nothing, "
-                "do"))
-            + " true crossfades that overlap two shots' footage (transitions "
-            "animate around the cut but never blend both sides), motion-"
-            "track a sticker or graphic onto a moving object, place text "
-            "behind the subject, choose a different transition style per "
-            "cut (one style applies to every junction), or use custom "
-            "uploaded fonts (there is a built-in font menu). These two "
-            "lists are exhaustive — if they ask about anything not on them, "
-            "say you're not sure it's supported yet rather than promising it.")
+    if edit_tools:
+        facts.append("Editing tools currently published by the worker, available "
+                     "when their media is ready: " + ", ".join(edit_tools) +
+                     ". Explain the relevant capability in the user's language.")
+    if gen_now and stage != "no_video":
+        facts.append("Available media services: " + ", ".join(gen_now))
+    if _url_fetch_enabled():
+        facts.append("A single supported video link can also be imported.")
     if attachments:
         facts.append("Attached to this message and saved for the edit: " +
                      "; ".join(f"{a['kind']} "
@@ -727,7 +623,8 @@ def _concierge_reply(stage, history, attachments, index_error=None,
             "`reply` is a short one-line acknowledgement of what you're "
             "starting (plain text, no markdown). Set act=false for greetings, "
             "thanks or questions — then `reply` answers them in 1-2 sentences. "
-            "NEVER set act=true for something the FACTS say is unavailable.")
+            "A request to edit footage that is still arriving is saved for the "
+            "index worker. For that return act=false and acknowledge the request.")
     else:
         system += (
             "\nReply to the user's last message naturally in 1-3 short "
@@ -5388,6 +5285,18 @@ def post_message(user_id, project_id, data=None):
                 if trial_url_job:
                     concierge = None
 
+        elif defer_until_index and not indexed:
+            # Persist the acknowledgment beside the saved user message. The
+            # index worker only consumes unhandled user IDs, once, on ready.
+            text_wait = ("Your video is being analyzed. Your edit will start "
+                         "as soon as it is ready." if original else
+                         "Your edit request is saved. It will start as soon "
+                         "as your upload finishes analysis.")
+            cur.execute("""INSERT INTO chat_messages (session_id, role, content, meta)
+                           VALUES (%s, 'assistant', %s, %s)""",
+                        (p["chat_session_id"], text_wait, Json({
+                            "kind": "index_wait", "request_message_id": message_id})))
+
         elif indexed:
             # A free-trial turn runs on the Claude lane in the executors and
             # needs no OpenAI key here; without the Claude lane the worker
@@ -5461,6 +5370,17 @@ def post_message(user_id, project_id, data=None):
                                              message_id=message_id))
 
     if concierge is not None:
+        # The catalog reader uses the Flask application context, which the
+        # background concierge thread does not inherit.
+        from routes.mcp import _catalog
+        try:
+            catalog = _catalog() or {}
+        except psycopg2.Error:
+            catalog = {}
+        concierge["edit_tools"] = sorted({
+            spec["function"]["name"] for spec in catalog.get("tools", ())
+            if (spec.get("function") or {}).get("name")
+            and spec["function"]["name"] not in _RETIRED_GENERATION_TOOLS})
         # The model call runs in a thread with its own DB connection — the
         # backend has only 3 sync gunicorn workers serving everything, so a
         # 14s completion must never occupy one. The studio's 2s poll picks
@@ -5570,7 +5490,7 @@ def _concierge_respond(db_url, project_id, ctx, attachments):
             reply, reply_meta, llm_rec, act = _concierge_reply(
                 ctx["stage"], ctx["history"], attachments,
                 index_error=ctx.get("index_error"), can_act=ctx.get("can_act"),
-                tray_count=ctx.get("tray_count") or 0)
+                tray_count=ctx.get("tray_count") or 0, edit_tools=ctx.get("edit_tools", ()))
         conn = psycopg2.connect(db_url, cursor_factory=RealDictCursor)
         try:
             cur = conn.cursor()

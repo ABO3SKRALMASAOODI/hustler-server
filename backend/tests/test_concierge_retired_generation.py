@@ -64,7 +64,8 @@ def _system_prompt(monkeypatch, stage="no_video"):
     v._concierge_reply(stage, [{"role": "user", "content":
                                 "Can Valmera generate genuinely moving video "
                                 "clips from these five photos?"}], [],
-                       can_act=stage == "no_video")
+                       can_act=stage == "no_video",
+                       edit_tools=["set_junction", "enhance_video"])
     return seen[0]
 
 
@@ -82,5 +83,7 @@ def test_configured_video_matches_restored_worker_tool(monkeypatch):
 
 def test_ready_project_list_matches_available_video(monkeypatch):
     system = _system_prompt(monkeypatch, stage="ready")
-    assert "generate short AI video clips" in system
+    assert "animate a still image into a moving clip" in system
+    assert "set_junction, enhance_video" in system
+    assert "cannot do true crossfades" not in system.lower()
     assert "canNOT: generate footage or images from nothing" not in system
