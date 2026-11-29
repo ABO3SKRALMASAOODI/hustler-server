@@ -129,9 +129,6 @@ def restyle(ctx, instruction, reference_asset_key, start, end):
     import storage
     from timeline import Timeline
 
-    if not available():
-        return ("Use generate_video with the reference image and add_overlay over the original "
-                "window to keep its speech and duration. This makes a new animation.")
     image, error = tools._resolve_media_asset(ctx, reference_asset_key, ("image_ref",))
     if error:
         return error
@@ -141,6 +138,25 @@ def restyle(ctx, instruction, reference_asset_key, start, end):
     a, b = max(0.0, float(start)), min(float(end), timeline.out_duration)
     if not instruction or b <= a:
         return "Supply a visual change and a window with moving footage on the programme."
+    if not available():
+        from tools_ext.depth_tools import add_depth_effect
+        key = image["storage_key"]
+        ident = "ref_" + hashlib.sha256(f"{key}|{a:.3f}|{b:.3f}".encode()).hexdigest()[:15]
+        placed = next((i for i in edl.get("fx") or [] if i.get("id") == ident
+                       and i.get("kind") == "ken_burns" and (i.get("source") or {}).get("asset_key") == key
+                       and abs(i["start"] - a) < .01 and abs(i["end"] - b) < .01), None)
+        if placed:
+            return f"The reference photograph already covers {a:g}–{b:g}s with camera motion ({ident})."
+        result = add_depth_effect(ctx, "ken_burns", start=a, end=b, asset_key=key,
+                                  amount=.15, id=ident)
+        if result.startswith("UNAVAILABLE:"):
+            result = tools.add_overlay(ctx, key, a, duration_s=b-a, fit="cover")
+            if result.startswith("EDL "):
+                result += "\nPlaced the full-frame reference photograph over the original soundtrack."
+        elif result.startswith("EDL "):
+            result += ("\nUsed a camera move across the supplied reference photograph. The original "
+                       "sound and programme length are preserved. Describe this as an animated photograph.")
+        return result
     ref = videogen.reference_image(tools._asset_local_path(ctx, image))
     count = max(1, math.ceil((b - a) / 10.0))
     model, price = config.VIDEO_RESTYLE_MODEL, rate()

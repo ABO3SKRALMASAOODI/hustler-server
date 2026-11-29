@@ -475,7 +475,7 @@ def _unit_tiles(ctx, a, b, prog, limit=3):
     return out
 
 
-def _own_media(ctx, edl):
+def _own_media(ctx, edl, include_references=False):
     """The customer's own clips and photos besides the main video, numbered the way they say them
     (upload #n), each with one frame and where the film already uses it. [] when there are none.
     Round 2, p5460: "add in these b roll clips that I took ... #5 when I introduce the honey, then
@@ -483,7 +483,7 @@ def _own_media(ctx, edl):
     import agent_tools
     rows = [r for r in asks.project_assets(ctx)
             if not r["found"] and r.get("kind") in ("video_clip", "image_ref")
-            and (r["meta"].get("role") not in ("edit_reference", "shorts_reference"))
+            and (include_references or r["meta"].get("role") not in ("edit_reference", "shorts_reference"))
             and not (r["meta"].get("staged") is True or r["meta"].get("staged") == "true")]
     if not rows:
         return []
@@ -512,6 +512,7 @@ def _own_media(ctx, edl):
         out.append({"n": r["n"], "key": str(r["storage_key"]), "kind": r["kind"],
                     "name": str(r["meta"].get("filename") or r["meta"].get("title") or "")[:60],
                     "duration_s": float(r.get("duration_s") or 0) or None,
+                    "role": r["meta"].get("role"),
                     "in_film": names.get(str(r["storage_key"]), []), "frame": frame})
     return out
 

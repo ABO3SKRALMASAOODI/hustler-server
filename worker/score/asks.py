@@ -446,9 +446,11 @@ LEDGER_SCHEMA = {
                   "description": "The picture shape of the film this request delivers when start is upload. first_cut when they ask for a vertical or short-form social film (a short, a reel, a TikTok, a story) or name the first cut's shape; upload when they name their video's own shape, or want a long film of the upload (a full edit, a condensed talk, lecture or presentation, a film minutes long), where the upload's own frame keeps what is on screen (projected slides, a board, several people) whole. first_cut when start is current."},
         "asks": {"type": "array", "maxItems": 24, "items": {
             "type": "object", "additionalProperties": False,
-            "required": ["id", "said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices", "write_tool"],
+            "required": ["id", "said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices", "write_tool", "source_assets"],
             "properties": {
                 "id": {"type": "string", "description": "a1, a2, ..."},
+                "source_assets": {"type": "array", "items": {"type": "string"},
+                                  "description": "Exact uploaded asset keys that supply this ask. Inspect the labeled pictures and identify which shows the requested look. Empty if none."},
                 "devices": {"type": "array", "items": {"type": "string", "enum": ["flash", "zoom", "sfx"]},
                             "description": "Devices this ask wants added or retained. Exclude devices it asks to avoid or remove."},
                 "write_tool": {"type": "string", "description": "The Studio write that can build this ask. For example add_voiceover takes script and locale, erase_region takes a source rectangle and replacement spelling, add_motion_graphic can draw el_doodle pencil/crayon marks or build a phrase card, add_freeze_frame holds a frame, add_zoom moves the camera, add_sfx places sound. Choose another exact editing tool when appropriate. Empty for asks already met, keeping or answering."},
@@ -527,9 +529,17 @@ def build(ctx, request, history=None, edl=None):
         "The current film, digest (id then what it is):\n" + text,
     ])
     from . import patch
-    own = patch._own_media(ctx, edl)
+    own = patch._own_media(ctx, edl, True)
     inventory = [{k: v for k, v in r.items() if k != "frame"} for r in own]
     content += "\nAvailable customer uploads (including unused/new assets):\n" + json.dumps(inventory, ensure_ascii=False)
+    import agent_tools
+    content += "\nStudio timeline writes (use the exact name in write_tool): " + ", ".join(sorted(agent_tools.WRITE_TOOLS))
+    if any(row.get("kind") == "image_ref" for row in own):
+        content += ("\nFor an uploaded look the customer wants shown in place of the original, "
+                    "restyle_video takes its reference_asset_key and a programme window, keeps the "
+                    "speech and timing, and can animate the reference photograph locally. "
+                    "A reference supplied only to study the style stays off screen. State which "
+                    "picture supplies the look and what you can see in it.")
     track_titles = []
     if edl.get("music"):
         import music_library
@@ -602,7 +612,9 @@ def settle(value, edl, usage=None):
     for n, a in enumerate(value.get("asks") or [], 1):
         if not isinstance(a, dict):
             continue
-        a = {k: a.get(k) for k in ("said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices", "write_tool")}
+        a = {k: a.get(k) for k in ("said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices", "write_tool", "source_assets")}
+        a["source_assets"] = [key for key in (a.get("source_assets") or [])
+                              if any(row["key"] == key for row in own)]
         a["id"] = f"a{n}"
         a["kind"] = a["kind"] if a["kind"] in ("film", "change", "edit", "keep", "answer") else "edit"
         a["span"] = a["span"] if a["span"] in ("whole", "part") else "part"
@@ -659,6 +671,7 @@ def editor_note(ledger, done_by=None):
     rows = [f"{a['id']} [{a['kind']}{', whole film' if a.get('span') == 'whole' else ''}"
             f"{whole_length if a.get('length') == 'upload' else ''}] Customer: {a.get('said', '')} — {a['want']} (check: {a['pass']})"
             + (f" Build with {a['write_tool']}." if a.get("write_tool") else "")
+            + (" Project uploads: " + ", ".join(a["source_assets"]) + "." if a.get("source_assets") else "")
             + (f" If it can't be done: {a['otherwise']}" if a.get("otherwise") else "")
             for a in ledger["asks"]]
     head = ("\n\nASK LEDGER: each thing the customer asked for and how it will be checked on the "
@@ -1316,11 +1329,12 @@ def check(ctx, ledger, reply_text, edl, preview=None, changes="", fixed=None):
             f"Customer's language: {ledger.get('lang') or 'en'}",
             "Asks:\n" + "\n".join(f"{a['id']} [{a['kind']}, check by {a['how']}] said: {json.dumps(a['said'], ensure_ascii=False)}; "
                                   f"done means: {a['want']}; pass: {a['pass']}; where: {a['where']}"
+                                  + ("; compare with project uploads " + ", ".join(a["source_assets"]) if a.get("source_assets") else "")
                                   + (f"; otherwise (their alternative when it can't be done): {a['otherwise']}" if a.get("otherwise") else "")
                                   for a in todo),
             numbers])}]
         from . import patch
-        for asset in patch._own_media(ctx, edl):
+        for asset in patch._own_media(ctx, edl, True):
             if asset.get("frame"):
                 content.extend([{"type": "text", "text": f"SOURCE UPLOAD #{asset['n']} {asset['name']}, key {asset['key']}. Reference evidence ONLY, not proof it is in the rendered film."},
                                 llm.image_part(asset["frame"])])

@@ -33390,7 +33390,9 @@ TOOLS = {
                                             "4:3", "3:4"]}}),
     "restyle_video": (videorestyle.restyle, "Change the appearance of a subject in moving footage using a project reference "
                       "image. Supply the visual instruction, the reference image key and a start and end in programme seconds. "
-                      "Places the returned video over that window and preserves the programme's audio and timing.",
+                      "Preserves programme audio and duration. With a configured video editor it restyles the moving "
+                      "source. Otherwise it places the uploaded look as a full-frame photograph with camera motion "
+                      "and reports that treatment. Use look_at_asset to compare the reference with the original.",
                       {"instruction": {"type": "string"}, "reference_asset_key": {"type": "string"},
                        "start": {"type": "number"}, "end": {"type": "number"}}),
     "generate_video": (generate_video, "Generate a VIDEO clip with AI — real "
@@ -35293,7 +35295,7 @@ TOOL_DOMAINS = {
         "start_media_sequence", "insert_media", "set_insert_window",
         "move_insert", "remove_insert",
         "add_overlay", "move_overlay", "set_overlay_motion",
-        "remove_overlay", "compose_panels",
+        "remove_overlay", "compose_panels", "restyle_video",
         "add_freeze_frame",
     },
     # External discovery is useful only when the edit actually needs footage
@@ -35520,7 +35522,7 @@ REQUIRED_ARGS = {
 # is a version diff line (write_edl's "EDL vX -> vY: ..." format).
 # fetch_url is here for the capabilities digest; its success is tracked
 # separately via ctx.urls_fetched (it creates an asset the agent then places).
-WRITE_TOOLS = {"apply_edit_batch", "keep_segments", "cut_range", "cut_output_range",
+WRITE_TOOLS = {"apply_edit_batch", "keep_segments", "cut_range", "cut_output_range", "restyle_video",
                "add_motion_graphic", "set_motion_graphic", "remove_motion_graphic",
                "set_typography_scene", "remove_typography_scene",
                "set_picture_card", "remove_picture_card",
@@ -35578,8 +35580,6 @@ def _tool_disabled(name, model=None):
         return True
     if name == "review_audio":
         return not llm.audio_review_available()
-    if name == "restyle_video":
-        return not videorestyle.available()
     if name == "generate_video":
         return not videogen.video_gen_available()
     if name == "fetch_url":
