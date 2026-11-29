@@ -72,6 +72,7 @@ class DepthMove(BaseModel):
     path: Literal["push_in", "pull_out", "drift_left", "drift_right",
                   "rise", "fall", "orbit_left", "orbit_right"] = "push_in"
     amount: float = Field(default=0.35, ge=0.05, le=1.0, allow_inf_nan=False)
+    fit: Literal["cover", "contain"] = "cover"
     ease: Literal["linear", "in_out", "out"] = "in_out"
 
 
