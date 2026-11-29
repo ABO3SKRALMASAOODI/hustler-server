@@ -1255,6 +1255,17 @@ def remap_program_items(edl, old_tl, new_tl):
         return ("ok", z2, notes2 + wide_notes)
 
     fx = dict(edl.get("effects") or {})
+    # A lowered source picture and its camera are one visual piece. Keep
+    # that attachment only while the two still share their authored edges.
+    old_cameras = {z.get("id"): z for z in fx.get("zooms") or []}
+    picture_cameras = {}
+    for o in edl.get("overlays") or []:
+        oid = o.get("id") or ""
+        if o.get("fit") == "source_blur" and oid.startswith("ov."):
+            zid = "z." + oid[3:]
+            z = old_cameras.get(zid)
+            if z and abs(z["start"] - o["start"]) < .001 and abs(z["end"] - o["start"] - o["duration_s"]) < .001:
+                picture_cameras[oid] = zid
     fx_changed = False
     if fx.get("zooms"):
         kept_zooms = []
@@ -1927,6 +1938,22 @@ def remap_program_items(edl, old_tl, new_tl):
                     f"{round(float(ov['start']) + nd, 2)}s to fit the "
                     "shortened edit.")
             kept_ov.append(ov)
+        if picture_cameras:
+            cameras = {z.get("id"): z for z in fx.get("zooms") or []}
+            for ov in kept_ov:
+                camera = cameras.get(picture_cameras.get(ov.get("id")))
+                if not camera:
+                    continue
+                dur = round(camera["end"] - camera["start"], 4)
+                if dur >= .2 and (abs(dur - ov["duration_s"]) > 1e-6 or ov["start"] != camera["start"]):
+                    # Following both mapped edges also keeps the last source
+                    # frame inside the authored cutaway when the word edge moves.
+                    if not ov.get("hold") and abs(dur - ov["duration_s"]) > 1e-6:
+                        ov["rate"] = (ov.get("rate") or 1.) * ov["duration_s"] / dur
+                    ov["start"], ov["duration_s"] = camera["start"], dur
+                    for prop in ("x", "y", "scale", "rotation", "opacity"):
+                        if isinstance(ov.get(prop), list):
+                            ov[prop] = clip_anim(ov[prop], dur)
         edl["overlays"] = kept_ov
     if edl.get("texts"):
         # A text carrying anchor_insert does not live in program time at all

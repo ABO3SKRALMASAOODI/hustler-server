@@ -531,3 +531,20 @@ def test_the_brief_says_where_the_upload_prints_words_of_its_own(tmp_path, monke
     assert "The upload prints words of its own (y 0.19-0.33 from 4.5 to 9.5 s)" in out and "never says them again" in out
     per["text"] = []
     assert "prints words of its own" not in " ".join(brief.seats_part(str(tmp_path), idx, per))
+
+
+def test_hook_gets_a_title_surface_when_the_game_hud_has_no_free_seat(monkeypatch):
+    idx = wordless_index(8.0)
+    idx.update(first_film={"frame": "9:16"}, first_film_hook="Defending State 413")
+    beats = [{"k": "b", "id": "b01", "at": "@0..@4", "job": "defend", "pic": "main"},
+             {"k": "b", "id": "b02", "at": "@4..@8", "job": "result", "pic": "main"}]
+    original = S.mark_rects
+    def occupied(ctx, a, z):
+        if (S.shot_at(ctx, a) or {}).get("pic") == "main":
+            return [[0., 0., 1., 1.]]
+        return original(ctx, a, z)
+    monkeypatch.setattr(S, "mark_rects", occupied)
+    result = comp(film(beats), idx)
+    title = [w for w in bigs(result) if w["f"][0] == 0]
+    assert " ".join(w["t"] for w in title) == "Defending State 413"
+    assert shots(result)[0]["pic"] == "plate"

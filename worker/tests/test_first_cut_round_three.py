@@ -366,3 +366,38 @@ def test_zoom_anchor_projects_the_measured_offcentre_reading_column():
     travel = 1 - 1/(1 + point["s"])
     assert travel * point["cx"] == pytest.approx(box[0], abs=1e-4)
     assert travel * point["cy"] == pytest.approx(box[1], abs=1e-4)
+
+
+def test_spoken_edge_repair_remaps_both_ends_of_the_picture_and_camera():
+    from timeline import Timeline, remap_program_items
+
+    before = [[0., 2.], [3., 8.]]
+    after = [[0., 2.02], [3., 8.]]
+    zoom = {"id": "z.take", "mode": "path", "start": 1., "end": 3.,
+            "path": [{"f": 0., "cx": .5, "cy": .5, "s": 1.},
+                     {"f": 1., "cx": .6, "cy": .5, "s": 1.}]}
+    picture = {"id": "ov.take", "fit": "source_blur", "start": 1.,
+               "duration_s": 2., "kind": "video", "asset_key": "original", "source_start_s": 10.}
+    edl = {"keep": after, "effects": {"zooms": [zoom]}, "overlays": [picture]}
+    remap_program_items(edl, Timeline(before), Timeline(after))
+    attached, = edl["overlays"]
+    cam, = edl["effects"]["zooms"]
+    assert cam["end"] == pytest.approx(3.02)
+    assert attached["start"] == cam["start"]
+    assert attached["start"] + attached["duration_s"] == pytest.approx(cam["end"])
+    assert attached["duration_s"] * attached["rate"] == pytest.approx(2.)
+
+
+def test_native_slide_photo_is_bounded_by_its_real_border_and_paper_colour():
+    from score.source_slides import photo_layout
+    import cv2
+
+    rng = np.random.default_rng(13)
+    image = np.full((360, 640, 3), [18, 26, 5], dtype=np.uint8)
+    image[40:255, 374:580] = rng.integers(0, 255, (215, 206, 3), dtype=np.uint8)
+    cv2.rectangle(image, (372, 38), (582, 257), (175, 197, 189), 2)
+    cv2.putText(image, "Engineering", (12, 120), cv2.FONT_HERSHEY_SIMPLEX, .8, (230,230,230), 2)
+    design = photo_layout(image)
+    assert design["picture"] == pytest.approx([372/640, 38/360, 582/640, 257/360], abs=.02)
+    assert design["paper"] == "#051A12"
+    assert photo_layout(rng.integers(0, 255, image.shape, dtype=np.uint8)) is None

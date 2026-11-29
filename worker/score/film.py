@@ -1143,14 +1143,21 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
     _stage(rec, "scout", t)
 
     ctx.first_cut_screen_label = (sc or {}).get("screen_label")
-    if isinstance((sc or {}).get("portrait_slides"), list):
-        index = dict(index, first_film_slides=sc["portrait_slides"])
     index = scout.printed_spellings(index, sc)
     hook = (sc or {}).get("hook_title") or ctx.first_cut_screen_label
     if isinstance(hook, str) and hook.strip():
         index = dict(index, first_film_hook=hook.strip())
     if (sc or {}).get("source_typography"):
         index = {**index, "source_typography": sc["source_typography"]}
+    from . import source_slides
+    try:
+        choices = (sc or {}).get("portrait_slides")
+        layouts = source_slides.measured(work, index, choices if isinstance(choices, list) else [],
+                                         min(deadline, time.monotonic()+6.))
+        if layouts:
+            index = dict(index, first_film_slides=layouts)
+    except Exception as exc:
+        rec["slide_measurement"] = str(exc)[:160]
     with open(os.path.join(work, "index.json"), "w") as f:
         json.dump(index, f, ensure_ascii=False)
     # Any fallback captions in this same job retain the evidence too.

@@ -7094,6 +7094,13 @@ def compile_once(text, index, work_dir, bin_items, tray, faces, sid, owner, seed
             if display(ctx, "hook.big", hook, 0, stop,
                        {"seat":[.5,.28], "fit":width, "size":size, "pool":.55}):
                 break
+        else:
+            # A dense HUD can occupy every measured seat. Compose the
+            # title on its own page before cutting to the running action.
+            end = title_page(ctx, "hook.big", 0, stop, ctx.beats[0] if ctx.beats else None)
+            if end is not None:
+                display(ctx, "hook.big", hook, 0, end,
+                        {"seat": [.5,.45], "fit": .84, "size": .062})
         yield_to_display(ctx)
     return ctx
 

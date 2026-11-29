@@ -1,6 +1,71 @@
 """Portrait editions of printed slides, using the upload's own picture and exact copy."""
 
 
+def photo_layout(frame):
+    """A bordered photograph on a uniform slide, measured in source coordinates."""
+    import cv2
+    import numpy as np
+    h, w = frame.shape[:2]
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    edges = cv2.Canny(gray, 35, 100)
+    joined = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    contours, _ = cv2.findContours(joined, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    choices = []
+    for c in contours:
+        x, y, cw, ch = cv2.boundingRect(c)
+        if not (.18*w <= cw <= .87*w and .28*h <= ch <= .94*h):
+            continue
+        if cv2.contourArea(c) < .85*cw*ch or len(cv2.approxPolyDP(c, .015*cv2.arcLength(c, True), True)) != 4:
+            continue
+        inside = gray[y:y+ch, x:x+cw]
+        if np.std(inside) < 28 or np.count_nonzero(edges[y:y+ch, x:x+cw]) < .055*cw*ch:
+            continue
+        outside = np.ones((h,w), dtype=bool)
+        outside[y:y+ch, x:x+cw] = False
+        paper = frame[outside].astype(np.int16)
+        colour = np.median(paper[::4], axis=0)
+        if np.mean(np.max(abs(paper-colour), axis=1) < 32) < .91:
+            continue
+        choices.append((cw*ch, [x/w,y/h,(x+cw)/w,(y+ch)/h],
+                        "#" + "".join(f"{round(c):02X}" for c in reversed(colour))))
+    if choices:
+        _, box, paper = max(choices, key=lambda row: row[0])
+        return {"picture": box, "paper": paper}
+    return None
+
+
+def measured(work, index, known, deadline):
+    """Locate intact photographs for portrait typesetting on designed slides."""
+    import os
+    import time
+    import cv2
+    video = index.get("video") or {}
+    if (not (index.get("source_typography") or {}).get("designed_layout") or
+            video.get("width", 0) <= video.get("height", 0)):
+        return known
+    by_id = {r["id"]: r for r in known if isinstance(r, dict) and isinstance(r.get("id"), str)}
+    rows = (index.get("visual_storyboard") or {}).get("evidence") or []
+    cap = cv2.VideoCapture(os.path.join(work, "source.mp4"))
+    try:
+        for r in rows:
+            if time.monotonic() >= deadline or not cap.isOpened():
+                break
+            eid, at = r.get("evidence_id"), r.get("representative_t")
+            if not eid or eid in by_id or r.get("dense_ui") or not r.get("visible_text") or not isinstance(at, (int,float)):
+                continue
+            cap.set(cv2.CAP_PROP_POS_MSEC, 1000*at)
+            ok, frame = cap.read()
+            if ok:
+                h, w = frame.shape[:2]
+                sample = cv2.resize(frame, (640, max(1, round(640*h/w))), interpolation=cv2.INTER_AREA)
+                layout = photo_layout(sample)
+                if layout:
+                    by_id[eid] = dict(layout, id=eid)
+    finally:
+        cap.release()
+    return list(by_id.values())
+
+
 def _picture(value):
     if not isinstance(value, (list, tuple)) or len(value) != 4:
         return None
@@ -75,7 +140,7 @@ def compose(ctx, l1):
                for r in rows.values() if isinstance(r.get("representative_t"), (int, float))):
             continue
         a, b = shot["f"]
-        if (b-a) / l1["fps"] < max(.7, len(text.split()) / 5.5):
+        if (b-a) / l1["fps"] < .7:
             continue
         if any(it.get("k") in ("card", "word") and it.get("role") != "cap"
                and it["f"][0] < b and it["f"][1] > a for it in l1["items"]):
