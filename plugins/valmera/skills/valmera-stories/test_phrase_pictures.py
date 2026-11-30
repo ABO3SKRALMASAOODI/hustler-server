@@ -108,3 +108,14 @@ def test_remake_refreshes_entity_only_brief_even_when_display_clock_is_current()
     assert wf3.needs_annotate(dict(segments=[seg]))
     old.update(kind="literal", video_searches=["team making the request"])
     assert not wf3.needs_annotate(dict(segments=[seg]))
+
+
+def test_publisher_licence_belongs_to_the_specific_original():
+    from lxml import html
+    from publisher_pictures import image_licence
+    page = html.fromstring("""<html><script type="application/ld+json">{
+      "@type":"Article","license":"article-rights","image":[
+      {"@type":"ImageObject","contentUrl":"first.jpg","license":"first-rights"},
+      {"@type":"ImageObject","contentUrl":"second.jpg"}]}</script></html>""")
+    assert image_licence(page,"https://archive.org/item","https://archive.org/first.jpg") == "https://archive.org/first-rights"
+    assert image_licence(page,"https://archive.org/item","https://archive.org/second.jpg") is None

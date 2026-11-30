@@ -902,3 +902,14 @@ def test_a_still_card_sits_on_a_blurred_fill_of_itself_not_a_flat_page(tmp_path)
     assert fill['h'] == 640 and out.mean() < 0.5 * a.mean()          # darker than the photograph
     assert np.abs(np.diff(out, axis=1)).mean() < 0.2 * np.abs(np.diff(a.astype(float), axis=1)).mean()   # blurred
     assert C.still_fill(dict(path=str(tmp_path / 'missing.jpg'), w=1, h=1)) is None
+
+
+def test_spoken_date_stays_together_at_a_seven_word_caption_boundary():
+    from types import SimpleNamespace
+    prefix = [dict(w=str(i), t0=i, t1=i+.3) for i in range(5)]
+    date = [dict(w=w,t0=5.1,t1=5.9) for w in ("tenth,", "twenty", "twenty", "six,")]
+    clock = SimpleNamespace(seg_words=lambda i: prefix+date+[dict(w="then",t0=6,t1=6.3)])
+    cues = list(C.caption_intervals(clock,1,200))
+    first, second = cues
+    assert first[2].endswith("tenth, twenty twenty six,")
+    assert first[1] <= second[0] and second[2] == "then"

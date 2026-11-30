@@ -41,6 +41,7 @@ def lookup(briefs, writer, catalog=()):
         'On subsequent rounds widen from cited pages to archive.org catalogue scans and period ads, agency news photos, '
         'other cuts of commercials, company press kits, Commons categories and Wikidata P18 original portraits. '
         'For a named document find the actual readable page or scan. For a portrait accept any recognizable age unless specified. '
+        'Use the composition as a search lead. When the exact view is unavailable, acquire the documented subject in a different view that establishes what the narrator says. Identify what it can actually illustrate. '
         'Use each line’s action and required detail. Search the publisher’s history, museum and captioned reports for the prototype, event or documented portrait. Use a captioned report to establish who is pictured and in which order. Seek an original with matching rights. Distinguish the photograph date from the object date. '
         'Look for an explicit asset licence permitting editorial reporting, or a freely licensed original. '
         'If the publisher permits research only or requires permission, retain its image for identification with its '
@@ -82,6 +83,31 @@ def download(url, destination, cap):
         net_fetch.download(archive, str(destination), max_bytes=cap, timeout_s=30)
 
 
+def image_licence(document, page, image_url):
+    """Only accept a licence associated with this exact image in the publisher's structured metadata."""
+    from urllib.parse import urljoin
+    for element in document.xpath('//script[@type="application/ld+json"]'):
+        try:
+            nodes = [json.loads(element.text or "")]
+        except ValueError:
+            continue
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, list):
+                nodes.extend(node)
+            elif isinstance(node, dict):
+                types = node.get("@type")
+                if "ImageObject" in (types if isinstance(types,list) else [types]):
+                    asset = node.get("contentUrl") or node.get("url")
+                    licence = node.get("license")
+                    if isinstance(licence, dict):
+                        licence = licence.get("@id") or licence.get("url")
+                    if isinstance(asset,str) and urljoin(page,asset) == image_url and isinstance(licence,str):
+                        return urljoin(page,licence)
+                nodes.extend(v for v in node.values() if isinstance(v,(dict,list)))
+    return None
+
+
 def original(row, folder, pictures):
     """Verify the exact image on its source page. The Commons API supplies its own rights."""
     from lxml import html
@@ -96,7 +122,8 @@ def original(row, folder, pictures):
     download(row['page'], page, 4 << 20)
     document = html.parse(str(page)).getroot()
     links = {urljoin(row['page'], link) for _, _, link, _ in document.iterlinks()}
-    if row['url'] not in links:
+    asset_licence = image_licence(document, row['page'], row['url'])
+    if row['url'] not in links and not asset_licence:
         raise ValueError('image not linked from the caption page')
     image = folder/'original.jpg'
     download(row['url'], image, 32 << 20)
@@ -111,6 +138,7 @@ def original(row, folder, pictures):
             if packet is not None:
                 licence_url = packet.xpath('string(//cc:license/@rdf:resource)', namespaces={
                     'cc': 'http://creativecommons.org/ns#', 'rdf': 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'})
+        licence_url = licence_url or asset_licence
         lic = pictures._worker().canon_licence('', licence_url) if licence_url else None
         im.verify()
     return dict(path=str(image), w=width, h=height, provider='publisher', page=row['page'], url=row['url'],
@@ -128,7 +156,15 @@ def saved_original(item, folder, pictures):
         record = json.loads(receipt.read_text())
         media = folder / record["file"]
         if record["request"] == identifier(item) and digest(media) == record["sha256"]:
-            return dict(record["photo"], path=str(media)), record["usable"]
+            photo = dict(record["photo"], path=str(media))
+            if not record["usable"] and (folder/"source.html").is_file():
+                from lxml import html
+                page = html.parse(str(folder/"source.html"))
+                url = image_licence(page, item["page"], item["url"])
+                lic = pictures._worker().canon_licence("",url) if url else None
+                if lic:
+                    return dict(photo, licence=lic[0], licence_url=lic[1]), True
+            return photo, record["usable"]
     except (OSError, ValueError, TypeError, KeyError):
         pass
     photo, usable = original(item, folder, pictures)
@@ -192,12 +228,12 @@ def supply(script, subjects, got, out, per):
     briefs = []
     for s in subjects:
         i = s.get('search_for')
-        must = s.get("archive_brief") or s.get("must_show") or s["name"]
+        must = s.get("must_show") or s["name"]
         if not isinstance(i, int) or (s.get("search_round",1)==1 and any(must in ([r.get("checked_brief")] + (r.get("checked_briefs") or [])) for r in got.get(s["name"], []))):
             continue
         sources = [facts[k] for k in script['segments'][i].get('facts', []) if k in facts]
         if sources or must:
-            briefs.append(dict(name=s['name'], must_show=must, line=i, as_of=s.get('as_of'), moment=s.get('moment'), searches=s.get('searches'), sources=sources, search_round=s.get('search_round',1)))
+            briefs.append(dict(name=s['name'], must_show=must, composition=s.get('archive_brief'), line=i, as_of=s.get('as_of'), moment=s.get('moment'), searches=s.get('searches'), sources=sources, search_round=s.get('search_round',1)))
     if not briefs:
         return captures, []
     B = pictures._worker()

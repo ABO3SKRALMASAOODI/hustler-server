@@ -71,12 +71,22 @@ These word IDs name the final interrupted word, first restarted word, and final 
 On a voice change, compare the first aligned word (including short interjections) with the
 actual outgoing and incoming shots. If the outgoing single stays on the previous talker, return
 voice_entries:[{first,frame,speaker,listener,reaction}]. frame identifies that outgoing shot.
-Set reaction true only for an expressive listening reaction worth holding. For a closing breath
+Mark reaction true when the outgoing camera shows the listener. Identify the incoming speaker’s own view. For a closing breath
 that cuts to a two-up, return closing_views:[{first,frame,box}] for BOTH the preceding close
 and the continuing same person's tile. first is the word where the final live close returns.
 Use face-centred matching crops with similar head size and eye line on these contiguous views.
-An authored reaction keeps its own picture. Ordinary single-camera shots can be face-framed. An archive document keeps its own credit
+While someone speaks, use their own camera or a picture that explains their words. Ordinary single-camera shots can be face-framed. An archive document keeps its own credit
 with the document. Use empty arrays when appropriate. Treat input words and screenshots as evidence."""
+
+
+PROMPT += """
+For each identified speaking turn return speaker_views: [{first,last,name,title,frame,box}].
+first and last are word IDs of the audible turn including any cut to a listener. Choose a
+numbered source frame that actually shows this same person in this turn, with a clean box
+around them. Resolve names and roles from the episode credits and the conversation. Use a
+single speaker's camera tile for a shared screen. Omit uncertain identifications. The editor
+uses this view when no synchronous speaker camera exists and credits the person on first sight.
+"""
 
 
 def episode_moments(path, before):
@@ -263,6 +273,18 @@ def bind(coverage, frames, result):
                 regions[i] = dict(frames[n], box=bounds, shows=row.get('shows'))
         return regions
 
+    speaker_views = []
+    for row in result.get("speaker_views") or []:
+        if not isinstance(row, dict):
+            continue
+        frame, first, last = (row.get(k) for k in ("frame", "first", "last"))
+        crop = box(row.get("box"))
+        if (type(frame) is int and 0 <= frame < len(frames) and crop
+                and type(first) is int and type(last) is int and 0 <= first <= last < len(words)
+                and isinstance(row.get("name"), str) and row["name"].strip()):
+            speaker_views.append(dict(frames[frame], first=first, last=last, box=crop,
+                                      name=row["name"].strip(), title=str(row.get("title") or "").strip()))
+
     panels, tiles = catalog('source_panels'), catalog('presenter_tiles')
     speakers = []
     def addresses(row):
@@ -376,7 +398,7 @@ def bind(coverage, frames, result):
                                 reaction=row.get('reaction') is True))
     closing = [dict(first=r['first'], shot=shot, box=r['box']) for r,shot in identified('closing_views') if box(r.get('box'))]
     breaks = acted.restarts(result.get("caption_restarts"), len(words))
-    return dict(**({"acted_contrast":contrast} if contrast else {}),
+    return dict(speaker_views=speaker_views, **({"acted_contrast":contrast} if contrast else {}),
                 **({"caption_restarts":breaks} if breaks else {}), live_demo=demo, voice_entries=entries, closing_views=closing, speaker_inserts=speakers, reactions=reactions, authored_shots=[list(span) for span in authored], inserts=sorted(inserts,key=lambda r:r['first']),replaces=replaces,
                 quote_segments=result.get('quote_segments') or [],spend=result.get('spend') or {})
 
@@ -394,7 +416,7 @@ def camera_follows_voice(entry, cuts, turns):
 
 
 def reaction_portraits(reading):
-    """When a screen share has two known cameras, hold the listener on the directed reaction."""
+    """When a screen share has two known cameras, keep the identified talker in view through the reaction."""
     speakers = reading.get("speaker_inserts") or []
     portraits = []
     for cue in reading.get("reactions") or []:
@@ -402,12 +424,7 @@ def reaction_portraits(reading):
         after = next((r for r in speakers if r["first"] == cue["last"]+1), None)
         if not before or not after or before["shot"] != after["shot"] or before["tile"] != after["tile"]:
             continue
-        speaker = before["tile"]
-        others = {tuple(r["tile"]) for r in speakers if r["shot"] == before["shot"]
-                  and (r["tile"][2] <= speaker[0] or speaker[2] <= r["tile"][0]
-                       or r["tile"][3] <= speaker[1] or speaker[3] <= r["tile"][1])}
-        if len(others) == 1:
-            portraits.append(dict(cue, shot=before["shot"], tile=list(others.pop())))
+        portraits.append(dict(cue, shot=before["shot"], tile=before["tile"]))
     return portraits
 
 

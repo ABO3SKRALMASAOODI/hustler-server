@@ -231,3 +231,9 @@ def test_export_reuses_the_product_clock_only_when_its_audio_matches(tmp_path, m
     assert json.loads((tmp_path / "speech-export.json").read_text())["waveform_match"]["audible_windows"] == 20
     assert proof.export_speech_clock(ctx, upload, additional, 3, words) == ["fresh export clock"]
     assert calls == [(additional["file"], 3)]
+
+
+def test_tutorial_compares_the_export_with_its_own_upload_interval():
+    edl = dict(keep=[[2, 7], [12, 22]])
+    assert proof.matching_upload_span(edl, [6,10], [0,4]) == [13,17]
+    assert proof.matching_upload_span(edl, [4,7], [0,4]) == [6,14]

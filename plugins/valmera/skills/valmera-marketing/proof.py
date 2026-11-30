@@ -1059,6 +1059,22 @@ def export_speech_clock(ctx, upload, ex, body, up_words):
     return hear_clock(ctx, ex["file"], "export", hi=body)
 
 
+def matching_upload_span(edl, after, before):
+    """Project the export passage onto its recorded upload, including material cut between its words."""
+    if not edl or not edl.get("keep"):
+        return before
+    timeline, _ = D.program(edl)
+    intervals = []
+    for offset, duration, (start, end) in zip(timeline.offsets, timeline.seg_out_len, timeline.segs):
+        lo, hi = max(offset, after[0]), min(offset + duration, after[1])
+        if lo < hi:
+            a = start if lo == offset else timeline.out_to_src(lo)
+            b = end if hi == offset + duration else timeline.out_to_src(hi)
+            if a is not None and b is not None:
+                intervals.append((a, b))
+    return [round(intervals[0][0], 3), round(intervals[-1][1], 3)] if intervals else before
+
+
 def proof_plan(ctx, idea, rec, rc, ex):
     """Number the actual upload and authored export separately. Edits may reorder or remove speech."""
     body = export_program_seconds(ex, export_edl(ex))
@@ -1077,6 +1093,12 @@ def proof_plan(ctx, idea, rec, rc, ex):
         own = "upload" if key == "before" else "export"
         media, duration = (up, up["dur"]) if own == "upload" else (ex, body)
         spans[key] = snap_window(rows[own], sheet["spans"][key], media["file"], duration, clock=clocks[own])
+    if format_of(dict(idea_full=idea), ctx.args) == "tutorial":
+        spans["before"] = matching_upload_span(export_edl(ex), spans["after"], spans["before"])
+        first, last = spans["before"]
+        matching = [r["i"] for r in rows["upload"] if r["t0"] < last and first < r["t1"]]
+        if matching:
+            sheet["spans"]["before"] = [matching[0], matching[-1]]
     proof = dict(spans=spans, sentences=rows, sentence_ranges=sheet["spans"])
     return sheet, proof, use
 
@@ -1430,7 +1452,11 @@ def write(ctx, idea, card, rc, sheet, proof, inventory, notes=None):
     mode = format_of(dict(idea_full=idea), ctx.args)
     system = story_chain.WRITE + """
 Write the six narrated beats of this editing film. Say the speaker's name, role and actual claim
-and show why the editor needs this particular change. Place the whole before after its introduction;
+and show why the editor needs this particular change. Write for a viewer watching the actual
+comparison. Let the interview supply its argument and the moving export demonstrate the change.
+Keep each setup to a single short clause. Name the visible intervention in ordinary language.
+Identify an original caption error only if the actual before displays it. Never narrate internal
+production receipts. Place the whole before after its introduction;
 the speaker's recording plays once. Say what was actually typed (including each follow-up), then
 let the export make its point in the speaker's own voice. Keep the CTA to one line over the end card.
 Use the source title, upload_says and verified receipts. Attribute the claim to the speaker.
@@ -1553,7 +1579,7 @@ def script(ctx, ideas_out):
             ctx.log(f"triptych: {len(sibs)} other export of this upload; the film opens on its own export and keeps the timeline")
     sheet, proof, use = proof_plan(ctx, idea, rec, rc, chk["export"])
     spend.append(dict(stage="sheet", **use))
-    hook = None if len(sibs) >= 2 else hook_beat(rec, chk["export"], proof)
+    hook = hook_beat(rec, chk["export"], proof) if len(sibs) < 2 and format_of(dict(idea_full=idea), ctx.args) == "showcase" else None
     inventory = dict(subjects=[], pictures={}, reports=[], spend=[])
     if format_of(dict(idea_full=idea), ctx.args) != "showcase":
         try:
@@ -2256,10 +2282,13 @@ def product_clips(script, out):
     # Legacy scripts keep these intervals in the export check. Each is on its own file's clock.
     a, b = spans.get("after") or chk["after"]
     ba, bb = spans.get("before") or chk["before"]
+    tutorial = (script.get("script") or {}).get("format") == "tutorial"
+    if tutorial:
+        ba, bb = matching_upload_span(export_edl(ex), [a, b], [ba, bb])
     cut(up["file"], ba, bb, os.path.join(out, "before.mp4"))
     cut(ex["file"], a, b, os.path.join(out, "after.mp4"))
     hook = None
-    if script.get("hook"):
+    if script.get("hook") and not tutorial:
         hook = spans.get("split", script["hook"]["t"])
         cut(ex["file"], *hook, os.path.join(out, "hook.mp4"))
     # the whole export, silent: a line the cut has no picture for plays the real result, never a type page
@@ -3787,17 +3816,18 @@ def lay_cta(ctx, l1, sc, pack, clock, script):
     (devices.site, the recording's photograph of valmera.io) when the recording has it, else devices.cta."""
     try:
         end = int(l1["dur_f"])
-        f0 = max(0, end - D.card_join_frames())
+        close_words = clock.seg_words(len(sc["segments"])-1)
+        f0 = max(0, F.Clock.f(close_words[0]["t0"]) if close_words else end-D.card_join_frames())
         body = os.path.join(os.path.dirname(pack["product"]["paths"][0]), "export_body.mp4")
-        m = D.media(pack["ffmpeg"], body)
-        lib = dict(pack.get("sounds") or {})
-        lib.update(PX.sound_facts(("click_1", "whoosh_soft_1", D.CTA_RISER)))
-        src0 = max(m["dur"] - (l1["dur_f"] - f0) / F.FPS - 0.2, 0.0)
-        record = jload(script.get("record") or "", {})
-        ui = ui_shots(record) if record else None
-        if ui and ui.get("site"):
-            return D.site(l1, f0=f0, f1=end, page=ui["site"], export=m, lib=lib, src0=src0)
-        # Keep the moving proof through the card's reveal when the recording has no site.
+        media = D.media(pack["ffmpeg"], body)
+        length = (end-f0)/F.FPS
+        after = pack["product"].get("after") or {}
+        at = min(float((after.get("t") or [0,0])[1]), max(0.,media["dur"]-length))
+        D.clear_span(l1, f0, end, keep=D.is_caption)
+        D.drop_sounds(l1, f0, end)
+        key = "cta_moving_export"
+        l1["assets"][key] = dict(kind="video", **media)
+        l1["items"].append(dict(id=key, k="shot", f=[f0,end], pic=key, src=[at,min(media["dur"],at+length)]))
         return dict(device="cta", frames=[f0,end], lines=[], brand_join=True)
     except Exception as e:  # noqa: BLE001 - the film keeps its spoken call to action
         ctx.log(f"call to action not laid: {repr(e)[:300]}")

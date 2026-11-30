@@ -68,7 +68,7 @@ def ladder(rows, limit=3):
 
 
 def story_context(script):
-    return dict(**({"callback": script["callback"]} if script.get("callback") else {}), meaning=(script.get("idea") or {}).get("why"), brief=script.get("direction"),
+    return dict(episode=script.get("episode_identity"), credited_names=(script.get("idea") or {}).get("names") or [], **({"callback": script["callback"]} if script.get("callback") else {}), meaning=(script.get("idea") or {}).get("why"), brief=script.get("direction"),
                 hook=script.get("hook_line"), payoff=script.get("close_line"), claims=script.get("claims") or [],
                 episode_start=(script.get("window") or [0])[0])
 
@@ -98,14 +98,14 @@ def plan(words, title, work, llm, named=None, off_camera=None, frames=None, stor
                 and old.get('story') == story and old.get('speaking_turns') == speaking_turns and (old.get('off_camera') or []) == off_camera):
             if timing_only:
                 return dict(old, spend=[])
-            if frames and old.get('source_key') != source_key:
+            if frames and (old.get('source_key') != source_key or 'speaker_views' not in (old.get('source_reading') or {})):
                 old['source_reading'] = source_frame.read(old,frames,llm,work)
                 old['source_key'] = source_key
                 source_frame.write_cache(Path(path), json.dumps(old,indent=1).encode())
             elif frames:
                 # A copied run has the same source pixels under a different directory.
                 paths = {frame['t']: frame['path'] for frame in frames}
-                for insert in old['source_reading']['inserts']:
+                for insert in old['source_reading']['inserts'] + old['source_reading'].get('speaker_views', []):
                     insert['path'] = paths[insert['t']]
             fit_route_examples(old["windows"],old.get("handoffs") or [],words)
             return old

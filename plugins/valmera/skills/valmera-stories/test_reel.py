@@ -84,7 +84,8 @@ def test_talking_clips_only_in_collage_lines():
 
 def test_archival_surface_is_decided_from_the_selected_picture_at_the_cut():
     from datetime import date
-    import director
+    import wf3
+    director = wf3._director()
     shots = [dict(f=[0, 20], line=0, identity_year=1979),
              dict(f=[20, 60], line=0, identity_year=date.today().year)]
     direction = dict(sections=[dict(frames=[0, 60], surface="projector")], past_segs=[0])
@@ -93,7 +94,8 @@ def test_archival_surface_is_decided_from_the_selected_picture_at_the_cut():
 
 
 def test_one_archival_shot_can_hold_its_surface_across_an_entire_phrase():
-    import director
+    import wf3
+    director = wf3._director()
     direction = dict(sections=[dict(frames=[0, 90], surface="projector")], past_segs=[0])
     plan = director.shot_sections(direction, [dict(f=[0, 90], line=0, identity_year=1979)],
                                   lambda word: word, None, [dict(era=1979)], 90)
@@ -784,7 +786,7 @@ def test_fallback_copy_never_prints_a_production_brief():
     clock = F.Clock(_words(sc), sc)
     sp = R.Supply({}, {}, fit={})
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur)+15, stress=[])
-    assert tl and all(r[4]['text'] == sc['segments'][r[4]['pick_line']]['say'] for r in tl)
+    assert tl and all(r[4]['text'] == sc['segments'][r[4]['pick_line']]['fallback_text'] for r in tl)
     assert sp.shortfall  # readable fallback still does not satisfy the picture supply
 
 
@@ -798,7 +800,7 @@ def test_a_repeated_fallback_copy_never_falls_through_to_the_production_label():
     sp = R.Supply({}, {}, fit={})
     tl = R.cut_fit(sc, clock, sp, F.Clock.f(clock.dur) + 15, stress=[])
     assert tl and {r[4]['pick_line'] for r in tl} == {0, 1}
-    assert all(r[2] == 'designed' and r[4]['text'] == sc['segments'][r[4]['pick_line']]['say'] for r in tl)
+    assert all(r[2] == 'designed' and r[4]['text'] == sc['segments'][r[4]['pick_line']]['fallback_text'] for r in tl)
     assert not any('EXPORT' in str(r[4].get('text')).upper() for r in tl)
 
 

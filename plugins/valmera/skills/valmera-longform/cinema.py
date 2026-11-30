@@ -1116,6 +1116,26 @@ def build(sc,pack,*,edit=None):
     return l1,shots,chapters
 
 
+def caption_intervals(clock, segments, end):
+    """Keep words sharing one acoustic timestamp together and hand the seat to the next chunk."""
+    chunks = []
+    for i in range(segments):
+        words = clock.seg_words(i)
+        first = 0
+        while first < len(words):
+            stop = min(first+7,len(words))
+            while stop < len(words) and words[stop]["t0"] == words[stop-1]["t0"]:
+                stop += 1
+            chunk = words[first:stop]
+            chunks.append((round(chunk[0]["t0"]*FPS),round(max(w["t1"] for w in chunk)*FPS),
+                           " ".join(w["w"] for w in chunk)))
+            first = stop
+    for i,(a,b,text) in enumerate(chunks):
+        b = min(b, chunks[i+1][0] if i+1 < len(chunks) else end, end)
+        if b > a:
+            yield a,b,text
+
+
 def frame_programme(sc, pack, shots, clock, end, *, passage_dir=None):
     from film_long import Plan
     chapters=chapter_clock(sc,clock,end)
@@ -1187,13 +1207,9 @@ def frame_programme(sc, pack, shots, clock, end, *, passage_dir=None):
             label=archive_label(c,lambda t:P.R.width('source',t)) if c.get('editorial_label') else (c['source'].get('channel') or c['source'].get('credit') or archive_label(c,lambda t:P.R.width('source',t)))
             P.word(row['f'],label,'source',.055,.855,note=False,z=3)
     # Subtitles remain legible and subordinate to the archive. No held number pages.
-    for si in range(len(sc['segments'])):
-        ws=clock.seg_words(si)
-        for j in range(0,len(ws),7):
-            chunk=ws[j:j+7]; a=round(chunk[0]['t0']*FPS); b=round(chunk[-1]['t1']*FPS)
-            if b>a:
-                P.block([a,b],[0,.877,1,1],'#14191e',z=2)
-                P.word([a,b],' '.join(w['w'] for w in chunk),'cap',0.5,0.89,align='c',role='caption',note=False,z=3)
+    for a,b,text in caption_intervals(clock,len(sc['segments']),end):
+        P.block([a,b],[0,.877,1,1],'#14191e',z=2)
+        P.word([a,b],text,'cap',0.5,0.89,align='c',role='caption',note=False,z=3)
     for ch in chapters:
         a=round(ch['start']*FPS)
         P.word([a,min(a+75,end)],ch['title'],'chapter',0.055,0.08,z=3)

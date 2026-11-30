@@ -729,7 +729,7 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
             ranks[index].append((grade, take_motion(rec,bounds) if kind == "clip" else 0., path, ti))
         ranks[index].sort(reverse=True)
 
-    owned, intervals, reserved_room = set(), {}, {}
+    owned, intervals, reserved_room = {}, {}, {}
     order = sorted(ranks, key=lambda i: (len(ranks[i]), i))
     def reserve(index):
         line, wi, lo, hi, brief = slots[index]
@@ -737,7 +737,9 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
             return False
         for grade, motion, path, ti in ranks[index]:
             key = sp.group.get(path,path), ti
-            if key in owned:
+            if any(sp.group.get(p,p) == key[0] and t == ti for _,p,t in assigned[index]):
+                continue
+            if key in owned and (owned[key] != path or catalogue[path,ti][0] == "photo"):
                 continue
             if assigned[index] and grade < assigned[index][0][0]:
                 break
@@ -752,9 +754,11 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
                 if not free:
                     continue
                 a,b = max(free,key=lambda r:r[1]-r[0])
-                intervals.setdefault(origin,[]).append((a,b))
-                reserved_room[path,ti] = (a-offset,b-offset)
-            owned.add(key)
+                length = min((hi-lo)/FPS, b-a)
+                start,end = Takes.best(rec, (a-offset,b-offset), length)
+                intervals.setdefault(origin,[]).append((start+offset,end+offset))
+                reserved_room[index,path,ti] = (start,end)
+            owned[key] = path
             assigned[index].append((grade,path,ti))
             return True
         return False
@@ -807,11 +811,18 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
                     dict(word_i=previous.get("word_i",0),f=[out[-1][0],lo])]).append(dict(word_i=wi,f=[lo,hi]))
                 sp.plan["phrases"].append(dict(line=line,word_i=wi,f=[lo,hi],pictures=1,held=previous["path"],brief=brief))
                 continue
+        if not selected and not card:
+            # An already introduced photograph may establish a second clause if its
+            # independent phrase reading supports that use.
+            photo = next(((grade,path,ti) for grade,_,path,ti in ranks[index]
+                          if catalogue[path,ti][0] == "photo"), None)
+            if photo:
+                selected = [photo]
         if card or not selected:
             # Record exhausted research on the actual words so score_search can acquire the missing slot.
             next_word = slots[index+1][1] if index+1<len(slots) and slots[index+1][0]==line else None
             words_here = " ".join(seg["say"].split()[wi:next_word])
-            text = str((seg.get("fallback_text") if card else None) or words_here)
+            text = str(seg.get("fallback_text") or brief.get("entity") or brief.get("display_word") or words_here)
             if not card:
                 sp.shortfall[line] = sp.shortfall.get(line,0) + hi-lo
             out.append([lo,hi,"designed",None,dict(path=f"spoken:{line}:{wi}",text=text,role="key",
@@ -820,7 +831,7 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
             capacity = []
             for _,path,ti in selected:
                 kind,_,_,bounds = catalogue[path,ti]
-                start,end = reserved_room.get((path,ti),bounds)
+                start,end = reserved_room.get((index,path,ti),bounds)
                 capacity.append(max(1,round((end-start)*FPS)) if kind=="clip" else hi-lo)
             edges = slot_edges(lo,hi,capacity)
             for j,(grade,path,ti) in enumerate(selected):
@@ -839,7 +850,7 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
                 if callback:
                     rec.update(treatment)
                 if kind == "clip":
-                    room = treatment["src"] if callback else reserved_room.get((path,ti),bounds)
+                    room = treatment["src"] if callback else reserved_room.get((index,path,ti),bounds)
                     interval = (room[0], min(room[1],room[0]+(b-a)/FPS)) if callback else Takes.best(rec,room,(b-a)/FPS)
                     rec.update(src=list(interval),take_i=ti,take=list(bounds))
                     sp.take_clip(rec,*rec["src"],a)

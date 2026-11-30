@@ -1091,6 +1091,7 @@ def remake_record(record_path, out_root):
                 ("video_id", "source_url", "channel", "upload_date", "source_title")})
     if not os.path.isfile(os.path.join(work, "run.json")):
         script = dict(record["script"], source=fetched["video"], window=record["window"], idea=moment,
+                      episode_identity=source.get("source_title"),
                       style=next((s for s in shell.registry()["wf1"]["styles"] if s["id"] == record["style"]["id"]), record["style"]))
         jsave(os.path.join(work, "ideas.json"), dict(chosen=moment, ideas=[moment], source=source))
         jsave(os.path.join(work, "script.json"), script)

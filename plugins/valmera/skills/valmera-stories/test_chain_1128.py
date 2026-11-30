@@ -112,3 +112,20 @@ def test_planned_spine_leaves_the_secondary_total_in_research():
     assert [r["beat"] for r in selected] == ["hook","turn","payoff","close"]
     assert selected[-1]["claim"] == sheet["meaning_line"]
     assert all("interim" not in r["by"] for r in selected)
+
+
+def test_annotation_carries_receipt_and_repairs_only_unsupported_display(tmp_path, monkeypatch):
+    fact = dict(id="part", url="https://example.org/parts", quote="The laboratory built 12 units.")
+    sc = dict(facts=[fact], segments=[dict(say="They built the units.", facts=["part"],
+              show=[dict(text="12 units"), dict(text="15 units")], see=[dict(thing="units")])])
+    receipt = dict(facts=[dict(id="part", found=True, source=fact["url"], read="original")])
+    monkeypatch.setattr(writer, "check_fact", lambda f: dict(id=f["id"], found=False, error="offline"))
+    def annotate(script, idea, verify_fn, **kwargs):
+        report = verify_fn(script)
+        return script, dict(verify=report, ok=report["ok"], problems=[], spend=[])
+    monkeypatch.setattr(writer, "annotate", annotate)
+    ctx = SimpleNamespace(run_dir=str(tmp_path),args={},log=lambda m:None)
+    repaired, report = wf3.annotate_script(ctx, sc, {}, [], receipt=receipt)
+    assert report["verify"]["ok"]
+    assert repaired["segments"][0]["show"] == [dict(text="12 units")]
+    assert repaired["segments"][0]["say"] == sc["segments"][0]["say"]

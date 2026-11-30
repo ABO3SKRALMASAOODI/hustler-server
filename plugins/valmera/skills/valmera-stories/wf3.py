@@ -194,7 +194,11 @@ def script(ctx, ideas_out):
     if old and not ctx.args.get("rewrite"):
         prev = old["script"]
         sc = prev["script"]
-        rep = writer.verify(sc)
+        prior = writer.verified_receipts(sc, prev.get("verify"))
+        rep = writer.verify(sc, previous=prior) if prior else writer.verify(sc)
+        if rep.get("numbers_unbacked"):
+            sc = writer.repair_display(sc, rep)
+            rep = writer.verify(sc, previous=prior)
         if not rep["ok"] and (prev.get("verify") or {}).get("ok") and all(r.get("error") for r in rep["facts"] if not r["found"]):
             # every miss is a page that would not open today: the delivered film's own check stands, and says so
             rep = dict(prev["verify"], reused="pages unreachable at the re-make: " + ", ".join(str(r["id"]) for r in rep["facts"] if not r["found"]))
@@ -778,8 +782,14 @@ def photo_searches(sc, named):
                 continue
             seen.add(request)
             must = (n.get("must_show") or n["name"]) if is_person(n) else (x.get("must_show") or n.get("must_show") or n["name"])
-            out.append(dict(name=n["name"], key=n["name"], entity=x.get("entity"), searches=[q], must_show=str(must).strip(), search_for=k,
-                            archive_brief=x.get("must_show"), as_of=x.get("as_of"), moment=x.get("moment"), **{"is": n.get("is", "thing")}))
+            entity = x.get("entity")
+            queries = list(dict.fromkeys(v for v in (q, entity, *(n.get("searches") or [])) if isinstance(v, str) and v.strip()))
+            # Search by the catalogued object as well as the desired composition. The fit pass
+            # judges the photographic evidence against the words on the exact phrase clock.
+            required = f"An identifiable photograph of {entity}." if entity and not is_person(n) else must
+            out.append(dict(name=n["name"], key=n["name"], entity=entity, searches=queries, must_show=str(required).strip(),
+                            search_for=k, archive_brief=x.get("must_show"), as_of=x.get("as_of"),
+                            moment=x.get("moment"), **{"is": n.get("is", "thing")}))
     searched = {o["name"] for o in out}
     return out + [n for n in named if n.get("name") not in searched]
 
@@ -1736,9 +1746,15 @@ def fit_supply(ctx, script, pack, durs, spend, anchors, reel_kw):
         if not short:
             break
         import publisher_pictures
-        briefs = [dict(name=x["thing"], must_show=x.get("must_show"), archive_brief=x.get("must_show"),
-                       as_of=x.get("as_of"), moment=x.get("moment"), searches=[x.get("search")], search_for=r["i"],
-                       search_round=k+2) for r in rows for x in r["missing"] if x.get("thing")]
+        briefs = []
+        for row in rows:
+            missing = row["missing"]
+            if not missing:
+                continue
+            requested = {x.get("thing") for x in missing}
+            named = [n for n in sc.get("named") or [] if n.get("name") in requested]
+            for brief in photo_searches({"segments": [{"see": missing}]}, named):
+                briefs.append(dict(brief, search_for=row["i"], search_round=k + 2))
         reports, uses = publisher_pictures.supply(sc, briefs, pack["pictures"], os.path.join(ctx.supply,"pics"), 3)
         spend.extend(uses)
         pack.setdefault("phrase_searches", []).append(dict(briefs=briefs, reports=reports))

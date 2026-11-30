@@ -834,6 +834,17 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
 
     # Bind source pictures to the very same spread word clock used by captions.
     reading = coverage.get('source_reading') or {}
+    speaker_views = []
+    for view in reading.get("speaker_views") or []:
+        if not os.path.isfile(view["path"]):
+            continue
+        from PIL import Image
+        with Image.open(view["path"]) as frame:
+            width, height = frame.size
+        key = P.image(f"speaker_frame_{view['first']}", dict(view, w=width, h=height))
+        start = 0 if view["first"] == 0 else word_frame(view["first"])
+        end = word_frame(view["last"]+1) or f_end
+        speaker_views.append((start, end, dict(view, key=key, w=width, h=height)))
     from wf1_source_frame import shared_presenter_region
     decode_region = shared_presenter_region(reading)
     entries = [(word_frame(r['first']), min(f_end, round(r['shot'][1]*FPS)+LEAD_F), r)
@@ -1181,6 +1192,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                 layout_edges.append(tail_frame)
             else:
                 tail_frame = None
+        layout_edges.extend(f for lo,hi,_ in speaker_views for f in (lo,hi))
         edges = sorted({a, b, *(f for f in layout_edges if a < f < b), *[c for c in tcuts + joins + list(panel) if a+3 <= c <= b-3],
                         *(f for span in stacks for f in span[:2] if a < f < b)})
         for fa, fb in zip(edges, edges[1:]):
@@ -1197,14 +1209,15 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                 cut_pts.append(fa)
                 continue
             entry = next((r for lo,hi,r in entries if lo <= fa < hi), None)
-            if entry:
-                P.page([fa,fb], "#14171B", grain=0)
-                if entry["reaction"]:
-                    from scene.motion import fit_panel
-                    box = fit_panel([0,0,1,1], (take["w"],take["h"]), (W,H), [0,.13,1,.47])
-                    P.card([fa,fb],pieces[k]["key"],box,src=[t0,t1],crop=[0,0,1,1],caption_baseline=.88)
-                P.word([fa,fb], entry["speaker"], "lab", .5, .62 if entry["reaction"] else .45,
-                       pal["ink"], align="c", role="name")
+            view = next((v for lo,hi,v in speaker_views if lo <= fa < hi), None)
+            if view and (entry or pieces[k]["who"] == "listener"):
+                # Use a source portrait when the original feed has cut away. Replaying
+                # a speaking take here would put different lip movements under the audio.
+                box = view["box"]
+                crop = F.cover_crop(view["w"],view["h"],W/H,
+                                    ((box[0]+box[2])/2,(box[1]+box[3])/2),(.5,.42))
+                P.shot([fa,fb], view["key"],crop)
+                cut_pts.append(fa)
                 continue
             close_crop = next((crop for lo,hi,crop in closing if lo <= fa < hi), None)
             if close_crop and not any(lo <= fa < hi for lo,hi in reactions):
@@ -1738,7 +1751,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             b = min(b,min(next_subject))
         if demo_span and a < demo_span[1] and demo_span[0] < b:
             continue
-        if b - a < 14 or on_evidence(a,b):
+        if b-a < round(FPS*(.55+len(text.split())/3.5)) or on_evidence(a,b):
             continue
         if any(a < page["f"][1] and page["f"][0] < b for page in fact_pages):
             continue
@@ -1796,10 +1809,25 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         P.events.append(a)
         shown.append((a, b, text))
     shown.sort()
+    # Place each source credit on an actual visible speaker shot, including an
+    # identified source portrait. The caption track keeps its independent seat.
+    for lo,hi,view in speaker_views:
+        credit = ", ".join(v for v in (view["name"],view["title"]) if v)
+        if any(text.partition(",")[0].casefold() == view["name"].casefold() for _,_,text,_ in labels):
+            continue
+        keys_on_voice = {pc["key"] for pc in pieces if pc["who"] == "speaker" and pc["f"][0]<hi and lo<pc["f"][1]}
+        keys_on_voice.add(view["key"])
+        for shot in P.items:
+            if shot.get("k") not in ("shot","card") or shot.get("pic") not in keys_on_voice:
+                continue
+            a,b = max(lo,shot["f"][0]), min(hi,shot["f"][1])
+            if b-a >= round(FPS*(.7 + len(credit.split())/3)):
+                labels.append((a,min(b,a+3*FPS),credit,shot["pic"]))
+                break
     for a, b, text, pic in labels:
         if demo_span and a < demo_span[1] and demo_span[0] < b:
             continue
-        if b - a < 14 or on_evidence(a,b):
+        if b-a < round(FPS*(.55+len(text.split())/3.5)) or on_evidence(a,b):
             continue
         t = text.upper()
         rows = [t]
@@ -1810,7 +1838,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         wd = max(P.R.width("lab", r_) for r_ in rows) / W
         if wd > 0.66:
             continue
-        y = 0.752
+        y = min(.68, cap_y-.12-.036*(len(rows)-1))
         for n, r_ in enumerate(rows):
             P.word([a, b], r_, "lab", 0.5, y + 0.036 * n, pal["ink"], 0.95, align="c", z=7, role="stat", name_picture=pic,
                    text_group=f"picture-credit-{pic}-{a}")
@@ -1818,7 +1846,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     reveal_words = range(len(clock.words))
     caption_clock, gaps = clock, []
     ends = set(d.get("caption_ends") or ())
-    caption_holds = [item["f"] for item in P.items if item.get("k") == "word" and item.get("t")]
+    caption_holds = [item["f"] for item in P.items if item.get("k") == "word" and item.get("t") and not item.get("name_picture")]
     # Unresolved palette asks leave the running caption intact. The compositor hands it off
     # after it knows the actual device (including a fallback) and the frames it printed.
     omit = []

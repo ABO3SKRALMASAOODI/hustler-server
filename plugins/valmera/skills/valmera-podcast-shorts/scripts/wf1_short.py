@@ -224,6 +224,7 @@ def script(ctx, ideas_out):
     claims = [c for c in s.get("claims") or [] if isinstance(c, dict)]
     title = project_title(s.get("title") or idea.get("title"), claims)
     return dict(**({"callback": callback} if callback else {}), title=title, style=reg, window=[round(t0, 2), round(t1, 2)], source=ctx.source,
+                episode_identity=ctx.args.get("identity") or ctx.args.get("source_title"),
                 hook_line=s.get("hook_line") or idea.get("hook"), close_line=s.get("close_line") or idea.get("payoff"),
                 speaking_turns=[t for t in s.get("speaking_turns") or [] if isinstance(t, dict)],
                 claims=claims,
@@ -232,6 +233,7 @@ def script(ctx, ideas_out):
 
 
 def supply(ctx, script):
+    who = str((ctx.args or {}).get("identity") or (ctx.args or {}).get("source_title") or "")[:400].replace("\n", " ")
     import wf1_coverage, wf1_alignment
     sup_dir = ctx.supply
     os.makedirs(sup_dir, exist_ok=True)
@@ -280,7 +282,6 @@ def supply(ctx, script):
     # show's camera holds a listener are pictures the director plans like any other
     cuts = take_cuts(src, idx.get("shots") or [], dur, sup_dir, turns=caption_turns(ctx, script["window"], dur))
     # real video of what each sentence names: the footage engine's own planner reads the sentences (OpenAI)
-    who = str((ctx.args or {}).get("identity") or "")[:400].replace("\n", " ")
     import wf1_coverage
     # The script stage read the whole moment and resolved what it names, each with the event-level picture it needs
     # (script.named: "Alexandr Wang", "Mark Zuckerberg eating watermelon on a Meta livestream"). They are the
@@ -1453,7 +1454,7 @@ def score(ctx, script):
     # A resumed supply already has its word plan and candidates. Keep their window
     # indices and read only the original take when the pack predates source framing.
     previous = coverage.get('source_reading') or {}
-    needs_source = 'authored_shots' not in previous or (previous.get('inserts') and 'speaker_inserts' not in previous)
+    needs_source = 'speaker_views' not in previous or 'authored_shots' not in previous or (previous.get('inserts') and 'speaker_inserts' not in previous)
     # Read an older retained screen only once when a definition leads into it.
     if (previous.get("inserts") and "live_demo" not in previous and
             any(c.get("stance") == "definition" for c in script.get("claims") or [])):

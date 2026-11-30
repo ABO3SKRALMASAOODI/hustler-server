@@ -28,8 +28,8 @@ def test_m38_reply_and_closing_camera_use_the_aligned_take(tmp_path, quiet_engin
     scene,_ = film.build(script, pack, "footage-cut", dict(coverage_final=True,caption_ends=list(range(len(words)))))
     for frame,name in [(292,"Jason Calacanis"),(468,"Ali Ghodsi")]:
         visible = [it for it in scene["items"] if it["f"][0] <= frame < it["f"][1]]
-        assert any(it.get("t") == name and it.get("fact_type") for it in visible)
-        assert all(it.get("pic","plate") == "plate" for it in visible)
+        assert any(it.get("pic") not in (None, "plate") for it in visible)
+        assert not any(it.get("t") == name and it.get("fact_type") for it in visible)
     last = [it for it in scene["items"] if it.get("closing_view")]
     assert last[-2]["f"][1] == last[-1]["f"][0] == 651
     assert last[-1]["src"][0] == pytest.approx(648/30)
@@ -59,3 +59,12 @@ def test_checked_examples_share_the_legacy_word_and_leave_the_next_picture():
     assert result[1][4]['spoken_reading']['at'] == 487
     assert [r['source'] for r in result[2][4]['spoken_reading']['history']] == sources
     assert result[0] == rows[0] and result[3] == rows[3]
+
+
+def test_speaker_portrait_binds_identified_turn_to_the_actual_source_frame():
+    from wf1_source_frame import bind
+    words = [dict(w="word",start=i,end=i+1) for i in range(4)]
+    frame = dict(path="speaker.png",t=.8,shot=[0,1])
+    view = dict(first=0,last=3,frame=0,box=[.1,0,.7,1],name="Guest",title="Engineer")
+    reading = bind(dict(words=words, windows=[]),[frame],dict(speaker_views=[view,dict(view,frame=8)]))
+    assert reading["speaker_views"] == [dict(frame,first=0,last=3,box=view["box"],name="Guest",title="Engineer")]
