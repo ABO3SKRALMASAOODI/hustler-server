@@ -1208,6 +1208,11 @@ def apply_batch(before, operations, duration, allowed_keys, notes=None):
                     if notes is not None:
                         notes.append(msg)
         if refit:
+            # Fitting a clip to its actual source can shorten the programme a
+            # second time, after authored windows were already fitted above.
+            tail_notes = end_with_programme(edl, normalized, operations)
+            if notes is not None:
+                notes.extend(tail_notes)
             normalized = validate_edl(normalized, duration).model_dump()
     # Pydantic's historical EDL schema tolerates extras. A field it would
     # have dropped silently is said in the result: the near spelling of a real
