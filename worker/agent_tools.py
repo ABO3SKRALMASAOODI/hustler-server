@@ -9617,6 +9617,11 @@ def _set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
             except Exception:
                 track_notes = []
     edl = dict(ctx.latest_edl()["json"])
+    if edl.get("canvas") and not edl.get("keep") and frame.ratio in CANVAS_DIMS:
+        width, height = CANVAS_DIMS[frame.ratio]
+        edl["canvas"] = dict(edl["canvas"], width=width, height=height)
+        edl["inserts"] = [dict(i, fit=frame.mode) for i in edl.get("inserts", [])]
+        return ctx.write_edl(edl, f"canvas set to {frame.ratio}, pictures {frame.mode}")
     if frame.ratio == "source" and frame.picture is None:
         edl["frame"] = None
         return ctx.write_edl(edl, "output frame back to the source ratio")
@@ -12583,6 +12588,11 @@ def set_transitions(ctx, style, duration_s=0.3, scope="scene",
 REGION_MODES = ("blur", "pixelate", "black")
 
 
+def _photo_programme(edl):
+    return bool(edl.get("canvas") and not edl.get("keep") and edl.get("inserts")
+                and all(i.get("kind") == "image" for i in edl["inserts"]))
+
+
 def blur_region(ctx, x, y, w, h, mode="blur", start=None, end=None):
     p = (mode or "blur").strip().lower()
     if p not in REGION_MODES:
@@ -12621,6 +12631,9 @@ def blur_region(ctx, x, y, w, h, mode="blur", start=None, end=None):
         except (TypeError, ValueError):
             return "REJECTED: start/end must be numbers of seconds."
     edl = dict(ctx.latest_edl()["json"])
+    if _photo_programme(edl):
+        import still_regions
+        return still_regions.apply(ctx, edl, [dict(item, mode=p)])
     fx = dict(edl.get("effects") or {})
     regions = [dict(r) for r in (fx.get("regions") or [])]
     item["id"] = _next_item_id(regions, "rg")
@@ -13064,12 +13077,26 @@ def _vision_seeded_regions(ctx, path, start, end, limit=3):
 
 def find_burned_text(ctx, scope="all", start=None, end=None):
     """Measure where text is burned into the footage. Read-only."""
-    if not ctx.has_main_video:
-        return ("REJECTED: there is no main video in this project to scan.")
     sc = (scope or "all").strip().lower()
     if sc not in ("all", "captions", "watermark", "text"):
         return ("REJECTED: scope must be 'all', 'captions' (subtitle-style "
                 "lines), 'watermark' (a static handle/logo) or 'text'.")
+    if not ctx.has_main_video:
+        import still_regions
+        edl = ctx.latest_edl()["json"]
+        if _photo_programme(edl):
+            rows = []
+            for block in timeline_mod.program_blocks(edl):
+                if ((start is not None and block["out_end"] <= float(start)) or
+                        (end is not None and block["out_start"] >= float(end))):
+                    continue
+                asset, err = _resolve_media_asset(ctx, block["asset_key"], ("image_ref",))
+                if err:
+                    return err
+                for rect in still_regions.detect(_asset_local_path(ctx, asset), sc):
+                    rows.append(dict(rect, start=block["out_start"], end=block["out_end"]))
+            return "Measured text rectangles on the programme photos: " + json.dumps(rows)
+        return "There are no programme photos or main footage to scan."
     try:
         path = ctx.proxy_path()
     except Exception:
@@ -13561,11 +13588,13 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
     fourteen minutes, and the turn hit its time budget with the user's OTHER
     request (a brightness lift) still undone. The same five rectangles in one
     call are one pass."""
-    refusal = _no_original_refusal(ctx, "erasing pixels")
-    if refusal:
-        return refusal
-    if not ctx.has_main_video:
-        return "REJECTED: there is no main video in this project."
+    photo_edl = ctx.latest_edl()["json"] if not ctx.has_main_video else None
+    if not _photo_programme(photo_edl or {}):
+        refusal = _no_original_refusal(ctx, "erasing pixels")
+        if refusal:
+            return refusal
+        if not ctx.has_main_video:
+            return "There is no programme photo or main footage to repaint."
     if regions is not None and not isinstance(regions, (list, tuple)):
         return ("REJECTED: regions must be a list of "
                 "{x, y, w, h, fill?, start?, end?} objects.")
@@ -13602,6 +13631,9 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
         if isinstance(item, str):
             return item
         new_items = [item]
+    if photo_edl:
+        import still_regions
+        return still_regions.apply(ctx, photo_edl, new_items)
     # Patches keep faces whole (face_guard, 14 Nov 2026): a rectangle on a
     # face is never repainted; the others in the call go ahead.
     import face_guard
