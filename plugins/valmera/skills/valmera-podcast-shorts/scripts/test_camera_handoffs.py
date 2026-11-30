@@ -78,3 +78,11 @@ def test_document_hold_uses_the_printed_phrase_and_the_spoken_window():
                 "diagram": [dict(document={"words": "Architecture"})]}
     assert coverage.document_reading_times({"windows": windows}, pictures) == [
         dict(i=0, words="Private Preview", reading_seconds=1.07)]
+
+
+def test_shared_recording_key_places_credit_on_the_visible_speaker():
+    import wf1_film as film
+    pieces = [dict(key="original", who="listener", f=[0,50]),
+              dict(key="original", who="speaker", f=[50,110])]
+    shots = [dict(k="shot",pic="original",f=[0,75]),dict(k="shot",pic="original",f=[75,110])]
+    assert film.visible_speaker_credit(0,110,"portrait",pieces,shots,[(50,62)],30) == (62,110,"original")

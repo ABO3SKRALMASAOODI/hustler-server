@@ -75,7 +75,10 @@ def test_timing_rewrite_reads_only_the_changed_native_group(tmp_path, monkeypatc
     old = dict(segments=[hook, turn, dict(say=("The old close ran long. " * 5).strip(), beat="close")])
     new = dict(segments=[hook, turn, dict(say="The name stuck.", beat="close")])
     ctx = SimpleNamespace(run_dir=str(tmp_path), supply=str(tmp_path/"supply"), tmp=str(tmp_path), args={}, run_id="test", log=print)
-    wf3.timed(ctx, old, {}, [], rewrite=lambda *_: (new, [], [2]), final=lambda sc, rep: (sc, rep))
+    monkeypatch.setattr(wf3.chain, "TORCH_PY", str(tmp_path/"offline-clock"))
+    old_read = tmp_path / "draft"
+    wf3.narrate_script(ctx, old, str(old_read))
+    wf3.narrate_script(ctx, new, str(Path(ctx.supply)/"narration"), previous=old_read)
     assert generated == [[hook["say"], turn["say"]+" "+old["segments"][2]["say"]], [turn["say"]+" The name stuck."]]
     assert len(checked) == 2 and checked[0][:4] == checked[1][:4]
     rep = json.loads((Path(ctx.supply)/"narration"/"render.json").read_text())
@@ -84,7 +87,10 @@ def test_timing_rewrite_reads_only_the_changed_native_group(tmp_path, monkeypatc
 
 def test_successful_cli_render_keeps_take_count_out_of_exit_status(tmp_path, monkeypatch):
     import sys
-    monkeypatch.setattr(sys, "argv", ["voice.py", "render", "script", "--out", str(tmp_path)])
+    source = tmp_path / "script.json"
+    source.write_text(json.dumps({"segments": []}))
+    monkeypatch.setattr(narrate, "pick_engine", lambda *a: "fixture")
+    monkeypatch.setattr(sys, "argv", ["voice.py", "render", str(source), "--out", str(tmp_path)])
     monkeypatch.setattr(voice, "render", lambda args: 48)
     monkeypatch.setattr(narrate, "malloc_returns_memory", lambda: None)
     monkeypatch.setattr(voice.os, "chdir", lambda path: None)

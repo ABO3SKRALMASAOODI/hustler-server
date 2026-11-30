@@ -714,6 +714,36 @@ def stress_moves(holds, stress, edge=FPS, most=3 * FPS):
     return sorted(out)
 
 
+def visible_speaker_credit(lo, hi, view_key, pieces, items, occupied, minimum):
+    """Find the first readable on-camera interval, even when several cameras share one source file."""
+    cameras = [(lo, hi, view_key)]
+    cameras.extend((max(lo,p["f"][0]), min(hi,p["f"][1]), p["key"])
+                   for p in pieces if p["who"] == "speaker")
+    spans = []
+    for shot in items:
+        if shot.get("k") not in ("card", "shot"):
+            continue
+        for first, last, key in cameras:
+            if shot.get("pic") != key:
+                continue
+            a,b = max(first,shot["f"][0]),min(last,shot["f"][1])
+            for left,right in sorted(occupied):
+                if right <= a or left >= b:
+                    continue
+                if a < left:
+                    spans.append((a,left,key))
+                a = max(a,right)
+            if a < b:
+                spans.append((a,b,key))
+    merged = []
+    for a,b,key in sorted(spans):
+        if merged and key == merged[-1][2] and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0],max(b,merged[-1][1]),key)
+        else:
+            merged.append((a,b,key))
+    return next((s for s in merged if s[1]-s[0] >= minimum), None)
+
+
 def build(script, sup, style_id, direction=None, *, read_report=None):
     """(l1, beats) for one short. script: {"title", "segments": [{"say", "pictures": [names]}]}; sup: the pack
     (wf1_short.supply); direction: {"display": [{"seg", "text"}], "past_segs": [i], "turn_seg": i, "arc": [...],
@@ -1815,15 +1845,12 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         credit = ", ".join(v for v in (view["name"],view["title"]) if v)
         if any(text.partition(",")[0].casefold() == view["name"].casefold() for _,_,text,_ in labels):
             continue
-        keys_on_voice = {pc["key"] for pc in pieces if pc["who"] == "speaker" and pc["f"][0]<hi and lo<pc["f"][1]}
-        keys_on_voice.add(view["key"])
-        for shot in P.items:
-            if shot.get("k") not in ("shot","card") or shot.get("pic") not in keys_on_voice:
-                continue
-            a,b = max(lo,shot["f"][0]), min(hi,shot["f"][1])
-            if b-a >= round(FPS*(.7 + len(credit.split())/3)):
-                labels.append((a,min(b,a+3*FPS),credit,shot["pic"]))
-                break
+        minimum = round(FPS*(.7 + len(credit.split())/3))
+        occupied = source_spans + ([demo_span] if demo_span else [])
+        span = visible_speaker_credit(lo, hi, view["key"], pieces, P.items, occupied, minimum)
+        if span:
+            a,b,key = span
+            labels.append((a,min(b,a+max(minimum,3*FPS)),credit,key))
     for a, b, text, pic in labels:
         if demo_span and a < demo_span[1] and demo_span[0] < b:
             continue
