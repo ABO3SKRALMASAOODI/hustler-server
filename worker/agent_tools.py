@@ -6310,6 +6310,9 @@ def add_captions(ctx, mode=None, items=None, style=None,
                "max_words_per_caption": mw,
                "style": parsed_style,
                "placement_track": placement or None}
+        import source_caption_bands
+        placement = source_caption_bands.placement(ctx, edl, cfg)
+        cfg["placement_track"] = placement or None
         if min_words_per_caption is not None:
             try:
                 minimum = int(min_words_per_caption)
@@ -13102,6 +13105,8 @@ def find_burned_text(ctx, scope="all", start=None, end=None):
                 "frames turned any up. If the user insists there is some, ask "
                 "WHERE it appears (corner? bottom? at which second?) and pass "
                 "that rectangle to erase_region directly — do not invent one.")
+    import source_caption_bands
+    source_caption_bands.remember(ctx, regions, complete=start is None and end is None)
     # The scan reads the RAW source, so a mark the EDL already repaints or
     # censors keeps listing here forever. Unsaid, that listing reads as
     # "your erase failed" and invites erasing the same band again — project
@@ -13413,6 +13418,8 @@ def erase_burned_text(ctx, scope="captions", start=None, end=None):
                 "Ask them where they see it and use erase_region with that "
                 "rectangle.")
     edl = ctx.latest_edl()["json"]
+    import source_caption_bands
+    source_caption_bands.remember(ctx, found, complete=start is None and end is None)
     # Existing ids across BOTH mechanisms (legacy whole-file regions and
     # patch regions), so a new er-id never collides.
     prior = [dict(r) for r in
