@@ -36,8 +36,10 @@ def retain(ft,shots,clock,report):
     rejected={(r['seg'],r['clip']) for r in editorial['rejected']}
     pins=[]
     for i,row in enumerate(shots):
-        if row.get('real_voice'):continue
         verdict=report['evidence'].get(str(i),report['evidence'].get(i,{}))
+        if isinstance(verdict.get("source_framing"), dict):
+            row["clip"]["source_framing"] = verdict["source_framing"]
+        if row.get('real_voice'):continue
         if verdict.get('matches') is True:
             pins.append(dict(seg=row['seg'],clip=row['clip'],src=row['src'],
                              anchors=[anchor(clock,f/30) for f in row['f']]))

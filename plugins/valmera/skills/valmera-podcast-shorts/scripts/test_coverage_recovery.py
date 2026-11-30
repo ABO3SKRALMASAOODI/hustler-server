@@ -421,12 +421,14 @@ def test_context_extension_keeps_all_named_words_and_source_identity(tmp_path):
     assert data['windows'][1]==story()['windows'][1]
 
 
-@pytest.mark.parametrize('first,last',[(2,2),(1,1),(0,6)])
-def test_context_rejects_shrinking_ruler_or_overlapping_subjects(tmp_path,first,last):
-    data=story()
-    with pytest.raises(RuntimeError):
-        coverage.expand_context(data,[],str(tmp_path),decision([dict(i=0,first=first,last=last,why='Candidate')]))
-    assert data['windows']==story()['windows']
+@pytest.mark.parametrize('first,last,span',[(2,2,(1,2)),(1,1,(1,2)),(0,6,(0,5))])
+def test_context_keeps_the_original_words_and_extends_up_to_the_next_subject(tmp_path,first,last,span):
+    data = story()
+    coverage.expand_context(data,[],str(tmp_path),decision([dict(i=0,first=first,last=last,why='Candidate')]))
+    left,right = data['windows']
+    assert (left['first'],left['last']) == span
+    assert left['say'] == ' '.join(str(i) for i in range(span[0],span[1]+1))
+    assert right == story()['windows'][1]
 
 
 @pytest.mark.parametrize('shared,valid',[(False,True),(True,True),(True,False),(False,False)])

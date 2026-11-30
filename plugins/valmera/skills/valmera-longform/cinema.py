@@ -1030,6 +1030,18 @@ def witness_crop(row):
     The final rater still measures the actual encoded cuts and camera motion.
     """
     duration=row['clip']['seconds']
+    framing = row["clip"].get("source_framing") or {}
+    band = framing.get("caption_band")
+    if (isinstance(band, list) and len(band) == 2 and
+            all(isinstance(v, (int, float)) for v in band) and 0 <= band[0] < band[1] <= 1):
+        top, bottom = band
+        # Fit the remaining full-width picture. A cover crop would trim both ends of a code line.
+        if top >= .5:
+            return [0, 0, 1, top]
+        if bottom <= .5:
+            return [0, bottom, 1, 1]
+    if framing.get("full_width"):
+        return [0,0,1,1]
     if row['clip'].get('meaning_box'):
         return row['clip']['meaning_box']
     if not row.get('real_voice') or duration<=8:return [0,0,1,1]

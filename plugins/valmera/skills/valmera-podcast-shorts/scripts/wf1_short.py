@@ -1480,6 +1480,12 @@ def score(ctx, script):
         pack['coverage_context_rescout_pending']=True;refresh=True
     import wf1_context
     import wf1_review_frame
+    reads = wf1_coverage.document_reading_times(coverage, pack.get("pictures") or {})
+    if reads and pack.get("reading_time_plan") != reads:
+        _, use = wf1_coverage.expand_context(coverage, reads, ctx.supply, _llm())
+        pack["reading_time_plan"] = wf1_coverage.document_reading_times(coverage, pack.get("pictures") or {})
+        pack.setdefault("research_spend", []).append(use)
+        refresh = True
     new_frame = wf1_review_frame.add_reviews(pack, ctx.supply, _llm(), retained_only=True)
     if wf1_context.complete_editorial(ctx, script, pack, _llm()) or new_frame or refresh:
         path=os.path.join(ctx.supply,'pack.json');stored=json.load(open(path));stored['pack']=pack

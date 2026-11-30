@@ -68,3 +68,13 @@ def test_speaker_portrait_binds_identified_turn_to_the_actual_source_frame():
     view = dict(first=0,last=3,frame=0,box=[.1,0,.7,1],name="Guest",title="Engineer")
     reading = bind(dict(words=words, windows=[]),[frame],dict(speaker_views=[view,dict(view,frame=8)]))
     assert reading["speaker_views"] == [dict(frame,first=0,last=3,box=view["box"],name="Guest",title="Engineer")]
+
+
+def test_document_hold_uses_the_printed_phrase_and_the_spoken_window():
+    import wf1_coverage as coverage
+    windows = [dict(name="original", t0=2., t1=2.7), dict(name="diagram", t0=3., t1=5.)]
+    pictures = {"original": [dict(document={"words": "the relevant line of this long announcement",
+                                            "focus": "Private Preview"})],
+                "diagram": [dict(document={"words": "Architecture"})]}
+    assert coverage.document_reading_times({"windows": windows}, pictures) == [
+        dict(i=0, words="Private Preview", reading_seconds=1.07)]

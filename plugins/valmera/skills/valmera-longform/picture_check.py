@@ -82,7 +82,14 @@ def check(film, shots, out, ffmpeg, source=False):
         for r in group:
             content.extend([dict(type='text',text=f"Shot {r['i']}. Words actually heard during this shot: {r['say']}\nSurrounding narration for context: {r['context']}\nSource metadata (not proof): {r['source']}"),ask.image_block(r['path'])])
             if r['detail']:content.extend([dict(type='text',text='Full-picture detail of the same source still.' if source else 'Full-resolution midpoint frame from this same encoded shot.'),ask.image_block(r['detail'])])
-        text,usd=ask.ask(REVIEW_PROMPT,content,'wf4_picture_check',max_tokens=3000)
+        prompt = REVIEW_PROMPT
+        if source:
+            prompt += (" For each original video include source_framing with full_width (true for a lecture slide, "
+                       "code editor, or document whose lines should stay whole) and caption_band (null, or the top "
+                       "and bottom of a removable publisher subtitle strip as fractions of one sample frame). "
+                       "Source labels, code and diagram axes are part of the picture. Only mark an edge strip when "
+                       "removing it preserves the evidence. Use positions in the underlying image, excluding the sheet border.")
+        text,usd=ask.ask(prompt,content,'wf4_picture_check',max_tokens=3000)
         result=dict(usd=usd,shots=ask.json_obj(text).get('shots',[])); rp.write_text(json.dumps(result,indent=1)); return result
     groups=[rows[i:i+5] for i in range(0,len(rows),5)]
     with ThreadPoolExecutor(max_workers=1 if os.environ.get('CODEX_PROXY_LOCAL')=='1' else 3) as pool: checked=list(pool.map(one,groups))

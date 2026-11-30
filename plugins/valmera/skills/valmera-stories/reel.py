@@ -826,7 +826,8 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
             if not card:
                 sp.shortfall[line] = sp.shortfall.get(line,0) + hi-lo
             out.append([lo,hi,"designed",None,dict(path=f"spoken:{line}:{wi}",text=text,role="key",
-                       tier="card" if card else "missing",fallback=not card,pick_line=line,word_i=wi)])
+                       tier="card" if card else "missing",fallback=not card,pick_line=line,word_i=wi,
+                       transcribes_voice=text.casefold().split() == words_here.casefold().split())])
         else:
             capacity = []
             for _,path,ti in selected:
@@ -1975,7 +1976,7 @@ def build(script, sup, style_id, direction=None):
         cap_height = P.R.cap(vk) * max(sc_) / H
         room = min(min(ys) - cap_height - F.MARK[3] - 0.01, 0.62 - max(ys))
         capacity = max(1, 1 + math.floor(2 * room / line_step))
-        spoken = clock.seg_words(rec["pick_line"])[rec.get("word_i", 0):] if rec.get("fallback") else []
+        spoken = clock.seg_words(rec["pick_line"])[rec.get("word_i", 0):] if rec.get("transcribes_voice") else []
         pages = timed_card_rows(text_lines, capacity, f0, f1, spoken)
         for a, b, page in pages:
             interval = slice(a - f0, b - f0)
@@ -2272,7 +2273,7 @@ def build(script, sup, style_id, direction=None):
     if fit_on and d.get("display", True):
         supers = name_supers(P, clock, sc, timeline, st, pal, f_voice_end, shown, dropped, cards=card_type, bound=True)
     lines = F.caption_build(P, clock, "cap", cap_y, f_end=f_voice_end + 8, hold=[(a - 1, b) for a, b, _ in (shown + supers if sourced else shown)] +
-                            [(a, b) for a, b, _, _, r in timeline if r.get("depicted_name")], z=5,
+                            [(a, b) for a, b, _, _, r in timeline if r.get("depicted_name") or r.get("transcribes_voice")], z=5,
                             script=sc if fit_on else None, ink_lag_s=CAPTION_LAG_S if fit_on else None)
     # The transcription has its own light paper throughout. Ink a caption on
     # that paper directly when its entire span lies on the document.

@@ -26,11 +26,12 @@ In marketing, use six ordered beats, one each named subject, pain, before, typed
 Introduce the speaker by name and what they claim. Tie the editor's pain to that particular claim.
 The before introduces the speaker's uninterrupted proof in their own voice; the typed line gives
 the actual instruction(s); let the after demonstrate the change with its own sound. Speak a
-single thematic CTA over the brand end card. Both formats have a narrator. Use the source
+single thematic CTA over the moving result leading into the brand end card. Both formats have a narrator. Use the source
 sentences and visible export receipts. Select whole thoughts, including the last item the speaker
 names. For split, after and stretch choose inclusive first/last numbered EXPORT sentence indexes;
-for before choose UPLOAD sentence indexes. Prefer proof visible inside those sentences. The split
-is a distinct comparison, the raw before is heard once.
+for before choose the same passage on the UPLOAD clock. Choose a moment where the change is visible
+and the speaker identifiable. A tutorial plays the before and after once each. The split and stretch
+indexes describe optional footage for a showcase.
 
 Return JSON with meaning_line first, hook_word, meaning_word (the same word as used in that
 line), chain (one string containing a short paragraph), beats (hook,setback,turn,payoff,meaning,coda each a zero-based segment index;

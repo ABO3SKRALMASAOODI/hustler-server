@@ -235,5 +235,5 @@ def test_export_reuses_the_product_clock_only_when_its_audio_matches(tmp_path, m
 
 def test_tutorial_compares_the_export_with_its_own_upload_interval():
     edl = dict(keep=[[2, 7], [12, 22]])
-    assert proof.matching_upload_span(edl, [6,10], [0,4]) == [13,17]
-    assert proof.matching_upload_span(edl, [4,7], [0,4]) == [6,14]
+    assert proof.matched_proof_spans(edl, [6,10], [0,4]) == ([13,17], [6,10])
+    assert proof.matched_proof_spans(edl, [4,7], [0,4]) == ([6,14], [4,7])

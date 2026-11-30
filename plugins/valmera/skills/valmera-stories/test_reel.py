@@ -468,6 +468,7 @@ def test_a_line_with_no_fitting_picture_shows_its_own_words():
     on1 = [r for r in tl if r[4].get("pick_line") == 1]
     assert on1 and all(r[2] == "designed" for r in on1)                 # no clip of line 0 carried over, no stretched hold
     assert on1[0][4]["text"] == sc["segments"][1]["say"]
+    assert on1[0][4]["transcribes_voice"]  # the caption seat yields to the same spoken words
     assert sp.shortfall.get(1, 0) > 0
     for a, b in zip(tl, tl[1:]):
         assert a[1] == b[0]                                              # no gap, no stretch

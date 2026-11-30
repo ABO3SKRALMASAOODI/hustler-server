@@ -938,7 +938,7 @@ def img(b64):
     return dict(type="image", source=dict(type="base64", media_type="image/jpeg", data=b64))
 
 
-CHECK_V = 8           # the export check reads the spoken words too (EDL keep ranges on the source's captions); the end card is the brand's;
+CHECK_V = 9           # the export check reads the spoken words too (EDL keep ranges on the source's captions); the end card is the brand's;
                       # 6 (20 Nov): its "looks" is read on 720 px frames beside the measured picture (it called a soft 4x VHS upscale
                       # "a clean vertical cut" from 288 px frames). A record, never a reason to refuse the recording
                       # 7 (20 Nov): the after is the stretch that holds the landings the sentence names (the after held the trash
@@ -1059,20 +1059,28 @@ def export_speech_clock(ctx, upload, ex, body, up_words):
     return hear_clock(ctx, ex["file"], "export", hi=body)
 
 
-def matching_upload_span(edl, after, before):
+def matched_proof_spans(edl, after, before):
     """Project the export passage onto its recorded upload, including material cut between its words."""
     if not edl or not edl.get("keep"):
-        return before
+        return before, after
     timeline, _ = D.program(edl)
-    intervals = []
+    passages = []
     for offset, duration, (start, end) in zip(timeline.offsets, timeline.seg_out_len, timeline.segs):
         lo, hi = max(offset, after[0]), min(offset + duration, after[1])
-        if lo < hi:
-            a = start if lo == offset else timeline.out_to_src(lo)
-            b = end if hi == offset + duration else timeline.out_to_src(hi)
-            if a is not None and b is not None:
-                intervals.append((a, b))
-    return [round(intervals[0][0], 3), round(intervals[-1][1], 3)] if intervals else before
+        if lo >= hi:
+            continue
+        a = start if lo == offset else timeline.out_to_src(lo)
+        b = end if hi == offset + duration else timeline.out_to_src(hi)
+        if a is None or b is None:
+            continue
+        if passages and passages[-1][1] <= a and abs(passages[-1][3] - lo) < .001:
+            passages[-1][1], passages[-1][3] = b, hi
+        else:
+            passages.append([a, b, lo, hi])
+    if not passages:
+        return before, after
+    a, b, lo, hi = max(passages, key=lambda row: row[3]-row[2])
+    return [round(a, 3), round(b, 3)], [round(lo, 3), round(hi, 3)]
 
 
 def proof_plan(ctx, idea, rec, rc, ex):
@@ -1094,11 +1102,12 @@ def proof_plan(ctx, idea, rec, rc, ex):
         media, duration = (up, up["dur"]) if own == "upload" else (ex, body)
         spans[key] = snap_window(rows[own], sheet["spans"][key], media["file"], duration, clock=clocks[own])
     if format_of(dict(idea_full=idea), ctx.args) == "tutorial":
-        spans["before"] = matching_upload_span(export_edl(ex), spans["after"], spans["before"])
-        first, last = spans["before"]
-        matching = [r["i"] for r in rows["upload"] if r["t0"] < last and first < r["t1"]]
-        if matching:
-            sheet["spans"]["before"] = [matching[0], matching[-1]]
+        spans["before"], spans["after"] = matched_proof_spans(export_edl(ex), spans["after"], spans["before"])
+        for key, source in (("before", "upload"), ("after", "export")):
+            first, last = spans[key]
+            matching = [r["i"] for r in rows[source] if r["t0"] < last and first < r["t1"]]
+            if matching:
+                sheet["spans"][key] = [matching[0], matching[-1]]
     proof = dict(spans=spans, sentences=rows, sentence_ranges=sheet["spans"])
     return sheet, proof, use
 
@@ -1200,6 +1209,9 @@ def export_check(ctx, rec, ask_text, must_see):
               "the sentence, not by one edge word. Every Valmera export ends on Valmera's own end card and carries its small watermark: "
               "that is the brand, never a defect, and never part of the after you choose. You also choose the seconds the film will show.")
     content.append(dict(type="text", text=(
+        "Record upload_views for the actual upload frames, each with seconds, the visible speaker or listener from "
+        "the episode context, and the verbatim caption if one is visible. Distinguish the two cameras by their "
+        "published roles and the spoken exchange. Identify where each comparison is actually visible. "
         "Return JSON only: {\"elements\": [{\"asked\": a part of the typed sentence, \"visible\": true|false, \"seconds\": [export seconds where "
         "it shows], \"how\": what is seen, \"caption_line\": for an asked caption change, transcribe one complete visible line verbatim, else null, \"caption_y\": its vertical centre as a fraction of frame height}], \"all_visible\": true|false, \"after\": [start, end] export seconds, 2 to 4 s, before the end card: "
         "the stretch that holds the most of the asked change landing (each picture, title, caption or cut the sentence asks for, "
@@ -1242,6 +1254,7 @@ def receipts(rec, chk, ask_text):
                 export=dict(seconds=ex["dur"], w=ex["w"], h=ex["h"], sha256=ex["sha256"], edl_version=ex.get("edl_version")),
                 visible=[dict(asked=e.get("asked"), how=e.get("how"), seconds=e.get("seconds"),
                               **{k: e[k] for k in ("caption_line", "caption_y") if e.get(k) is not None}) for e in chk.get("elements") or [] if e.get("visible")],
+                upload_views=chk.get("upload_views") or [],
                 unconfirmed=[e for e in chk.get("elements") or [] if not e.get("visible")], defects=chk.get("defects") or [],
                 looks=chk.get("looks"), product=dict(name="Valmera", url="valmera.io", be_sha=rec.get("be_sha"), fe_sha=rec.get("fe_sha"),
                                                      edit_model=rec.get("models"), recorded_at=rec.get("recorded_at"),
@@ -2284,7 +2297,7 @@ def product_clips(script, out):
     ba, bb = spans.get("before") or chk["before"]
     tutorial = (script.get("script") or {}).get("format") == "tutorial"
     if tutorial:
-        ba, bb = matching_upload_span(export_edl(ex), [a, b], [ba, bb])
+        (ba, bb), (a, b) = matched_proof_spans(export_edl(ex), [a, b], [ba, bb])
     cut(up["file"], ba, bb, os.path.join(out, "before.mp4"))
     cut(ex["file"], a, b, os.path.join(out, "after.mp4"))
     hook = None
@@ -3812,8 +3825,7 @@ def scale_score(ctx, script, pack, upload):
 
 
 def lay_cta(ctx, l1, sc, pack, clock, script):
-    """The call to action on the film's last line, held CTA_S or to the end of the programme: the website itself
-    (devices.site, the recording's photograph of valmera.io) when the recording has it, else devices.cta."""
+    """Play the recorded result under the spoken CTA through the brand join."""
     try:
         end = int(l1["dur_f"])
         close_words = clock.seg_words(len(sc["segments"])-1)

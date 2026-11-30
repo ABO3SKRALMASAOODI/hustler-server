@@ -913,3 +913,13 @@ def test_spoken_date_stays_together_at_a_seven_word_caption_boundary():
     first, second = cues
     assert first[2].endswith("tenth, twenty twenty six,")
     assert first[1] <= second[0] and second[2] == "then"
+
+
+def test_archive_framing_keeps_both_edges_of_source_text_and_one_caption_rail():
+    clip = dict(seconds=20, meaning_box=[.1,.2,.9,.8], source_framing=dict(full_width=True))
+    row = dict(clip=clip, f=[0,90], src=[2,5], real_voice=True)
+    assert C.witness_crop(row) == [0,0,1,1]
+    clip["source_framing"]["caption_band"] = [.84,.96]
+    assert C.witness_crop(row) == [0,0,1,.84]
+    clip["source_framing"]["caption_band"] = [0,.12]
+    assert C.witness_crop(row) == [0,.12,1,1]
