@@ -729,7 +729,7 @@ def test_the_reply_names_every_change_the_turn_measurably_made(monkeypatch):
     def fake(c, name, schema, system, content, **kw):
         seen["content"], seen["schema"], seen["system"] = content, schema, system
         return {"wrong": [], "missing": ["removed 7 sound effects", "changed the frame"],
-                "reply": "I trimmed the gaps. The 9:16 frame and the 7 sound effects of the first cut are gone."}, {}
+                "addition": "The 9:16 frame and the 7 sound effects of the first cut are gone."}, {}
     monkeypatch.setattr(asks, "_call", fake)
     led = {"asks": [dict(_ask("edit"), id="a1")]}
     out = asks.true_reply(ctx, led, {"asks": []}, "I trimmed the gaps.")
@@ -761,3 +761,14 @@ def test_the_check_sees_which_pauses_are_the_film_playing(monkeypatch):
     assert "[8.8-24.5] 15.7 s, footage, not dead air" in text
     assert asks.pauses(NS(index={"words": [], "silences": [], "video": {"duration": 9.0}}, duration=9.0),
                        {"keep": [[0.0, 9.0]]}) == ""
+
+
+def test_correcting_one_claim_keeps_uncovered_disclosures(monkeypatch):
+    ctx = NS(verification_request="Keep the dancer and add a spoken closing.")
+    def check(_, name, schema, system, content, **kw):
+        assert ctx.verification_request in content
+        return {"corrections": [{"original": "2:16", "replacement": "2:14"}],
+                "missing": [], "addition": ""}, {}
+    monkeypatch.setattr(asks, "_call", check)
+    reply = "2:16. I could not find the dancer or generate the closing narration."
+    assert asks.true_reply(ctx, {}, {"asks": [{"id": "a1", "state": "done", "seen": "2:14"}]}, reply) == reply.replace("2:16", "2:14")
