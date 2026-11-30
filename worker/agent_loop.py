@@ -2395,6 +2395,11 @@ def run_agent_job(worker_db, job):
                 "off mid-work on our side. Everything you already changed "
                 "is saved in the project state — do NOT redo it; finish "
                 "what remains of the request and reply.]")
+        from score.asks import sectioned_request
+        plan_first = sectioned_request(user_message.get("content"))
+        if plan_first:
+            attachment_note += _typed_asks_start(ctx, worker_db, job, session_id,
+                                                 user_message, continuation_state)
         if ctx.claude_trial is not None and not continuation_state \
                 and not (job.get("payload") or {}).get("death_resume"):
             attachment_note += _trial_head_start(ctx, worker_db, session_id,
@@ -2404,8 +2409,9 @@ def run_agent_job(worker_db, job):
         attachment_note += _followup_start(
             ctx, user_message, continuation_state,
             (job.get("payload") or {}).get("death_resume"))
-        attachment_note += _typed_asks_start(ctx, worker_db, job, session_id,
-                                             user_message, continuation_state)
+        if not plan_first:
+            attachment_note += _typed_asks_start(ctx, worker_db, job, session_id,
+                                                 user_message, continuation_state)
         result = _run_loop(ctx, worker_db, job, session_id, user_message,
                            attachment_note,
                            _cont=(continuation_state or None))
@@ -2870,6 +2876,8 @@ def _typed_asks_start(ctx, worker_db, job, session_id, user_message, cont):
         return ""
     ledger["cfg"] = {k: cfg.get(k) for k in ("check", "model", "check_model")}
     ctx.ask_ledger = ledger
+    if ledger.get("tools"):
+        agent_tools.load_tools(ctx, names=ledger["tools"])
     if not ledger["asks"]:
         return ""
     import required_broll

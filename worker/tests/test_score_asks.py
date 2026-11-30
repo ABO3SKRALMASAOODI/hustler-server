@@ -769,10 +769,13 @@ def test_long_request_keeps_section_steps_and_mandatory_source(monkeypatch):
     monkeypatch.setattr(patch, "_own_media", lambda *args: [])
     def read(ctx, name, schema, system, content, **kwargs):
         assert {"section_1", "section_2"} <= set(schema["required"])
-        return {"section_1": [_ask(want=str(i), priority=2) for i in range(30)],
+        return {"tools": ["speed_ramp", "set_grade_window"], "section_1": [_ask(want=str(i), priority=2) for i in range(30)],
                 "section_2": [_ask("keep", want="street dancer", priority=1, keep_shots=[3])]}, {}
     monkeypatch.setattr(asks, "_call", read)
     ledger = asks.build(ctx, request, edl={"keep": [[0, 180]]})
+    assert ledger["tools"] == ["speed_ramp", "set_grade_window"]
+    agent_tools.load_tools(ctx, names=ledger["tools"])
+    assert "set_grade_window" in ctx._loaded_tool_names
     assert len(ledger["asks"]) == 31
     assert ledger["asks"][0]["want"] == "street dancer"
     assert ledger["keep_ranges"] == [[127.5, 148.4]]
