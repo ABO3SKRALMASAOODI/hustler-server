@@ -49,27 +49,22 @@ def visible(scene, frame):
 
 def test_opening_uses_the_project_speakers_recording(composed):
     scene, beats, words = composed
-    opening = [page for page in beats["display_facts"] if page["f"][0] == 0]
-    fact, = opening[0]["facts"]
-    assert fact["source"]["url"] == "https://example.com/interview"
+    assert not beats["display_facts"]
     for frame in (0, round(words[2]["start"]*30)+3):
-        items = visible(scene, frame)
-        ink = " ".join(i["t"] for i in items if i.get("role")=="graphic")
-        assert "Guest" in ink and "Two teams trained" in ink
-        pictures = [scene["assets"][i["pic"]]["path"] for i in items
-                    if i["k"]=="card" and i.get("pic") not in (None,"plate")]
+        pictures = [scene["assets"][i["pic"]]["path"] for i in visible(scene, frame)
+                    if i["k"] in ("shot","card") and i.get("pic") not in (None,"plate")]
         assert pictures == ["/take.mp4"]
+    from test_wf1_display_facts import said_on_screen
+    said_on_screen(scene, words, range(4))
 
 
 def test_visible_cases_switch_on_the_second_clause(composed):
+    from test_wf1_display_facts import said_on_screen
     scene, _, words = composed
-    switch = round(words[13]["start"]*30)+3
-    for frame, case, other in [(switch-1,"Possible cause","Possible response"),
-                               (switch,"Possible response","Possible cause"),
-                               (round(words[-1]["start"]*30)+3,"Possible response","Possible cause")]:
-        ink = " ".join(i["t"] for i in visible(scene,frame) if i.get("role")=="graphic")
-        assert case in ink and other not in ink
-        assert "Early discovery" not in ink                  # the research stage stays in the record
+    said_on_screen(scene, words, range(8,len(words)))
+    for item in scene["items"]:
+        if item.get("k") == "word":
+            assert item["t"] not in ("Possible cause", "Possible response", "Early discovery")
 
 
 def test_the_setup_and_both_gestures_share_one_contained_view(composed):

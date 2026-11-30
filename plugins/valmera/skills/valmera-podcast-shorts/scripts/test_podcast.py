@@ -367,6 +367,7 @@ def test_the_run_paces_its_youtube_fetches_through_one_bucket_its_processes_shar
     finally:
         sys.path.pop(0)
     waits = []
+    monkeypatch.setattr(fetch.time, "time", lambda: 1000.0)
     monkeypatch.setattr(fetch.time, "sleep", waits.append)
     n = int(os.environ["FOOTAGE_PACE_BURST"]) + 2
     for _ in range(n):

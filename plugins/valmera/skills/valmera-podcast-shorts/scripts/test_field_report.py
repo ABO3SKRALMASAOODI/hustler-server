@@ -33,7 +33,7 @@ def conversation(tmp_path, monkeypatch, quiet_engines):
                 coverage=dict(windows=[],moves=[],words=words,source_reading=dict(quote_segments=[0])),
                 take=dict(path="/take.mp4",w=1920,h=1080,fps=30,dur=duration,faces=[]))
     script = dict(title="Use cases",source_url="episode",segments=[dict(say=t,pictures=[]) for t in clauses])
-    return script, pack, dict(claims=[estimate,question,recall],display_facts=pages,coverage_final=True)
+    return script, pack, dict(claims=[estimate,question,recall],research_facts=pages,coverage_final=True)
 
 
 def test_estimate_credits_the_report_once(conversation):
@@ -54,18 +54,13 @@ def test_estimate_credits_the_report_once(conversation):
 
 
 def test_deployment_scope_comes_from_the_recorded_conversations(conversation):
-    import wf1_field_report
-    script,pack,d = conversation
-    def reader(account,words,rows):
-        return dict(scope=account,pictures={},workflow_at=18,outcome_at=26,
-                    workflow="Order received → check stock → ship",
-                    verdict="No company has deployed agents"), []
-    scene,_ = film.build(script,pack,"footage-cut",d,read_report=reader)
-    ink = " ".join(i["t"] for i in scene["items"] if i["k"]=="word" and i["f"][1] > 194)
-    assert "Ali Ghodsi’s conversations with Databricks customers" in ink
-    assert "No company" not in ink
-    d["claims"][1] = dict(d["claims"][1],event="Industry survey",interview_only=False)
-    assert not wf1_field_report.account(d)
+    from test_wf1_display_facts import said_on_screen
+    script, pack, direction = conversation
+    scene, beats = film.build(script, pack, "footage-cut", direction)
+    accounts = [fact["chain"] for row in beats["research_facts"] for fact in row["facts"]]
+    assert any(c["speaker"] == "Ali Ghodsi" and c["stance"] == "recollection" for c in accounts)
+    said_on_screen(scene,pack["words"]["words"],range(14,len(pack["words"]["words"])))
+    assert not any("No company has deployed" in i.get("t","") for i in scene["items"])
 
 
 def test_new_excerpt_inherits_only_its_own_framing_finding():

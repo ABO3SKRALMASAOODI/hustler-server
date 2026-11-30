@@ -86,3 +86,11 @@ def test_shared_recording_key_places_credit_on_the_visible_speaker():
               dict(key="original", who="speaker", f=[50,110])]
     shots = [dict(k="shot",pic="original",f=[0,75]),dict(k="shot",pic="original",f=[75,110])]
     assert film.visible_speaker_credit(0,110,"portrait",pieces,shots,[(50,62)],30) == (62,110,"original")
+
+
+def test_visible_speaker_credit_preserves_the_question_in_the_caption_seat():
+    from palette_menu import caption_handoff
+    caption = dict(k="word", id="question", role="cap", t="Explain a blocker", f=[4, 32])
+    credit = dict(k="word", id="credit", role="stat", t="JASON CALACANIS",
+                  name_picture="host", f=[0, 36])
+    assert caption_handoff([caption, credit]) == [caption, credit]

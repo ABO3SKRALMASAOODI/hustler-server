@@ -24,7 +24,7 @@ def test_composed_row_magnifies_two_spoken_fields(monkeypatch):
         assert (rect[3]-rect[1])/(crop[3]-crop[1])*(box[3]-box[1])*1920 >= 48
 
 
-def test_grounded_reaction_uses_bounded_listener_in_a_shared_shot():
+def test_reaction_keeps_the_speaking_tile_in_a_shared_shot():
     words = [dict(w="say",start=i,end=i+.8) for i in range(7)]
     shot = dict(shot=[0,7],t=3.)
     upper,lower=[.79,0,1,.21],[.79,.213,1,.427]
@@ -32,7 +32,7 @@ def test_grounded_reaction_uses_bounded_listener_in_a_shared_shot():
                 speaker_inserts=[dict(first=0,last=1,speaker=1),dict(first=2,last=3,speaker=0),
                                  dict(first=5,last=6,speaker=0)],reactions=[dict(first=4,last=4)])
     reading = frames.bind(dict(words=words,windows=[]),[shot],result)
-    assert any(r["first"]==r["last"]==4 and r["tile"]==lower for r in frames.reaction_portraits(reading))
+    assert any(r["first"]==r["last"]==4 and r["tile"]==upper for r in frames.reaction_portraits(reading))
 
 def test_closing_phrase_holds_together_after_comparison(tmp_path, quiet_engines, monkeypatch):
     import wf1_coverage
@@ -48,6 +48,8 @@ def test_closing_phrase_holds_together_after_comparison(tmp_path, quiet_engines,
         premise="One designer", consequence="One shared work", steps=[dict(at=12,label="Shared authorship")])]
     script = dict(title="Design",segments=[dict(say="one"), dict(say="shared")])
     scene, beats = wf1_film.build(script,pack,"footage-cut",dict(coverage_final=True,caption_ends=[8,13,last]))
-    closing = [word for word in scene["items"] if word.get("role")=="cap" and word["f"][1]==beats["dur_f"]]
+    end = max(word["f"][1] for word in scene["items"] if word.get("role") == "cap")
+    assert round(words[-1]["end"] * 30) <= end <= beats["dur_f"]
+    closing = [word for word in scene["items"] if word.get("role")=="cap" and word["f"][1]==end]
     assert [word["t"] for word in closing] == ["a piece of art."]
     assert not any(it.get("t")=="Hypothetical" and it["f"][1] > closing[0]["f"][1]-2 for it in scene["items"])

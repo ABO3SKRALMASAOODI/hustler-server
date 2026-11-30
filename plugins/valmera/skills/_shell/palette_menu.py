@@ -140,7 +140,7 @@ def caption_handoff(items):
     from scene.palette.kit import cut
     intervals = []
     for row in items:
-        if row.get("k") != "word" or row.get("role") == "cap" or not row.get("t"):
+        if row.get("k") != "word" or row.get("role") == "cap" or row.get("name_picture") or not row.get("t"):
             continue
         a, b = row["f"]
         opacity = row.get("op", 1)

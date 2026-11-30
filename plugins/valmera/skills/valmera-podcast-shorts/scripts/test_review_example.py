@@ -1,21 +1,12 @@
+from test_scene_fixture import check_display
+from test_wf1_take import quiet_engines
 import wf1_short  # Load the workflow paths used by the compositor.
-import wf1_display as display
 
 
-def test_two_verbatim_estimates_keep_their_first_word_and_complete_group():
-    words = [dict(w=t,seg=0,t0=i*.25,t1=(i+1)*.25) for i,t in enumerate(
-        "Now they might be running a half dozen agents, a dozen agents.".split())]
-    source = dict(url="interview",publisher="Show")
-    ask = dict(dev="facts",at=dict(w=0),until=dict(w=11),args=dict(
-        claim=dict(speaker="Jason Calacanis",stance="personal_estimate"),
-        sequence_kind="comparison", sequence=[dict(at=7,label="a half dozen agents"),dict(at=10,label="a dozen agents")]))
-    direction = display.bind(dict(asks=[ask],arc=[],caption_ends=[4,6,8,9,11]),
-                             dict(sources=dict(interview=source)),words)
-    page, = direction["display_facts"]
-    assert [step["at"] for step in page["sequence"]] == [5,9]
-    assert [step["last"] for step in page["sequence"]] == [8,11]
-    assert page["facts"][0]["attribution"] == "Jason Calacanis"
-    assert direction["caption_ends"] == [4,8,11]
+def test_second_estimate_lands_only_on_its_own_clause(tmp_path, monkeypatch, quiet_engines):
+    check_display(tmp_path, monkeypatch,
+        ['Now they might be running a half dozen agents.', 'They could be running a dozen agents.'],
+        1, '12 agents')
 
 
 def test_retained_product_quote_reopens_only_its_own_publisher(tmp_path, monkeypatch):

@@ -506,19 +506,20 @@ def test_a_walled_pack_is_never_returned_as_final_by_supply(tmp_path,monkeypatch
     import wf1_coverage,wf1_alignment
     pack=_walled_supply(tmp_path,[_refused_row(0),_refused_row(1)],sources=2)
     pack["coverage"]["contract"] = wf1_coverage.CONTRACT
+    pack["coverage"]["story"] = wf1_coverage.story_context(dict(title="Lab"))
     pack.update(alignment_contract=wf1_alignment.CONTRACT)
     (tmp_path/'pack.json').write_text(json.dumps(dict(pack=pack,record=dict(footage=None))))
     seen=[]
     monkeypatch.setattr(wf,'recover_wall',lambda ctx,script,p,rec,waits=None:seen.append((p['wall']['sources'],waits)) or dict(rec,recovered=True))
     monkeypatch.setattr(wf.chain,'pack',lambda *a:pytest.fail('a walled pack keeps its supply: nothing is planned or searched anew'))
-    ctx=SimpleNamespace(supply=str(tmp_path),tmp=str(tmp_path),log=lambda _:None)
+    ctx=SimpleNamespace(supply=str(tmp_path),tmp=str(tmp_path),args={},log=lambda _:None)
     assert wf.supply(ctx,dict(title='Lab',style={'id':'window'}))['recovered'] and seen==[(2,wf.WALL_RESUME_S)]
     assert wf.WALL_RESUME_S[0]==0 and wf.WALL_BACKOFF_S[0]>0                  # at once on a resume; after a wait when just met
 
 
 def test_a_wall_met_in_research_does_not_spend_a_recovery_pass(tmp_path,monkeypatch):
     import wf1_coverage,wf1_alignment,wf1_film
-    pack=dict(coverage=dict(contract=wf1_coverage.CONTRACT,windows=[]),alignment_contract=wf1_alignment.CONTRACT,
+    pack=dict(coverage=dict(contract=wf1_coverage.CONTRACT,story=wf1_coverage.story_context(dict(hook_line="h",close_line="c")),windows=[]),alignment_contract=wf1_alignment.CONTRACT,
               footage=[dict(i=0,clips=[dict(path='/c.mp4')])],lines=[],blank_frame_contract=1,ffmpeg='/usr/bin/ffmpeg')
     (tmp_path/'pack.json').write_text(json.dumps(dict(pack=pack)))
     monkeypatch.setattr(wf.wf3,'load_pack',lambda _:pack)
@@ -544,7 +545,7 @@ def test_an_empty_window_takes_its_next_depiction_rung_before_the_final_build(tm
                 say='a watermelon',t0=0,t1=4,rung=0,
                 depictions=[dict(name='Mark Zuckerberg Facebook Live',must_show='Zuckerberg on one of his livestreams',video_searches=['Zuckerberg Facebook Live 2016']),
                             dict(name='Watermelon',must_show='A watermelon being cut',video_searches=['cutting a watermelon'])])
-    pack=dict(coverage=dict(contract=wf1_coverage.CONTRACT,windows=[window]),alignment_contract=wf1_alignment.CONTRACT,
+    pack=dict(coverage=dict(contract=wf1_coverage.CONTRACT,story=wf1_coverage.story_context(dict(hook_line="h",close_line="c")),windows=[window]),alignment_contract=wf1_alignment.CONTRACT,
               footage=[dict(i=0,clips=[dict(path='/c.mp4')])],lines=[],pictures={'Watermelon':[dict(path='/w.jpg')]},credits=[],
               blank_frame_contract=1,ffmpeg='/usr/bin/ffmpeg',coverage_recoveries=wf.RECOVERY_PASSES)
     (tmp_path/'pack.json').write_text(json.dumps(dict(pack=pack)))
@@ -582,7 +583,7 @@ def test_a_short_spends_at_most_its_recovery_passes_then_is_built_from_every_app
     """15-16 Nov: up to seven research passes a short, and a short lost when they ran out. Now RECOVERY_PASSES, counted
     across rebuilds, then the final build."""
     import wf1_coverage,wf1_alignment
-    pack=dict(coverage=dict(contract=wf1_coverage.CONTRACT,windows=[]),alignment_contract=wf1_alignment.CONTRACT,
+    pack=dict(coverage=dict(contract=wf1_coverage.CONTRACT,story=wf1_coverage.story_context(dict(hook_line="h",close_line="c")),windows=[]),alignment_contract=wf1_alignment.CONTRACT,
               footage=[dict(i=0,clips=[dict(path='/c.mp4')])],lines=[],blank_frame_contract=1,ffmpeg='/usr/bin/ffmpeg')
     (tmp_path/'pack.json').write_text(json.dumps(dict(pack=pack)))
     monkeypatch.setattr(wf.wf3,'load_pack',lambda _:pack)
@@ -658,7 +659,7 @@ def test_a_composed_fault_is_framed_again_first_then_gives_only_its_window_to_th
 def test_compose_hands_the_findings_to_the_build_by_window(tmp_path,monkeypatch):
     import wf1_coverage,wf1_alignment
     from placement_check import CONTRACT
-    pack=dict(coverage=dict(contract=wf1_coverage.CONTRACT,windows=[]),alignment_contract=wf1_alignment.CONTRACT,
+    pack=dict(coverage=dict(contract=wf1_coverage.CONTRACT,story=wf1_coverage.story_context(dict(hook_line="h",close_line="c")),windows=[]),alignment_contract=wf1_alignment.CONTRACT,
               footage=[dict(clips=[dict(path='a.mp4')])],lines=[],blank_frame_contract=1,ffmpeg='/usr/bin/ffmpeg')
     (tmp_path/'pack.json').write_text(json.dumps(dict(pack=pack)))
     (tmp_path/'render_rejected_contract.json').write_text(json.dumps(CONTRACT))

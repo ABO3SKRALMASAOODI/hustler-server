@@ -111,7 +111,7 @@ def test_the_script_gets_the_measured_anchors_and_a_long_window_is_handed_back(t
         return json.dumps({"in": out[0], "out": out[1], "title": "Window", "hook_line": "a", "close_line": "b"}), {}
     monkeypatch.setattr(wf1_short, "_llm", lambda: SimpleNamespace(ask=ask, json_block=json.loads))
     sc = wf1_short.script(ctx, dict(ideas=[moment]))
-    assert "The hook opens at 40.00 s: the hook" in seen[0] and "The payoff closes at 90.00 s" in seen[0]
+    assert "The hook opens at 40.00 s: the hook" in seen[0] and "Candidate closing boundary at 90.00 s" in seen[0]
     assert "runs 90.0 s" in seen[1]
     assert sc["window"] == [39.8, 90.6] and sc["title"] == "Window"
 

@@ -212,17 +212,12 @@ def test_scarce_footage_keeps_live_argument_and_attributes_listener_cut(tmp_path
     script["speaking_turns"] = [dict(start=120,end=136,speaker="The coach")]
     sup["coverage"]["source_reading"] = dict(inserts=[],quote_segments=[0])
     l1,beats=film.build(script,sup,"footage-cut",dict(coverage_final=True))
-    evidence=beats["coverage"]
-    quoted=evidence["quoted_source"][0]
-    assert quoted["quote"]==lines[0] and quoted["credit"]=="The coach  ·  Interview  ·  2:00" and quoted["url"]==script["source_url"]
-    panel=evidence["speaker_panels"][0]
-    live=next(i for i in l1["items"] if i["k"]=="card" and i["f"]==panel["f"])
-    assert l1["assets"][live["pic"]]["path"]==sup["take"]["path"]
-    assert live["h"] >= .80
-    edges = [(y-live["h"]*scale/2, y+live["h"]*scale/2) for y,scale in zip(live["y"],live["s"])]
-    assert min(b for _,b in edges) >= .86
-    assert edges[0] == edges[-1] == pytest.approx((0.,1.))
-    assert live["src"][0]==pytest.approx((panel["word_frame"]-film.LEAD_F)/film.FPS)
+    credits = l1["interview_credits"]
+    assert credits and {row["name_super"] for row in credits} == {"The coach"}
+    assert all(row["source_evidence"]["url"] == script["source_url"] for row in credits)
+    listener = 12 * film.FPS + film.LEAD_F
+    assert all(row["f"][1] <= listener for row in credits)
+    assert not any(i.get("fact_type") for i in l1["items"])
 
 
 def test_a_local_card_repair_preserves_other_frames_layer_identity():
@@ -259,7 +254,7 @@ def test_full_page_year_cards_and_archival_footage_own_distinct_frames(tmp_path,
     monkeypatch.setattr(wf1_coverage,"speaker_moves",lambda *a:([],[]))
     script=dict(title="Interview",segments=[dict(say=" ".join(w["w"] for w in sup["words"]["words"] if w["seg"]==i),pictures=[]) for i in (0,1)])
     scene,beats=film.build(script,sup,"footage-cut",dict(coverage_final=True,director=dict(by="director")))
-    assert pages in scene["devices"]
+    assert any(all(ask.get(k) == v for k,v in pages.items()) for ask in scene["devices"])
     shot=beats["pictures"][0]
     assert shot["f"]==shot["visible_f"]==[53,72] and shot["source_slice"]==pytest.approx([0.,19/30],abs=1e-4)
     window = next(it for it in scene["items"] if it.get("source_ink") and it["f"] == [53,72])
@@ -373,9 +368,9 @@ def test_m09_comparison_is_one_speaker_graphic_and_the_archive_keeps_its_words(t
     assert wf1_display.editorial(SimpleNamespace(args={}),script,pack)["comparisons"] == [compare]
     # No new search on a missing archive while exercising the ordinary score composer.
     scene, beats = film.build(script,pack,"footage-cut",dict(coverage_final=True))
-    graphic, = beats["display_facts"]
-    assert graphic["analogy"] and graphic["last"] == 13
-    assert {"MORE POWER?", "SAME CHASSIS"}.issubset({i.get("t","").upper() for i in scene["items"]})
+    from test_wf1_display_facts import said_on_screen
+    said_on_screen(scene, words, range(14))
+    assert not beats["display_facts"]
     assert coverage.outside_comparisons(plan["windows"][0],0,17,plan) == (14,17)
 
 
@@ -407,7 +402,7 @@ def test_adjacent_survey_rows_reuse_clean_panel_then_show_live_speaker(tmp_path,
     pages = [dict(first=10,last=12,facts=[dict(value=claim["report"],chain=claim,source={})]),
              dict(first=14,last=17,facts=[dict(value="Possibly lower",chain=dict(claim,stance="personal_estimate"),
                                                attribution="Guest",source={})])]
-    scene, beats = film.build(script, pack, "window", dict(coverage_final=True, display_facts=pages))
+    scene, beats = film.build(script, pack, "window", dict(coverage_final=True, research_facts=pages))
     rows = [p for p in beats["pictures"] if p["mode"]=="source-insert"]
     assert [r["source_crop"] for r in rows] == [overview, blend, action]
     assert [r["clause"] for r in rows] == ["FY27 culture survey", "Work-Life Blend 60%", "Action is 66%"]
@@ -483,7 +478,7 @@ def test_source_strip_has_a_reading_seat_and_close_follows_the_reaction(tmp_path
     pack["coverage"]["source_reading"] = dict(authored_shots=[[4.,7.]], reactions=[dict(first=15,last=16)])
     fact = dict(statement="Spark ran collaborative filtering.", attribution="Matei Zaharia and coauthors",
                 relation="UC Berkeley Spark technical report", value="May 7, 2010", publication_date="May 7, 2010", source=dict(url="paper",publisher="UC Berkeley EECS"))
-    scene, beats = film.build(script, pack, "prints", dict(turn_seg=1, display_facts=[dict(first=2,last=8,facts=[fact])]))
+    scene, beats = film.build(script, pack, "prints", dict(turn_seg=1, research_facts=[dict(first=2,last=8,facts=[fact])]))
     fragment, = [i for i in scene["items"] if i.get("document_excerpt")]
     assert fragment["crop"] == rec["document"]["detail"]
     assert fragment["w"] * 360 >= 290 and fragment["h"] * 640 > 97
@@ -499,7 +494,7 @@ def test_source_strip_has_a_reading_seat_and_close_follows_the_reaction(tmp_path
                for i in scene["items"])
 
     end_page = dict(first=17, last=17, facts=[fact])
-    scene, _ = film.build(script, pack, "prints", dict(turn_seg=1, display_facts=[end_page]))
+    scene, _ = film.build(script, pack, "prints", dict(turn_seg=1, research_facts=[end_page]))
     closing_word = round(words[17]["start"] * 30) + film.LEAD_F
     # A research page on the closing word stays in the record: the live speaker holds the close.
     assert any(i["k"] == "shot" and str(i.get("pic","")).startswith("own:") and i["f"][0] <= closing_word < i["f"][1]
@@ -585,8 +580,9 @@ def test_conditional_analogy_reveals_full_caption_on_the_spoken_image(tmp_path, 
     texts = [it for it in scene["items"] if it["k"] == "word"]
     assert all(it["f"][0] >= reveal for it in texts if "pets" in it["t"].lower())
     assert any(it["t"].lower() == "we become pets" and it["role"] == "cap" for it in texts)
-    assert any(it.get("source_frame") and it["f"][0] <= 45 < it["f"][1] for it in scene["items"])
-    assert any("who stays in control" in it["t"].lower() for it in texts)
+    assert any(it["k"]=="shot" and scene["assets"][it["pic"]].get("path")==pack["take"]["path"]
+               and it["f"][0] <= 45 < it["f"][1] for it in scene["items"])
+    assert not any(it.get("role") != "cap" and "who stays in control" in it["t"].lower() for it in texts)
 
 
 def test_live_interview_uses_both_camera_tiles_and_captions_its_own_account(tmp_path, quiet_engines, monkeypatch):
@@ -614,14 +610,15 @@ def test_live_interview_uses_both_camera_tiles_and_captions_its_own_account(tmp_
         dict(say=" ".join(w["w"] for w in words if w["seg"]==i)) for i in (0,1)])
     page = dict(first=11,last=17,facts=[dict(source=dict(url="episode"),
         value="The guest's assessment.",chain=dict(speaker="Guest",subject="Guest",report="The guest's assessment."))])
-    scene, beats = film.build(script,pack,"archive-reel",dict(coverage_final=True,display_facts=[page]))
+    scene, beats = film.build(script,pack,"archive-reel",dict(coverage_final=True,research_facts=[page]))
     plan = compile_scene(scene,str(tmp_path),size=(270,480),segment=False)
     image = stills(plan,[36])[36]
-    # Actual lower-camera pixels survive rendering, below the centered caption gap.
-    pixel = image[360,135,:3]
-    assert int(pixel[0]) > int(pixel[2])+55, pixel
+    # The original cameras are side by side. Sample both in the fitted live image.
+    blue, orange = image[220,67,:3], image[220,202,:3]
+    assert int(blue[2]) > int(blue[0])+55
+    assert int(orange[0]) > int(orange[2])+55
     assert any(it.get("role")=="cap" and it["f"][0] <= 155 < it["f"][1] for it in plan.items)
-    assert beats["display_facts"] == [] and beats["interview_accounts"] == [page]
+    assert beats["display_facts"] == [] and beats["research_facts"] == [page]
 
 
 def _action_build(tmp_path, monkeypatch, next_row=None):
@@ -655,7 +652,8 @@ def test_a_verified_action_hands_back_to_the_take_with_its_credit(tmp_path, quie
     clip = [p for p in beats["pictures"] if p["name"] == "weather"]
     assert [p["f"] for p in clip] == [[30, 60]] and clip[0]["action_end"] == 60
     credit = [it for it in l1["items"] if it["k"] == "word" and "Weather Channel" in it.get("t", "")]
-    assert credit and all(it["f"][1] <= 60 for it in credit)
+    assert clip[0]["source_evidence"] == dict(url="https://example.com/v", channel="Weather Channel")
+    assert all(it["f"][1] <= 60 for it in credit)
     for f in range(60, 90):
         assert [it.get("pic") for it in _bases(l1, f) if it["k"] == "shot"] in (["main"], ["own:cut1"])
         assert not any("Weather" in (it.get("t") or "") for it in l1["items"] if it["f"][0] <= f < it["f"][1])

@@ -145,26 +145,19 @@ def test_a_directed_beat_and_palette_ask_reach_the_film_together():
 
 
 def test_the_direction_names_roles_the_turn_and_the_payoff_apart(tmp_path, monkeypatch):
-    llm = _LLM(dict(display=[dict(seg=1, text="insecure overachievers", role="hook", key="overachievers"),
-                             dict(seg=3, text="49%", role="figure", key="49%"), dict(seg=4, text="x", role="filler")] +
-                            [dict(seg=k, text=f"alt {k}", role="name") for k in range(5)],
-                    past_segs=[0, 1], payoff_seg=5, turn_seg=3, arc=[]))
+    row = dict(first=2,last=3,text="49%")
+    llm = _LLM(dict(viewer_text=[row], payoff_seg=5, turn_seg=3))
     monkeypatch.setattr(wf, "_llm", lambda: llm)
     ctx = SimpleNamespace(supply=str(tmp_path))
     pack = dict(lines=[dict(i=i, text=f"line {i}") for i in range(6)])
-    d = wf.direction_of(ctx, dict(title="t"), pack)
-    assert llm.calls[0]["effort"] == "high"
-    assert d["turn_seg"] == 5 and d["story_turn_seg"] == 3 and d["contract"] == wf.DIRECTION_CONTRACT
-    # ranked best first with alternates: up to six are kept, the film lands the first that fit its timing
-    assert len(d["display"]) == 6 and [r["role"] for r in d["display"][:3]] == ["hook", "figure", "hook"] and d["display"][1]["accent"] is True
-    assert wf.direction_of(ctx, {}, pack)["display"] == json.load(open(tmp_path / "director.json"))["display"] and len(llm.calls) == 1
-    # an answer that lays no device still gives the film devices: the signal director's asks
-    assert d["asks"] and "the answer laid no device" in " ".join(d["repairs"])
-    # an older cache is read again under the new contract; a turn after the payoff is no turn
-    json.dump(dict(display=[], turn_seg=2, contract=3), open(tmp_path / "director.json", "w"))
-    llm.answer = dict(display=[], past_segs=[], payoff_seg=4, turn_seg=5, arc=[])
-    d2 = wf.direction_of(ctx, {}, pack)
-    assert len(llm.calls) == 2 and d2["turn_seg"] == 4 and d2["story_turn_seg"] is None
+    script = dict(title="Forecast")
+    direction = wf.direction_of(ctx, script, pack)
+    assert direction["payoff_seg"] == 5 and direction["story_turn_seg"] == 3
+    assert direction["display"] == [dict(row,seg=1)]
+    assert wf.direction_of(ctx, script, pack) == direction and len(llm.calls) == 1
+    llm.answer = dict(viewer_text=[], payoff_seg=4, turn_seg=5)
+    revised = wf.direction_of(ctx, dict(title="Revised forecast"), pack)
+    assert revised["payoff_seg"] == 4 and revised["story_turn_seg"] is None
 
 
 def test_the_music_stage_hands_the_story_turn_with_the_payoff(tmp_path, monkeypatch):
@@ -180,7 +173,7 @@ def test_the_music_stage_hands_the_story_turn_with_the_payoff(tmp_path, monkeypa
     wf.chain.music_version(ctx, dict(film="f.mp4"), dict(l1="s.json", turn_s=31.2, story_turn_s=19.6, turn_drop=True))
     assert "--payoff 31.200" in seen[0] and "--turn 19.600" in seen[0] and "--turn-drop" in seen[0]
     wf.chain.music_version(ctx, dict(film="f.mp4"), dict(l1="s.json", turn_s=31.2, story_turn_s=30.9, turn_drop=True))
-    assert "--turn " not in seen[1] and "--turn-drop" in seen[1]             # a turn on the payoff is the payoff; music_film reads one
+    assert "--turn 30.900" in seen[1] and "--payoff 31.200" in seen[1] and "--turn-drop" in seen[1]
     wf.chain.music_version(ctx, dict(film="f.mp4"), dict(l1="s.json", turn_s=31.2))
     assert "--turn" not in seen[2]                                            # another workflow: no opt-in, today's arrangement
     # the shared-ledger route hands the same opt-in in its args file

@@ -22,11 +22,12 @@ def test_scope_uses_selected_transaction_and_clock(reverse):
             dict(scope_for=0,statement="The tender offered employees liquidity.",record=choice,sources=[other,tender])]
     pack = dict(coverage=dict(speaker_claims=[claim]), referent_research=dict(references=refs[::-1] if reverse else refs))
     ed = display.editorial(SimpleNamespace(args={}), {}, pack)
-    fact = display.claim_fact(ed["speaker_claims"][0], {}, ed["sources"], [])
-    assert fact["source"]["url"] == "announcement"
+    account, = ed["speaker_claims"]
+    fact = account["scope_fact"]
+    assert ed["sources"][fact["source"]]["url"] == "announcement"
     assert fact["excerpt"]["words"] == choice["words"]
     assert fact["record"]["event_date"] == "24 Feb 2026"
-    assert fact["perspective"]["report"] == claim["report"]
+    assert account["report"] == claim["report"]
 
 
 def test_checked_primary_document_does_not_trigger_motion_render(tmp_path, monkeypatch):

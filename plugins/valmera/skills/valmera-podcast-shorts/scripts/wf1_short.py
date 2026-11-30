@@ -910,7 +910,8 @@ def direction_of(ctx, script, pack):
     import wf1_display
     material = wf1_display.editorial(ctx, script, pack)
     editorial = dict(writing=wf1_display.WRITING, material={k: material.get(k) for k in
-                     ("picture_windows", "speaker_inserts", "source_inserts", "speakers", "story", "moment")})
+                     ("picture_windows", "speaker_inserts", "source_inserts", "speakers", "story", "moment",
+                      "identity", "claims", "speaker_claims", "sources")})
     archive = {pic["id"]:pic["archive_source"] for pic in pics if pic.get("archive_source")}
     editorial["material"]["archive_pictures"] = archive
     for pic in pics:
@@ -957,9 +958,19 @@ def direction_of(ctx, script, pack):
         if row.get("picture") in ids:
             row["picture_path"] = ids[row["picture"]]
     sources = material["sources"]
-    d["research_facts"] = [dict(facts=[dict(source=source, statement=" ".join(
-        value for value in source.get("supports") or [] if isinstance(value, str)))])
-        for key, source in sources.items() if key != "interview"]
+    d["research_facts"] = []
+    for key, source in sources.items():
+        if key == "interview":
+            continue
+        facts = [dict(source=source, excerpt=quote) for quote in source.get("quotations", [])]
+        if not facts:
+            statement = " ".join(value for value in source.get("supports") or [] if isinstance(value, str))
+            facts.append(dict(source=source, statement=statement))
+        d["research_facts"].append(dict(facts=facts))
+    for claim in wf1_display.claim_windows(material, rows):
+        account = dict(chain=dict(claim, interview=sources["interview"]["url"]), attribution=claim["speaker"], value=claim.get("report"),
+                       source=sources["interview"])
+        d["research_facts"].append(dict(first=claim["first"], last=claim["last"], facts=[account]))
     credits = {}
     for credit in d.get("archive_credits") or []:
         if not isinstance(credit, dict):
@@ -992,6 +1003,7 @@ def direction_of(ctx, script, pack):
             return d
         used = {ids[pid] for pid in refs}
         used.update(credits)
+        used.update(row["picture_path"] for row in d["display"] if row.get("picture_path"))
         used.update(path for groups_at_word in groups.values() for group in groups_at_word for path in group)
         assets = {path:file_digest(path) for path in used if os.path.isfile(path)}
         if set(assets) == used:
@@ -1433,7 +1445,7 @@ def descend(ctx, script, pack, missing):
 
 def film_direction(d):
     """Carry the Director's authored fields into the picture and sound composers."""
-    knobs = {k: d.get(k) for k in ("display", "archive_views", "caption_ends", "caption_accents",
+    knobs = {k: d.get(k) for k in ("display", "archive_views", "archive_credits", "caption_ends", "caption_accents",
                                   "past_segs", "payoff_seg", "turn_seg", "story_turn_seg", "arc", "research_facts")}
     if d.get("beats") or d.get("sections") or d.get("asks"):
         knobs["director"] = {k: d.get(k) for k in ("beats", "sections", "asks", "arc", "pictures", "by", "seed")}
@@ -1542,7 +1554,7 @@ def compose(ctx, script, pack, d, reviewed_clauses=()):
               segments=[dict(say=ln["text"], pictures=[n for n in ln.get("subjects") or []]) for ln in pack["lines"]])
     sc["reviewed_clauses"] = reviewed_clauses
     for attempt in range(RECOVERY_PASSES + 3 + LADDER_RUNGS):
-        knobs["coverage_final"] = coverage_final(pack) or bool(pack.get("coverage_recoveries"))
+        knobs["coverage_final"] = coverage_final(pack)
         try:
             l1, beats = wf1_film.build(sc, pack, script["style"]["id"], knobs)
             break

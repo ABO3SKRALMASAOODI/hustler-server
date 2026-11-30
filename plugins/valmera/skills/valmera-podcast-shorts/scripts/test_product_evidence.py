@@ -1,3 +1,5 @@
+from test_scene_fixture import check_display
+from test_wf1_take import quiet_engines
 import wf1_coverage as coverage
 import wf1_display as display
 
@@ -16,11 +18,10 @@ def test_captioned_figure_is_first_on_its_own_clause(tmp_path):
     assert [(a,b,r["path"]) for a,b,_,_,r in rows] == [(129,174,figure["path"])]
 
 
-def test_framework_hands_the_reading_seat_to_its_actions():
-    setup = dict(first=54,last=91,facts=[dict(chain=dict(stance="framework",speaker="Guest"))])
-    action = dict(first=71,last=91,sequence_kind="process",facts=[dict(attribution="Guest")])
-    pages = display.episode_pages([setup,action],{},[])
-    assert [(p["first"],p["last"]) for p in pages] == [(54,70),(71,91)]
+def test_framework_label_releases_to_the_demonstration(tmp_path, monkeypatch, quiet_engines):
+    check_display(tmp_path, monkeypatch,
+        ['Here is the framework we use for approval.', 'First she files the request.', 'Next it goes to review.'],
+        0, 'Change approval')
 
 
 def test_linked_examples_use_the_exact_local_crop_before_retrieval(tmp_path, monkeypatch):
@@ -42,9 +43,8 @@ def test_linked_examples_use_the_exact_local_crop_before_retrieval(tmp_path, mon
 
 
 def test_reference_follows_the_composed_image_and_publisher():
-    fact = dict(source=dict(url="tutorial"),figure_url="published.png",
-                statement="Taxi trip data feeds a dashboard.",visible_statement="These charts show taxi fares.")
-    picture = dict(f=[132,170], document=dict(url="published.png"), source="tutorial#example")
-    wrong = dict(picture, f=[129,174], source="another tutorial")
-    assert list(display.figure_readings([129,174],fact,[wrong,picture])) == [
-        ([129,132],fact["statement"]), ([132,170],fact["visible_statement"]), ([170,174],fact["statement"])]
+    source = {"url":"tutorial", "quotations":[dict(words="These charts show taxi fares.", sha256="verified")]}
+    ref = dict(sources=[source])
+    selection = dict(source="another tutorial", words=source["quotations"][0]["words"])
+    assert display.selected_excerpt(ref, selection) is None
+    assert display.selected_excerpt(ref, dict(selection,source="tutorial")) == (source, source["quotations"][0])

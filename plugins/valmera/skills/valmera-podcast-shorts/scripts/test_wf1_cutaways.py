@@ -169,14 +169,11 @@ def test_composed_frames_judge_composing_only_and_never_lose_a_picture_to_text(t
 
 
 def test_the_check_chooses_and_says_no_only_for_a_contradiction():
-    """Round 1, 19 Nov: 'readable attribution in every sampled frame; otherwise reject' and 'merely associated ...
-    must be rejected' emptied six of twelve films (a 'Steve Jobs holding a small staff meeting' source under 'even
-    other founder CEOs' was rejected nine times for having no lower third)."""
-    assert "ONLY for a contradiction" in pc.SYSTEM and "fit ranks the candidates" in pc.SYSTEM
-    assert "on-screen attribution is not required" in pc.SYSTEM and "attribution_text" in pc.SYSTEM
-    assert "text_box" in pc.SYSTEM and "subject_x" in pc.SYSTEM
-    for veto in ("otherwise reject", "must be rejected", "cannot be established from these frames and the context, reject"):
-        assert veto not in pc.SYSTEM and veto not in pc.COMPOSED
+    chosen = pc._decision(dict(ok=True, fit=8, subject_x=.4, attribution_text="Company archive"), "placement")
+    assert chosen["ok"] and chosen["fit"] == 8 and chosen["subject_x"] == .4
+    assert chosen["attribution_text"] == "Company archive"
+    other = pc._decision(dict(ok=False, fit=1, reason="Different event"), "placement")
+    assert not other["ok"] and other["reason"] == "Different event"
 
 
 @pytest.mark.skipif(not FF, reason="no ffmpeg")
@@ -206,9 +203,7 @@ def test_every_style_cuts_a_small_clip_full_bleed_with_its_size_on_record(tmp_pa
     monkeypatch.setattr(placement_check, "check", check)
     import wf1_coverage
     monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a, **k: ([], []))      # no model: the speaker's holds stay
-    plan = dict(readings=[], camera_pages=[], camera_windows=[], windows=[])
-    l1, beats = film.build(script, sup, style, dict(coverage_final=True, publisher_reading=plan))
-    assert beats["publisher_reading"] == plan
+    l1, beats = film.build(script, sup, style, dict(coverage_final=True))
     clips = [p for p in beats["pictures"] if p["kind"] == "clip"]
     assert clips and all(p["mode"] == "bleed" for p in clips)
     assert not [it for it in l1["items"] if it["k"] == "card"]

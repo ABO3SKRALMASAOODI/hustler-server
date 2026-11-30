@@ -862,6 +862,22 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             return None
         return max(Clock.f(clock.words[int(w)]["t0"]), 0)
 
+    # A gesture measured in one source shot shares the frame with its speaker.
+    from wf1_documents import valid_detail
+    gesture_boxes = {}
+    for comparison in coverage.get("comparisons") or []:
+        for step in comparison.get("steps") or []:
+            if not step.get("gesture") or not valid_detail(step.get("box")) or type(step.get("at")) is not int:
+                continue
+            at = word_frame(step["at"])
+            if at is None:
+                continue
+            t = (at - LEAD_F) / FPS
+            for cut, shot in enumerate(tshots):
+                if shot["t0"] <= t < shot["t1"]:
+                    gesture_boxes.setdefault(cut, []).append(step["box"])
+                    break
+
     # Bind source pictures to the very same spread word clock used by captions.
     reading = coverage.get('source_reading') or {}
     speaker_views = []
@@ -1146,7 +1162,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     # A short program citation can share the live closing interview. Longer verbatim
     # excerpts retain their dedicated reading surface.
     # Read the same hold and word clock as the palette, including its implicit exit.
-    said = [[w["w"], Clock.f(w["t0"])-1, Clock.f(w["t1"]), int(w["seg"])] for w in clock.words]
+    said = [[w["w"], word_frame(i), Clock.f(w["t1"]), int(w["seg"])] for i, w in enumerate(clock.words)]
     stacks = []
     for ask in pre:
         if ask.get("dev") != "staircase" or len(ask.get("lines") or []) < 2:
@@ -1302,8 +1318,9 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             cover = min(1., (W/H) / (info["pw"]/info["ph"]))
             from scene.continuity import tracked_head_span
             head = None if any(lo < fb and fa < hi for lo,hi in depth_spans) else tracked_head_span(info.get("track", []), t0, t1)
+            gestures = gesture_boxes.get(pieces[k]["cut"], [])
             if (cover < .65 and not active_panel and not any(not r.get("episode_excerpt") for r in reading.get("inserts", [])) and pieces[k]["who"] == "speaker" and
-                    (any(face[2] > .82*cover for face in info["faces"]) or (head and head[1]-head[0] > cover))):
+                    (any(face[2] > .82*cover for face in info["faces"]) or (gestures and info["faces"]) or (head and head[1]-head[0] > cover))):
                 from scene.motion import fit_panel
                 face = max(info["faces"], key=lambda f:f[2]*f[3])
                 width = min(1., max(cover, 2*face[2]))
@@ -1312,7 +1329,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                     width = max(width, head[1]-head[0])
                     centre = sum(head)/2
                 left = max(0., min(1.-width, centre-width/2))
-                full = [left, 0., left+width, 1.]
+                full = [min([left] + [g[0] for g in gestures]), 0.,
+                        max([left+width] + [g[2] for g in gestures]), 1.]
                 box = fit_panel(full, (info["pw"],info["ph"]), (W,H), [0,.10,1,.80])
                 P.page([fa,fb], "#171B23", "#0D1015", grain=.018)
                 P.card([fa,fb], pieces[k]["key"], box, src=[t0,t1], crop=full, source_frame=True,
@@ -1769,7 +1787,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         a = max(Clock.f(hit[0]), 0)
         if any(abs(a - x) < 2.0 * FPS for x, _, _ in shown) or a >= f_voice_end - 12:
             continue
-        b = int(min(a + 1.15 * FPS, f_end, Clock.f(clock.segs[seg][1]) + 10))
+        reading_frames = round(FPS * (.55 + len(text.split()) / 3.5))
+        b = min(a + max(round(1.15 * FPS), reading_frames), f_end, Clock.f(clock.segs[seg][1]) + 10)
         if addressed:
             b = min(f_end, Clock.f(clock.words[last]["t1"]))
         if row.get("picture_path") and not any(p["path"] == row["picture_path"] and p["f"][0] <= a < p["f"][1] for p in P.pictures):
@@ -1781,7 +1800,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             b = min(b,min(next_subject))
         if demo_span and a < demo_span[1] and demo_span[0] < b:
             continue
-        if b-a < round(FPS*(.55+len(text.split())/3.5)) or on_evidence(a,b):
+        if b-a < reading_frames or on_evidence(a,b):
             continue
         if any(a < page["f"][1] and page["f"][0] < b for page in fact_pages):
             continue
@@ -1993,6 +2012,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         by_id = {pid: keys.get(path) or path for pid, path in (dr.get("pictures") or {}).items()}
         asks, notes = DR.palette_asks(dr, word_frame, seg_span, by_id.get, f_end)
         owned = [dict(f=p["f"], device="document") for p in P.pictures if p.get("document")]
+        owned.extend(dict(f=span, device="source insert") for span in source_spans)
         asks = DR.around(asks, owned, f_end)
         if asks:
             l1["devices"] = list(l1.get("devices") or []) + asks        # after the rows whose type performs (perform)

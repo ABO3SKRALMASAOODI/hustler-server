@@ -86,6 +86,8 @@ def test_legacy_source_plan_does_not_overlay_a_second_reading_on_the_interview(t
     import wf1_short as wf
 
     _, script, pack = material(tmp_path)
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a, **k: ([], []))
     monkeypatch.setattr(wf.F,"voice_stress",lambda _:[])
     monkeypatch.setattr(wf.F,"engines_finish",lambda scene,*args,**kwargs:scene)
     pack["archived_placement_plan"] = dict(run_id="copy",rows=[],report=dict(contract=CONTRACT,spend=[]))

@@ -1,29 +1,17 @@
+from test_scene_fixture import check_account
 import json
 from types import SimpleNamespace
 
 import wf1_alignment as alignment
 import wf1_coverage as coverage
-import wf1_display as display
 from test_wf1_take import quiet_engines  # noqa: F401
 
 
-def test_qualified_hook_and_sourced_sequence():
-    words = [dict(w=str(i), t0=i+.1, t1=i+.2, seg=0) for i in range(16)]
-    sources = {"interview": {"url": "episode", "publisher": "Podcast"},
-               "founding": {"url": "founding", "publisher": "Company archive"}}
-    editorial = dict(sources=sources, claims=[], speaker_claims=[
-        dict(first=0,last=5,speaker="Founder",subject="Founder",report="The lab may have been the largest.",
-             stance="personal_estimate")])
-    seq = [dict(at=6,label="Sought users",source="interview"),
-           dict(at=10,label="Company founded in 2013",source="founding")]
-    cues = [dict(dev="facts",at={"w":1},until={"w":2},args=dict(facts=[dict(source="interview")])),
-            dict(dev="staircase",at={"w":6},until={"w":15},
-                 args=dict(speaker="Founder",sequence_kind="history",sequence=seq))]
-    hook, timeline = display.bind(dict(asks=cues,arc=[]),editorial,words)["display_facts"]
-    assert (hook["first"],hook["last"]) == (0,5)
-    assert timeline["sequence_kind"] == "history"
-    assert timeline["sequence"][1]["source"] == sources["founding"]
-    assert timeline["sequence"][0]["source"] == sources["interview"]
+def test_qualified_hook_and_founding_record_keep_their_origins(tmp_path, monkeypatch, quiet_engines):
+    check_account(tmp_path, monkeypatch,
+        ['It may have been the largest lab.', 'Then we went looking for users.'],
+        'Founder', [(0, 'personal_estimate', 'The lab may have been the largest.')],
+        dict(url="primary", publisher='Company archive', supports='The company was founded in 2013.'))
 
 
 def test_heard_resolution_can_precede_a_complete_aside():
@@ -78,38 +66,8 @@ def test_refill_reuses_a_catalogued_document_and_keeps_the_new_event_open(tmp_pa
     assert missing == [1]
 
 
-def test_contemporary_statement_and_spoken_memory_have_separate_credits(tmp_path,quiet_engines,monkeypatch):
-    from test_wf1_display_facts import material
-    import wf1_film
-
-    _,script,pack = material(tmp_path)
-    interview = dict(url="episode",publisher="Podcast")
-    record = dict(url="lab",publisher="Lab archive",publication_date="2012")
-    claim = dict(speaker="Founder",stance="recollection",report="Wider adoption was difficult.")
-    scoped = display.claim_fact(dict(claim,scope_fact=dict(source="lab",statement="Some teams used the software in production.")),
-                                {},{"interview":interview,"lab":record},[])
-    ordinary = display.claim_fact(dict(claim,stance="concern"),{},{"interview":interview},[])
-    monkeypatch.setattr(coverage,"speaker_moves",lambda *a:([],[]))
-    scene,beats = wf1_film.build(script,pack,"prints",dict(display_facts=[
-        dict(first=1,last=12,facts=[scoped]),dict(first=8,last=16,facts=[ordinary])]))
-    # The contemporary statement and the spoken memory keep separate credits, in the record: neither byline nor
-    # the archive's credit is printed over the speaker.
-    words = [i for i in scene["items"] if i.get("fact_type")]
-    assert not any(i.get("t") in ("Founder · Recollection","Founder · Concern","Lab archive") for i in words)
-    facts = [f for p in beats["research_facts"] for f in p["facts"]]
-    assert {f["chain"]["stance"] for f in facts} == {"recollection","concern"}
-    assert [(p["first"],p["last"]) for p in beats["research_facts"]] == [(1,12),(8,16)]
-    assert all(f["attribution"] == "Founder" for f in facts)
-
-
-    at = len(pack["words"]["words"]) - 15
-    seq = [dict(at=at-4,label="Sought wider adoption",source=interview),
-           dict(at=at,label="Company founded",source=record)]
-    history = dict(first=at-4,last=at+1,sequence=seq,sequence_kind="history",
-                   facts=[dict(attribution="Founder",source=interview,relation="History")])
-    tail = dict(first=at+2,last=len(pack["words"]["words"])-1,facts=[ordinary])
-    scene, beats = wf1_film.build(script,pack,"prints",dict(display_facts=[history,tail]))
-    timeline, = beats["display_facts"]
-    assert timeline["last"] > history["last"]
-    assert timeline["last"] < tail["last"]
-    assert not any(i.get("t") == "Founder · Concern" for i in scene["items"])
+def test_contemporary_publication_and_spoken_memory_keep_their_credits(tmp_path, monkeypatch, quiet_engines):
+    check_account(tmp_path, monkeypatch,
+        ['Wider adoption was difficult.', 'We went looking for the teams using it.'],
+        'Founder', [(0, 'recollection', 'Adoption was difficult.')],
+        dict(url="primary", publisher='Lab archive', supports='Some teams used the software in production.'))

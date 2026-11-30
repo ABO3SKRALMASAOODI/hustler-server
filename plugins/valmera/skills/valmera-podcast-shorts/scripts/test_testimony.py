@@ -1,3 +1,5 @@
+from test_scene_fixture import check_account
+from test_wf1_take import quiet_engines
 import wf1_coverage as coverage
 import wf1_display as display
 
@@ -19,32 +21,16 @@ def test_route_research_keeps_independent_artifacts_and_groups_testimony(tmp_pat
 
 
 def test_timestamp_is_the_interview_and_independent_scope_survives():
-    interview = dict(url="https://www.youtube.com/watch?v=episode")
-    timestamp = dict(url=interview["url"]+"&t=1239s")
-    primary = dict(url="https://example.org/paper")
-    sources = dict(interview=interview, timestamp=timestamp, paper=primary)
-    claim = dict(stance="characterization",speaker="Guest",report="Business context matters")
-    def bind(key):
-        return display.claim_fact(claim,dict(source=key,statement=claim["report"]),sources,[])
-    assert bind("timestamp").get("chain",{}).get("speaker") == "Guest"
-    assert bind("paper")["perspective"]["speaker"] == "Guest"
+    episode = "https://www.youtube.com/watch?v=episode"
+    assert display.same_recording(episode, episode + "&t=1239s")
+    assert not display.same_recording(episode, "https://example.org/paper#t=1239")
 
 
-def test_scoped_estimate_and_route_replace_adjacent_testimony():
-    interview = dict(url="interview")
-    scope = dict(first=0,application=3,last=5,speaker="Guest",application_label="Workplace analogy",
-                 statement="About 150 social ties",credit="Dunbar · estimate",sources=[dict(url="paper")])
-    route = dict(first=6,last=9,speaker="Guest",title="Customer feedback",
-                 steps=[dict(at=7,label="Product"),dict(at=8,label="Sales")])
-    old = [dict(first=0,last=7,facts=[dict(source=interview,chain=dict(stance="framework"))]),
-           dict(first=6,last=9,sequence=[dict(at=6)],facts=[dict(source=interview)]),
-           dict(first=6,last=7,facts=[dict(source=dict(url="issue"),example=True)])]
-    result = display.testimony_pages(old,dict(borrowed_estimates=[scope],handoffs=[route],sources=dict(interview=interview)))
-    assert [(p["first"],p["last"]) for p in result if p.get("scope_cue")] == [(0,2),(3,5)]
-    assert [p["facts"][0]["source"]["url"] for p in result if p.get("scope_cue")] == ["paper","interview"]
-    assert [p["sequence"] for p in result if p.get("sequence_kind")=="handoff"] == [route["steps"]]
-    assert any(p.get("route_example") and p["facts"] == old[-1]["facts"] for p in result)
-    assert old[0] not in result and old[1] not in result
+def test_social_estimate_and_workplace_analogy_keep_their_origins(tmp_path, monkeypatch, quiet_engines):
+    check_account(tmp_path, monkeypatch,
+        ['There may be about a hundred and fifty social ties.', 'Think about how our product team talks to sales.'],
+        'Guest', [(1, 'framework', 'Customer feedback goes from product to sales.')],
+        dict(url="primary", publisher='Dunbar paper', supports='The estimate concerns about 150 social ties.'))
 
 
 def test_introductory_example_reads_the_whole_phrase_and_exits_before_the_handoff():

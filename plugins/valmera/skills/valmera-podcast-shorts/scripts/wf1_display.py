@@ -175,7 +175,9 @@ def claim_windows(editorial, words):
         if ids and all(isinstance(claim.get(k), str) and claim[k].strip() for k in ("speaker", "report")):
             spans.append(dict(claim, first=ids[0], last=ids[-1]))
     # The picture director has aligned these narrower judgments to the final word clock.
-    local = list(editorial.get("speaker_claims") or [])
+    local = [row for row in editorial.get("speaker_claims") or [] if isinstance(row, dict)
+             and type(row.get("first")) is int and type(row.get("last")) is int
+             and 0 <= row["first"] <= row["last"] < len(words) and row.get("speaker") and row.get("report")]
     return local + [span for span in spans if not any(
         row["speaker"] == span["speaker"] and row["first"] <= span["first"] and span["last"] <= row["last"]
         and (row.get("stance") == "observation" or row.get("scope_kind") == "dated_record")

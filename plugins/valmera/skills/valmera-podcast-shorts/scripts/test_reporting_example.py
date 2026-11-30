@@ -5,11 +5,10 @@ from wf1_short import film_direction
 
 class ReportingExample(unittest.TestCase):
     def test_director_example_reaches_composition(self):
-        example = dict(first=0, last=24, speaker="Interview guest",
-                       question="Who reports to whom?", finding="One team has several layers",
-                       finding_at=3, flat_at=21, levels=[dict(at=6,label="Person"),
-                       dict(at=8,label="Manager")], counts=[dict(at=14,value="3")])
-        self.assertEqual(film_direction(dict(reporting_example=example)).get("reporting_example"), example)
+        steps = [dict(at=6, label="Person"), dict(at=8, label="Manager")]
+        ask = dict(dev="staircase", at=dict(w=6), until=dict(w=14), args=dict(sequence=steps))
+        director = film_direction(dict(asks=[ask]))["director"]
+        self.assertEqual(director["asks"], [ask])
 
     def test_answer_starts_with_its_clause_and_count_order_does_not_imply_a_link(self):
         from wf1_reporting import example

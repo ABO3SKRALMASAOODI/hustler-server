@@ -44,12 +44,10 @@ def test_rebuilt_score_draws_the_speaker_then_one_definition_then_the_episode_re
     original = dict(first=0,last=8,facts=[dict(fact,perspective=dict(stance="characterization",speaker="Operator"))])
     note = dict(first=4,last=8,demo_note="Definition",facts=[fact])
     script = dict(source_url="episode",source_credit="Interview",segments=[dict(say="speech"),dict(say="result")])
-    scene,beats = wf1_film.build(script, pack, "window", dict(display_facts=[original],demo_notes=[note]))
-    page, = beats["display_facts"]
-    assert page["first"] == 4 and page["demo_note"] == "Definition"
-    opening = [i for i in scene["items"] if i["k"]=="card" and i["f"][0]==0 and i.get("source_frame")]
-    assert opening and opening[0]["crop"] == [0,0,1,1]
+    scene,beats = wf1_film.build(script, pack, "window", dict(research_facts=[original,note]))
+    assert beats["research_facts"] == [original,note] and not beats["display_facts"]
+    assert any(i.get("source_frame") and i["crop"] == [0,0,1,1] for i in scene["items"])
     pic, = beats["pictures"]
-    assert pic["source"] == "episode" and pic["f"][0] == round(words[13]["start"]*30)+2
+    assert pic["source"] == "episode" and pic["f"][0] == round(words[13]["start"]*30)+wf1_film.LEAD_F
     detail, = [it for it in scene["items"] if it.get("crop")==inset["box"] and it["f"]==pic["f"]]
     assert detail["w"] >= .92

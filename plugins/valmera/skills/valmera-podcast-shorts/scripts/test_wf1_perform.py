@@ -6,8 +6,24 @@ import wf1_film as film
 from test_wf1_take import _sup, cuts_two_shot, quiet_engines  # noqa: F401 - the fixture
 
 
+@pytest.fixture(autouse=True)
+def recorded_camera(monkeypatch):
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a, **kw: ([], []))
+
+
 def _build(tmp_path, display):
-    words = _sup(tmp_path, cuts_two_shot())
+    cuts = cuts_two_shot()
+    for shot in cuts:
+        for interval in [shot, *shot["spans"]]:
+            interval["t0"] *= 2
+            interval["t1"] *= 2
+    words = _sup(tmp_path, cuts)
+    # Leave a readable hold before the next sentence in this device-performance fixture.
+    words["words"]["duration"] = words["take"]["dur"] = 14.
+    for word in words["words"]["words"]:
+        word["start"] *= 2
+        word["end"] *= 2
     script = dict(title="Coach", segments=[dict(say=" ".join(w["w"] for w in words["words"]["words"] if w["seg"] == i), pictures=[])
                                            for i in (0, 1)])
     return film.build(script, words, "footage-cut", dict(turn_seg=1, coverage_final=True, display=display))
@@ -36,8 +52,19 @@ def test_a_row_a_device_draws_leaves_no_display_word_and_a_decoration_rides_its_
     assert "hard" in shown                                       # the decoration marks the row as set
     assert asks["highlight"]["until"] <= _seg_end(l1, 1) + 10    # ends with its row, inside its sentence
     assert asks["typewriter"]["bound"] <= _seg_end(l1, 0) + 10 and "until" not in asks["typewriter"]
-    capt = {it["t"].lower().strip(".,") for it in _caps(l1)}
-    assert "coach" not in capt and "me" not in capt              # its words are not said twice
+    from scene.palette.type import typewriter
+    from palette_menu import caption_handoff
+    patch = typewriter(l1, str(tmp_path), asks["typewriter"])
+    composed = caption_handoff([*l1["items"], *patch["items"]])
+    ink = [row for row in patch["items"] if row.get("k") == "word" and row.get("t")]
+    assert ink
+    for word in ink:
+        a, b = word["f"]
+        for frame in range(a, b):
+            opacity = word.get("op", 1)
+            if (opacity[frame-a] if isinstance(opacity, list) else opacity) > 0:
+                assert not any(cap.get("role") == "cap" and cap["f"][0] <= frame < cap["f"][1]
+                               for cap in composed)
 
 
 def test_a_chapter_row_is_its_own_title(tmp_path, quiet_engines):  # noqa: F811

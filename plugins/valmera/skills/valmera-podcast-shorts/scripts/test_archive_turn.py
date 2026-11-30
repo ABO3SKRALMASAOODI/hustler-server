@@ -1,6 +1,7 @@
+from test_scene_fixture import check_display
+from test_wf1_take import quiet_engines
 import wf1_film  # initializes the workflow engine paths
 import wf1_coverage as coverage
-import wf1_display as display
 
 
 def test_resolver_checks_best_evidence_per_assertion_and_recovers():
@@ -21,15 +22,12 @@ def test_resolver_checks_best_evidence_per_assertion_and_recovers():
 
 
 def test_history_keeps_directed_turn_and_its_source():
-    words = [dict(w=str(i), t0=i, t1=i+.5, seg=0) for i in range(7)]
-    source = dict(url="episode", publisher="Podcast")
-    steps = [dict(at=i, label=str(i), source="interview") for i in (0,2,4)]
-    asks = [dict(dev="staircase", at={"w":0}, until={"w":6},
-                 args=dict(sequence_kind="history", speaker="Host", sequence=steps))]
-    direction = dict(arc=[], asks=asks, beats=[dict(role="figure",w=2),dict(role="turn",w=4)])
-    page, = display.bind(direction, dict(sources={"interview":source}), words)["display_facts"]
-    assert [s.get("beat") for s in page["sequence"]] == [None, "figure", "turn"]
-    assert all(s["source"] == source for s in page["sequence"])
+    from wf1_short import film_direction
+    beats = [dict(role="figure", w=2), dict(role="turn", w=4)]
+    authored = film_direction(dict(beats=beats, research_facts=[dict(facts=[dict(
+        source=dict(url="episode", publisher="Podcast"), statement="The founder sought users.")])]))
+    assert authored["director"]["beats"] == beats
+    assert authored["research_facts"][0]["facts"][0]["source"]["publisher"] == "Podcast"
 
 
 def test_selected_archive_still_settles_its_window_without_motion_research(monkeypatch):
@@ -45,17 +43,7 @@ def test_selected_archive_still_settles_its_window_without_motion_research(monke
     assert wf.hold_windows(measured,pack["coverage"],[dict(pic,f=[3,40])]) == [0]
 
 
-def test_figure_performs_the_whole_cue_once_on_its_word():
-    from film import Plan
-    from types import SimpleNamespace
-    plan = Plan(dict(cap=dict(font="InterDisplay-Bold.ttf",px=58),dsp=dict(font="InterDisplay-Bold.ttf",px=145)),{})
-    words = ["you","got","an","$8,000","storage","bill","a","month."]
-    clock = SimpleNamespace(words=[dict(w=w) for w in words])
-    cue = plan.word([250,318], " ".join(words), "cap", .5,.8,role="cap")
-    display.figure_cue(plan,cue,clock,3,259,dict(accent="#F4D793",ink="#FFFFFF"))
-    assert cue["t"]=="you got an" and cue["f"]==[250,259]
-    landed = [i for i in plan.items if i["f"]==[259,318]]
-    assert " ".join(i["t"] for i in landed)==" ".join(words)
-    amount, = [i for i in landed if i["t"]=="$8,000"]
-    assert plan.voices[amount["v"]]["px"] > 2*plan.voices["cap"]["px"]
-    assert amount["s"][0]>amount["s"][-1]
+def test_storage_figure_appears_on_the_bill(tmp_path, monkeypatch, quiet_engines):
+    check_display(tmp_path, monkeypatch,
+        ['That was the first surprise.', 'We got an eight thousand dollar storage bill each month.', 'That changed the plan.'],
+        1, '$8,000 monthly')

@@ -1,23 +1,19 @@
-import wf1_display as display
+from test_scene_fixture import check_account, check_display
+from test_wf1_take import quiet_engines
 from podcast import _sources_md
 
 
-def test_research_summary_cannot_become_the_issuers_recollection():
-    interview = dict(url="interview", publisher="Show")
-    source = dict(url="release", publisher="Issuer", quotations=[])
-    view = dict(speaker="Guest", stance="recollection", report="The budget was never exhausted.", interview="interview")
-    mixed = dict(source=source, statement="The guest recalls this. No annual records found.", perspective=view)
-    pages = display.episode_pages([dict(first=3,last=9,facts=[mixed])], {}, [])
-    fact, = pages[0]["facts"]
-    assert fact["source"]["url"] == "interview"
-    assert fact["value"] == view["report"] and fact["chain"]["stance"] == "recollection"
+def test_research_summary_keeps_its_own_publisher(tmp_path, monkeypatch, quiet_engines):
+    check_account(tmp_path, monkeypatch,
+        ['Some money was left unused.'],
+        'Founder', [(0, 'recollection', 'We left some unused.')],
+        dict(url="primary", publisher='Release editor', supports='The editor could not find figures.'))
 
 
-def test_definition_repeated_under_same_explicit_term_once():
-    def page(first, term):
-        return dict(first=first,last=first+1,facts=[dict(chain=dict(stance="definition",term=term))])
-    rows = [page(0,"tender"), page(14,"tender"), page(20,"marketplace")]
-    assert display.episode_pages(rows, {}, []) == [rows[0],rows[2]]
+def test_definition_only_occupies_its_first_use(tmp_path, monkeypatch, quiet_engines):
+    check_display(tmp_path, monkeypatch,
+        ['It went into our CRM before the visit.', 'We checked the CRM again that afternoon.'],
+        0, 'Customer records')
 
 
 def test_source_package_includes_the_exact_document_item_and_interview_reading():
@@ -30,44 +26,18 @@ def test_source_package_includes_the_exact_document_item_and_interview_reading()
     assert "CEO | We left some unused. | episode" in report
 
 
-def test_interview_cue_leaves_selected_record_its_own_words():
-    words = [dict(seg=0)] * 12
-    statement = dict(first=3,last=5,facts=[dict(record={"heading":"Financing"})])
-    cue = dict(first=1,last=8,speaker="Guest",report="That was my impression.",label="Recollection",
-               stance="recollection")
-    result = display.episode_pages([statement],dict(interview_cues=[cue]),words)
-    assert [(p["first"],p["last"]) for p in result] == [(1,2),(3,5),(6,8)]
-    assert result[1] == statement
-    assert result[0]["facts"][0]["chain"]["witness"] == "recollection"
+def test_selected_financing_record_and_recollection_stay_distinct(tmp_path, monkeypatch, quiet_engines):
+    check_account(tmp_path, monkeypatch,
+        ['That was my impression.', 'Some of the funds were unused.'],
+        'Founder', [(0, 'recollection', 'That was my impression.')],
+        dict(url="primary", publisher='Issuer', supports='Employees received liquidity in the tender.'))
 
 
-def test_compose_attributes_the_two_halves_of_one_recollection(tmp_path, monkeypatch):
-    import wf1_film as film
-    import wf1_coverage
-    from test_wf1_take import _sup, cuts_two_shot
-    monkeypatch.setattr(film.F,"engines_finish",lambda scene,*a,**k:scene)
-    monkeypatch.setattr(wf1_coverage,"speaker_moves",lambda *a:([],[]))
-    pack = _sup(tmp_path,cuts_two_shot())
-    words = pack["words"]["words"]
-    view = dict(stance="recollection",speaker="Founder",report="Some money was unused.",interview="episode")
-    page = dict(first=3,last=14,facts=[dict(source={"url":"release"},statement="The editor could not find figures.",
-                                             perspective=view)])
-    pack["coverage"]["interview_cues"] = [dict(first=a,last=b,speaker="Founder",report=view["report"],label=label)
-        for a,b,label in [(3,9,"Budget set aside"),(10,14,"Some unused")]]
-    script = dict(title="Tender",source_url="episode", segments=[dict(say=" ".join(w["w"] for w in words if w["seg"]==i))
-                                                                for i in (0,1)])
-    scene,beats=film.build(script,pack,"window",dict(coverage_final=True,display_facts=[page],caption_ends=[6,9,14,17]))
-    rows=[it for it in scene["items"] if it.get("k")=="word"]
-    # Both halves are attributed in the record; the screen keeps the live founder and his timed words.
-    halves = [p for p in beats["research_facts"] if p["facts"][0].get("chain")]
-    assert [p["facts"][0]["chain"]["speaker"] for p in halves] == ["Founder","Founder"]
-    assert {p["facts"][0]["chain"].get("label") for p in halves} == {"Budget set aside","Some unused"}
-    assert all("recollection" not in it["t"].lower() and "could not find" not in it["t"] for it in rows)
-    for w in words[3:15]:
-        at = round((w["start"]+w["end"])/2*30)+3
-        assert any(i.get("k")=="shot" and i.get("pic")!="plate" and i["f"][0]<=at<i["f"][1] for i in scene["items"])
-        assert any(i.get("role")=="cap" and w["w"].strip(".,").lower() in i["t"].lower() and i["f"][0]<=at<i["f"][1]
-                   for i in scene["items"]), w["w"]
+def test_two_parts_of_a_recollection_keep_their_word_ranges(tmp_path, monkeypatch, quiet_engines):
+    check_account(tmp_path, monkeypatch,
+        ['We had set some money aside.', 'Some of it was unused.'],
+        'Founder', [(0, 'recollection', 'Budget set aside.'), (1, 'recollection', 'Some unused.')],
+        dict(url="primary", publisher='Release editor', supports='No amount was disclosed.'))
 
 
 def test_checked_window_selects_its_release_sentence_without_another_search(tmp_path, monkeypatch):
