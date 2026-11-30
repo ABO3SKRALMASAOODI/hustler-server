@@ -21,3 +21,27 @@ def test_copy_reindex_redecodes_cached_speech():
     cached = {"json": {"words": [{"w": "old"}]}}
     assert not _reuse_transcript(cached, {"payload": {"reindex": True}})
     assert _reuse_transcript(cached, {"payload": {}})
+
+
+def test_uncertain_window_is_redecoded_even_when_file_label_is_correct(tmp_path):
+    import wave
+    from schemas import Word
+
+    path = tmp_path / "recording.wav"
+    with wave.open(str(path), "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(bytes(3 * 16000 * 2))
+    rows = [{"start": i, "end": i + 1, "language": "ta", "scores": scores}
+            for i, scores in enumerate([{"hi": .5, "ta": .4}, {"ta": .94}, {"en": .55, "ta": .4}])]
+    attempts = []
+    def decode(audio, language):
+        attempts.append(language)
+        if len(attempts) == 1:
+            raise RuntimeError("decoder failed on one window")
+        return [Word(t0=1.2, t1=1.4, w="தமிழ்")], language
+
+    result = edit.repair(path, [], "ta", rows, decode)
+    assert attempts == ["ta", "ta"]
+    assert rows[0]["decode_error"] == "RuntimeError"
+    assert rows[2]["retranscribed"]
+    assert [(w.t0, w.w) for w in result] == [(2.2, "தமிழ்")]

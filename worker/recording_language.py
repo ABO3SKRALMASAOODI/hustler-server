@@ -64,13 +64,18 @@ def repair(wav, words, primary, profile, decode):
     """Replace only the words owned by a successfully decoded discordant window."""
     with wave.open(str(wav), "rb") as source:
         for row in profile:
-            if row["language"] == primary:
+            detected = max(row["scores"], key=row["scores"].get)
+            if detected == row["language"] == primary:
                 continue
             a, b = row["start"], row["end"]
             left = max(0., a - 1.)
             source.setpos(round(left * 16000))
             audio = np.frombuffer(source.readframes(round((b+1-left)*16000)), dtype="<i2").astype("float32") / 32768
-            recovered, _ = decode(audio, language=row["language"])
+            try:
+                recovered, _ = decode(audio, language=row["language"])
+            except (OSError, ValueError, RuntimeError) as exc:
+                row["decode_error"] = type(exc).__name__
+                continue
             prior = [w for w in words if a <= (w.t0+w.t1)/2 < b]
             replacement = []
             for w in recovered:
