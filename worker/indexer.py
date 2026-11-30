@@ -493,9 +493,15 @@ def storyboard_after_ready(worker_db, job, project_id, session_id,
 
 
 def _reuse_transcript(cached, job):
-    """Explicit re-analysis of a speaking file runs the current recognizer."""
-    return bool(cached and not ((job.get("payload") or {}).get("reindex")
-                                and (cached.get("json") or {}).get("words")))
+    """Reuse speech once its recording-wide language has been measured."""
+    if not cached:
+        return False
+    index = cached.get("json") or {}
+    if not index.get("words"):
+        return True
+    if (job.get("payload") or {}).get("reindex"):
+        return False
+    return bool((index.get("language_evidence") or {}).get("chunks"))
 
 
 def _recording_language_context(worker_db, project_id):

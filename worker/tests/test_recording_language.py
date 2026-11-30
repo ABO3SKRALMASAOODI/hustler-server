@@ -16,11 +16,14 @@ def test_account_script_resolves_close_hindustani_scores():
     assert edit.decide([{"speech_s": 5, "scores": {"ta": .97, "ur": .01}}], "ur") == "ta"
 
 
-def test_copy_reindex_redecodes_cached_speech():
+def test_first_cut_remeasures_legacy_speech_and_explicit_reindex_redecodes():
     from indexer import _reuse_transcript
     cached = {"json": {"words": [{"w": "old"}]}}
+    assert not _reuse_transcript(cached, {"payload": {}})
+    cached["json"]["language_evidence"] = {"chunks": [{"language": "ta"}]}
     assert not _reuse_transcript(cached, {"payload": {"reindex": True}})
     assert _reuse_transcript(cached, {"payload": {}})
+    assert _reuse_transcript({"json": {"words": []}}, {"payload": {}})
 
 
 def test_uncertain_window_is_redecoded_even_when_file_label_is_correct(tmp_path):
