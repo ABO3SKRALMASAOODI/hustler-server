@@ -500,11 +500,9 @@ def _reuse_transcript(cached, job):
 
 def _recording_language_context(worker_db, project_id):
     import recording_language
-    try:
-        history = worker_db.run(dbx.recording_language_messages, project_id) or []
-        return recording_language.LanguageEvidence(history)
-    except Exception:
-        return {}
+    def messages():
+        return worker_db.run(dbx.recording_language_messages, project_id) or []
+    return recording_language.LanguageEvidence(load_history=messages)
 
 
 def run_index_job(worker_db, job):

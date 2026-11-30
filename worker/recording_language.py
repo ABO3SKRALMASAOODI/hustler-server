@@ -23,13 +23,26 @@ def script_preference(history):
 
 class LanguageEvidence(dict):
     """Serializable measurements; customer messages are only used to resolve an acoustic tie."""
-    def __init__(self, history):
+    def __init__(self, history=(), load_history=None):
         super().__init__(script_preference=script_preference(history))
-        self.messages = [row["content"] for row in history if row.get("role") == "user" and row.get("content")]
+        self.history = history
+        self.load_history = load_history
 
     def requested_language(self, candidates):
-        if not self.messages:
+        # A Studio request can be typed while the upload is still indexing.
+        # Read it when the recognizer actually needs the tie-break.
+        try:
+            history = self.load_history() if self.load_history else self.history
+        except Exception as exc:
+            self["preference_unavailable"] = type(exc).__name__
             return None
+        messages = [row["content"] for row in history if row.get("role") == "user" and row.get("content")]
+        if not messages:
+            return None
+        script = script_preference(history)
+        if candidates[0] in ("hi", "ur") and script in candidates:
+            self.update(script_preference=script, preference_source="account_writing_system")
+            return script
         import llm
         answer = llm.ask_text(
             "Read the quoted customer's language directions. Among the acoustic candidates, which "
@@ -37,7 +50,7 @@ class LanguageEvidence(dict):
             "wording? Use an explicitly named language even when the direction is written in another "
             "script. A translation target alone does not identify the spoken language. Return one "
             "candidate ISO code, or und when there is no evidence.",
-            json.dumps({"candidates": candidates, "customer_messages": self.messages}, ensure_ascii=False),
+            json.dumps({"candidates": candidates, "customer_messages": messages}, ensure_ascii=False),
             max_tokens=12, temperature=0, purpose="recording_script_preference")
         code = str((answer or {}).get("text") or "").strip().lower()
         if code in candidates:
@@ -54,7 +67,9 @@ def decide(rows, preference, resolve=None):
     if not totals:
         return None
     primary = max(totals, key=totals.get)
-    contenders = [code for code in totals if totals[code] >= .65 * totals[primary]]
+    contenders = [code for code in sorted(totals, key=totals.get, reverse=True)
+                  if totals[code] >= .65 * totals[primary] or
+                  (code in ("hi", "ur") and primary in ("hi", "ur") and totals[code] >= .45 * totals[primary])]
     if (primary in ("hi", "ur") and preference in ("hi", "ur")
             and totals[preference] >= .45 * totals[primary]):
         primary = preference

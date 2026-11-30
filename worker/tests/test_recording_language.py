@@ -57,3 +57,12 @@ def test_typed_language_resolves_acoustic_contenders_without_exposing_source_mes
     assert dict(evidence) == {"script_preference": "ur", "preference_source": "customer_language_direction"}
     strong = [{"speech_s": 7, "scores": {"ta": .98, "ur": .01}}]
     assert edit.decide(strong, None, lambda _: 1/0) == "ta"
+
+
+def test_brief_typed_during_indexing_is_read_at_the_tie():
+    history = []
+    evidence = edit.LanguageEvidence(load_history=lambda: history)
+    history.append({"role": "user", "content": "براہ کرم اردو"})
+    rows = [{"speech_s": 5, "scores": {"hi": .64, "ur": .32}}]
+    assert edit.decide(rows, None, evidence.requested_language) == "ur"
+    assert evidence["preference_source"] == "account_writing_system"
