@@ -91,7 +91,7 @@ ARG WHISPER_MODEL=medium
 # model through Cloudflare's scheduler. The batch image keeps the exact proven
 # local fallback used by index jobs.
 RUN if [ -n "$WHISPER_MODEL" ]; then \
-      python -c "from faster_whisper import download_model; download_model('${WHISPER_MODEL}')"; \
+      python -c "from faster_whisper import download_model; download_model('${WHISPER_MODEL}'); download_model('large-v3-turbo')"; \
     fi
 
 # Motion graphics and motion captions render in previews too, so the slim

@@ -69,3 +69,31 @@ def test_brief_typed_during_indexing_is_read_at_the_tie():
     rows = [{"speech_s": 5, "scores": {"hi": .64, "ur": .32}}]
     assert edit.decide(rows, None, evidence.requested_language) == "ur"
     assert evidence["preference_source"] == "account_writing_system"
+
+
+def test_account_resolved_audio_uses_baked_decoder_and_recovers_when_absent(monkeypatch):
+    import faster_whisper
+    import transcribe
+
+    assert transcribe._recording_decoder({}) is transcribe._transcribe_whisper
+    requested = []
+    def weights(name, *, local_files_only):
+        requested.append((name, local_files_only))
+        return "/weights/v3"
+
+    model = object()
+    monkeypatch.setattr(faster_whisper, "download_model", weights)
+    monkeypatch.setattr(transcribe, "_release_model", lambda: None)
+    monkeypatch.setattr(transcribe, "_guard_model_ram", lambda name: None)
+    monkeypatch.setattr(transcribe, "_load_whisper", lambda path: model)
+    monkeypatch.setattr(transcribe, "_transcribe_whisper", lambda audio, *, recognizer, language: (recognizer, language))
+    evidence = {"preference_source": "customer_language_direction"}
+    assert transcribe._recording_decoder(evidence)(b"", language="ur") == (model, "ur")
+    assert requested == [("large-v3-turbo", True)]
+    assert evidence["repair_model"] == "large-v3-turbo"
+
+    def unavailable(*args, **kwargs):
+        raise OSError("weights absent")
+    monkeypatch.setattr(faster_whisper, "download_model", unavailable)
+    assert transcribe._recording_decoder(evidence) is transcribe._transcribe_whisper
+    assert evidence["repair_model"] == transcribe.config.WHISPER_MODEL

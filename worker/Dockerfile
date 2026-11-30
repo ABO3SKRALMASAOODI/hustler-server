@@ -111,7 +111,7 @@ ENV HF_HOME=/opt/hf
 # default; override with --build-arg WHISPER_MODEL=small for a lighter image.
 ARG WHISPER_MODEL=medium
 RUN python -c "from faster_whisper import download_model; \
-    download_model('${WHISPER_MODEL}')"
+    download_model('${WHISPER_MODEL}'); download_model('large-v3-turbo')"
 
 # Person-segmentation model for the text-behind matte (round 64) — baked, same
 # policy as the whisper model above: never a runtime download. If this layer is

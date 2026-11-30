@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import time
+from functools import partial
 
 import requests
 
@@ -44,11 +45,12 @@ _MODEL_RAM_BYTES = (
     ("base", int(0.6 * _GB)),
     ("small", int(1.2 * _GB)),
     ("medium", int(2.6 * _GB)),
+    ("large-v3-turbo", int(3.0 * _GB)),
     ("large", int(4.6 * _GB)),
 )
 
 
-def _guard_model_ram():
+def _guard_model_ram(model_name=None):
     """Refuse to load the local model when the container cannot hold it.
 
     Deepgram is the primary transcriber; this local model exists as its
@@ -60,12 +62,12 @@ def _guard_model_ram():
     avail = storage._cgroup_memory_available()
     if avail is None:
         return                    # cannot measure: never block on a guess
-    name = (config.WHISPER_MODEL or "").lower()
+    name = (model_name or config.WHISPER_MODEL or "").lower()
     need = next((b for prefix, b in _MODEL_RAM_BYTES
                  if name.startswith(prefix)), int(2.6 * _GB))
     if avail < need:
         raise RuntimeError(
-            f"local speech model '{config.WHISPER_MODEL}' needs about "
+            f"local speech model '{name}' needs about "
             f"{need / _GB:.1f} GB to load and this instance has "
             f"{avail / _GB:.2f} GB free — refusing (the load would be "
             "OOM-killed and take every running job with it). Cloud "
@@ -76,16 +78,34 @@ def get_model():
     global _model
     if _model is None:
         _guard_model_ram()
-        from faster_whisper import WhisperModel
-        from follow import cpu_count
-        # Use the slot's CPU allocation, capped to avoid oversubscribing a
-        # shared host. Model weights and decoding remain exactly the same.
-        threads = max(1, min(8, math.ceil(cpu_count())))
-        _model = WhisperModel(config.WHISPER_MODEL,
-                              device=config.WHISPER_DEVICE,
-                              compute_type=config.WHISPER_COMPUTE,
-                              cpu_threads=threads)
+        _model = _load_whisper(config.WHISPER_MODEL)
     return _model
+
+
+def _load_whisper(name):
+    from faster_whisper import WhisperModel
+    from follow import cpu_count
+    threads = max(1, min(8, math.ceil(cpu_count())))
+    return WhisperModel(name, device=config.WHISPER_DEVICE,
+                        compute_type=config.WHISPER_COMPUTE, cpu_threads=threads)
+
+
+def _recording_decoder(evidence):
+    """Use the baked multilingual v3 decoder when identifying the language needed account evidence."""
+    if not evidence.get("preference_source"):
+        return _transcribe_whisper
+    name = "large-v3-turbo"
+    try:
+        from faster_whisper import download_model
+        path = download_model(name, local_files_only=True)
+        _release_model()
+        _guard_model_ram(name)
+        recognizer = _load_whisper(path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        evidence.update(repair_model=config.WHISPER_MODEL, repair_model_fallback=type(exc).__name__)
+        return _transcribe_whisper
+    evidence["repair_model"] = name
+    return partial(_transcribe_whisper, recognizer=recognizer)
 
 
 def _hotword_terms():
@@ -323,9 +343,10 @@ def _voiced_gaps(wav, words):
             cursor = max(cursor, min(end, round(word.t1 * rate)))
 
 
-def _recover_missing_dialogue(wav_path, words, lang, warnings, profile=()):
+def _recover_missing_dialogue(wav_path, words, lang, warnings, profile=(), decode=None):
     """Decode untranscribed voiced passages, keeping primary words and diarization intact."""
     import wave
+    decode = decode or _transcribe_whisper
     additions = []
     try:
         with wave.open(str(wav_path), "rb") as wav:
@@ -335,7 +356,7 @@ def _recover_missing_dialogue(wav_path, words, lang, warnings, profile=()):
                 midpoint = offset + len(audio) / 32000
                 expected = next((r["language"] for r in profile if r["start"] <= midpoint < r["end"]), lang)
                 kwargs = {"language": expected} if profile and expected else {}
-                recovered, recovered_lang = _transcribe_whisper(audio, presegmented=True, **kwargs)
+                recovered, recovered_lang = decode(audio, presegmented=True, **kwargs)
                 clip_end = len(audio) / 16000
                 for word in recovered:
                     t0 = round(offset + max(0.0, word.t0), 3)
@@ -359,6 +380,7 @@ def transcribe(wav_path, warnings=None, progress_cb=None, language_evidence=None
     try:
         words, lang = _primary_transcription(wav_path, warnings, progress_cb)
         profile = []
+        decode = _transcribe_whisper
         if language_evidence is not None:
             import recording_language
             try:
@@ -366,13 +388,14 @@ def transcribe(wav_path, warnings=None, progress_cb=None, language_evidence=None
                     wav_path, get_model(), language_evidence.get("script_preference"),
                     getattr(language_evidence, "requested_language", None))
                 if profile:
-                    words = recording_language.repair(wav_path, words, lang, profile, _transcribe_whisper)
+                    decode = _recording_decoder(language_evidence)
+                    words = recording_language.repair(wav_path, words, lang, profile, decode)
                     language_evidence.update(primary_decoder_language=lang, chunks=profile, language=file_language)
                     lang = file_language
             except Exception as exc:
                 if warnings is not None:
                     warnings.append(f"Recording language measurement unavailable ({type(exc).__name__}).")
-        return _recover_missing_dialogue(wav_path, words, lang, warnings, profile)
+        return _recover_missing_dialogue(wav_path, words, lang, warnings, profile, decode)
     finally:
         if config.TRANSCRIBER == "deepgram" and _model is not None:
             _release_model()
@@ -436,10 +459,10 @@ def _primary_transcription(wav_path, warnings, progress_cb):
     return transcribe_local()
 
 
-def _transcribe_whisper(wav_path, progress_cb=None, *, presegmented=False, language=None):
+def _transcribe_whisper(wav_path, progress_cb=None, *, presegmented=False, language=None, recognizer=None):
     """Returns (words: [Word], language: str)."""
     global _supports_hotwords
-    model = get_model()
+    model = recognizer if recognizer is not None else get_model()
     # speech_pad_ms keeps VAD from shaving word tails (especially the very
     # last words of the clip); 500ms min-silence keeps short gaps inside
     # sentences from being dropped as non-speech.
