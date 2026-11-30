@@ -498,11 +498,11 @@ def _reuse_transcript(cached, job):
                                 and (cached.get("json") or {}).get("words")))
 
 
-def _recording_language_context(worker_db, session_id):
+def _recording_language_context(worker_db, project_id):
     import recording_language
     try:
-        history = worker_db.run(dbx.recent_chat, session_id, 24) or []
-        return {"script_preference": recording_language.script_preference(history)}
+        history = worker_db.run(dbx.recording_language_messages, project_id) or []
+        return recording_language.LanguageEvidence(history)
     except Exception:
         return {}
 
@@ -518,7 +518,7 @@ def run_index_job(worker_db, job):
         return run_proxy_only_job(worker_db, job, asset)
     project = worker_db.run(dbx.get_project, project_id)
     session_id = project["chat_session_id"]
-    language_evidence = _recording_language_context(worker_db, session_id)
+    language_evidence = _recording_language_context(worker_db, project_id)
 
     workdir = os.path.join(config.TMP_DIR, f"index_{job_id}")
     os.makedirs(workdir, exist_ok=True)
@@ -1220,7 +1220,7 @@ def _run_clip_index(worker_db, job, asset):
     The result is stored in `indexes` by sha, and the asset is stamped
     indexed so every reader (state, agent context) can find it."""
     job_id, project_id = job["id"], job["project_id"]
-    language_evidence = {}
+    language_evidence = _recording_language_context(worker_db, job["project_id"])
     is_music = asset["kind"] == "music"
     _refuse_unfinished_source(asset)
     workdir = os.path.join(config.TMP_DIR, f"index_{job_id}")

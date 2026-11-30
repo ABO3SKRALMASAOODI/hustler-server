@@ -45,3 +45,15 @@ def test_uncertain_window_is_redecoded_even_when_file_label_is_correct(tmp_path)
     assert rows[0]["decode_error"] == "RuntimeError"
     assert rows[2]["retranscribed"]
     assert [(w.t0, w.w) for w in result] == [(2.2, "தமிழ்")]
+
+
+def test_typed_language_resolves_acoustic_contenders_without_exposing_source_messages(monkeypatch):
+    import llm
+    history = [{"role": "user", "content": "Use the wording in the language I specified."}]
+    evidence = edit.LanguageEvidence(history)
+    monkeypatch.setattr(llm, "ask_text", lambda *args, **kw: {"text": "ur"})
+    rows = [{"speech_s": 7, "scores": {"pa": .35, "ur": .31, "hi": .29}}]
+    assert edit.decide(rows, None, evidence.requested_language) == "ur"
+    assert dict(evidence) == {"script_preference": "ur", "preference_source": "customer_language_direction"}
+    strong = [{"speech_s": 7, "scores": {"ta": .98, "ur": .01}}]
+    assert edit.decide(strong, None, lambda _: 1/0) == "ta"

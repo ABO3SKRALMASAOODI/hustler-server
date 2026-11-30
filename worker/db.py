@@ -3901,6 +3901,17 @@ def add_index_greet(conn, session_id, content, meta, greet_key):
         return row["id"] if row else None
 
 
+def recording_language_messages(conn, project_id):
+    """Only this owner's language evidence, prioritising the recording's own project."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT m.role, m.content FROM projects target
+                       JOIN projects p ON p.user_id = target.user_id
+                       JOIN chat_messages m ON m.session_id = p.chat_session_id
+                       WHERE target.id = %s AND m.role = 'user'
+                       ORDER BY (p.id = target.id) DESC, m.id DESC LIMIT 24""", (project_id,))
+        return [dict(row) for row in cur.fetchall()]
+
+
 def recent_chat(conn, session_id, limit=24, before_id=None):
     """Conversation at a request's immutable position, oldest first.
 

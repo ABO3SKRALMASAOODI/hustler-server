@@ -362,7 +362,9 @@ def transcribe(wav_path, warnings=None, progress_cb=None, language_evidence=None
         if language_evidence is not None:
             import recording_language
             try:
-                profile, file_language = recording_language.measure(wav_path, get_model(), language_evidence.get("script_preference"))
+                profile, file_language = recording_language.measure(
+                    wav_path, get_model(), language_evidence.get("script_preference"),
+                    getattr(language_evidence, "requested_language", None))
                 if profile:
                     words = recording_language.repair(wav_path, words, lang, profile, _transcribe_whisper)
                     language_evidence.update(primary_decoder_language=lang, chunks=profile, language=file_language)

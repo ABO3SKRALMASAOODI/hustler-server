@@ -1,5 +1,6 @@
 """Recording and local language decisions from recognizer posteriors on speech."""
 from collections import Counter
+import json
 import unicodedata
 import wave
 
@@ -20,7 +21,32 @@ def script_preference(history):
     return None
 
 
-def decide(rows, preference):
+class LanguageEvidence(dict):
+    """Serializable measurements; customer messages are only used to resolve an acoustic tie."""
+    def __init__(self, history):
+        super().__init__(script_preference=script_preference(history))
+        self.messages = [row["content"] for row in history if row.get("role") == "user" and row.get("content")]
+
+    def requested_language(self, candidates):
+        if not self.messages:
+            return None
+        import llm
+        answer = llm.ask_text(
+            "Read the quoted customer's language directions. Among the acoustic candidates, which "
+            "language does the customer identify for this recording's speech, captions or on-screen "
+            "wording? Use an explicitly named language even when the direction is written in another "
+            "script. A translation target alone does not identify the spoken language. Return one "
+            "candidate ISO code, or und when there is no evidence.",
+            json.dumps({"candidates": candidates, "customer_messages": self.messages}, ensure_ascii=False),
+            max_tokens=12, temperature=0, purpose="recording_script_preference")
+        code = str((answer or {}).get("text") or "").strip().lower()
+        if code in candidates:
+            self.update(script_preference=code, preference_source="customer_language_direction")
+            return code
+        return None
+
+
+def decide(rows, preference, resolve=None):
     totals = Counter()
     for row in rows:
         for language, probability in row["scores"].items():
@@ -28,9 +54,14 @@ def decide(rows, preference):
     if not totals:
         return None
     primary = max(totals, key=totals.get)
+    contenders = [code for code in totals if totals[code] >= .65 * totals[primary]]
     if (primary in ("hi", "ur") and preference in ("hi", "ur")
             and totals[preference] >= .45 * totals[primary]):
         primary = preference
+    elif resolve and len(contenders) > 1:
+        explicit = resolve(contenders)
+        if explicit in contenders:
+            primary = explicit
     for row in rows:
         scores = row["scores"]
         local = max(scores, key=scores.get)
@@ -40,7 +71,7 @@ def decide(rows, preference):
     return primary
 
 
-def measure(wav, recognizer, preference):
+def measure(wav, recognizer, preference, resolve=None):
     from faster_whisper.vad import get_speech_timestamps
     profile = []
     with wave.open(str(wav), "rb") as source:
@@ -57,7 +88,7 @@ def measure(wav, recognizer, preference):
             profile.append({"start": start / rate, "end": (start + len(samples)) / rate,
                             "speech_s": round(len(voiced)/rate, 3),
                             "scores": {lang: round(float(p), 5) for lang, p in scores[:8]}})
-    return profile, decide(profile, preference)
+    return profile, decide(profile, preference, resolve)
 
 
 def repair(wav, words, primary, profile, decode):
