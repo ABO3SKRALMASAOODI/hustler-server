@@ -14,3 +14,10 @@ def test_account_script_resolves_close_hindustani_scores():
     rows = [{"speech_s": 5, "scores": {"hi": .52, "ur": .44}}]
     assert edit.decide(rows, edit.script_preference(history)) == "ur"
     assert edit.decide([{"speech_s": 5, "scores": {"ta": .97, "ur": .01}}], "ur") == "ta"
+
+
+def test_copy_reindex_redecodes_cached_speech():
+    from indexer import _reuse_transcript
+    cached = {"json": {"words": [{"w": "old"}]}}
+    assert not _reuse_transcript(cached, {"payload": {"reindex": True}})
+    assert _reuse_transcript(cached, {"payload": {}})

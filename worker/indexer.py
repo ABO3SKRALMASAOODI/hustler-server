@@ -492,6 +492,12 @@ def storyboard_after_ready(worker_db, job, project_id, session_id,
         return False
 
 
+def _reuse_transcript(cached, job):
+    """Explicit re-analysis of a speaking file runs the current recognizer."""
+    return bool(cached and not ((job.get("payload") or {}).get("reindex")
+                                and (cached.get("json") or {}).get("words")))
+
+
 def _recording_language_context(worker_db, session_id):
     import recording_language
     try:
@@ -719,7 +725,7 @@ def run_index_job(worker_db, job):
         # Cache hit: this exact file was indexed before (any project) BY THE
         # CURRENT PIPELINE, and its filmstrip is still readable in storage.
         cached = worker_db.run(dbx.get_index_by_sha, sha)
-        if cached and (not needs_source_screen or ((cached.get("json") or {}).get("source_screen") or {}).get("version") == source_screen.VERSION) \
+        if _reuse_transcript(cached, job) and (not needs_source_screen or ((cached.get("json") or {}).get("source_screen") or {}).get("version") == source_screen.VERSION) \
                 and not (cached.get("json") or {}).get("visual_storyboard_pending") \
                 and cached.get("pipeline_version", 1) == \
                 config.PIPELINE_VERSION and _index_has_tiles(cached["json"]):
@@ -1278,7 +1284,7 @@ def _run_clip_index(worker_db, job, asset):
         _mark("probe_s")
 
         cached = worker_db.run(dbx.get_index_by_sha, sha)
-        if cached and cached.get("pipeline_version", 1) == \
+        if _reuse_transcript(cached, job) and cached.get("pipeline_version", 1) == \
                 config.PIPELINE_VERSION and \
                 (is_music or _index_has_tiles(cached["json"])):
             worker_db.run(dbx.update_asset_meta, asset["id"],
