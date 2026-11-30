@@ -988,6 +988,24 @@ def card_lines(text, px_of, px_min=CARD_PX_MIN, one_line_px=CARD_ONE_LINE_PX, ma
     return best[0], max(px_min, best[1])
 
 
+def timed_card_rows(lines, capacity, start, end, spoken):
+    """Place overflow rows on successive pages at their recorded first words."""
+    page_count = max(1, math.ceil(len(lines) / capacity))
+    row_count = max(1, math.ceil(len(lines) / page_count))
+    word_count = sum(len(line.split()) for line in lines)
+    pages, edges, index = [], [start], 0
+    for first in range(0, len(lines), row_count):
+        page = lines[first:first + row_count]
+        if first:
+            at = (Clock.f(spoken[index]["t0"]) if index < len(spoken)
+                  else start + round((end - start) * index / word_count))
+            edges.append(min(end, max(edges[-1], at)))
+        pages.append(page)
+        index += sum(len(line.split()) for line in page)
+    edges.append(end)
+    return [(a, b, page) for a, b, page in zip(edges, edges[1:], pages) if a < b]
+
+
 def _verdict_rows(row):
     """Every verdict of a verdict-table row: {take: {line: verdict}} (fit.verdicts) or an older {line: verdict}."""
     for v in (row or {}).values():
@@ -1943,14 +1961,21 @@ def build(script, sup, style_id, direction=None):
             ys, bl = [0.44] * n, [0.0] * n
         sc_ = [r4(1.0 + DESIGNED_SCALE * (1.0 - (1.0 - j / max(n - 1, 1)) ** 2)) for j in range(n)]
         ink_ = pal["ink"]
-        for j, text_line in enumerate(text_lines):
-            offset = (j - (len(text_lines) - 1) / 2) * line_step
-            center = 0.5
-            if max(ys) + offset > 0.55:
-                width = P.R.width(vk, text_line) / W
-                center = min(center, F.RAIL_X - width * (0.5 + DESIGNED_SCALE))
-            P.word([f0, f1], text_line, vk, center, [r4(y + offset) for y in ys], ink_, 1.0, align="c", z=3,
-                   blur=bl, role="big", stroke=dict(w=3.0, c="#0B0A09"), s=sc_)
+        cap_height = P.R.cap(vk) * max(sc_) / H
+        room = min(min(ys) - cap_height - F.MARK[3] - 0.01, 0.62 - max(ys))
+        capacity = max(1, 1 + math.floor(2 * room / line_step))
+        spoken = clock.seg_words(rec["pick_line"])[rec.get("word_i", 0):] if rec.get("fallback") else []
+        pages = timed_card_rows(text_lines, capacity, f0, f1, spoken)
+        for a, b, page in pages:
+            interval = slice(a - f0, b - f0)
+            for j, text_line in enumerate(page):
+                offset = (j - (len(page) - 1) / 2) * line_step
+                center = 0.5
+                if max(ys) + offset > 0.55:
+                    width = P.R.width(vk, text_line) / W
+                    center = min(center, F.RAIL_X - width * (0.5 + DESIGNED_SCALE))
+                P.word([a, b], text_line, vk, center, [r4(y + offset) for y in ys[interval]], ink_, 1.0, align="c", z=3,
+                       blur=bl[interval], role="big", stroke=dict(w=3.0, c="#0B0A09"), s=sc_[interval])
         if rec.get("small") and rec.get("big"):
             vs = f"dsp_cards{f0}"
             P.voices[vs] = dict(P.voices["dsp"])
@@ -1961,7 +1986,8 @@ def build(script, sup, style_id, direction=None):
         cards_shown.append((str(rec.get("text") or "").upper() if st["upper"] else str(rec.get("text") or "")))
         # the card's type on the shared type timeline: its frames, its words and the box they fill at full scale
         wide = max((P.R.width(vk, q) for q in text_lines), default=0.0) / W * (1.0 + DESIGNED_SCALE)
-        half = ((len(text_lines) - 1) / 2) * line_step + float(P.voices[vk]["px"]) * (1.0 + DESIGNED_SCALE) / H
+        page_height = max((len(page) for _, _, page in pages), default=1)
+        half = ((page_height - 1) / 2) * line_step + float(P.voices[vk]["px"]) * (1.0 + DESIGNED_SCALE) / H
         card_type.append((f0, f1, " ".join([text] + ([small] if rec.get("small") and rec.get("big") else [])),
                           [r4(0.5 - wide / 2), r4(0.44 - half), r4(0.5 + wide / 2), r4(0.44 + half * 0.5 + (0.09 if rec.get("small") and rec.get("big") else 0.0))]))
         grounds.append((f0, f1, _hex_tone(c0)))

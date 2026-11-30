@@ -1004,6 +1004,14 @@ def test_a_spoken_sentence_wraps_beyond_four_lines_at_the_measured_width():
     assert all(size <= measured_size(row) for row in rows)
 
 
+def test_overflow_card_pages_follow_the_first_spoken_word_on_each_page():
+    lines = ["ON THE LEX FRIDMAN", "PODCAST,", "MARK CUBAN", "EXPLAINS GPUS"]
+    spoken = [dict(t0=t) for t in (0, .2, .3, .5, .8, 2, 2.1, 2.5, 2.7)]
+    assert R.timed_card_rows(lines, 2, 0, 90, spoken) == [(0, 60, lines[:2]), (60, 90, lines[2:])]
+    assert R.timed_card_rows(lines, 2, 65, 90, spoken) == [(65, 90, lines[2:])]
+    assert R.timed_card_rows(lines, 4, 0, 90, spoken) == [(0, 90, lines)]
+
+
 def test_a_card_on_a_writer_marked_line_keeps_the_palette(tmp_path):
     sc = _fit_script(n=5, words=16)
     for s in sc["segments"]:
