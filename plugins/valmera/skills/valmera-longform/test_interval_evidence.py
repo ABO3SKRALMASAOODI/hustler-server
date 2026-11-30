@@ -62,7 +62,8 @@ def test_second_two_keeps_the_complete_pre_cropped_proof(tmp_path):
                'excerpt':dict(px=43,font='InterDisplay-Bold.ttf')},{})
     C.document_shot(plan,[0,234],'doc',clip)
     assert all(i.get('crop',[0,0,1,1])==[0,0,1,1] for i in plan.items if i['k']=='card')
-    assert any(i.get('t')==clip['shows'] for i in plan.items)
+    assert [i['t'] for i in plan.items if i['k']=='word'] == [clip['source_label']]
+    assert any(i['k']=='card' and i['pic']=='doc' and i['f'][0]<=60<i['f'][1] for i in plan.items)
 
 
 def test_289s_second_document_has_no_overlay_on_source_text():

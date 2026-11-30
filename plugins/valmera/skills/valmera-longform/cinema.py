@@ -1256,8 +1256,11 @@ def builder_version():
 
 def score(ctx,script):
     pack=read(Path(ctx.supply)/'pack.json')['pack']
-    from programme_evidence import assemble
-    l1,shots,chapters=build(script['script'],pack,edit=lambda rows,clock:assemble(ctx,script,rows,clock))
+    from programme_evidence import assemble, present_primary_evidence
+    def edit(rows, clock):
+        rows = assemble(ctx, script, rows, clock)
+        return present_primary_evidence(ctx, script, rows, clock, pack['footage'])
+    l1,shots,chapters=build(script['script'],pack,edit=edit)
     p=Path(ctx.supply)/'l1.json'; save(p,l1)
     save(Path(ctx.supply)/'shots.json',shots)
     return dict(builder=builder_version(),l1=str(p),chapters=chapters,picture_time_s=sum((r['f'][1]-r['f'][0])/FPS for r in shots),

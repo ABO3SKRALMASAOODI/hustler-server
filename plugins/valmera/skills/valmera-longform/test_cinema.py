@@ -6,6 +6,28 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 import cinema as C
 
 
+def test_repaired_document_slots_keep_the_authored_publication_and_advance_a_repeated_page(monkeypatch):
+    import interval_evidence
+    import programme_evidence as programme
+    from types import SimpleNamespace
+
+    original = dict(catalogue_id='p', kind='image', document=True, primary_passage=True,
+                    shows='the reported measurements', source=dict(url='https://original.test/report#page=2'))
+    other = dict(kind='video', source=dict(url='https://commentary.test/watch'))
+    def shot(f, clip):
+        return dict(f=f, clip=clip, seg=0, say='the result', src=[0, 1])
+    rows = [shot([0,30], other), shot([30,60], original), shot([60,90], dict(original, mark='another underline'))]
+    script = dict(script=dict(segments=[dict(visual_beats=[dict(word_start=0, archive_ids=['p'])])]))
+    def panels(ctx, script, gaps, clock, notes):
+        assert [g['start'] for g in gaps] == [0, 2]
+        return [shot([60,90], dict(kind='diagram', source=dict(url='https://original.test/report')))]
+    monkeypatch.setattr(interval_evidence, 'panel_shots', panels)
+    new = programme.present_primary_evidence(None, script, rows, SimpleNamespace(seg_words=lambda _: []),
+                                            dict(editorial=dict(bank=[original])))
+    assert new[0]['clip'] == original and new[1] is rows[1]
+    assert new[2]['clip']['kind'] == 'diagram' and [r['f'] for r in new] == [r['f'] for r in rows]
+
+
 def test_worker_imports_precede_the_shell_even_when_already_on_pythonpath(monkeypatch):
     p=C.PX.worker_dir()
     monkeypatch.setattr(C.sys,'path',['/some/shell',p])

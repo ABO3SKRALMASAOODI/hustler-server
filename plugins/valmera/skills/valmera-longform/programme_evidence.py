@@ -1,5 +1,81 @@
 """Bring a retained encoded observation upstream to the next documentary assembly."""
 from pathlib import Path
+from urllib.parse import urldefrag
+
+
+def publication(clip):
+    return urldefrag((clip.get('source') or {}).get('url') or '').url
+
+
+def repeated_passage(left, right):
+    """Two saved crops can show the same printed paragraph with different underlines."""
+    if not (left.get('document') and right.get('document') and publication(left) == publication(right)):
+        return False
+    if left.get('shows') and left['shows'] == right.get('shows'):
+        return True
+    import numpy as np
+    from PIL import Image
+    samples = []
+    for clip in (left, right):
+        try:
+            with Image.open(clip['path']) as image:
+                samples.append(np.asarray(image.convert('L').resize((96, 48)), dtype=float))
+        except OSError:
+            return False
+    a, b = samples
+    return np.mean(np.abs(a-b)) < 5 and a.std() > 1 and b.std() > 1 and np.corrcoef(a.flat, b.flat)[0, 1] > .9
+
+
+def present_primary_evidence(ctx, script, rows, clock, footage):
+    """Carry the authored publication into a repaired slot and advance repeated readings."""
+    from interval_evidence import panel_shots
+    bank = list(footage.get('editorial', {}).get('bank', []))
+    for line in footage.get('lines', []):
+        bank.extend(line['clips'])
+    catalogue = {c['catalogue_id']: c for c in bank if c.get('catalogue_id')}
+    gaps, notes, originals = [], {}, {}
+    previous = None
+    for row in rows:
+        clip = row['clip']
+        a, b = row['f']
+        repeated = (previous is not None and previous['f'][1] == a
+                    and repeated_passage(previous['clip'], clip))
+        previous = row
+        if row.get('real_voice'):
+            continue
+        seg = script['script']['segments'][row['seg']]
+        words = clock.seg_words(row['seg'])
+        beat = next((v for v in reversed(seg.get('visual_beats', []))
+                     if v['word_start'] == 0 or (v['word_start'] < len(words)
+                     and clock.f(words[v['word_start']]['t0']) <= (a+b)/2)), {})
+        intended = [catalogue.get(key, {}) for key in beat.get('archive_ids', [])]
+        urls = {publication(c) for c in intended}
+        direct = (len(urls) == 1 and all(c.get('primary_passage') for c in intended)
+                  and publication(clip) not in urls)
+        if not (direct or repeated):
+            continue
+        original = intended[0] if direct else clip
+        originals[a] = original
+        reason = ('Show the original publication selected for these words.' if direct
+                  else 'Advance the explanation beyond the same printed paragraph shown in the preceding shot.')
+        notes[str(a)] = [reason + ' Use this publication: ' + publication(original)]
+        gaps.append(dict(seg=row['seg'], start=a/30, end=b/30, seconds=(b-a)/30,
+                         words=row.get('context', row['say']), heard=row['say']))
+    if not gaps:
+        return rows
+    panels = {r['f'][0]: r for r in panel_shots(ctx, script, gaps, clock, notes)}
+    result = []
+    for row in rows:
+        a, b = row['f']
+        original = originals.get(a)
+        if original:
+            panel = panels.get(a)
+            if panel and publication(panel['clip']) == publication(original):
+                row = panel
+            elif publication(row['clip']) != publication(original):
+                row = dict(row, clip=original, src=[0, (b-a)/30])
+        result.append(row)
+    return result
 
 
 def corrections(ctx, script, rows, clock, report):
