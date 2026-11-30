@@ -1,10 +1,4 @@
-"""The script stage's fact gate: strict on every fact, but a page that will not open or a quote that is absent costs one
-claim, never the film (15 Nov 2026, the Woody run that died at the gate after four attempts).
-
-    /Users/masaoodi/Documents/Valmera/.valmera/venv-worker/bin/python -m pytest -q test_facts.py
-
-No network and no model: every fetch goes through a stubbed writer._get, every model call is a stand-in.
-"""
+"""Source recovery, exact quote receipts, and repair of on-screen figures."""
 import gzip
 import json
 import os
@@ -122,7 +116,7 @@ def supported():
     """A line-support judge that finds every line it is asked about supported, naming no quoted speech."""
     def ask(system, content):
         ask.calls.append(content)
-        lines = json.loads(content.split("each one cites\n", 1)[1])
+        lines = json.loads(content.split("# Lines and local citations\n", 1)[1])
         return json.dumps({"lines": [{"i": x["i"], "supported": True, "unsupported": "", "speech": []} for x in lines]}), \
             dict(provider="openai", model="gpt-6.1-sol", usd=0.002)
     ask.calls = []
@@ -135,96 +129,38 @@ def test_an_absent_quote_is_researched_again_and_the_new_source_verifies(web):
     sc = script([dict(id="f1", claim="Woody threw Buzz out", quote=QUOTE, url=LIVE)],
                 [dict(say="Woody threw Buzz out of the window.", beat="hook", facts=["f1"], show=[])])
     research = _ask({"facts": [{"id": "f1", "sources": [{"url": LIVE, "quote": QUOTE}, {"url": GOOD, "quote": QUOTE}]}]})
-    rewrite = _ask({})
-    judge = supported()
-    sc2, rep, spend = writer.settle(sc, log=lambda m: None, ask_research=research, ask_rewrite=rewrite, ask_judge=judge)
-    assert rep["ok"] and [{k: r[k] for k in ("id", "old", "new", "read")} for r in rep["settle"]["replaced"]] == \
-        [dict(id="f1", old=LIVE, new=GOOD, read="here")]
-    f = sc2["facts"][0]
-    assert f["url"] == GOOD and f["replaced"]["url"] == LIVE and "not in the page" in f["replaced"]["why"]
-    assert len(research.calls) == 1 and not rewrite.calls and len(spend) == 2
-    assert len(judge.calls) == 1 and rep["settle"]["lines_checked"][0]["ok"]     # the line on the new quote was judged
-    assert sc2["segments"] == sc["segments"]                # the words stand
+    rows = writer.verify(sc)["facts"]
+    sources, usage = writer.research(sc, rows, research)
+    receipts = [writer.check_fact(dict(sc["facts"][0], **src)) for src in sources["f1"]]
+    assert [r["found"] for r in receipts] == [False, True]
+    assert receipts[1]["source"] == GOOD and usage["usd"] > 0
+    assert len(research.calls) == 1 and LIVE in research.calls[0]
 
 
-def test_a_side_claim_that_no_page_states_is_rewritten_out_and_the_rest_verifies(web):
-    web.routes[GOOD] = page(QUOTE, "Toy Story was released in 1995.")
+@pytest.mark.parametrize("beat", ["hook", "setup", "payoff", "close"])
+def test_unavailable_citation_is_reported_on_the_beat_that_uses_it(web, beat):
     web.routes[LIVE] = 403
-    facts = [dict(id="f1", claim="the throw", quote=QUOTE, url=GOOD),
-             dict(id="f2", claim="a featurette preserves the early cut", quote="The featurette preserves the early cut.", url=LIVE),
-             dict(id="f3", claim="released 1995", quote="Toy Story was released in 1995.", url=GOOD)]
-    segs = [dict(say="Woody threw Buzz out.", beat="hook", facts=["f1"], show=[]),
-            dict(say="A featurette still shows that cut.", beat="setup", facts=["f2"], show=[dict(text="FEATURETTE", role="key")]),
-            dict(say="Nineteen ninety-five.", beat="payoff", facts=["f3"], show=[dict(text="1995", role="figure")]),
-            dict(say="The cut that nearly ended it.", beat="close", facts=["f1", "f2"], show=[])]
-    research = _ask({"facts": [{"id": "f2", "sources": []}]})
-    rewrite = _ask({"segments": [{"i": 1, "say": None}, {"i": 3, "say": "The cowboy who nearly ended it.", "show": [], "facts": ["f1"]}]})
-    sc2, rep, spend = writer.settle(script(facts, segs), log=lambda m: None, ask_research=research, ask_rewrite=rewrite,
-                                    ask_judge=supported(), ask_repeats=_ask({"repeats": []}))
-    assert rep["ok"] and rep["verified"] == rep["total"] == 2
-    st = rep["settle"]
-    assert st["facts_dropped"] == ["f2"] and st["dropped_segments"] == [1] and st["rewritten"] == [3] and not st["core_unverified"]
-    assert [s["say"] for s in sc2["segments"]] == ["Woody threw Buzz out.", "Nineteen ninety-five.", "The cowboy who nearly ended it."]
-    assert sc2["close_line"] == "The cowboy who nearly ended it." and all("f2" not in s["facts"] for s in sc2["segments"])
-    assert "f2" in rewrite.calls[0] and "[1, 3]" in rewrite.calls[0]
-
-
-def test_a_rewrite_that_cites_an_unchecked_fact_drops_the_segment(web):
     web.routes[GOOD] = page(QUOTE)
-    web.routes[LIVE] = 403
-    facts = [dict(id="f1", claim="c", quote=QUOTE, url=GOOD), dict(id="f2", claim="d", quote="Nothing here.", url=LIVE)]
-    segs = [dict(say="Woody threw Buzz out.", beat="hook", facts=["f1"], show=[]),
-            dict(say="Side line.", beat="setup", facts=["f2"], show=[]),
-            dict(say="The cowboy nearly sank it.", beat="close", facts=["f1"], show=[])]      # the close is core: never dropped
-    sc2, rep, _ = writer.settle(script(facts, segs), log=lambda m: None, ask_research=_ask({"facts": []}),
-                                ask_rewrite=_ask({"segments": [{"i": 1, "say": "Still says it.", "facts": ["f2"]}]}))
-    assert rep["ok"] and [s["say"] for s in sc2["segments"]] == ["Woody threw Buzz out.", "The cowboy nearly sank it."]
+    facts = [dict(id="f1", quote=QUOTE, url=GOOD), dict(id="f2", quote="The old version was preserved in a separate featurette.", url=LIVE)]
+    segs = [dict(say="An early draft had a different ending.", beat=beat, facts=["f1", "f2"], show=[])]
+    sc = script(facts, segs)
+    report = writer.verify(sc)
+    assert report["facts_unverified"] == ["f2"]
+    assert report["verified"] == 1 and "403" in report["facts"][1]["error"]
+    assert writer.verify(script(facts, [dict(segs[0], facts=["f1"])]))["ok"]
+    assert sc["segments"][0]["facts"] == ["f1", "f2"]
 
 
-def test_a_core_claim_that_cannot_be_verified_stops_the_stage_clearly(web, tmp_path):
-    import wf3
-    web.routes[LIVE] = 403
-    facts = [dict(id="f1", claim="Woody threw Buzz out on purpose", quote=QUOTE, url=LIVE)]
-    segs = [dict(say="Woody threw Buzz out.", beat="hook", facts=["f1"], show=[])] + \
-        [dict(say=" ".join(["word"] * 20), beat="setup", facts=[], show=[]) for _ in range(9)]
-    research = _ask({"facts": [{"id": "f1", "sources": []}]})
-    rewrite = _ask({"segments": [{"i": 0, "say": "Something else.", "facts": []}]})
-    sc2, rep, _ = writer.settle(script(facts, segs), log=lambda m: None, ask_research=research, ask_rewrite=rewrite)
-    assert not rep["ok"] and rep["settle"]["core_unverified"] == ["f1"]       # a hook restated on nothing checked does not stand
-    assert "403" in rep["settle"]["core_why"]["f1"]["why"] and rep["settle"]["core_why"]["f1"]["beats"] == ["hook"]
-    assert sc2["segments"][0]["say"] == "Woody threw Buzz out."                # and the script is not changed by the failed repair
-    ctx = types.SimpleNamespace(run_dir=str(tmp_path), args={}, log=lambda m: None)
-    writes = []
-
-    def write(notes):
-        writes.append(notes)
-        return script(facts, segs), dict(provider="openai", usd=0.0)
-    with pytest.raises(RuntimeError, match="core claims cannot be verified.*Woody threw Buzz out on purpose"):
-        wf3.write_checked(ctx, {}, {}, write=write,
-                          settle=lambda s: writer.settle(s, log=lambda m: None, ask_research=research, ask_rewrite=rewrite))
-    assert len(writes) == wf3.SCRIPT_TRIES and "core claims" in writes[1]
-
-
-def test_a_payoff_restated_on_its_checked_facts_stands_and_is_never_dropped(web):
-    """The payoff cites a table-row figure no page states as quoted and a checked article that carries the same point:
-    it is restated on the checked fact; a rewrite that drops a payoff is refused (the story would lose its core)."""
-    web.routes[GOOD] = page(QUOTE, "Toy Story opened at number one with $29.1 million over the weekend.")
-    web.routes[LIVE] = page("Nothing about the weekend.")
-    facts = [dict(id="f1", claim="the throw", quote=QUOTE, url=GOOD),
-             dict(id="f2", claim="opening weekend exact", quote="The weekend earned $29,140,617 exactly.", url=LIVE),
-             dict(id="f3", claim="opening weekend", quote="Toy Story opened at number one with $29.1 million over the weekend.", url=GOOD)]
-    segs = [dict(say="Woody threw Buzz out.", beat="hook", facts=["f1"], show=[]),
-            dict(say="Twenty-nine million, one hundred forty thousand dollars.", beat="payoff", facts=["f2", "f3"],
-                 show=[dict(text="$29,140,617", role="figure")])]
-    restate = _ask({"segments": [{"i": 1, "say": "Twenty-nine point one million dollars in one weekend.", "facts": ["f3"],
-                                  "show": [{"text": "$29.1M", "role": "figure"}]}]})
-    sc2, rep, _ = writer.settle(script(facts, segs), log=lambda m: None, ask_research=_ask({"facts": []}), ask_rewrite=restate,
-                                ask_judge=supported(), ask_repeats=_ask({"repeats": []}))
-    assert rep["ok"] and rep["settle"]["rewritten"] == [1] and sc2["segments"][1]["facts"] == ["f3"]
-    assert sc2["segments"][1]["show"] == [dict(text="$29.1M", role="figure")] and not rep["numbers_unbacked"]
-    dropped = _ask({"segments": [{"i": 1, "say": None}]})
-    sc3, rep3, _ = writer.settle(script(facts, segs), log=lambda m: None, ask_research=_ask({"facts": []}), ask_rewrite=dropped)
-    assert not rep3["ok"] and rep3["settle"]["core_unverified"] == ["f2"] and len(sc3["segments"]) == 2
+def test_payoff_keeps_its_verified_figure_when_the_exact_total_has_no_receipt(web):
+    quote = "Toy Story opened at number one with $29.1 million over the weekend."
+    web.routes[GOOD] = page(quote)
+    sc = script([dict(id="f3", quote=quote, url=GOOD)],
+                [dict(say="It opened at number one.", beat="payoff", facts=["f3"],
+                      show=[dict(text="$29,140,617", role="figure"), dict(text="$29.1M", role="figure")])])
+    repaired = writer.repair_display(sc, writer.verify(sc))
+    assert repaired["segments"][0]["show"] == [dict(text="$29.1M", role="figure")]
+    assert repaired["segments"][0]["say"] == sc["close_line"]
+    assert writer.verify(repaired)["ok"]
 
 
 def test_a_quote_copied_off_a_table_row_is_found_letter_for_letter(web):
@@ -238,21 +174,16 @@ def test_a_quote_copied_off_a_table_row_is_found_letter_for_letter(web):
     assert rep["facts"][2]["thin"] and "bare number or date" in rep["facts"][2]["missing"]      # a bare row verifies nothing
 
 
-def test_a_core_claim_that_re_research_rescues_lets_the_stage_pass(web, tmp_path):
-    import wf3
+def test_recovered_source_receipt_follows_its_exact_quote(web):
     web.routes[LIVE] = 403
-    web.routes[GOOD] = page(QUOTE)
-    facts = [dict(id="f1", claim="Woody threw Buzz out", quote=QUOTE, url=LIVE)]
-    segs = [dict(say=" ".join(["word"] * 18), beat=b, facts=["f1"] if b == "hook" else [], show=[]) for b in ["hook"] + ["setup"] * 10]
-    research = _ask({"facts": [{"id": "f1", "sources": [{"url": GOOD, "quote": QUOTE}]}]})
-    ctx = types.SimpleNamespace(run_dir=str(tmp_path), args={}, log=lambda m: None)
-    sc, rep, spend = wf3.write_checked(ctx, {}, {}, write=lambda n: (script(facts, segs), dict(provider="openai", usd=0.0)),
-                                       settle=lambda s: writer.settle(s, log=lambda m: None, ask_research=research, ask_rewrite=_ask({}),
-                                                                      ask_judge=supported()))
-    assert rep["ok"] and sc["facts"][0]["url"] == GOOD and len(spend) == 3
+    sc = script([dict(id="f1", quote=QUOTE, url=LIVE)],
+                [dict(say="Woody threw Buzz out.", beat="hook", facts=["f1"], show=[])])
+    receipt = {(LIVE, QUOTE): dict(read="prior", source=GOOD)}
+    report = writer.verify(sc, previous=receipt)
+    assert report["ok"] and report["facts"][0]["source"] == GOOD
+    sc["facts"][0]["quote"] = "A different quotation."
+    assert writer.verify(sc, previous=receipt)["facts_unverified"] == ["f1"]
 
-
-# ----------------------------------------------------------------- figures on screen
 
 def test_a_list_ordinal_is_not_a_figure_but_a_rank_is(web):
     web.routes[GOOD] = page("Toy Story was the highest grossing domestic film of 1995.")

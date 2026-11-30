@@ -147,18 +147,18 @@ def test_dyson_the_spine_is_verified_before_a_word_is_written(web):
     assert CLOG in [f["quote"] for f in bank["facts"]] and all(writer.thin_quote(f["quote"]) is None for f in bank["facts"])
 
 
-def test_a_spine_claim_is_searched_three_ways_before_the_idea_is_let_go(web):
+def test_a_missing_detail_is_searched_three_ways_while_the_supported_story_survives(web):
     dyson_web(web)
     research = researcher({})                         # nothing anywhere says Hoover turned him down
     bank, _ = writer.spine_bank(IDEA, log=quiet, ask_research=research, ask_extract=copier({}),
                                 ask_judge=claims_judge(dict(NEEDS, c1=["Hoover refused Dyson in 1983 at a meeting."])))
-    assert not bank["ok"] and len(research.calls) == writer.SPINE_ROUNDS == 3
+    assert bank["ok"] and len(research.calls) == writer.SPINE_ROUNDS == 3
     tiers = [system for system, _ in research.calls]
     assert "primary sources first" in tiers[0] and "written at the time" in tiers[1] and "any readable page" in tiers[2]
     third = json.loads(research.calls[2][1].split(" of 3)\n", 1)[1].split("\n\n# Verified already", 1)[0])
     c1 = next(r for r in third if r["id"] == "c1")
     assert c1["tried"] == ["c1 query 1a", "c1 query 1b", "c1 query 2a", "c1 query 2b"]          # never the same query twice
-    assert "hook: Hoover turned down Dyson's bagless design" in bank["why"] and "3 search rounds" in bank["why"]
+    assert not next(c["stated"] for c in bank["claims"] if c["id"] == "c1")
     assert next(c for c in bank["claims"] if c["id"] == "c1")["rounds"] == 3
 
 
@@ -198,78 +198,26 @@ def spine_judge(flat=lambda beat, say: say.startswith("James Dyson. Hoover delib
     return ask
 
 
-def test_dyson_written_from_the_bank_the_hook_keeps_rejected_then_paid(web):
-    """The writer gets only the verified bank and the spine; its first hook is the flat legal line. The spine judge
-    says it lost the rejection and the price; the hook is rewritten on the bank's quotes and keeps "rejected, then
-    paid". Then the ear flattens it again (the 15 Nov failure): the final pass compares it with the held line and the
-    spine's point and wins it back."""
+def dyson_sheet(bank):
+    lines = bank_script(bank, SHARP)["segments"]
+    entries = [dict(action=line["say"], facts=line["facts"], role=line["beat"], link="", job="",
+                    plant="", pays="", display={}) for line in lines]
+    return dict(sheet=entries, chain="Hoover declined the design and later paid for copying it.",
+                hook_word="paid", meaning_line=lines[-1]["say"],
+                beats=dict(hook=0, setback=2, turn=3, payoff=4, meaning=5, coda=5))
+
+
+@pytest.mark.parametrize(("hook", "carried"), [(FLAT, False), (SHARP, True)])
+def test_dyson_writer_and_spine_reader_share_the_planned_reversal(web, hook, carried):
     bank, *_ = dyson_bank(web)
-    w = bank_writer()
-    sc, _ = writer.write_from_bank(IDEA, dict(id="window", name="Window", look="framed"), "short", bank, ask=w)
-    system, content = w.calls[0]
-    assert "ONLY from the bank" in system and "the rejection AND the price" in system
-    assert PAID in content and REJECT in content and "1983" not in content.split("# The bank", 1)[1]
-    assert [f["id"] for f in sc["facts"]] == [f["id"] for f in bank["facts"]] and sc["spine"] == writer.spine_view(bank)
-    assert writer.verify(sc)["ok"]
-
-    sj = spine_judge()
-    fix = answers({"segments": [{"i": 0, "say": SHARP, "facts": [fid(bank, REJECT), fid(bank, PAID), fid(bank, COPIED)], "show": []}]})
-    held, rep, spend, bank2 = writer.hold_spine(sc, bank, IDEA, log=quiet, ask_judge=supported(), ask_rewrite=fix, ask_point=sj)
-    assert rep["ok"], rep["why"]
-    hook = held["segments"][0]["say"]
-    assert hook == SHARP and "would not license" in hook and "paid four million pounds" in hook
-    assert "must carry the hook's point" in fix.calls[0] and "Hoover turned down Dyson's bagless design" in fix.calls[0]
-    assert rep["spine_rewritten"] == [0] and [s["beats"]["hook"]["carried"] for s in rep["spine"]] == [False, True]
-    assert held["segments"][0]["say_first"] == SHARP                 # the held words are what later point checks compare with
-    assert len(held["segments"]) == 6 and held["segments"][-1]["beat"] == "close"
-
-    flat = json.loads(json.dumps(held))
-    flat["segments"][0]["say"], flat["segments"][0]["say_written"] = FLAT, SHARP     # the ear flattened it again
-    flat["segments"][0]["facts"] = [fid(bank, COPIED)]
-    point = answers({"lines": [{"i": 0, "kept": False, "lost": "the rejection and the price"}]}, {"lines": [{"i": 0, "kept": True}]})
-    back = answers({"segments": [{"i": 0, "say": SHARP, "facts": [fid(bank, REJECT), fid(bank, PAID), fid(bank, COPIED)], "show": []}]})
-    final, frep, _ = writer.final_support(flat, log=quiet, ask_judge=supported(), ask_rewrite=back,
-                                          ask_repeats=answers({"repeats": []}), ask_point=point)
-    assert frep["ok"] and final["segments"][0]["say"] == SHARP
-    rows = json.loads(point.calls[0].split("as first written, and now\n", 1)[1])
-    assert rows[0]["first"] == SHARP and rows[0]["point"] == ["Hoover turned down Dyson's bagless design",
-                                                              "Hoover later paid Dyson for copying it"]
-    assert "Hoover later paid Dyson for copying it" in back.calls[0]                 # the rewrite is told the spine's point
-    close = writer.spine_points(held)[5]
-    assert [p["claim"] for p in close] == [writer.REFRAME.format("Hoover turned down Dyson's bagless design"),
-                                           writer.REFRAME.format("Hoover later paid Dyson for copying it"),
-                                           "The company that turned the design down paid for copying it"]     # the reframe leads
-    assert "reframes the hook" in sj.calls[0] and IDEA["hook"] in sj.calls[0]       # the judge holds the close to a reframe
-
-
-def test_when_the_bank_cannot_carry_the_point_its_claim_is_searched_again_before_any_flat_line(web):
-    bank, *_ = dyson_bank(web)
-    sc, _ = writer.write_from_bank(IDEA, dict(id="window"), "short", bank, ask=bank_writer())
-    none = answers({"segments": [{"i": 0, "say": None}]},
-                   {"segments": [{"i": 0, "say": SHARP, "facts": [fid(bank, REJECT), fid(bank, PAID), fid(bank, COPIED)], "show": []}]})
-    again = []
-
-    def research_again(b, cids, why):
-        again.append((cids, why))
-        return b, [use()]
-    held, rep, _, _ = writer.hold_spine(sc, bank, IDEA, log=quiet, ask_judge=supported(), ask_rewrite=none, ask_point=spine_judge(),
-                                        again=research_again)
-    assert rep["ok"] and held["segments"][0]["say"] == SHARP
-    assert again and sorted(again[0][0]) == ["c1", "c2"] and "could not carry it" in again[0][1]["c1"]
-    assert rep["spine_failed"][0]["why"] == "the rewrite answered null: it found no checked quote that says it"
-    assert rep["researched"][0]["claims"] == ["c1", "c2"]
-
-
-def test_a_close_that_ends_on_a_moral_is_rewritten_to_reframe_the_hook(web):
-    bank, *_ = dyson_bank(web)
-    sc, _ = writer.write_from_bank(IDEA, dict(id="window"), "short", bank, ask=bank_writer(SHARP))
-    sc["segments"][5]["say"] = "The case showed that copying could be stopped."
-    moral = spine_judge(lambda beat, say: beat == "close" and "copying could be stopped" in say)
-    reframe = "The design Hoover would not license cost it four million pounds."
-    fix = answers({"segments": [{"i": 5, "say": reframe, "facts": [fid(bank, REJECT), fid(bank, PAID)], "show": []}]})
-    held, rep, _, _ = writer.hold_spine(sc, bank, IDEA, log=quiet, ask_judge=supported(), ask_rewrite=fix, ask_point=moral)
-    assert rep["ok"] and held["segments"][5]["say"] == reframe and held["close_line"] == reframe
-    assert "must carry the close's point" in fix.calls[0] and "reframes the hook" in fix.calls[0]
+    sheet = dyson_sheet(bank)
+    w = bank_writer(hook)
+    sc, _ = writer.write_from_bank(IDEA, dict(id="window"), "short", bank, ask=w, sheet=sheet)
+    assert PAID in w.calls[0][1] and REJECT in w.calls[0][1]
+    assert writer.verify(sc)["ok"] and sc["spine"] == writer.spine_view(bank, sheet)
+    measured, _ = writer.judge_spine(sc, ask=spine_judge())
+    assert measured["hook"]["carried"] is carried
+    assert sc["segments"][0]["say"] == hook
 
 
 def test_a_close_claim_no_page_states_never_costs_a_verified_story_the_close_reframes_the_hook(web):
@@ -280,17 +228,15 @@ def test_a_close_claim_no_page_states_never_costs_a_verified_story_the_close_ref
     needs = dict(NEEDS, c5=["Hoover said sorry to Dyson in a letter of apology."])
     bank, _ = writer.spine_bank(IDEA, log=quiet, ask_research=researcher({"c1": [(COMPANY, REJECT)], "c2": [(WIKI, PAID)], "c4": [(WIKI, PAID)]}),
                                 ask_extract=copier({WIKI: [CLOG]}, {}), ask_judge=claims_judge(needs))
-    assert bank["ok"] and bank["close_from_hook"][0]["claim"].startswith("The company that turned")
-    assert [x["beat"] for x in writer.spine_view(bank)] == ["hook", "hook", "turn", "payoff"]
-    sc, _ = writer.write_from_bank(IDEA, dict(id="window"), "short", bank, ask=bank_writer(SHARP))
-    assert [p["claim"] for p in writer.spine_points(sc)[5]] == [writer.REFRAME.format("Hoover turned down Dyson's bagless design"),
-                                                                writer.REFRAME.format("Hoover later paid Dyson for copying it")]
-    sj = spine_judge(lambda beat, say: False)
-    writer.judge_spine(sc, ask=sj)
-    assert [r["beat"] for r in json.loads(sj.calls[0].split("its quotes\n", 1)[1])][-1] == "close"   # still judged as a reframe
-    no_hook = dict(NEEDS, c1=["Hoover refused Dyson in 1983 at a meeting."], c5=["Hoover said sorry to Dyson."])
-    bank2, _ = writer.spine_bank(IDEA, log=quiet, ask_research=researcher({}), ask_extract=copier({}), ask_judge=claims_judge(no_hook))
-    assert not bank2["ok"] and "hook:" in bank2["why"] and not bank2.get("close_from_hook")
+    assert bank["ok"] and not next(c["stated"] for c in bank["claims"] if c["id"] == "c5")
+    sheet = dyson_sheet(bank)
+    sc, _ = writer.write_from_bank(IDEA, dict(id="window"), "short", bank, ask=bank_writer(SHARP), sheet=sheet)
+    close = sc["spine"][-1]
+    assert close["claim"] == sheet["meaning_line"]
+    assert {q["quote"] for q in sc["facts"] if q["id"] in close["by"]} == {REJECT, COPIED, PAID}
+    reader = spine_judge(lambda beat, say: False)
+    measured, _ = writer.judge_spine(sc, ask=reader)
+    assert measured["close"]["carried"] and sheet["meaning_line"] in reader.calls[0]
 
 
 def test_the_bank_cap_never_blocks_a_quote_found_for_a_spine_claim(web, monkeypatch):
@@ -301,17 +247,6 @@ def test_the_bank_cap_never_blocks_a_quote_found_for_a_spine_claim(web, monkeypa
                         dict(url=WIKI, quote=PAID, **{"for": ["c4"]})], "x", quiet)
     assert [f["quote"] for f in bank["facts"]] == [CLOG, PAID] and bank["over_cap"] == 1
 
-
-def test_a_spine_that_stays_flat_is_not_kept(web):
-    bank, *_ = dyson_bank(web)
-    sc, _ = writer.write_from_bank(IDEA, dict(id="window"), "short", bank, ask=bank_writer())
-    stubborn = answers({"segments": [{"i": 0, "say": FLAT, "facts": [fid(bank, COPIED)], "show": []}]})
-    held, rep, _, _ = writer.hold_spine(sc, bank, IDEA, log=quiet, ask_judge=supported(), ask_rewrite=stubborn, ask_point=spine_judge(),
-                                        again=lambda b, c, w: (b, []))
-    assert not rep["ok"] and "hook" in rep["why"] and "no rejection" in rep["why"]
-
-
-# ----------------------------------------------------------------- 3. the close is core
 
 def closing(web):
     web.routes["https://www.pixar.example/toy-story-history"] = page(REJECT, PAID, COPIED)
@@ -325,18 +260,12 @@ def closing(web):
     return script(facts, segs)
 
 
-def test_the_close_is_restated_never_silently_dropped(web):
+def test_unbacked_close_is_measured_on_its_own_sources(web):
     sc = closing(web)
-    j = judge(lambda i, say: (False, "twice over: no quote", []) if "twice" in say else (True, "", []))
-    fix = answers({"segments": [{"i": 3, "say": "The company that would not license it paid for copying it.", "facts": ["f1", "f2", "f3"]}]})
-    sc2, rep, _ = writer.final_support(sc, log=quiet, ask_judge=j, ask_rewrite=fix, ask_repeats=answers({"repeats": []}),
-                                       ask_point=answers({"lines": [{"i": 3, "kept": True}]}))
-    assert rep["ok"] and len(sc2["segments"]) == 4 and sc2["close_line"].startswith("The company that would not license")
-    assert 3 in writer.core_segments(sc) and "Core segments" in fix.calls[0] and "[3]" in fix.calls[0].split("never drop these", 1)[1]
-    stubborn = answers({"segments": [{"i": 3, "say": "Hoover paid twice over.", "facts": ["f2"]}]})
-    sc3, rep3, _ = writer.final_support(sc, log=quiet, ask_judge=j, ask_rewrite=stubborn, ask_point=answers({"lines": []}))
-    assert not rep3["ok"] and rep3["why"] == "core_unsupported" and "3" in rep3["core_unsupported"]       # fails loudly
-    assert not rep3["support_dropped"]
+    reader = judge(lambda i, say: (False, "no quote says twice", []) if "twice" in say else (True, "", []))
+    measured, _ = writer.judge_support(sc, range(len(sc["segments"])), ask=reader)
+    assert not measured[3]["ok"] and "twice" in measured[3]["why"]
+    assert PAID in reader.calls[0] and sc["segments"][3]["beat"] == "close"
 
 
 def test_the_last_line_is_the_close_when_none_is_marked(web):
@@ -364,12 +293,11 @@ def test_a_line_keeps_citing_only_the_facts_it_uses(web):
                         dict(say="Dyson was born in Cromer.", beat="close", facts=["f2"], show=[])])
 
     def ask(system, content):
-        lines = json.loads(content.split("each one cites\n", 1)[1])
+        lines = json.loads(content.split("# Lines and local citations\n", 1)[1])
         return json.dumps({"lines": [{"i": x["i"], "supported": True, "speech": [], "uses": ["f1"] if x["i"] == 0 else ["f2"]}
                                      for x in lines]}), use()
-    sc2, rep, _ = writer.final_support(sc, log=quiet, ask_judge=ask)
-    assert rep["ok"] and sc2["segments"][0]["facts"] == ["f1"] and sc2["segments"][1]["facts"] == ["f2"]
-    assert rep["uncited"] == [dict(stage="final", sid=0, say=sc["segments"][0]["say"], removed=["f2"])]
+    measured, _ = writer.judge_support(sc, [0, 1], ask=ask)
+    assert measured[0]["uses"] == ["f1"] and measured[1]["uses"] == ["f2"]
 
 
 def test_threads_asking_one_page_fetch_it_once_and_a_refusal_never_overwrites_it(web):
@@ -417,23 +345,6 @@ def test_speech_must_be_in_a_quote_of_that_person(web):
 
 # ----------------------------------------------------------------- 6. a rejected point rewrite says why
 
-def test_a_rejected_point_rewrite_records_its_reason(web):
-    sc = closing(web)
-    sc["segments"][0]["say"], sc["segments"][0]["say_written"] = "Hoover is a vacuum company.", "Hoover would not license the design."
-    sc["segments"][0]["facts"] = ["f1"]
-    null = answers({"segments": [{"i": 0, "say": None}]})
-    sc2, rep, _ = writer.final_support(sc, log=quiet, ask_judge=supported(), ask_rewrite=null,
-                                       ask_point=answers({"lines": [{"i": 0, "kept": False, "lost": "the refusal"}]}))
-    assert rep["point_kept_old"] == [0] and rep["point_failed"][0]["why"] == "the rewrite answered null: it found no checked quote that says it"
-    bad = answers({"segments": [{"i": 0, "say": "Hoover laughed Dyson out of the room.", "facts": ["f1"]}]})
-    j = judge(lambda i, say: (False, "laughed: no quote", []) if "laughed" in say else (True, "", []))
-    sc3, rep3, _ = writer.final_support(sc, log=quiet, ask_judge=j, ask_rewrite=bad,
-                                        ask_point=answers({"lines": [{"i": 0, "kept": False, "lost": "the refusal"}]}))
-    assert "do not stand on their quotes: laughed: no quote" in rep3["point_failed"][0]["why"]
-
-
-# ----------------------------------------------------------------- 7. the ideas: a cheap spine probe, and the next idea
-
 def test_the_ideas_probe_tests_spine_verifiability_by_fetching_only(web):
     import wf3
     dyson_web(web)
@@ -457,10 +368,11 @@ def stage(web, tmp_path, monkeypatch, banks):
         return banks[idea["title"]]()
     real_write = writer.write_from_bank
     monkeypatch.setattr(writer, "spine_bank", bank_of)
-    monkeypatch.setattr(writer, "write_from_bank",
-                        lambda idea, card, form, bank, voices=None, notes=None: real_write(idea, card, form, bank, ask=bank_writer(SHARP)))
-    monkeypatch.setattr(writer, "hold_spine", lambda sc, bank, idea=None, log=print, again=None, **k: (sc, dict(ok=True, verify=writer.verify(sc), spine=[]), [], bank))
-    monkeypatch.setattr(writer, "final_support", lambda sc, log=print, style=None, **k: (sc, dict(ok=True, verify=writer.verify(sc)), []))
+    monkeypatch.setattr(wf3.story_chain, "plan", lambda *args: (dyson_sheet(banks[IDEA["title"]]()[0]), {}))
+    monkeypatch.setattr(writer, "write_from_bank", lambda idea, card, form, bank, notes, sheet:
+                        real_write(idea, card, form, bank, ask=bank_writer(SHARP), sheet=sheet, notes=notes))
+    monkeypatch.setattr(writer, "measurements", lambda sc, verified: ({"spine": {}}, []))
+    monkeypatch.setattr(wf3, "timed", lambda ctx, sc: {})
     monkeypatch.setattr(wf3, "able_cards", lambda ctx: [dict(id="window", name="Window", look="framed", buildable=True)])
     monkeypatch.setattr(wf3, "replacement_ideas", lambda *a, **k: [])          # no search for a replacement idea in these tests
     ctx = types.SimpleNamespace(run_dir=str(tmp_path), log=quiet, args={"ear": False, "annotate": False, "timing": False})

@@ -1,16 +1,7 @@
-"""The final support pass (15 Nov 2026, the second independent check of the fact gate): the ear rewrote every line after
-settle and nothing judged them again, so the delivered script said what no quote holds ("Pixar had never made a movie
-this long"). Now every line is judged on its verified quotes after the ear, quoted speech is matched word for word (never
-a substring), a span the judge copied loosely fails closed, and a core line that lost its point is rewritten once more.
-
-    /Users/masaoodi/Documents/Valmera/.valmera/venv-worker/bin/python -m pytest -q test_final_support.py
-
-No network and no model: every fetch goes through a stubbed writer._get, every model call is a stand-in.
-"""
+"""Support and story measurements supplied to the writer before a whole-script revision."""
 import json
 import os
 import sys
-import types
 
 import pytest
 
@@ -18,7 +9,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import writer  # noqa: E402
 import ear  # noqa: E402
-from test_facts import GOOD, page, script, supported, web  # noqa: E402,F401
+from test_facts import GOOD, page, script, web  # noqa: E402,F401
 from test_line_support import answers, judge, use  # noqa: E402
 
 INTERESTED = "Hanks told the studio, I'm interested in the part, and waited."
@@ -108,9 +99,6 @@ def ear_model(rewrites, changed=()):
 
 
 def test_an_ear_rewrite_that_adds_a_fact_is_caught_by_the_final_pass(web, monkeypatch):
-    """The ear turns "It was Pixar's first feature film." into "Pixar had never made a movie this long." and its own
-    auditor waves it through. The final pass judges EVERY line in one call, finds the added claim, rewrites the line on
-    its quote in the ear's style, judges it again, and the final script holds no claim the quotes do not state."""
     sc = woody(web)
     model = ear_model({1: "Pixar had never made a movie this long."})
     monkeypatch.setattr(writer, "ask_openai", model)
@@ -122,106 +110,31 @@ def test_an_ear_rewrite_that_adds_a_fact_is_caught_by_the_final_pass(web, monkey
 
     j = judge(lambda i, say: (False, "the quote says only first feature, never 'this long'", []) if "this long" in say
               else (True, "", []))
-    fix = answers({"segments": [{"i": 1, "say": "It was Pixar's very first feature film.", "facts": ["f1"], "show": []}]})
-    sc2, rep, spend = writer.final_support(sc_ear, log=quiet, ask_judge=j, ask_rewrite=fix, ask_repeats=answers({"repeats": []}),
-                                           ask_point=answers({"lines": []}), style=ear.KEEP_STYLE)
-    assert rep["ok"] and rep["verify"]["ok"]
-    says = [s["say"] for s in sc2["segments"]]
-    assert not any("this long" in s for s in says) and says[1] == "It was Pixar's very first feature film."
-    first = json.loads(j.calls[0].split("each one cites\n", 1)[1])
-    assert [x["i"] for x in first] == [0, 1, 2, 3]                  # every line, one batched call
-    assert ear.KEEP_STYLE in fix.calls[0]                           # the restatement keeps the ear's voice
-    assert all(x["supported"] for x in rep["final_lines"]) and [x["restated"] for x in rep["final_lines"]] == [False, True, False, False]
-    assert sc2["segments"][1]["emphasis"] == []                     # the old stress word ("long") is not in the new line
-    assert all(k not in s for s in sc2["segments"] for k in ("_sid", "_check", "_origin"))
-    assert rep["usd"] > 0 and spend
+    readings, _ = writer.judge_support(sc_ear, range(len(sc_ear["segments"])), ask=j)
+    assert [i for i, row in readings.items() if not row["ok"]] == [1]
+    assert "first feature" in readings[1]["why"]
+    sent = json.loads(j.calls[0].split("# Lines and local citations\n", 1)[1])
+    assert [line["i"] for line in sent] == [0, 1, 2, 3]
 
 
-def test_a_line_still_unsupported_after_two_rewrites_is_dropped_and_a_core_line_fails_the_pass(web):
+@pytest.mark.parametrize(("index", "beat"), [(0, "hook"), (1, "setup"), (2, "turn"), (3, "close")])
+def test_wrong_actor_is_reported_to_the_writer_with_the_original_line(web, index, beat):
     sc = woody(web)
-    sc["segments"][2]["say"] = "So they went back to rewrite the story."
-    j = judge(lambda i, say: (False, "the quote says make the necessary changes", []) if "rewrite" in say else (True, "", []))
-    stubborn = answers({"segments": [{"i": 2, "say": "So they went back to rewrite it all.", "facts": ["f2"], "show": []}]})
-    sc2, rep, _ = writer.final_support(sc, log=quiet, ask_judge=j, ask_rewrite=stubborn, ask_point=answers({"lines": []}))
-    assert not rep["ok"] and rep["why"] == "core_unsupported" and "2" in rep["core_unsupported"]     # a turn line
-    sc["segments"][2]["beat"] = "setup"
-    sc2, rep, _ = writer.final_support(sc, log=quiet, ask_judge=j, ask_rewrite=stubborn, ask_repeats=answers({"repeats": []}),
-                                       ask_point=answers({"lines": []}))
-    assert rep["ok"] and len(sc2["segments"]) == 3 and rep["support_dropped"][0]["say"].startswith("So they went back")
-    assert [c["round"] for c in rep["lines_checked"] if c["sid"] == 2] == [0, 1, 2]
+    line = dict(say="Disney halted the film.", beat=beat, facts=["f3"], show=[])
+    sc["segments"][index] = line.copy()
+    reader = judge(lambda i, say: (False, "the source names Katzenberg and Schneider", [])
+                   if i == index else (True, "", []))
+    readings, _ = writer.judge_support(sc, range(4), ask=reader)
+    assert not readings[index]["ok"] and "Schneider" in readings[index]["why"]
+    assert HALT in reader.calls[0]
+    assert sc["segments"][index] == line
 
 
-def test_the_wrong_actor_is_caught_and_restated_on_the_names_the_quote_gives(web):
+@pytest.mark.parametrize("carried", [False, True])
+def test_hook_measurement_tracks_its_actual_claim_and_quote(web, carried):
     sc = woody(web)
-    sc["segments"][0]["say"] = "Disney wanted an edgier Woody. Then it shut Toy Story down."
-    j = judge(lambda i, say: (False, "the quotes name Katzenberg and Schneider, not Disney", []) if "Disney" in say else (True, "", []))
-    fix = answers({"segments": [{"i": 0, "say": "Katzenberg wanted an edgier Woody. Then he shut Toy Story down.",
-                                 "facts": ["f4", "f3"], "show": []}]})
-    sc2, rep, _ = writer.final_support(sc, log=quiet, ask_judge=j, ask_rewrite=fix, ask_repeats=answers({"repeats": []}),
-                                       ask_point=answers({"lines": [{"i": 0, "kept": True}]}))
-    assert rep["ok"] and sc2["segments"][0]["say"].startswith("Katzenberg") and sc2["hook_line"] == sc2["segments"][0]["say"]
-
-
-# ----------------------------------------------------------------- the hook keeps its point
-
-def flat_hook(web):
-    sc = woody(web)
-    sc["segments"][0]["say"] = "Katzenberg asked for changes to Woody, and work on the film paused."
-    sc["segments"][0]["say_written"] = "Katzenberg wanted an edgier Woody. Then he shut Toy Story down."
-    return sc
-
-
-def test_a_hook_that_lost_its_point_in_the_rewrite_is_rewritten_once_to_win_it_back(web):
-    sc = flat_hook(web)
-    point = answers({"lines": [{"i": 0, "kept": False, "lost": "the collision: wanted edge, then the shutdown"}]},
-                    {"lines": [{"i": 0, "kept": True, "lost": ""}]})
-    back = "Katzenberg wanted an edgier Woody. Then Toy Story was halted."
-    fix = answers({"segments": [{"i": 0, "say": back, "facts": ["f4", "f3"], "show": []}]})
-    j = supported()
-    sc2, rep, _ = writer.final_support(sc, log=quiet, ask_judge=j, ask_rewrite=fix, ask_repeats=answers({"repeats": []}),
-                                       ask_point=point)
-    assert rep["ok"] and sc2["segments"][0]["say"] == back
-    assert "Katzenberg wanted an edgier Woody. Then he shut Toy Story down." in point.calls[0]
-    assert "it lost the point" in fix.calls[0] and "the collision" in fix.calls[0]
-    assert [p["kept"] for p in rep["point"]] == [False, True] and rep["point_rewritten"] == [0]
-    assert len(j.calls) == 2 and json.loads(j.calls[1].split("each one cites\n", 1)[1])[0]["say"] == back   # judged for support
-
-
-def test_a_point_rewrite_that_is_not_supported_is_not_kept_and_the_held_line_comes_back(web):
-    """The new words do not stand: they are not kept, the reason is recorded, and the line the spine was held on (its
-    first words, which still stand on their quotes) comes back instead of the flat one (15 Nov, the spine check)."""
-    sc = flat_hook(web)
-    point = answers({"lines": [{"i": 0, "kept": False, "lost": "the shutdown"}]})
-    fix = answers({"segments": [{"i": 0, "say": "Disney killed Toy Story overnight.", "facts": ["f3"], "show": []}]})
-    j = judge(lambda i, say: (False, "Disney, overnight: no quote", []) if "Disney" in say else (True, "", []))
-    sc2, rep, _ = writer.final_support(sc, log=quiet, ask_judge=j, ask_rewrite=fix, ask_point=point)
-    assert rep["ok"] and sc2["segments"][0]["say"] == "Katzenberg wanted an edgier Woody. Then he shut Toy Story down."
-    assert rep["point_kept_old"] == [0] and rep["point_restored"] == [0] and all(x["supported"] for x in rep["final_lines"])
-    assert "do not stand on their quotes: Disney, overnight" in rep["point_failed"][0]["why"]
-    strict = judge(lambda i, say: (False, "no quote", []) if "Disney" in say or "edgier" in say else (True, "", []))
-    sc3, rep3, _ = writer.final_support(sc, log=quiet, ask_judge=strict, ask_rewrite=fix, ask_point=point)
-    assert rep3["ok"] and sc3["segments"][0]["say"] == "Katzenberg asked for changes to Woody, and work on the film paused."
-    assert rep3["point_kept_old"] == [0] and not rep3["point_restored"]          # the held line does not stand either
-
-
-def test_an_unchanged_core_line_is_not_sent_to_the_point_judge(web):
-    sc = woody(web)
-    point = answers({"lines": []})
-    sc2, rep, _ = writer.final_support(sc, log=quiet, ask_judge=supported(), ask_point=point)
-    assert rep["ok"] and not point.calls and [s["say"] for s in sc2["segments"]] == [s["say"] for s in sc["segments"]]
-
-
-# ----------------------------------------------------------------- the stage
-
-def test_the_stage_fails_when_the_final_pass_does_not_stand_and_freezes_the_words_when_it_does(web, tmp_path):
-    import wf3
-    sc = woody(web)
-    ctx = types.SimpleNamespace(run_dir=str(tmp_path), log=quiet, args={})
-    bad = lambda sc_: (sc_, dict(ok=False, why="core_unsupported", core_unsupported={"0": {}}), [use()])  # noqa: E731
-    with pytest.raises(RuntimeError, match="final support"):
-        wf3.final_gate(ctx, sc, dict(ok=True), [], final=bad)
-    spend = []
-    sc2, rep = wf3.final_gate(ctx, sc, dict(ok=True, settle=dict(replaced=[])), spend,
-                              final=lambda sc_: writer.final_support(sc_, log=quiet, ask_judge=supported()))
-    assert rep["ok"] and rep["settle"]["final"]["ok"] and spend[0]["stage"] == "final-support"
-    assert json.load(open(tmp_path / "script_final.json"))["report"]["final_lines"][0]["supported"]
+    sc["spine"] = [dict(beat="hook", claim="The executive who wanted edge participated in the shutdown.", by=["f3", "f4"])]
+    reader = answers(dict(beats=[dict(beat="hook", carried=carried, lost="" if carried else "the collision")]))
+    measured, _ = writer.judge_spine(sc, reader)
+    assert measured["hook"] == dict(carried=carried, line=0, lost="" if carried else "the collision")
+    assert sc["spine"][0]["claim"] in reader.calls[0] and HALT in reader.calls[0]
