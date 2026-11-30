@@ -110,7 +110,7 @@ def test_unverified_version_with_advisories_never_reads_as_clear_to_finish():
     advisory-only directive must not say 'no blocking finding'."""
     ctx, row = context()
     note = finishing_review.directive(ctx)
-    assert 'has not been verified yet (render a complete preview)' in note
+    assert 'has not been verified yet' in note and 'get_edl' in note and 'look_at' in note
     assert 'No blocking finding' not in note
     assert 'advisory: keep if intentional' in note
     # Once a complete preview of THIS version passed review, the same

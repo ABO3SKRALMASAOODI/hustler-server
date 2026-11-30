@@ -110,7 +110,7 @@ def directive(ctx):
             return (header + f"Not yet verified. The last complete review was v{previous_version}:\n- "
                     + "\n- ".join(str(r.get("message") or r)[:1000] for r in unresolved[:6])
                     + "\nThese are prior-version findings, not proof about current pixels. Confirm the "
-                      "targeted repairs with one current preview. Do not restart broad research or "
+                      "targeted picture repairs with look_at(output_times=[...]); measure insert order, rate, and title text with get_edl. Finish the outstanding brief steps before the complete preview. Do not "
                       "change unrelated passed work while verification is pending."
                     + _advisory_block(advisories))
     if advisories:
@@ -119,8 +119,9 @@ def directive(ctx):
         if current.get("complete_preview_passed") is True:
             status = "No blocking finding is open for this version."
         else:
-            status = ("This version has not been verified yet (render a "
-                      "complete preview).")
+            status = ("This version has not been verified yet. For insert order, retiming or title text, "
+                      "get_edl gives the viewer order, rates and full text. Inspect a changed picture "
+                      "with look_at(output_times=[...]). Render the complete preview after the remaining edits.")
         return header + status + _advisory_block(advisories)
     return None
 

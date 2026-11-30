@@ -218,6 +218,9 @@ def read_edl(row, duration, program_map, sections=None, compact=False, offset=0,
                 selected[name] = value
         payload = {"version": row["version"], "sections": selected,
                    "pagination": pages}
+        if "inserts" in wanted and program_map:
+            payload["viewer_order"] = program_map
+            payload["insert_clock"] = "at_output_s is before inserts. Equal anchors play sequentially in list order."
         if overview:
             payload["overview"] = compact_edl(row, duration, program_map)
         if resolved:
@@ -233,7 +236,7 @@ def read_edl(row, duration, program_map, sections=None, compact=False, offset=0,
     if len(rendered) <= 19000:
         header = {"version": row["version"],
                   "description": describe_edl(edl, duration),
-                  "edl": edl}
+                  "edl": edl, **({"viewer_order": program_map} if edl.get("inserts") else {})}
         return json.dumps(header, indent=1)
     compact_payload = compact_edl(row, duration, program_map)
     compact_payload["notice"] = (
