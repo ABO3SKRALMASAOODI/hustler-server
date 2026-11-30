@@ -3865,11 +3865,17 @@ def _write_keep(ctx, new_keep, desc, snap_to_words=None,
         import word_edges
         new_keep, whole_notes = word_edges.whole(new_keep, words, ctx.duration, previous=prev_keep)
         audio_notes += whole_notes
+    restored = []
     for start, end in (getattr(ctx, "ask_ledger", None) or {}).get("keep_ranges", []):
         missing = _missing_keep_portions(start, end, new_keep)
         if missing:
             new_keep = _keep_exposed_cuts(new_keep, _merge_touching(new_keep + missing))
-            desc += f"; retained requested source footage {start:g}-{end:g}s"
+            restored.extend(missing)
+    if restored:
+        kept_s = sum(end - start for start, end in new_keep)
+        restored_s = sum(end - start for start, end in restored)
+        desc = (f"wrote {len(new_keep)} keep segments, {kept_s:.2f}s of source footage, "
+                f"including {restored_s:.2f}s retained for the brief")
     edl = dict(prev["json"])
     edl["keep"] = new_keep
     speed = edl.get("speed") or []

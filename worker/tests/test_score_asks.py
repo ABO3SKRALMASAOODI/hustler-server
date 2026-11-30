@@ -779,4 +779,5 @@ def test_long_request_keeps_section_steps_and_mandatory_source(monkeypatch):
     assert len(ledger["asks"]) == 31
     assert ledger["asks"][0]["want"] == "street dancer"
     assert ledger["keep_ranges"] == [[127.5, 148.4]]
+    assert "Preserve source 127.5–148.4s" in asks.editor_note(ledger)
     assert agent_tools._missing_keep_portions(127.5, 148.4, [[0, 130], [140, 180]]) == [[130, 140]]

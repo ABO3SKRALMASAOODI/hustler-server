@@ -531,7 +531,7 @@ def build(ctx, request, history=None, edl=None):
         step["properties"].update({
             "priority": {"type": "integer", "description": "1 for explicitly mandatory, 2 ordinary, 3 optional."},
             "keep_shots": {"type": "array", "items": {"type": "integer"},
-                           "description": "Indexed shot IDs depicting source material this step requires in the cut. Empty for other asks."}})
+                           "description": "Indexed shots that must survive a shortening for this particular instruction. Select the matching source scene, not every example where an effect could be applied. Empty for creative steps without required footage."}})
         step["required"].extend(["priority", "keep_shots"])
         section_keys = [f"section_{i + 1}" for i in range(len(sections))]
         schema["required"].remove("asks")
@@ -577,8 +577,13 @@ def build(ctx, request, history=None, edl=None):
         ledger["tools"] = list(dict.fromkeys(name for name in value.get("tools", []) if isinstance(name, str)))
         spans = {shot.get("id"): [shot["start"], shot["end"]] for shot in index.get("shots", [])
                  if "start" in shot and "end" in shot}
-        ledger["keep_ranges"] = [spans[sid] for step in value.get("asks", [])
-                                 for sid in step.get("keep_shots", []) if sid in spans]
+        required = {}
+        for ask, step in zip(ledger["asks"], value["asks"]):
+            ids = dict.fromkeys(sid for sid in step.get("keep_shots", []) if sid in spans)
+            if ids:
+                ask["source_ranges"] = [spans[sid] for sid in ids]
+                required.update((sid, spans[sid]) for sid in ids)
+        ledger["keep_ranges"] = list(required.values())
     if track_titles:
         ledger["soundtrack_options"] = track_titles
     return ledger
@@ -646,6 +651,8 @@ def editor_note(ledger, done_by=None):
     whole_length = ", keeps the upload's whole length"
     rows = [f"{a['id']} [{a['kind']}{', whole film' if a.get('span') == 'whole' else ''}"
             f"{whole_length if a.get('length') == 'upload' else ''}] {a['want']} (check: {a['pass']})"
+            + (" Preserve source " + ", ".join(f"{lo:g}–{hi:g}s" for lo, hi in a["source_ranges"]) + "."
+               if a.get("source_ranges") else "")
             + (f" If it can't be done: {a['otherwise']}" if a.get("otherwise") else "")
             for a in ledger["asks"]]
     head = ("\n\nASK LEDGER: each thing the customer asked for and how it will be checked on the "
