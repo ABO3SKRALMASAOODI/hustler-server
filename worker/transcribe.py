@@ -323,7 +323,7 @@ def _voiced_gaps(wav, words):
             cursor = max(cursor, min(end, round(word.t1 * rate)))
 
 
-def _recover_missing_dialogue(wav_path, words, lang, warnings):
+def _recover_missing_dialogue(wav_path, words, lang, warnings, profile=()):
     """Decode untranscribed voiced passages, keeping primary words and diarization intact."""
     import wave
     additions = []
@@ -332,7 +332,10 @@ def _recover_missing_dialogue(wav_path, words, lang, warnings):
             if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
                 return words, lang
             for audio, offset, start, end in _voiced_gaps(wav, words):
-                recovered, recovered_lang = _transcribe_whisper(audio, presegmented=True)
+                midpoint = offset + len(audio) / 32000
+                expected = next((r["language"] for r in profile if r["start"] <= midpoint < r["end"]), lang)
+                kwargs = {"language": expected} if profile and expected else {}
+                recovered, recovered_lang = _transcribe_whisper(audio, presegmented=True, **kwargs)
                 clip_end = len(audio) / 16000
                 for word in recovered:
                     t0 = round(offset + max(0.0, word.t0), 3)
@@ -350,12 +353,24 @@ def _recover_missing_dialogue(wav_path, words, lang, warnings):
     return words, lang
 
 
-def transcribe(wav_path, warnings=None, progress_cb=None):
+def transcribe(wav_path, warnings=None, progress_cb=None, language_evidence=None):
     """Returns (words: [Word], language: str)."""
     _report_progress(progress_cb, 0.0)
     try:
         words, lang = _primary_transcription(wav_path, warnings, progress_cb)
-        return _recover_missing_dialogue(wav_path, words, lang, warnings)
+        profile = []
+        if language_evidence is not None:
+            import recording_language
+            try:
+                profile, file_language = recording_language.measure(wav_path, get_model(), language_evidence.get("script_preference"))
+                if profile:
+                    words = recording_language.repair(wav_path, words, lang, profile, _transcribe_whisper)
+                    language_evidence.update(primary_decoder_language=lang, chunks=profile, language=file_language)
+                    lang = file_language
+            except Exception as exc:
+                if warnings is not None:
+                    warnings.append(f"Recording language measurement unavailable ({type(exc).__name__}).")
+        return _recover_missing_dialogue(wav_path, words, lang, warnings, profile)
     finally:
         if config.TRANSCRIBER == "deepgram" and _model is not None:
             _release_model()
@@ -419,7 +434,7 @@ def _primary_transcription(wav_path, warnings, progress_cb):
     return transcribe_local()
 
 
-def _transcribe_whisper(wav_path, progress_cb=None, *, presegmented=False):
+def _transcribe_whisper(wav_path, progress_cb=None, *, presegmented=False, language=None):
     """Returns (words: [Word], language: str)."""
     global _supports_hotwords
     model = get_model()
@@ -457,6 +472,8 @@ def _transcribe_whisper(wav_path, progress_cb=None, *, presegmented=False):
     hot = config.WHISPER_HOTWORDS.strip()
     if hot and _supports_hotwords:
         kwargs["hotwords"] = hot
+    if language:
+        kwargs["language"] = language
     segments, info = model.transcribe(wav_path, **kwargs)
     duration = (_wav_duration_s(wav_path)
                 or float(getattr(info, "duration", 0.0) or 0.0))

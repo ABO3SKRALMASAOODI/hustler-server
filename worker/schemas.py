@@ -5048,6 +5048,7 @@ class VideoIndex(BaseModel):
     # indexes from before this field render unchanged; used for caption
     # font/style decisions and admin analytics.
     language: Optional[str] = None
+    language_evidence: Optional[dict] = None
     # Non-fatal degradations recorded during indexing (scene/silence/vision
     # failures, capped vision sampling). Surfaced in admin so a partially
     # degraded index is visible instead of silently worse.

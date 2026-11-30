@@ -130,7 +130,7 @@ class _StageClock:
 
 
 def _transcribe_wav(job_id, wav_local, duration, warnings,
-                    progress_cb=None, clock=None):
+                    progress_cb=None, clock=None, language_evidence=None):
     """words, sentences, language — with one retry on a transient crash."""
     clock = clock or _StageClock()
     words, sentences, language = [], [], None
@@ -140,7 +140,7 @@ def _transcribe_wav(job_id, wav_local, duration, warnings,
         try:
             words, language = clock.timed(
                 "snd_asr_s", transcribe.transcribe, wav_local, warnings,
-                progress_cb=progress_cb)
+                progress_cb=progress_cb, **({"language_evidence": language_evidence} if language_evidence is not None else {}))
             import transcript_verify
             words = clock.timed("snd_verify_s", transcript_verify.verify,
                                 words, wav_local, language, warnings)
@@ -492,6 +492,15 @@ def storyboard_after_ready(worker_db, job, project_id, session_id,
         return False
 
 
+def _recording_language_context(worker_db, session_id):
+    import recording_language
+    try:
+        history = worker_db.run(dbx.recent_chat, session_id, 24) or []
+        return {"script_preference": recording_language.script_preference(history)}
+    except Exception:
+        return {}
+
+
 def run_index_job(worker_db, job):
     job_id, project_id = job["id"], job["project_id"]
     asset = worker_db.run(dbx.get_asset, job["payload"].get("asset_id"))
@@ -503,6 +512,7 @@ def run_index_job(worker_db, job):
         return run_proxy_only_job(worker_db, job, asset)
     project = worker_db.run(dbx.get_project, project_id)
     session_id = project["chat_session_id"]
+    language_evidence = _recording_language_context(worker_db, session_id)
 
     workdir = os.path.join(config.TMP_DIR, f"index_{job_id}")
     os.makedirs(workdir, exist_ok=True)
@@ -607,7 +617,7 @@ def run_index_job(worker_db, job):
                 # publication still waits for the verified full-object hash.
                 notes = []
                 transcript = _transcribe_wav(
-                    job_id, wav, facts["duration"], notes, clock=clock)
+                    job_id, wav, facts["duration"], notes, clock=clock, language_evidence=language_evidence)
                 return transcript, notes
             stream_prepared["wav"] = stream_pool.submit(
                 clock.timed, "stream_audio_analysis_s", prepare_audio)
@@ -966,7 +976,7 @@ def run_index_job(worker_db, job):
                                         progress_cb=lambda frac:
                                         _lane_progress(
                                             "sound", 0.12 + 0.70 * frac),
-                                        clock=clock)
+                                        clock=clock, language_evidence=language_evidence)
                     state["silences"] = clock.timed(
                         "snd_silences_s", _detect_silences,
                         job_id, wav_local, info["duration"], warnings)
@@ -1093,7 +1103,7 @@ def run_index_job(worker_db, job):
             tile_keys=tile_keys,
             tile_step_s=tile_step,
             speakers=speakers,
-            language=language,
+            language=language, language_evidence=language_evidence,
             warnings=warnings,
             perception=perception_sidecar,
             motion=motion_sidecar,
@@ -1204,6 +1214,7 @@ def _run_clip_index(worker_db, job, asset):
     The result is stored in `indexes` by sha, and the asset is stamped
     indexed so every reader (state, agent context) can find it."""
     job_id, project_id = job["id"], job["project_id"]
+    language_evidence = {}
     is_music = asset["kind"] == "music"
     _refuse_unfinished_source(asset)
     workdir = os.path.join(config.TMP_DIR, f"index_{job_id}")
@@ -1316,7 +1327,7 @@ def _run_clip_index(worker_db, job, asset):
                 warnings.append(f"audio extraction failed ({str(e)[:120]})")
         _set_progress(worker_db, job_id, 35)
         words, sentences, language = _transcribe_wav(
-            job_id, wav_local, info["duration"], warnings)
+            job_id, wav_local, info["duration"], warnings, language_evidence=language_evidence)
         _set_progress(worker_db, job_id, 60)
         _mark("whisper_s")
         silences = _detect_silences(job_id, wav_local, info["duration"],
@@ -1384,7 +1395,7 @@ def _run_clip_index(worker_db, job, asset):
             tile_keys=tile_keys,
             tile_step_s=tile_step,
             speakers=speakers,
-            language=language,
+            language=language, language_evidence=language_evidence,
             warnings=warnings,
             perception=perception_sidecar,
             motion=motion_sidecar,
