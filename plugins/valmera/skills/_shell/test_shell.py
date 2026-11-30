@@ -204,6 +204,8 @@ def test_footage_passes_the_engines_opt_in_flags_only_when_given(tmp_path, monke
     footage.run only when a caller asks; without them the command is exactly as before."""
     import types
     import chain
+    import warm_film_tools
+    monkeypatch.setattr(warm_film_tools, "enabled", False)
     seen = []
 
     def run(cmd, **kw):
@@ -231,6 +233,8 @@ def test_footage_keeps_sources_skips_verify_and_logs_no_secret(tmp_path, monkeyp
     import chain
     seen, logs = [], []
 
+    import warm_film_tools
+    monkeypatch.setattr(warm_film_tools, "enabled", False)
     def run(cmd, **kw):
         seen.append((cmd, kw.get("env") or {}))
         out = cmd[cmd.index("--out") + 1]
@@ -257,7 +261,11 @@ def test_footage_keeps_sources_skips_verify_and_logs_no_secret(tmp_path, monkeyp
     assert "--whole-first" in opt[0] and opt[1]["FOOTAGE_VERIFY"] == "0" and opt[1]["FOOTAGE_KEEP_SOURCES"] == str(keep)
     assert json.loads(opt[1]["FOOTAGE_LOCAL_SOURCES"]) == [dict(url="https://y/1", path=str(kept))]       # a missing file is not claimed
     assert not any("sk-secret-value-123" in str(m) for m in logs)
-def test_chapter_scored_master_keeps_credit_without_fake_clean_export(tmp_path):
+def test_chapter_scored_master_keeps_credit_without_fake_clean_export(tmp_path, monkeypatch):
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "valmera-longform"))
+    import chapter_shorts
+    monkeypatch.setattr(chapter_shorts, "write", lambda *args: [])
     import shell as sh_mod
     source=tmp_path/'master.mp4';source.write_bytes(b'already scored')
     (tmp_path/'state').mkdir()

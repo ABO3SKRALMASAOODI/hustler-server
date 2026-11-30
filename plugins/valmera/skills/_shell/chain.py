@@ -778,6 +778,10 @@ def story_music_brief(record, words=()):
                  chain=script.get("chain"), hook=script.get("hook_line") or record.get("hook_line") or idea.get("claim"),
                  payoff=landing or script.get("close_line") or record.get("close_line") or receipts.get("visible"), spoken=lines,
                  direction=(record.get("direction") or script.get("direction")) if segments or script.get("format") != "showcase" else None)
+    credited = script.get("names") or record.get("names") or []
+    brief["subjects"] = list(dict.fromkeys(name for row in credited
+                                    if (name := (row.get("name") if isinstance(row, dict) else row))
+                                    and isinstance(name, str)))
     return json.dumps({k: v for k, v in brief.items() if v}, ensure_ascii=False)
 
 

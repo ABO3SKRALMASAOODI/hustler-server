@@ -78,6 +78,7 @@ def test_the_palette_runs_with_this_macs_models_named_in_its_environment(monkeyp
 
 
 def test_verified_device_picture_survives_sound_replan_and_reopens_on_source_change(tmp_path,monkeypatch):
+    monkeypatch.syspath_prepend(os.path.join(os.path.dirname(HERE), "valmera-podcast-shorts", "scripts"))
     import shlex
     ctx=_ctx(tmp_path)
     ctx.workflow="wf1"

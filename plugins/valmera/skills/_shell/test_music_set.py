@@ -53,7 +53,7 @@ def test_music_version_sets_it_before_choosing(tmp_path, monkeypatch):
     monkeypatch.setattr(chain, "sh", fake_sh)
     monkeypatch.setattr(chain.brand, "worker_dir", lambda: str(tmp_path))
     monkeypatch.setenv("SHELL_MUSIC_CMD", str(tmp_path / "adapter.sh"))
-    ctx = SimpleNamespace(run_dir=str(tmp_path), supply=str(tmp_path), state_root=str(tmp_path), run_id="t",
+    ctx = SimpleNamespace(run_dir=str(tmp_path), tmp=str(tmp_path), supply=str(tmp_path), state_root=str(tmp_path), run_id="t",
                           workflow="wf3", args={}, log=lambda *a, **k: None)
     try:
         chain.music_version(ctx, {"film": str(tmp_path / "film.mp4")}, {"l1": str(tmp_path / "l1.json")})
@@ -75,14 +75,16 @@ def test_the_brief_says_who_the_film_is_about(tmp_path, monkeypatch):
     monkeypatch.setattr(chain, "sh", fake_sh)
     monkeypatch.setattr(chain.brand, "worker_dir", lambda: str(tmp_path))
     monkeypatch.delenv("SHELL_MUSIC_CMD", raising=False)
-    ctx = SimpleNamespace(run_dir=str(tmp_path), supply=str(tmp_path), state_root=str(tmp_path), run_id="t",
+    ctx = SimpleNamespace(run_dir=str(tmp_path), tmp=str(tmp_path), supply=str(tmp_path), state_root=str(tmp_path), run_id="t",
                           workflow="wf1", args={}, log=lambda *a, **k: None)
     try:
         chain.music_version(ctx, {"film": str(tmp_path / "film.mp4")}, {"l1": str(tmp_path / "l1.json")})
     except RuntimeError:
         pass
     brief = (tmp_path / "music_brief.txt").read_text()
-    assert brief.startswith("About: Mark Cuban, Dallas Mavericks.") and "stunning reveal" in brief
+    brief = json.loads(brief)
+    assert brief["subjects"] == ["Mark Cuban", "Dallas Mavericks"]
+    assert "stunning reveal" in brief["direction"]
 
 
 def _tiny_film(path, seconds=3.0):

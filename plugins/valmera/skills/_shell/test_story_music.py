@@ -52,6 +52,8 @@ def test_cached_finish_keeps_the_measured_programme_boundary(tmp_path, monkeypat
 
 
 def test_footage_passes_the_faster_pace_only_when_asked(tmp_path, monkeypatch):
+    import warm_film_tools
+    monkeypatch.setattr(warm_film_tools, "enabled", False)
     seen = []
 
     def fake_run(cmd, **kw):
