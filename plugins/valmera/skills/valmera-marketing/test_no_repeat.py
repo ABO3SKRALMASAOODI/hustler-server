@@ -172,23 +172,25 @@ def test_the_live_engine_carries_the_owners_rule_and_the_shared_delivered_ideas(
                                                        beats=["he names brands", "you see them"])))
     seen = {}
     monkeypatch.setattr(P, "able_cards", lambda ctx: [dict(id="reel", look="l", hook="h")])
-    monkeypatch.setattr(P, "sources", lambda: [dict(id="s1", file="/x/s1.mp4")])
-    monkeypatch.setattr(P, "ledger_rows", lambda ctx: [dict(idea="Show the brands he names", source="/x/s1.mp4", window=[10, 40], style="reel")])
-    monkeypatch.setattr(P, "transcript_windows", lambda s, used: [])
-    monkeypatch.setattr(P, "references", lambda: [])
-    monkeypatch.setattr(P, "ref_pace", lambda: {})
-
+    monkeypatch.setattr(P, "sources", lambda: [dict(id="s1", title="An interview", file="/x/s1.mp4")])
+    monkeypatch.setattr(P, "recorded_pool", lambda sources: {})
+    monkeypatch.setattr(P, "probe_wh", lambda path: (1920,1080,30))
+    monkeypatch.setattr(P, "source_sentences", lambda *args: ([dict(i=0,t0=0,t1=5,text="A complete thought.")], []))
+    monkeypatch.setattr(P, "source_look", lambda *args: {})
+    monkeypatch.setattr(P, "look_line", lambda *args: "wide interview")
+    monkeypatch.setattr(P, "idea_frames", lambda *args: [])
+    class PromptRead(Exception):
+        pass
     def ask(system, content, **kw):
-        seen["content"] = content
-        return dict(ideas=[dict(title="t", source="s1", asks=["a"], style="reel")]), dict(usd=0)
+        seen["content"] = json.loads(content[0]["text"])
+        raise PromptRead
     monkeypatch.setattr(P, "ask", ask)
 
     class Ctx:
         workflow = "wf2"
         args = {}
-    P.ideas(Ctx())
-    c = seen["content"]
-    assert "never the same pain with the same clip" not in c
-    assert "Never the exact same film twice (the owner's rule): never the same idea told the same way" in c
-    assert DL.prompt_block("wf2") and DL.prompt_block("wf2") in c and "b-roll on every brand" in c
-    assert "Never choose the exact same idea told the same way" in c
+    with pytest.raises(PromptRead):
+        P.ideas(Ctx())
+    assert seen["content"]["delivered"] == DL.prompt_block("wf2")
+    assert "b-roll on every brand" in seen["content"]["delivered"]
+    assert seen["content"]["clips"][0]["sentences"][0]["text"] == "A complete thought."

@@ -43,16 +43,16 @@ def test_a_clip_with_landings_carries_them_onto_its_asset_and_the_reel_reads_the
     assert F.landings_shown(dict(l1, assets={"v01": plan.assets["v01"]})) == []
 
 
-def test_the_call_to_action_is_climbed_into_on_a_riser():
-    lib = dict(LIB, **{D.CTA_RISER: dict(file="r.flac", peak_s=0.98, max_db=-3.0, id=D.CTA_RISER)})
-    for lay in (lambda l1: D.cta(l1, f0=110, f1=l1["dur_f"], export=EXPORT, lib=lib, src0=20.0),
-                lambda l1: D.site(l1, f0=110, f1=l1["dur_f"], page=dict(path="/x/site.png", w=1170, h=2532), export=EXPORT, lib=lib, src0=20.0)):
-        rec = lay(reel())
-        names = [s["s"] for s in rec["sounds"]]
-        assert D.CTA_RISER in names and "whoosh_soft_1" in names
-        riser = next(s for s in rec["sounds"] if s["s"] == D.CTA_RISER)
-        assert riser["f"] == 111                                                    # its top is the call's landing
-    assert D.CTA_RISER not in [s["s"] for s in D.cta(reel(), f0=110, f1=213, export=EXPORT, lib=LIB, src0=20.0)["sounds"]]
+def test_the_call_to_action_plays_the_recorded_export_until_the_brand_join(monkeypatch):
+    scene = reel()
+    monkeypatch.setattr(D, "media", lambda *args: dict(EXPORT, path="/run/product/export_body.mp4", dur=20))
+    clock = SimpleNamespace(seg_words=lambda i: [{"t0": 2.0}])
+    pack = dict(product={"paths":["/run/product/after.mp4"],"after":{"t":[2,5]}}, ffmpeg="ffmpeg")
+    result = P.lay_cta(SimpleNamespace(), scene, {"segments":[{}]}, pack, clock, {})
+    picture = next(it for it in scene["items"] if it.get("pic")=="cta_moving_export")
+    assert result["brand_join"] and result["frames"] == picture["f"]
+    assert picture["f"] == [F.Clock.f(2.0),scene["dur_f"]]
+    assert picture["src"][1] > picture["src"][0]
 
 
 def _film(tmp_path):

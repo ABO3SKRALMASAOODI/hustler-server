@@ -88,12 +88,11 @@ def test_an_anchored_marketing_item_lands_where_the_cutters_anchored_only_rule_d
         t += 0.3
     clock = F.Clock(dict(words=words, duration=round(t + 0.5, 2)), script)
     voices = {"cap": {"font": "InterDisplay-Bold.ttf", "px": 56, "track": 0}, "dsp": {"font": "InterDisplay-Black.ttf", "px": 150, "track": -2}}
-    dropped = []
-    assert F.display_words(F.Plan(voices, {}), clock, script, "dsp", 0.627, F.Clock.f(clock.dur), anchored_only=True, dropped=dropped) == []
-    assert dropped[0]["why"] == "not found in the words"
+    before = F.display_words(F.Plan(voices, {}), clock, script, "dsp", 0.627, F.Clock.f(clock.dur), anchored_only=True)
     P.anchor_show(script)
-    shown = F.display_words(F.Plan(voices, {}), clock, script, "dsp", 0.627, F.Clock.f(clock.dur), anchored_only=True)
-    assert len(shown) == 1 and shown[0][0] == max(F.Clock.f(clock.seg_words(0)[0]["t0"]) - 1, 1)
+    after = F.display_words(F.Plan(voices, {}), clock, script, "dsp", 0.627, F.Clock.f(clock.dur), anchored_only=True)
+    assert before == after
+    assert before == [(F.Clock.f(clock.seg_words(0)[0]["t0"]), before[0][1], "TRASH CAN")]
 
 
 def test_the_script_checks_and_the_audit_read_display_items_by_their_text():
@@ -106,22 +105,21 @@ def test_the_script_checks_and_the_audit_read_display_items_by_their_text():
     assert any("'3x'" in p for p in probs) and not any("call to action" in p for p in probs)
 
 
-def test_the_writer_is_asked_for_anchored_display_items_and_given_the_opening_beat(monkeypatch):
-    seen = {}
-
+def test_tutorial_writer_receives_the_recorded_sentence_and_its_matching_span(monkeypatch):
+    roles = ("subject", "pain", "before", "typed", "after", "cta")
+    sheet = dict(chain="The label shows the change.", beats=dict(hook=0,setback=1,turn=3,payoff=4,meaning=4,coda=5),
+                 sheet=[dict(role=role, link="so" if i else "", job="proof", display="", plant=[], pays=[])
+                        for i,role in enumerate(roles)])
+    proof = dict(spans={"after":[15.49,18.29], "before":[40.2,43.]})
     def ask(system, content, **kw):
-        seen["system"], seen["content"] = system, content
-        return {"segments": []}, {}
+        material = json.loads(content[0]["text"])
+        assert material["proof"] == proof
+        assert material["receipts"]["export_says"] == "we have a black hole"
+        return {"segments":[dict(say=role+" line", print={}) for role in roles]}, {}
     monkeypatch.setattr(P, "ask", ask)
-    monkeypatch.setattr(P, "ref_pace", lambda: dict(shot_med_s=0.6, wps=3.0))
-    hook = dict(t=[15.49, 18.29], landing=15.79, says="we have a black hole", upload_at=40.2)
-    P.write(Ctx(), dict(title="t"), dict(id="reel"), dict(typed="Show what he describes."), hook=hook)
-    text = seen["system"] + seen["content"]
-    assert "built before-and-after" in text and "we have a black hole" in text and "15.79" in text
-    assert "on the hook when it shows the result" not in text and "or its solved result" not in text
-    assert '"word_i"' in seen["content"] and "VALMERA.IO" in seen["content"]
-    P.write(Ctx(), dict(title="t"), dict(id="reel"), dict(typed="Show what he describes."))
-    assert "built before-and-after" not in seen["system"] and "never the finished export under words about a broken before" in seen["system"]
+    sc, _ = P.write(Ctx(), dict(format="tutorial"), {}, dict(export_says="we have a black hole"),
+                    sheet, proof, {"pictures":{}})
+    assert sc["format"] == "tutorial" and sc["proof"]["spans"] == proof["spans"]
 
 
 def test_the_style_cards_open_on_the_built_before_and_after():
@@ -147,17 +145,13 @@ def _record(tmp_path):
     return rec, str(tmp_path / "record.json")
 
 
-def test_the_opening_beat_is_the_exports_longest_landing_with_the_speakers_words(tmp_path, monkeypatch):
-    rec, path = _record(tmp_path)
-    monkeypatch.setattr(P, "endcard_s", lambda: 5.6)
-    monkeypatch.setattr(P, "quiet_snap", lambda path, t, span=0.45: round(t, 3))
-    monkeypatch.setattr(P, "upload_words", lambda rec: [(14.0, "and"), (15.35, "we"), (15.4, "have"), (15.7, "a"), (16.0, "black"), (16.3, "hole"),
-                                                        (19.0, "later")])
-    hook = P.hook_beat(rec, path)
-    assert hook["t"] == [15.3, 18.1] and hook["landing"] == 15.6         # the 3 s picture at 15.6, entered 0.3 s before it
-    assert hook["says"] == "we have a black hole"
-    assert hook["upload_at"] == 15.3
-    assert P.hook_beat(dict(rec, exports=[dict(rec["exports"][0], edl_version=9)]), path) is None   # no edit list: no beat
+def test_the_opening_beat_uses_the_export_sentence_and_its_recorded_source_time(tmp_path):
+    rec, _ = _record(tmp_path)
+    selection = dict(sentence_ranges={"split":[0,1]}, spans={"split":[15.3,18.1]},
+                     sentences={"export":[dict(text="we have",t0=15.6),dict(text="a black hole",t0=16.1)]})
+    beat = P.hook_beat(rec, rec["exports"][0], selection)
+    assert beat["t"] == [15.3,18.1] and beat["landing"] == 15.6
+    assert beat["says"] == "we have a black hole"
 
 
 def test_the_opening_clip_is_cut_with_its_sound_from_the_frame_the_voice_starts(tmp_path, monkeypatch):
@@ -166,18 +160,17 @@ def test_the_opening_clip_is_cut_with_its_sound_from_the_frame_the_voice_starts(
                                       exports=[dict(tag="final", file="export.mp4", dur=35, sha256="export")])))
     cuts = []
     monkeypatch.setattr(P, "endcard_s", lambda: 5)
-    monkeypatch.setattr(P, "quiet_snap", lambda path, t: t)
     monkeypatch.setattr(P, "cut", lambda src, a, b, out, **kw: cuts.append((src, a, b, os.path.basename(out), kw.get("audio", True))))
     script = dict(record=str(record), export_check=dict(before=[1, 4], after=[12.4, 16.4]),
                   hook=dict(t=[15.3, 18.1], landing=15.6, says="we have a black hole"))
     pc = P.product_clips(script, str(tmp_path / "product"))
     hook = [c for c in cuts if c[3] == "hook.mp4"]
-    assert hook == [("export.mp4", round(15.3 + F.LEAD_F / F.FPS, 3), 18.1, "hook.mp4", True)]
+    assert hook == [("export.mp4", 15.3, 18.1, "hook.mp4", True)]
     assert pc["hook"]["at"] == 15.3 and pc["hook"]["landing"] == 15.6 and "tease" not in pc
     assert not any(c[3] == "tease.mp4" for c in cuts)
 
 
-def test_the_film_opens_on_the_split_over_the_speakers_voice_with_a_hit_on_the_landing(tmp_path, monkeypatch):
+def test_a_retained_showcase_uses_its_opening_voice_without_an_unauthored_hit(tmp_path, monkeypatch):
     rec, path = _record(tmp_path)
     json.dump(rec, open(path, "w"))
     monkeypatch.setattr(D, "media", lambda ff, p: dict(EXPORT, path=p))
@@ -192,7 +185,7 @@ def test_the_film_opens_on_the_split_over_the_speakers_voice_with_a_hit_on_the_l
     assert rec_d["device"] == "split" and rec_d["frames"] == [0, F.Clock.f(2.7 + F.LEAD_F / F.FPS)]
     assert rec_d["export_at"] == 15.3 and rec_d["land_f"] == 9
     hits = {s["s"]: s["event_f"] for s in l1["sound"] if s.get("device") == "sp"}
-    assert hits.get("impact_1") == 9 and "whoosh_soft_1" in hits
+    assert not hits  # the split has no authored sound event
     f1 = rec_d["frames"][1]
     assert not any(it.get("pic") == "hk" and it["f"][0] < f1 for it in l1["items"])     # the split, not the bare export, opens
     assert P.lay_hook(Ctx(), reel(), dict(pack, voices=[]), dict(record=path)) is None    # no opening voice: no split
@@ -234,7 +227,7 @@ def test_a_line_naming_the_landing_can_have_it(tmp_path, monkeypatch):
     assert rows[0]["start"] == 15.79 and rows[0]["center"] == 16.3
 
 
-def test_display_words_stay_on_their_words_over_the_recording_above_its_own_captions():
+def test_checked_recording_keeps_its_own_captions_and_the_surrounding_copy():
     l1 = dict(assets={"v1": dict(path="/x/upload_3.mp4"), "v2": dict(path="/x/clip.mp4")},
               items=[dict(id="s1", k="shot", f=[0, 100], pic="v2"),
                      dict(id="s2", k="shot", f=[100, 300], pic="v1"),
@@ -245,13 +238,12 @@ def test_display_words_stay_on_their_words_over_the_recording_above_its_own_capt
     P.as_delivered(l1, {"/x/upload_3.mp4"})
     ids = {it["id"]: it for it in l1["items"]}
     assert "cap" not in ids                                                    # never a caption over the recording
-    assert ids["big"]["y"][-1] == P.DISPLAY_OVER_RECORDING_Y
-    assert abs(ids["big"]["y"][0] - ids["big"]["y"][-1] - 0.023) < 1e-6        # its landing's rise kept
-    assert abs(ids["sml"]["y"][-1] - ids["big"]["y"][-1] - 0.05) < 1e-6        # its small line moves with it
+    assert "big" not in ids and "sml" not in ids
+    assert ids["s2"]["f"] == [100, 300]
     assert ids["out"]["y"] == 0.687                                            # off the recording: on its seat
 
 
-def test_a_name_super_over_the_recording_takes_the_high_seat_and_card_type_stays_off_it():
+def test_a_name_super_yields_to_the_checked_recording_and_survives_outside_it():
     """Only film.display_words' own voices (dsp<f0>, dsps<f0>) are lifted; a name super (dsp_name<f0>) at its low seat
     0.76 sat on the export's burned-in captions."""
     l1 = dict(assets={"v1": dict(path="/x/after.mp4")},
@@ -262,14 +254,14 @@ def test_a_name_super_over_the_recording_takes_the_high_seat_and_card_type_stays
                      dict(id="nm2", k="word", f=[10, 50], v="dsp_name10", t="ELSEWHERE", y=0.76, role="big")])
     P.as_delivered(l1, {"/x/after.mp4"})
     ids = {it["id"]: it for it in l1["items"]}
-    assert ids["nm"]["y"][-1] == P.NAME_OVER_RECORDING_Y and abs(ids["nm"]["y"][0] - ids["nm"]["y"][-1] - 0.023) < 1e-6
+    assert "nm" not in ids and ids["s2"]["pic"] == "v1"
     assert "cd" not in ids and "cds" not in ids
     assert ids["nm2"]["y"] == 0.76                                             # off the recording: its own seat
     assert not P.is_display_word(dict(k="word", f=[140, 185], v="dsp_name140"))
     assert P.is_display_word(dict(k="word", f=[140, 185], v="dsps140"))
 
 
-def test_an_opening_beat_that_fails_to_build_never_stops_the_script(tmp_path, monkeypatch):
+def test_a_tutorial_reaches_picture_acquisition_without_requesting_a_third_play(tmp_path, monkeypatch):
     run = tmp_path / "run"
     run.mkdir()
 
@@ -280,25 +272,25 @@ def test_an_opening_beat_that_fails_to_build_never_stops_the_script(tmp_path, mo
             self.logs.append(m)
     ctx = C()
     monkeypatch.setattr(P, "able_cards", lambda ctx: [dict(id="reel")])
-    monkeypatch.setattr(P, "record", lambda ctx, idea, k, ask_text: dict(sid="s1", source=dict(t0=0, t1=10)))
+    monkeypatch.setattr(P, "record", lambda ctx, idea, k, ask_text: dict(sid="s1", source=dict(t0=0, t1=10), upload=dict(file=str(run/"upload.mp4"))))
     monkeypatch.setattr(P, "export_check", lambda ctx, rec, ask_text, must: dict(ok=True, v=P.CHECK_V, export={}))
     monkeypatch.setattr(P, "receipts", lambda rec, chk, ask_text: dict(typed=ask_text))
 
-    def boom(rec, path):
-        raise KeyError("dur")
+    monkeypatch.setattr(P, "proof_plan", lambda *args: ({}, {"spans":{}}, {}))
+    def boom(*args):
+        raise AssertionError("a tutorial plays its proof only twice")
     monkeypatch.setattr(P, "hook_beat", boom)
     seen = {}
 
     class Reached(Exception):
         pass
 
-    def prepare(ctx, idea, rc, *a):
+    def prepare(ctx, idea, rc, *a, **kw):
         seen["rc"] = dict(rc)
         raise Reached
     monkeypatch.setattr(P.VI, "prepare", prepare)
     try:
-        P.script(ctx, dict(ideas=[dict(asks=["Make it vertical"], must_see=[[]], style="reel")]))
+        P.script(ctx, dict(ideas=[dict(asks=["Make it vertical"], must_see=[[]], style="reel", format="tutorial")]))
     except Reached:
         pass
     assert "rc" in seen and "opening" not in seen["rc"]
-    assert any(m.startswith("opening beat not built") and "KeyError" in m for m in ctx.logs)
