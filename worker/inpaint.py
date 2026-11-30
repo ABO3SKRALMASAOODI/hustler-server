@@ -196,6 +196,38 @@ def _line_mask(bgr):
     return out
 
 
+def _subtitle_span(path, box, active, start, end, step, width, height):
+    """Follow the line ink outside the central voting rectangle and between its edge samples."""
+    x0, y0, x1, y1 = box
+    first, last = active[0][0], active[-1][0]
+    masks = list(active)
+    # A vote on a ten-second grid dates the sample, not the first caption.
+    # Look inside the adjacent cells, including the first available frame.
+    for a, b in ((max(start, first - step), first), (last, min(end, last + step))):
+        count = min(12, int(np.ceil((b - a) / 0.75)))
+        if count < 2:
+            continue
+        for at in np.linspace(a, b, count + 1):
+            if at == first or at == last or at >= end:
+                continue
+            frame = _grab(path, float(at), width, height)
+            if frame is not None:
+                mask = _line_mask(frame)
+                if mask[y0:y1, x0:x1].mean() > 12:
+                    masks.append((float(at), mask))
+    # Voting finds the common middle of varying subtitle lines. The connected
+    # line masks at that height carry the actual left and right stroke extents.
+    left, right = x0, x1
+    for _, mask in masks:
+        contours, _ = cv2.findContours(mask[y0:y1], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            x, _, w, h = cv2.boundingRect(contour)
+            if h >= MIN_LINE_H * height and x0 <= x + w/2 <= x1 and x < x1 and x+w > x0:
+                left, right = min(left, max(0, x-4)), max(right, min(width, x+w+4))
+    times = [t for t, _ in masks]
+    return (left, y0, right, y1), min(times), max(times)
+
+
 def detect_text_regions(path, *, start=None, end=None, samples=DEFAULT_SAMPLES,
                         min_votes=DEFAULT_MIN_VOTES, max_regions=6):
     """Where is burned-in text in this video?
@@ -281,12 +313,17 @@ def detect_text_regions(path, *, start=None, end=None, samples=DEFAULT_SAMPLES,
             kind = "watermark"
         else:
             kind = "text"
+        first_s, last_s = active[0][0], active[-1][0]
+        if kind == "captions":
+            box, first_s, last_s = _subtitle_span(path, box, active, s, e, step, W, H)
+            x0, y0, x1, y1 = box
+            fw = (x1 - x0) / float(W)
         out.append({
             "kind": kind,
             "x": round(x0 / W, 4), "y": round(y0 / H, 4),
             "w": round(fw, 4), "h": round(fh, 4),
-            "first_s": round(min(t for t, _ in active), 2),
-            "last_s": round(max(t for t, _ in active), 2),
+            "first_s": round(first_s, 2),
+            "last_s": round(last_s, 2),
             "coverage": round(len(active) / float(len(seen)), 3),
             "changes": round(churn, 1),
             "box_px": box,
