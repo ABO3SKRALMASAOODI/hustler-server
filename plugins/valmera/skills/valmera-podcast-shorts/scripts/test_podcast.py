@@ -1062,11 +1062,19 @@ def test_remake_starts_with_delivered_window_and_stops_before_delivery(tmp_path,
     def stages(args):
         assert args.until == "check"
         work = out / "work" / args.resume
-        script = json.loads((work / "script.json").read_text())
-        assert script["window"] == record["window"] and script["idea"] == record["idea"]
+        state = json.loads((work / "run.json").read_text())
+        if args.resume.endswith("-window"):
+            assert state["done"] == ["ideas"] and not (work/"script.json").exists()
+            assert state["args"]["moment"] == record["idea"]
+            (work/"script.json").write_text(json.dumps(dict(window=[12,28])))
+        else:
+            script = json.loads((work / "script.json").read_text())
+            assert script["window"] == record["window"] and script["idea"] == record["idea"]
         (work / "check.json").write_text(json.dumps(dict(final=str(video), checks={"ok": True})))
         return 0
     monkeypatch.setattr(shell, "run", stages)
     assert podcast.remake_record(str(path), str(out)) == 0
     assert (out / "abc.mp4").read_bytes() == b"test"
+    assert podcast.remake_record(str(path), str(out), reselect_window=True) == 0
+    assert json.loads((out/"abc.json").read_text())["window"] == [12,28]
     assert not (out / "ledger.json").exists()

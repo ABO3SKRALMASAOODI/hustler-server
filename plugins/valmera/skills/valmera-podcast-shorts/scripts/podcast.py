@@ -1045,7 +1045,7 @@ def deliver(run, fetched, sel, built, out_root, test=False):
     return dict(folder=final, shorts=len(rows), not_made=failed, spend_usd=spend, test=test)
 
 
-def remake_record(record_path, out_root):
+def remake_record(record_path, out_root, *, reselect_window=False):
     """Resume the production workflow at supply with the recorded script and stop after check."""
     import shell
     import wf1_short
@@ -1084,6 +1084,8 @@ def remake_record(record_path, out_root):
     run = Run(link, out_root)
     key = os.path.basename(str(record["run_id"]))
     rid = "remake-" + uuid.uuid5(uuid.NAMESPACE_URL, os.path.realpath(out_root) + "/" + key).hex[:12]
+    if reselect_window:
+        rid += "-window"
     work = run.p("work", rid)
     os.makedirs(work, exist_ok=True)
     args = dict(moment=moment, words=words, style=record["style"]["id"], delivered_ledger="off",
@@ -1094,9 +1096,14 @@ def remake_record(record_path, out_root):
                       episode_identity=source.get("source_title"),
                       style=next((s for s in shell.registry()["wf1"]["styles"] if s["id"] == record["style"]["id"]), record["style"]))
         jsave(os.path.join(work, "ideas.json"), dict(chosen=moment, ideas=[moment], source=source))
-        jsave(os.path.join(work, "script.json"), script)
+        done = ["ideas"]
+        if reselect_window:
+            args["verified_sources"] = script.get("verified_sources") or []
+        else:
+            jsave(os.path.join(work, "script.json"), script)
+            done.append("script")
         jsave(os.path.join(work, "run.json"), dict(run_id=rid, workflow="wf1", source=fetched["video"],
-              args=args, done=["ideas", "script"], seconds={}))
+              args=args, done=done, seconds={}))
     state = jload(os.path.join(work, "run.json"))
     if "check" not in state["done"]:
         code = shell.run(argparse.Namespace(state_root=out_root, resume=rid, out=out_root,
@@ -1117,6 +1124,7 @@ def remake_record(record_path, out_root):
 def main():
     ap = argparse.ArgumentParser(description="A podcast or interview link in, one folder of finished shorts out.")
     ap.add_argument("link", nargs="?")
+    ap.add_argument("--reselect-window", action="store_true", help="run the script stage on the recorded idea and original episode")
     ap.add_argument("--remake-record", metavar="RECORD", help="remake the recorded moment and window under --test-out")
     ap.add_argument("--out", default=None, help=argparse.SUPPRESS)              # where the one folder goes; the owner's Podcast Shorts by default
     ap.add_argument("--test-out", default=None,
@@ -1136,7 +1144,7 @@ def main():
     if a.remake_record:
         if not a.test_out or a.link:
             ap.error("--remake-record takes --test-out and reads the source link from the record")
-        return remake_record(a.remake_record, out_root)
+        return remake_record(a.remake_record, out_root, reselect_window=a.reselect_window)
     if not a.link:
         ap.error("a source link is required")
     # only a folder inside the owner's delivery folders is a delivery (however its path is spelled); any other --out

@@ -225,6 +225,7 @@ def script(ctx, ideas_out):
     title = project_title(s.get("title") or idea.get("title"), claims)
     return dict(**({"callback": callback} if callback else {}), title=title, style=reg, window=[round(t0, 2), round(t1, 2)], source=ctx.source,
                 episode_identity=ctx.args.get("identity") or ctx.args.get("source_title"),
+                verified_sources=ctx.args.get("verified_sources") or [],
                 hook_line=s.get("hook_line") or idea.get("hook"), close_line=s.get("close_line") or idea.get("payoff"),
                 speaking_turns=[t for t in s.get("speaking_turns") or [] if isinstance(t, dict)],
                 claims=claims,
