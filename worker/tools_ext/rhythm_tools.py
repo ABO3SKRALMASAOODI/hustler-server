@@ -51,10 +51,14 @@ def _no_track():
             "grid (stresses, phrase ends, pauses).")
 
 
+def track_key(item):
+    return item.get("storage_key") or item.get("asset_key")
+
+
 def _music_asset(ctx, item):
     import agent_tools
     asset, err = agent_tools._resolve_media_asset(
-        ctx, item.get("asset_key"), ("music", "audio", "video_clip"))
+        ctx, track_key(item), ("music", "audio", "video_clip"))
     if err:
         raise ValueError(err)
     path = agent_tools._asset_local_path(ctx, asset)

@@ -63,10 +63,10 @@ def _remember(key, rmap):
 
 def _track_map(ctx, item):
     """The RhythmMap (media clock) of a music item's track."""
-    key = item.get("storage_key")
+    from tools_ext import rhythm_tools
+    key = rhythm_tools.track_key(item)
     if key in _MAPS:
         return _MAPS[key]
-    from tools_ext import rhythm_tools
     import rhythm
     asset, path = rhythm_tools._music_asset(ctx, item)
     rmap = rhythm.map_for(path, asset.get("sha256"), asset.get("duration_s"),

@@ -206,6 +206,24 @@ def test_without_a_track_the_rhythm_tools_say_so_and_never_send_to_ask_user():
     assert "no music in this edit" in rt.analyze_music(Ctx(legacy))
 
 
+def test_rhythm_resolves_the_item_written_by_music_placement(monkeypatch):
+    import agent_tools
+    from tools_ext import rhythm_tools as rt
+    from w2_support import Ctx, edl
+
+    keys = []
+    def resolve(ctx, key, kinds):
+        keys.append(key)
+        return ({"kind": "music", "storage_key": key}, None)
+    monkeypatch.setattr(agent_tools, "_resolve_media_asset", resolve)
+    monkeypatch.setattr(agent_tools, "_asset_local_path", lambda ctx, asset: asset["storage_key"])
+    ctx = Ctx(edl())
+    for field in ("storage_key", "asset_key"):
+        asset, path = rt._music_asset(ctx, {field: "music/project/library.mp3"})
+        assert path == asset["storage_key"] == "music/project/library.mp3"
+    assert keys == ["music/project/library.mp3"] * 2
+
+
 # ── syllables and lyrics ─────────────────────────────────────────────────
 
 def test_words_split_like_speech():
