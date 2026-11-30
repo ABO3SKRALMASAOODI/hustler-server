@@ -235,6 +235,17 @@ def set_grade_window(ctx, start=None, end=None, saturation=None, ev=None,
             "device": "grade_split_tone" if split_tone else "grade_section"}
     if protect and "brand" in protect:
         item["brand_hue"] = _accent(edl)
+    import math
+    for field, lower, upper in (("temperature", -1, 1), ("tint", -1, 1),
+                                ("saturation", 0, 2), ("ev", -4, 4), ("contrast", .25, 2),
+                                ("ramp_in_f", 0, 48), ("ramp_out_f", 0, 48)):
+        try:
+            requested = float(item[field])
+        except (ValueError, TypeError):
+            continue
+        if math.isfinite(requested) and not lower <= requested <= upper:
+            item[field] = min(upper, max(lower, requested))
+            c_note += f"\nApplied {field} {item[field]:g} (requested {requested:g})."
     gone = _unavailable("grade_window")
     if gone:
         return gone
