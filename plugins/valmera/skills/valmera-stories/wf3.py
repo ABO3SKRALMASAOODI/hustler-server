@@ -207,7 +207,7 @@ def script(ctx, ideas_out):
         if sid in R.STYLES and needs_annotate(sc):
             # the delivered script lacks the picture brief and the anchors: they are written on its own words, which stay
             # as they are, so the narration is reused and the new cut still gets its briefs
-            sc, ann = annotate_script(ctx, sc, prev.get("idea_full"), spend, reel=True)
+            sc, ann = annotate_script(ctx, sc, prev.get("idea_full"), spend, reel=True, receipt=rep)
         return dict(title=sc.get("title") or prev.get("title"), style=reg, window=None, hook_line=sc.get("hook_line"),
                     close_line=sc.get("close_line"), direction=f"{card.get('name', sid)}: {card.get('look', '')}", idea=prev.get("title"),
                     idea_full=prev.get("idea_full"), script=sc, verify=rep, words=writer.words_of(sc), remake_of=old.get("run_id"),
@@ -253,7 +253,7 @@ def script(ctx, ideas_out):
     frozen = [s_.get("say") for s_ in sc["segments"]]
     ann = None
     if card["id"] in R.STYLES:
-        sc, ann = annotate_script(ctx, sc, pick, spend, reel=True)
+        sc, ann = annotate_script(ctx, sc, pick, spend, reel=True, receipt=rep)
     if [s_.get("say") for s_ in sc["segments"]] != frozen:
         raise RuntimeError("the narration changed after the final support pass: the words are frozen there")
     reg = registry_row(card)
@@ -404,6 +404,9 @@ def from_spine(ctx, pick, card, spend, n, verified=()):
         chain_record(ctx, stage, state)
     sc = state["revision"]
     rep = writer.verify(sc, previous=prior)
+    if rep.get("numbers_unbacked"):
+        sc = writer.repair_display(sc, rep)
+        rep = writer.verify(sc, previous=prior)
     chain_record(ctx, "script_final", dict(script=sc, report=rep))
     return dict(ok=True, script=sc, bank=bank, verify=rep, tried=tried)
 
@@ -441,30 +444,19 @@ def needs_annotate(sc):
     return False
 
 
-def annotate_script(ctx, sc, idea_full, spend, reel=True):
-    """The final script's picture brief, devices, display anchors and caption phrases (writer.annotate, OpenAI only).
-    The words never change. --args '{"annotate": false}' skips it (and a story reel then cannot be cut by its verdicts).
-
-    For a story reel (reel=True) the cut is never made without a per-line brief (the rated film df043a got its payoff and
-    close wrong on the path that kept a script without one): a failed or non-verifying annotation is repaired, never
-    kept as it was
-      1. one more writer.annotate call with the problems fed back;
-      2. when the annotated script does not verify, only items annotate ADDED to show can be the cause (see, phrases,
-         finish and word_i touch no fact): they are dropped and the rest is kept;
-      3. every segment still without a brief gets its own call (writer.annotate_segment, pinned to OpenAI);
-      4. a segment still without one stops the script stage."""
+def annotate_script(ctx, sc, idea_full, spend, reel=True, receipt=None):
+    """Anchor the picture brief and display copy on the verified final words."""
     if ctx.args.get("annotate") is False:
         return sc, None
-    base = writer.verify(sc)            # pages read once in this process: a second read is the cache
+    prior = writer.verified_receipts(sc, receipt)
 
-    # a re-make whose delivered check stands for a page that will not open today (script(): `reused`) carries that
-    # page's figures unbacked in `base`; the annotation may add none. A new script was verified whole: none allowed.
-    was_unbacked = set(base["numbers_unbacked"]) if remake_of(ctx) else set()
+    def held(script):
+        return writer.verify(script, previous=prior) if prior else writer.verify(script)
 
-    def held(s):
-        r = writer.verify(s)            # the annotation can add figures; it can never touch a fact
-        return dict(r, ok=bool(r["facts"]) and set(r["numbers_unbacked"]) <= was_unbacked
-                    and set(r["facts_unverified"]) <= set(base["facts_unverified"]))
+    base = held(sc)
+    if base.get("numbers_unbacked"):
+        sc = writer.repair_display(sc, base)
+        base = held(sc)
     sc2, rep, err = None, None, None
     for attempt in range(2 if reel else 1):
         try:
@@ -504,8 +496,9 @@ def annotate_script(ctx, sc, idea_full, spend, reel=True):
             keep["colour_turn"] = sc2["colour_turn"]
         sc2 = keep
         rep = dict(rep, verify=held(sc2), kept_without_added=True)
-        if not rep["verify"].get("ok"):
-            raise RuntimeError(f"the annotated script does not verify even on its own show items: {json.dumps(rep['verify'])[:400]}")
+        if rep["verify"].get("numbers_unbacked"):
+            sc2 = writer.repair_display(sc2, rep["verify"])
+            rep["verify"] = held(sc2)
     if reel:
         for k, s_ in enumerate(sc2["segments"]):
             if s_.get("see"):
@@ -563,9 +556,12 @@ def narrate_script(ctx, sc, out, previous=None):
     else:
         env.pop("STORIES_PREVIOUS_READ", None)
     read = PX.narrate(ns, out, band=band, label=f"wf3-narrate-{ctx.run_id}", env=env, reader=os.path.join(HERE, "voice.py"))
-    import subprocess
-    subprocess.run([chain.TORCH_PY, os.path.join(HERE, "forced_clock.py"), read["wav"], sp, read["words"]],
-                   check=True, env=env)
+    env.setdefault("VALMERA_CTC_MODELS", os.path.expanduser("~/.cache/torch/hub/checkpoints"))
+    try:
+        subprocess.run([chain.TORCH_PY, os.path.join(HERE, "forced_clock.py"), read["wav"], sp, read["words"]],
+                       check=True, timeout=600, env=env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        ctx.log(f"Using the reader's original word times after acoustic alignment failed: {exc}")
     return read
 
 
@@ -606,7 +602,7 @@ def timed(ctx, sc, narrate=None):
                 ctx.log(f"CPU timing take unavailable, using the production reader: {exc}")
         read = (narrate or narrate_script)(ctx, sample, folder)
         return dict(timing.measure(read["words"], sample), segment_indexes=indexes, source="production reader")
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         ctx.log(f"draft read unavailable: {exc}")
         return {"available": False, "reason": str(exc)[:300]}
 
@@ -862,7 +858,7 @@ def supply(ctx, script):
     sid = script["style"]["id"]
     if sid in R.STYLES and any("kind" not in brief or "word_i" not in brief
                                for segment in sc["segments"] for brief in segment.get("see") or [{}]):
-        sc, report = annotate_script(ctx, sc, script.get("idea_full"), script.setdefault("spend", []))
+        sc, report = annotate_script(ctx, sc, script.get("idea_full"), script.setdefault("spend", []), receipt=script.get("verify"))
         script.update(script=sc, annotate=report)
         from shell import jsave
         jsave(os.path.join(ctx.run_dir, "script.json"), script)

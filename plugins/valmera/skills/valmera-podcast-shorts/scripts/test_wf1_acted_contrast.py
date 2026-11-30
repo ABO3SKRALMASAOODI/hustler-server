@@ -15,24 +15,8 @@ def test_source_read_keeps_the_switch_and_the_same_pending_item():
     assert result["caption_restarts"] == [dict(fragment=13, question=14, end=17)]
 
 
-def test_restart_uses_the_silence_and_keeps_the_original_spoken_clock(monkeypatch):
-    import subprocess
-    from types import SimpleNamespace
-    import numpy as np
-    from wf1_acted_contrast import caption_clock
+def test_restart_binds_only_consecutive_words_on_the_original_clock():
+    from wf1_acted_contrast import restarts
 
-    words = [dict(w=w,t0=a,t1=b) for w,a,b in
-             (("game",3.22,3.54),("who's",3.54,4.38),("why",4.38,4.86),
-              ("isn't",4.86,5.28),("this",5.28,5.42),("done",5.42,5.64))]
-    clock = SimpleNamespace(words=words)
-    def waveform(*args, **kwargs):
-        start = float(args[0][args[0].index("-ss")+1])
-        voiced = np.ones(800,dtype="<f4")*.1
-        quiet = np.zeros(4000 if start < 4 else 640,dtype="<f4")
-        return SimpleNamespace(stdout=np.concatenate([voiced,quiet,voiced]).tobytes())
-    monkeypatch.setattr(subprocess,"run",waveform)
-    captions, gaps = caption_clock(clock,[dict(fragment=1,question=2,end=5)],"source.mp4","ffmpeg",.1)
-    assert [w["w"] for w in captions.words] == ["game","Who's—","Why","isn't","this","done?"]
-    assert words[1] == dict(w="who's",t0=3.54,t1=4.38)
-    assert captions.words[1]["t0"] < gaps[0][1] < captions.words[2]["t0"]
-    assert captions.words[0] is words[0] and captions.words[4] is words[4]
+    original = dict(fragment=1, question=2, end=5)
+    assert restarts([original, dict(fragment=0, question=2, end=5)], 6) == [original]

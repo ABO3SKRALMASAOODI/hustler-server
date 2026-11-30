@@ -1102,6 +1102,38 @@ def shown_strings(script):
     return [x for x in out if x and x != "None"]
 
 
+def repair_display(script, report):
+    """Remove only displayed claims whose figure lacks a verified quote."""
+    missing = set(report.get("numbers_unbacked") or ())
+    if not missing:
+        return script
+    import copy
+    script = copy.deepcopy(script)
+    ordinals = {id(x) for x in ordinal_items(script)}
+
+    def backed(value):
+        return missing.isdisjoint(digits(str(value)))
+
+    for segment in script.get("segments") or []:
+        if segment.get("show"):
+            segment["show"] = [x for x in segment["show"] if id(x) in ordinals
+                               or backed(x.get("text") if isinstance(x, dict) else x)]
+        if segment.get("ticks"):
+            segment["ticks"] = [x for x in segment["ticks"] if backed(x.get("to"))]
+    if script.get("stats"):
+        script["stats"] = [x for x in script["stats"] if backed(x.get("start"))]
+    if script.get("overflow") and not backed(script["overflow"].get("to")):
+        script.pop("overflow")
+    return script
+
+
+def verified_receipts(script, report):
+    by_id = {r["id"]: r for r in (report or {}).get("facts") or [] if r.get("found")}
+    return {(fact["url"], fact["quote"]): dict(read=by_id[fact["id"]].get("read") or "verified page",
+                                              source=by_id[fact["id"]].get("source") or fact["url"])
+            for fact in script.get("facts") or [] if fact.get("id") in by_id and fact.get("url") and fact.get("quote")}
+
+
 def check_fact(f):
     """One fact's row: its quote looked for in the readable text of its own page (any door page_text opens), then of
     the page's Wayback copy when the live text lacks it, then of the other pages the writer cited for the same quote

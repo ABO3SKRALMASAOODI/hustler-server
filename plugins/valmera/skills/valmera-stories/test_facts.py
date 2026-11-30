@@ -275,6 +275,8 @@ def test_an_unbacked_number_leaves_the_screen_not_the_film(web):
     facts = [dict(id="f1", claim="top film", quote="Toy Story was the highest grossing domestic film of 1995.", url=GOOD)]
     segs = [dict(say="It topped the year.", beat="payoff", facts=["f1"],
                  show=[dict(text="1995 · #1 DOMESTIC", role="figure"), dict(text="1995", role="figure")])]
-    sc2, rep, _ = writer.settle(script(facts, segs), log=lambda m: None, ask_research=_ask({}), ask_rewrite=_ask({}))
-    assert rep["ok"] and sc2["segments"][0]["show"] == [dict(text="1995", role="figure")]
-    assert rep["settle"]["display_dropped"] == [dict(segment=0, text="1995 · #1 DOMESTIC")]
+    sc = script(facts, segs)
+    repaired = writer.repair_display(sc, writer.verify(sc))
+    assert writer.verify(repaired)["ok"]
+    assert repaired["segments"][0]["show"] == [dict(text="1995", role="figure")]
+    assert repaired["segments"][0]["say"] == sc["segments"][0]["say"]
