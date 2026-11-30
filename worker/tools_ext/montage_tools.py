@@ -781,7 +781,7 @@ def ramp_insert_pieces(item, spans_rep, fps_out):
     return out
 
 
-def _ramp_insert(ctx, ins_id, low_f, hold, curve, allow_duplicates):
+def _ramp_insert(ctx, ins_id, low_f, hold, curve, allow_duplicates, keep_duration=False):
     import agent_tools
     import ramps
     from timeline import Timeline
@@ -791,23 +791,42 @@ def _ramp_insert(ctx, ins_id, low_f, hold, curve, allow_duplicates):
     hit = next((i for i in items if i.get("id") == ins_id), None)
     if hit is None or hit.get("kind") != "video":
         return f"REJECTED: no video insert '{ins_id}' in this edit."
-    if hit.get("rate") not in (None, 1, 1.0):
-        return (f"REJECTED: insert '{ins_id}' already plays at "
-                f"{hit['rate']}x; set_insert_window rate 1 first.")
+    base = float(hit.get("rate") or 1)
     fps_out = _fps(ctx, edl)
     fps_src = _insert_fps(ctx, hit) or fps_out
     ss = float(hit.get("source_start_s") or 0.0)
     dur = float(hit["duration_s"])
+    # Plan in the clip's existing playback clock. Convert the relative curve
+    # back to source seconds and absolute factors before splitting the insert.
     try:
-        sr = ramps.plan(ss, ss + dur, ramps.swing(low_f, hold, curve),
-                        fps_src=fps_src, fps_out=fps_out,
-                        prefix=ins_id + "_",
-                        allow_duplicates=bool(allow_duplicates))
+        if keep_duration:
+            sr = _duration_kept_ramp(ramps, 0, dur, low_f, curve, fps_src * base,
+                                     fps_out, ins_id + "_", allow_duplicates or base != 1)
+        else:
+            sr = ramps.plan(0, dur, ramps.swing(low_f, hold, curve),
+                            fps_src=fps_src * base, fps_out=fps_out,
+                            prefix=ins_id + "_", allow_duplicates=allow_duplicates or base != 1)
     except ValueError as err:
         return f"REJECTED: {err}"
     if not sr[0]:
         return "NO CHANGE — that curve stays at 1.0x on this clip."
-    pieces = ramp_insert_pieces(hit, sr, fps_out)
+    absolute = []
+    position = ss
+    for span in sr[0]:
+        start, end = ss + base * span["start"], ss + base * span["end"]
+        if start > position:
+            absolute.append({"start": position, "end": start, "factor": base})
+        absolute.append({"start": start, "end": end,
+                         "factor": min(4.0, max(.25, base * span["factor"]))})
+        position = end
+    if position < ss + dur * base:
+        absolute.append({"start": position, "end": ss + dur * base, "factor": base})
+    pieces = ramp_insert_pieces(hit, (absolute, sr[1]), fps_out)
+    used = {item["id"] for item in items}
+    for piece in pieces[1:]:
+        while piece["id"] in used:
+            piece["id"] += "~"
+        used.add(piece["id"])
     at = items.index(hit)
     edl["inserts"] = items[:at] + pieces + items[at + 1:]
     old_tl = Timeline(prev["json"]["keep"], prev["json"].get("inserts") or [],
@@ -815,8 +834,8 @@ def _ramp_insert(ctx, ins_id, low_f, hold, curve, allow_duplicates):
     new_tl = Timeline(edl["keep"], edl["inserts"], edl.get("speed") or [])
     notes = agent_tools._remap_program_items(edl, old_tl, new_tl)
     rep = sr[1]
-    res = ctx.write_edl(edl, f"speed ramp on insert {ins_id}: 1.0 -> "
-                        f"{min(rep['factors']):g} -> 1.0 in {len(pieces)} "
+    res = ctx.write_edl(edl, f"speed ramp on insert {ins_id}: from {base:g}x, "
+                        f"low {min(p.get('rate', 1) for p in pieces):g}x in {len(pieces)} "
                         "pieces")
     if not res.startswith("EDL v"):
         return res
@@ -910,7 +929,7 @@ def set_speed_ramp(ctx, start=None, end=None, low=0.5, hold=0.3,
     if insert:
         try:
             return _ramp_insert(ctx, str(insert), float(low), float(hold),
-                                curve, allow_duplicates)
+                                curve, allow_duplicates, keep_duration)
         except (TypeError, ValueError) as err:
             return f"REJECTED: {err}"
     if start is None or end is None:
@@ -949,7 +968,7 @@ def set_speed_ramp(ctx, start=None, end=None, low=0.5, hold=0.3,
     if snap[0] == "insert":
         try:
             res = _ramp_insert(ctx, str(snap[1]), low_f, float(hold),
-                               curve, allow_duplicates)
+                               curve, allow_duplicates, keep_duration)
         except (TypeError, ValueError) as err:
             return f"REJECTED: {err}"
         return (f"{s:.2f}-{e:.2f}s is on insert {snap[1]}: ramped that "

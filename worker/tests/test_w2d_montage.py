@@ -511,3 +511,15 @@ def test_keep_duration_ramp_slows_then_catches_up_to_the_same_length():
     covered = sum(s["end"] - s["start"] for s in spans)
     assert abs(played + (6.0 - covered) - 6.0) < 0.05
     assert min(s["factor"] for s in spans) < 0.75 < 1.2 < max(s["factor"] for s in spans)
+
+
+def test_ramp_composes_with_insert_rate(monkeypatch):
+    items = [{"id": "ins2", "kind": "video", "asset_key": "clips/c0.mp4", "rate": .7,
+              "at_output_s": 0, "duration_s": 3.5, "source_start_s": 1.5}]
+    ctx = ctx_with(monkeypatch, pool(), inserts=items)
+    result = MT.set_speed_ramp(ctx, insert="ins2", low=.6)
+    assert "EDL v" in result
+    pieces = ctx.edl["inserts"]
+    assert min(p.get("rate", 1) for p in pieces) < .5
+    assert sum(p.get("rate", 1) * p["duration_s"] for p in pieces) == pytest.approx(2.45, abs=.06)
+    assert pieces[0]["source_start_s"] == 1.5
