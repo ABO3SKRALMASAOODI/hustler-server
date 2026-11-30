@@ -425,18 +425,37 @@ def _frames(ctx, edl, times):
     import numpy as np
     from PIL import Image
     import media
-    from timeline import Timeline
-    tl = Timeline(edl.get("keep") or [[0, ctx.duration]],
-                  edl.get("inserts") or [], edl.get("speed") or [])
-    out = []
-    proxy = ctx.proxy_path()
+    from agent_tools import _asset_local_path, dbx
+    from timeline import Timeline, program_blocks
+    tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [], edl.get("speed") or [])
+    blocks = program_blocks(edl)
+    out, paths, seen = [], {}, set()
     for i, t in enumerate(times):
-        src = tl.out_to_src(t)
-        if src is None:
+        block = next((b for b in blocks if b["out_start"] <= t < b["out_end"]), None)
+        if not block:
             continue
+        if block["kind"] == "insert":
+            key = block["asset_key"]
+            if key not in paths:
+                asset = ctx.db.run(dbx.asset_by_key, ctx.project_id, key)
+                paths[key] = (_asset_local_path(ctx, asset), float(asset.get("fps") or _fps(ctx)))
+            path, fps = paths[key]
+            src = (float(block.get("clip_start_s") or 0) +
+                   (t - block["out_start"]) * block["rate"])
+            if block["media"] == "image":
+                src = 0
+        else:
+            path, fps = ctx.proxy_path(), _fps(ctx)
+            src = tl.out_to_src(t)
+        # Seek to the frame containing this instant, including a one-frame shot.
+        frame = int(src * fps)
+        if (path, frame) in seen:
+            continue
+        seen.add((path, frame))
         dst = os.path.join(ctx.workdir, f"match_{i}_{t:.2f}.jpg")
-        media.frame_at(proxy, src, dst)
-        out.append(np.asarray(Image.open(dst).convert("RGB")))
+        media.frame_at(path, frame / fps, dst, width=320)
+        with Image.open(dst) as image:
+            out.append(np.asarray(image.convert("RGB")))
     return out
 
 
@@ -445,8 +464,6 @@ def match_grade(ctx, hero_t, start=None, end=None, strength=1.0,
     import numpy as np
     import lutlib
     edl, _v = _edl(ctx)
-    if not getattr(ctx, "has_main_video", False):
-        return _rejected("shot match needs the main video")
     try:
         s, e = _window(edl, start, end)
         # a matched section is a shot: its edges land ON the cut frames,
