@@ -416,8 +416,9 @@ def _call(ctx, name, schema, system, content, max_tokens=4000, model=None):
 # ------------------------------------------------------------------ the ledger
 
 LEDGER_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["lang", "start", "frame", "asks"],
+    "type": "object", "additionalProperties": False, "required": ["lang", "start", "frame", "asks", "cut_to_track"],
     "properties": {
+        "cut_to_track": {"type": "boolean", "description": "Read the request in its conversation. True when picture changes should follow the rhythm of the soundtrack, including a follow-up asking to finish that edit."},
         "lang": {"type": "string", "description": "ISO code of the language the customer typed in."},
         "start": {"type": "string", "enum": ["current", "upload"],
                   "description": "upload when the current film is an automatic first cut the product made by itself and the customer's words are about their uploaded video, not that cut (they ask to keep the upload's length, format or narration, or to work on a part of it the first cut left out); current otherwise, and always when the customer has built on the current film. A request that changes how the film on screen looks or sounds (a grade, a look, grain, music, captions, effects, text) and needs nothing of the upload the cut left out is current: it applies to the film they see (p6303: a grade-only ask reset a finished first cut to the bare upload and lost its titles, overlays and music)."},
@@ -555,7 +556,8 @@ def settle(value, edl, usage=None):
         for k in ("said", "want", "where", "pass", "otherwise"):
             a[k] = str(a.get(k) or "")[:400]
         asks.append(a)
-    return {"lang": str(value.get("lang") or "en")[:8], "asks": asks, "route": route(asks),
+    return {"cut_to_track": value.get("cut_to_track") is True,
+            "lang": str(value.get("lang") or "en")[:8], "asks": asks, "route": route(asks),
             "start": value.get("start") if value.get("start") in ("current", "upload") else "current",
             "frame": "upload" if value.get("frame") == "upload" else "first_cut",
             "usage": usage or {}, "checks": [], "repairs": 0}
@@ -605,6 +607,8 @@ def editor_note(ledger, done_by=None):
     tail = ""
     if done_by:
         tail = "\n" + done_by
+    if ledger.get("cut_to_track"):
+        tail += "\nPlace the requested soundtrack, measure it with analyze_music, and align picture changes using beat_align_cuts(source=music). Verify join times against the measured track."
     return head + "\n".join(rows) + tail
 
 

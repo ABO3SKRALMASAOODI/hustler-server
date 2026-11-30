@@ -8623,9 +8623,18 @@ def add_music(ctx, storage_key, start=None, end=None, gain_db=None,
             "purpose": purpose_n, "provenance": provenance}
     music.append(item)
     edl["music"] = music
+    timing = ""
+    if not edl.get("keep") and (getattr(ctx, "ask_ledger", None) or {}).get("cut_to_track"):
+        beats, label, error = _music_program_beats(ctx, edl, key=storage_key)
+        if error:
+            timing = " Track measurement: " + error
+        elif beats:
+            joins = _align_photo_joins(edl, beats, float("inf"))
+            if joins:
+                timing = f" Panel joins at {joins}s on {label}."
     res = ctx.write_edl(
         edl, f"music '{track['name']}' at {s}-{e}s "
-             f"(output timeline), {g}dB, duck={bool(duck)} [{item['id']}]")
+             f"(output timeline), {g}dB, duck={bool(duck)} [{item['id']}]{timing}")
     if res.startswith("EDL v"):
         _decision_trace(
             ctx, "music_placement", decision="use", asset_key=storage_key,
@@ -29859,6 +29868,29 @@ def _speed_factor_at(tl, seg_i, t):
     return 1.0
 
 
+def _align_photo_joins(edl, beats, tolerance):
+    """Fit panel boundaries in playback order while retaining the total duration."""
+    panels = sorted(edl.get("inserts") or [], key=lambda p: p["at_output_s"])
+    if not panels or any(p["kind"] != "image" for p in panels):
+        return []
+    boundaries = [0.]
+    for panel in panels:
+        boundaries.append(boundaries[-1] + panel["duration_s"])
+    changed = []
+    for i in range(1, len(panels)):
+        at = boundaries[i]
+        candidates = [b for b in beats if boundaries[i-1] + .2 <= b <= boundaries[i+1] - .2
+                      and abs(b - at) <= tolerance]
+        if candidates:
+            boundaries[i] = round(min(candidates, key=lambda b: abs(b - at)), 2)
+            changed.append(boundaries[i])
+    if changed:
+        edl["inserts"] = [dict(panel, at_output_s=boundaries[i],
+                               duration_s=round(boundaries[i+1] - boundaries[i], 2))
+                          for i, panel in enumerate(panels)]
+    return changed
+
+
 def _beat_align_to_music(ctx, edl, beats, label, tol):
     """Slide each internal cut so it LANDS on a beat of the music.
 
@@ -29949,9 +29981,6 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
                     every_s=None):
     """Move each INTERNAL keep boundary to the nearest beat within tolerance
     — never the program's first start or last end, never into a word."""
-    if not ctx.has_main_video:
-        return ("REJECTED: needs a main video with cut boundaries — an "
-                "image/clip-only program has none.")
     try:
         tol = max(float(tolerance_s), 0.01)
     except (TypeError, ValueError):
@@ -29967,6 +29996,12 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
         beats, label, err = _music_program_beats(ctx, edl, bpm, every_s)
         if err:
             return err
+        if not edl.get("keep"):
+            edl = dict(edl)
+            joins = _align_photo_joins(edl, beats, tol)
+            if joins:
+                return ctx.write_edl(edl, f"Panel joins at {joins}s on {label}")
+            return "No panel joins within tolerance of the track beats."
         return _beat_align_to_music(ctx, edl, beats, label, tol)
     try:
         p = _get_perception(ctx)
