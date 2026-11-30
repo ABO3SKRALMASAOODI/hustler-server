@@ -423,7 +423,7 @@ LEDGER_SCHEMA = {
                   "description": "upload when the current film is an automatic first cut the product made by itself and the customer's words are about their uploaded video, not that cut (they ask to keep the upload's length, format or narration, or to work on a part of it the first cut left out); current otherwise, and always when the customer has built on the current film. A request that changes how the film on screen looks or sounds (a grade, a look, grain, music, captions, effects, text) and needs nothing of the upload the cut left out is current: it applies to the film they see (p6303: a grade-only ask reset a finished first cut to the bare upload and lost its titles, overlays and music)."},
         "frame": {"type": "string", "enum": ["first_cut", "upload"],
                   "description": "The picture shape of the film this request delivers when start is upload. first_cut when they ask for a vertical or short-form social film (a short, a reel, a TikTok, a story) or name the first cut's shape; upload when they name their video's own shape, or want a long film of the upload (a full edit, a condensed talk, lecture or presentation, a film minutes long), where the upload's own frame keeps what is on screen (projected slides, a board, several people) whole. first_cut when start is current."},
-        "asks": {"type": "array", "maxItems": 24, "items": {
+        "asks": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "required": ["id", "said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices"],
             "properties": {
@@ -485,10 +485,10 @@ def build(ctx, request, history=None, edl=None):
     lines = []
     for row in (history or [])[-6:]:
         if row.get("role") in ("user", "assistant") and str(row.get("content") or "").strip():
-            lines.append(f"{row['role']}: {str(row['content'])[:600]}")
+            lines.append(f"{row['role']}: {str(row['content']) if row['role'] == 'user' else str(row['content'])[:600]}")
     origin = getattr(ctx, "request_edit_origin", None)
     content = "\n".join([
-        "The customer's request now: " + json.dumps(str(request)[:6000], ensure_ascii=False),
+        "The customer's request now: " + json.dumps(str(request), ensure_ascii=False),
         "Earlier in this project (oldest first):\n" + ("\n".join(lines) if lines else "nothing"),
         f"The upload: {float(video.get('duration') or getattr(ctx, 'duration', 0) or 0):.1f} s, "
         f"{video.get('width')}x{video.get('height')}, speech language {index.get('language') or 'unknown'}.",
@@ -516,7 +516,41 @@ def build(ctx, request, history=None, edl=None):
             if r.get("frame"):
                 content.extend([{"type": "text", "text": f"Upload #{r['n']}: {r['name']} ({r['kind']}), key {r['key']}"},
                                 llm.image_part(r["frame"])])
-    value, usage = _call(ctx, "record_ask_ledger", LEDGER_SCHEMA, LEDGER_SYSTEM, content, max_tokens=8000)
+    schema = LEDGER_SCHEMA
+    system = LEDGER_SYSTEM
+    sections = [part.strip() for part in str(request).split("\n\n") if part.strip()]
+    structured = len(str(request)) >= 900
+    if structured:
+        schema = copy.deepcopy(LEDGER_SCHEMA)
+        section_asks = schema["properties"].pop("asks")
+        step = section_asks["items"]
+        step["properties"].update({
+            "priority": {"type": "integer", "description": "1 for explicitly mandatory, 2 ordinary, 3 optional."},
+            "keep_shots": {"type": "array", "items": {"type": "integer"},
+                           "description": "Indexed shot IDs depicting source material this step requires in the cut. Empty for other asks."}})
+        step["required"].extend(["priority", "keep_shots"])
+        section_keys = [f"section_{i + 1}" for i in range(len(sections))]
+        schema["required"].remove("asks")
+        schema["required"].extend(section_keys)
+        for key, paragraph in zip(section_keys, sections):
+            schema["properties"][key] = dict(section_asks, description=paragraph)
+        system += (" Read each section in context. List every independently actionable instruction "
+                   "under the section that asks for it, including directions inside numbered items. "
+                   "Use an empty array for context alone. Resolve mandatory scenes using the source "
+                   "shot observations. Order within equal priorities follows the customer's brief.")
+        observations = [{k: r.get(k) for k in ("shot_ids", "actions", "subjects", "setting")}
+                        for r in (index.get("visual_storyboard") or {}).get("evidence", [])
+                        if r.get("shot_ids") and (r.get("actions") or r.get("subjects"))]
+        source = "Source shot observations: " + json.dumps(observations, ensure_ascii=False)
+        if isinstance(content, list):
+            content.append({"type": "text", "text": source})
+        else:
+            content += "\n" + source
+    value, usage = _call(ctx, "record_ask_ledger", schema, system, content,
+                         max_tokens=16000 if structured else 8000)
+    if structured:
+        steps = [step for key in section_keys for step in value.get(key, []) if isinstance(step, dict)]
+        value["asks"] = sorted(steps, key=lambda step: step.get("priority") or 2)
     if not value.get("asks") and str(request or "").strip():
         # The model answered with no ledger for a typed request (p5520's second request on a replay:
         # {"lang": "en"} and nothing else). Asked once more; an empty ledger is no ledger, never a
@@ -529,6 +563,11 @@ def build(ctx, request, history=None, edl=None):
         if not value.get("asks"):
             raise ValueError("the ledger came back empty twice")
     ledger = settle(value, edl, usage)
+    if structured:
+        spans = {shot.get("id"): [shot["start"], shot["end"]] for shot in index.get("shots", [])
+                 if "start" in shot and "end" in shot}
+        ledger["keep_ranges"] = [spans[sid] for step in value.get("asks", [])
+                                 for sid in step.get("keep_shots", []) if sid in spans]
     if track_titles:
         ledger["soundtrack_options"] = track_titles
     return ledger
@@ -601,7 +640,7 @@ def editor_note(ledger, done_by=None):
     head = ("\n\nASK LEDGER: each thing the customer asked for and how it will be checked on the "
             "rendered film before your reply goes out. Each want is their message already read in its "
             "conversation (numbers, typos and references resolved): do it as written, never re-read it "
-            "into something else. Do every one; an ask you can't do, say so plainly.\n")
+            "into something else. Work in this priority order. Load the tools for each step, carry pending steps into the next slice, and describe the result of each unfinished step in the reply.\n")
     tail = ""
     if done_by:
         tail = "\n" + done_by

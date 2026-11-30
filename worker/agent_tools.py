@@ -3784,6 +3784,20 @@ def _within_keep(new_keep, prev_keep):
     return out
 
 
+def _missing_keep_portions(start, end, keep):
+    cursor = start
+    missing = []
+    for left, right in keep:
+        if left >= end:
+            break
+        if left > cursor:
+            missing.append([cursor, min(left, end)])
+        cursor = max(cursor, right)
+    if cursor < end:
+        missing.append([cursor, end])
+    return missing
+
+
 def _write_keep(ctx, new_keep, desc, snap_to_words=None,
                 check_regression=False, place_all=False, never_grow=False,
                 repetition_repair=False, in_sentence=False):
@@ -3851,6 +3865,11 @@ def _write_keep(ctx, new_keep, desc, snap_to_words=None,
         import word_edges
         new_keep, whole_notes = word_edges.whole(new_keep, words, ctx.duration, previous=prev_keep)
         audio_notes += whole_notes
+    for start, end in (getattr(ctx, "ask_ledger", None) or {}).get("keep_ranges", []):
+        missing = _missing_keep_portions(start, end, new_keep)
+        if missing:
+            new_keep = _keep_exposed_cuts(new_keep, _merge_touching(new_keep + missing))
+            desc += f"; retained requested source footage {start:g}-{end:g}s"
     edl = dict(prev["json"])
     edl["keep"] = new_keep
     speed = edl.get("speed") or []

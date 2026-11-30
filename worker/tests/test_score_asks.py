@@ -761,3 +761,19 @@ def test_the_check_sees_which_pauses_are_the_film_playing(monkeypatch):
     assert "[8.8-24.5] 15.7 s, footage, not dead air" in text
     assert asks.pauses(NS(index={"words": [], "silences": [], "video": {"duration": 9.0}}, duration=9.0),
                        {"keep": [[0.0, 9.0]]}) == ""
+
+
+def test_long_request_keeps_section_steps_and_mandatory_source(monkeypatch):
+    request = "A detailed direction. " * 48 + "\n\nKeep the street dancer."
+    ctx = NS(index={"shots": [{"id": 3, "start": 127.5, "end": 148.4}]})
+    monkeypatch.setattr(patch, "_own_media", lambda *args: [])
+    def read(ctx, name, schema, system, content, **kwargs):
+        assert {"section_1", "section_2"} <= set(schema["required"])
+        return {"section_1": [_ask(want=str(i), priority=2) for i in range(30)],
+                "section_2": [_ask("keep", want="street dancer", priority=1, keep_shots=[3])]}, {}
+    monkeypatch.setattr(asks, "_call", read)
+    ledger = asks.build(ctx, request, edl={"keep": [[0, 180]]})
+    assert len(ledger["asks"]) == 31
+    assert ledger["asks"][0]["want"] == "street dancer"
+    assert ledger["keep_ranges"] == [[127.5, 148.4]]
+    assert agent_tools._missing_keep_portions(127.5, 148.4, [[0, 130], [140, 180]]) == [[130, 140]]
