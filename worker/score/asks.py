@@ -416,9 +416,14 @@ def _call(ctx, name, schema, system, content, max_tokens=4000, model=None):
 # ------------------------------------------------------------------ the ledger
 
 LEDGER_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["lang", "start", "frame", "asks", "cut_to_track"],
+    "type": "object", "additionalProperties": False, "required": ["lang", "start", "frame", "asks", "soundtrack_direction"],
     "properties": {
-        "cut_to_track": {"type": "boolean", "description": "Read the request in its conversation. True when picture changes should follow the rhythm of the soundtrack, including a follow-up asking to finish that edit."},
+        "soundtrack_direction": {
+            "type": "object", "additionalProperties": False, "required": ["instruction", "timing"],
+            "properties": {
+                "instruction": {"type": "string", "description": "The customer's applicable soundtrack direction from this or an earlier message, including the relationship to the picture. Empty if none."},
+                "timing": {"type": "string", "enum": ["cut_picture_to_track", "independent", "unspecified"],
+                           "description": "How the user wants the picture timed relative to that track."}}},
         "lang": {"type": "string", "description": "ISO code of the language the customer typed in."},
         "start": {"type": "string", "enum": ["current", "upload"],
                   "description": "upload when the current film is an automatic first cut the product made by itself and the customer's words are about their uploaded video, not that cut (they ask to keep the upload's length, format or narration, or to work on a part of it the first cut left out); current otherwise, and always when the customer has built on the current film. A request that changes how the film on screen looks or sounds (a grade, a look, grain, music, captions, effects, text) and needs nothing of the upload the cut left out is current: it applies to the film they see (p6303: a grade-only ask reset a finished first cut to the bare upload and lost its titles, overlays and music)."},
@@ -452,6 +457,8 @@ LEDGER_SCHEMA = {
 }
 
 LEDGER_SYSTEM = """You read what a customer typed to a video editor and list each thing they asked for: the ask ledger. You don't edit anything.
+
+Read a follow-up with the earlier conversation. When a customer calls out an element missing from the edit they requested, plan the missing edit using its original directions. A genuine question about locating a control or an existing element is an answer. Interpret informal and misspelled directions in context. Carry the relationship between soundtrack and picture as part of the edit when an unfinished edit is raised again.
 
 One ask per thing they really asked for, none invented, none merged away. A list of five wishes is five asks. Small talk, thanks and descriptions of the upload are not asks. What they asked to keep or avoid is an ask of kind keep. A question is an ask of kind answer. An ask with a condition and its alternative ("make X; if you can't, explain why and stop") is one ask: the alternative goes in its otherwise, never in an ask of its own, and when the alternative covers several asks each of them carries it. A qualifier of an ask (what is not enough, what it must look like, how long) is part of that ask's pass, not a keep of its own.
 
@@ -556,7 +563,9 @@ def settle(value, edl, usage=None):
         for k in ("said", "want", "where", "pass", "otherwise"):
             a[k] = str(a.get(k) or "")[:400]
         asks.append(a)
-    return {"cut_to_track": value.get("cut_to_track") is True,
+    direction = value.get("soundtrack_direction") or {}
+    return {"cut_to_track": (direction.get("timing") == "cut_picture_to_track" or value.get("cut_to_track") is True),
+            "soundtrack_direction": direction,
             "lang": str(value.get("lang") or "en")[:8], "asks": asks, "route": route(asks),
             "start": value.get("start") if value.get("start") in ("current", "upload") else "current",
             "frame": "upload" if value.get("frame") == "upload" else "first_cut",
