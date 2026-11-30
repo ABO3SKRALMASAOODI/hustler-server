@@ -771,3 +771,32 @@ def test_a_subject_named_on_many_dropped_beats_keeps_five_searches(monkeypatch):
     assert len(subject["searches"]) == 5 and subject["kind"] == "company"
     assert dict(where="youtube",q="Databricks keynote 2021") == subject["searches"][0]
     assert all(ln["subjects"] == ["Databricks"] for ln in result["lines"]) and len(result["lines"]) == 12
+
+
+def test_different_lines_can_use_distinct_windows_of_one_interview():
+    from footage import run
+    sources = {"interview": _src("interview", [(0., 50.)])}
+    frames = [_good("interview", 3., [0]), _good("interview", 21., [1])]
+    lines = [dict(i=i, say="Speaker explains", visual="Interview", dur=5.) for i in range(2)]
+    rows = run.assign(lines, frames, sources, {}, {})
+    first, second = [r["picks"][0]["window"] for r in rows]
+    assert first[1] < second[0]
+
+
+def test_briefed_cuts_fit_the_interval_even_with_a_large_supply():
+    from footage import run
+    shots = [(i*9., i*9.+8.) for i in range(12)]
+    sources = {"reel": _src("reel", shots)}
+    frames = [_good("reel", a+4., [0]) for a,b in shots]
+    row, = run.assign([dict(i=0,say="Six seconds", visual="Examples", dur=6.)], frames, sources, {}, {})
+    assert 1 < len(row["picks"]) < len(shots)
+    assert sum(b-a for a,b in (p["window"] for p in row["picks"])) <= 6.
+
+
+def test_phrase_queries_share_the_planned_subject_budget(monkeypatch):
+    monkeypatch.setattr(plan.ask, "ask", lambda *a, **kw: ('{"subjects":[],"lines":[]}', 0))
+    queries = [None, {}, "  https://example.org  ", "q"*200] + [f"Clip {i}" for i in range(12)]
+    line = dict(i=0, say="The train", pictures=["train"], see=[dict(thing="train", video_searches=queries)])
+    result, _ = plan.plan([line], [])
+    searches = result["subjects"][0]["searches"]
+    assert [q["q"] for q in searches] == ["q"*120, "Clip 0", "Clip 1", "Clip 2", "Clip 3"]

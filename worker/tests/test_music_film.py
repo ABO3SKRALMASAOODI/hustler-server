@@ -325,7 +325,9 @@ def test_marketing_mix_keeps_the_picture_frame_and_ducks_the_word_on_its_own_ste
 def test_authored_beats_shape_the_mix_without_a_model(tmp_path, monkeypatch):
     from score import music
     scene, index = _film(24.)
-    scene["music_marks"] = dict(beats=dict(hook=0., setback=4., turn=9., payoff=16., meaning=20.))
+    joints = [dict(kind="voice", t0=4., t1=9., db=5), dict(kind="swell", t=14.75, rise_s=.33, db=1.5),
+              dict(kind="close", next_first_word_t=20., bed_db=.5)]
+    scene["music_marks"] = dict(beats=dict(hook=0., setback=4., turn=9., payoff=16., meaning=20.), joints=joints)
     captured = {}
     def mix(doc, work, song, **kwargs):
         captured.update(doc["music_marks"])
@@ -333,6 +335,4 @@ def test_authored_beats_shape_the_mix_without_a_model(tmp_path, monkeypatch):
     monkeypatch.setattr(music, "mix", mix)
     report = MF.score(scene, str(tmp_path), song="licensed.mp3", index=index)
     assert report["marks"]["turn_s"] == 9. and report["marks"]["payoff_s"] == 16.
-    joints = {j["kind"]: j for j in captured["joints"]}
-    assert (joints["voice"]["t0"], joints["voice"]["t1"]) == (4., 9.)
-    assert joints["swell"]["t"] == 16. and joints["close"]["next_first_word_t"] == 20.
+    assert captured["joints"] == joints

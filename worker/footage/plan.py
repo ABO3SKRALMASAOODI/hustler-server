@@ -53,6 +53,26 @@ When the depiction requirements explicitly call for a scientific visualization, 
 Answer with one JSON object only: {"keep":[{"s":subject number,"h":result number,"why":"at most eight words"}]}, at most the requested number of sources per subject, best first, and only sources you would bet on."""
 
 
+def searches_for(rows):
+    """Normalize and budget all queries before handing them to a provider."""
+    searches = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("q"), str):
+            continue
+        phrase = row["q"].strip()
+        try:
+            if not phrase or urlparse(phrase).scheme:
+                continue
+        except ValueError:
+            continue
+        query = dict(where="archive" if row.get("where") == "archive" else "youtube", q=phrase[:120])
+        if query not in searches:
+            searches.append(query)
+            if len(searches) == 5:
+                break
+    return searches
+
+
 def plan(lines, named, about="", budget_s=90.0):
     """({"subjects": [...], "lines": [...]}, usd)."""
     rows = [f"{ln['i']}. {ln['say']}" + (f"   [writer's pictures: {', '.join(ln.get('pictures') or [])}]" if ln.get("pictures") else "")
@@ -75,24 +95,23 @@ def plan(lines, named, about="", budget_s=90.0):
     for s in obj.get("subjects") or []:
         if not isinstance(s, dict) or not s.get("name"):
             continue
-        q = [x for x in s.get("searches") or [] if isinstance(x, dict) and x.get("q") and not urlparse(str(x["q"])).scheme]
+        q = searches_for(s.get("searches") or [])
         given = next((n.get("is") for n in named or [] if n.get("name") == s["name"]), None)
         kind = str(s.get("kind") or given or "thing").lower()
         subs.append(dict(name=str(s["name"]), kind=kind, must_show=str(s.get("must_show") or s["name"]),
-                         searches=[dict(where="archive" if x.get("where") == "archive" else "youtube", q=str(x["q"])[:120]) for x in q[:5]]))
+                         searches=q))
     # a caller's own video searches (opt-in "video_searches" on a named row; only the stories skill sends them, e.g. a
     # person's interview of the story's year, the work's trailer): they lead that subject's searches, and a subject the
     # model left out is added with them, so the caller's explicit search is always run
     for n in named or []:
-        vq = [str(q)[:120] for q in n.get("video_searches") or [] if isinstance(q, str) and q.strip() and not urlparse(q).scheme]
+        vq = searches_for(dict(q=q) for q in n.get("video_searches") or [])
         if not vq or not n.get("name"):
             continue
         sub = next((x for x in subs if x["name"] == n["name"]), None)
         if sub is None:
             sub = dict(name=str(n["name"]), kind=str(n.get("is") or "thing").lower(), must_show=str(n.get("must_show") or n["name"]), searches=[])
             subs.append(sub)
-        have = {x["q"] for x in sub["searches"]}
-        sub["searches"] = ([dict(where="youtube", q=q) for q in vq if q not in have] + sub["searches"])[:5]
+        sub["searches"] = searches_for(vq + sub["searches"])
     names = {s["name"] for s in subs}
     lns = []
     for ln in obj.get("lines") or []:
@@ -121,12 +140,9 @@ def plan(lines, named, about="", budget_s=90.0):
                               must_show=str(row.get("must_show") or name), searches=[])
                 subs.append(target)
                 by_name[name] = target
-            queries = [dict(where="youtube", q=str(q)[:120]) for q in row.get("video_searches") or []
-                       if isinstance(q, str) and q.strip() and not urlparse(q).scheme]
-            queries += [dict(where="archive", q=name[:120]), dict(where="youtube", q=name[:120])]
-            for query in queries:
-                if len(target["searches"]) < 5 and query not in target["searches"]:
-                    target["searches"].append(query)
+            queries = [dict(q=q) for q in row.get("video_searches") or []]
+            queries.extend([dict(where="archive", q=name), dict(where="youtube", q=name)])
+            target["searches"] = searches_for(target["searches"] + queries)
             subjects.append(name)
         if subjects:
             if i not in indexed:
@@ -135,6 +151,10 @@ def plan(lines, named, about="", budget_s=90.0):
             indexed[i]["subjects"] = subjects
     assigned = {row["i"]: row["subjects"] for row in lns}
     for subject in subs:
+        hints = [dict(q=query) for line in lines for brief in line.get("see") or []
+                 if isinstance(brief, dict) and subject["name"] in (brief.get("thing"), brief.get("entity"), brief.get("moment"))
+                 for query in brief.get("video_searches") or []]
+        subject["searches"] = searches_for(hints + subject["searches"])
         claims = [dict(words=line["say"], depiction=line["visual"], **({"claim":line["claim"]} if line.get("claim") else {}), **({"single_action":True} if line.get("single_action") else {})) for line in lines
                   if line.get("visual") and (subject["name"] in assigned.get(line["i"], [])
                                              or subject["name"] in (line.get("pictures") or []))]
