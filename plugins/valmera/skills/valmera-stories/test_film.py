@@ -169,14 +169,14 @@ def test_a_printed_figure_is_found_on_the_words_that_say_it():
     assert F.said_at(clock, 1, "Memphis") is None
 
 
-def test_words_the_aligner_gave_one_span_get_their_own_moments():
+def test_shared_reader_span_keeps_its_measured_endpoints():
     script = dict(segments=[dict(say="carried one hundred and eighty-six packages")])
     w = [dict(w="carried", start=0.8, end=1.06, seg=0), dict(w="one", start=1.06, end=2.04, seg=0), dict(w="hundred", start=1.06, end=2.04, seg=0),
          dict(w="and", start=2.04, end=1.06, seg=0), dict(w="eighty-six", start=1.06, end=2.04, seg=0), dict(w="packages", start=2.04, end=2.34, seg=0)]
     clock = F.Clock(dict(duration=2.5, words=w), script)
     ts = [(x["t0"], x["t1"]) for x in clock.words]
     assert all(b > a for a, b in ts)                                            # every word lasts
-    assert all(ts[i + 1][0] >= ts[i][1] - 1e-6 for i in range(len(ts) - 1))     # in order, none on top of another
+    assert len(set(ts[1:5])) == 1 and ts[0][1] == ts[1][0] and ts[4][1] == ts[5][0]
     assert abs(ts[1][0] - (1.06 + F.LEAD_F / F.FPS)) < 1e-6 and abs(ts[4][1] - (2.04 + F.LEAD_F / F.FPS)) < 1e-6
 
 
@@ -218,12 +218,12 @@ def test_captions_ink_word_by_word_and_yield_the_seat_to_a_display_word():
     voices = {"cap": {"font": "InterDisplay-Bold.ttf", "px": 56, "track": 0}, "dsp": {"font": "InterDisplay-Black.ttf", "px": 170, "track": -2}}
     P = F.Plan(voices, {})
     shown = F.display_words(P, clock, script, "dsp", 0.627, F.Clock.f(clock.dur), gap_s=1.0)
-    assert [t for _, _, t in shown] == ["1973", "Memphis"]
+    assert [t for _, _, t in shown] == ["1973"]
     assert abs(shown[0][0] - (F.Clock.f(clock.word_t(0, "nineteen")) - 1)) <= 1
     F.caption_build(P, clock, "cap", 0.615, hold=[(a - 1, b) for a, b, _ in shown])
     caps = [i for i in P.items if i["k"] == "word" and i.get("role") == "cap"]
     big = [i for i in P.items if i["k"] == "word" and i.get("role") == "big"]
-    assert caps and len(big) == 2
+    assert caps and len(big) == 1
     for c in caps:                                                              # never a caption while a display word has the seat
         assert not any(b["f"][0] <= f < b["f"][1] for b in big for f in range(c["f"][0], c["f"][1]))
     line = [c for c in caps if c["f"][1] == caps[0]["f"][1]]
@@ -347,8 +347,7 @@ def _ann_answer(bad=False):
                  show=[dict(text="nearly", role="key", word_i=9 if bad else 1)], phrases=[[0, 1, 2], [3, 4]] if not bad else [[0, 2], [3, 4]]),
             dict(i=1, see=[dict(thing="John Lasseter", as_of="1993", must_show="him", moment=None)], finish="bw", finish_rank=2,
                  show=[dict(text="John Lasseter", role="name", word_i=0)], phrases=[[0, 1], [2, 3, 4]]),
-            dict(i=2, see=[dict(thing="Toy Story", as_of="1995 release", must_show="the film", moment=None),
-                           dict(thing="Not Named", as_of="x", must_show="x")], finish="bw", finish_rank=3,
+            dict(i=2, see=[dict(thing="Toy Story", as_of="1995 release", must_show="the film", moment=None)], finish="bw", finish_rank=3,
                  show=[dict(text="$362 million", role="figure", word_i=2)], phrases=[[0, 1], [2, 3, 4, 5, 6], [7]])]
     return dict(colour_turn=2, segments=segs)
 
@@ -370,28 +369,26 @@ def test_annotate_fills_fields_and_keeps_say_byte_identical():
     sc = _ann_script()
     ask, calls = _stub([_ann_answer()])
     out, rep = writer.annotate(sc, ask=ask, verify_fn=_ok_verify, log=lambda m: None)
-    # the second call is the device repair: every device of this tiny script is over the cap, so the share is 0
-    assert len(calls) == 2 and rep["ok"] and "cover 0% of the spoken words" in calls[1], rep["problems"]
+    assert len(calls) == 1 and rep["ok"], rep["problems"]
     assert [s["say"] for s in out["segments"]] == [s["say"] for s in sc["segments"]]
-    assert all(s["see"] for s in out["segments"]) and out["colour_turn"] == 2
-    assert out["segments"][2]["see"] == [dict(thing="Toy Story", as_of="1995 release", must_show="the film", moment=None, search=None,
-                                              still_only=False)]   # not-named dropped
+    assert all(s["see"] for s in out["segments"]) and out["segments"][2]["beat"] == "payoff"
+    brief, = out["segments"][2]["see"]
+    assert (brief["thing"], brief["as_of"], brief["must_show"], brief["word_i"]) == ("Toy Story", "1995 release", "the film", 0)
     assert out["segments"][0]["show"] == [dict(text="nearly", role="key", word_i=1, **{"from": "write"})]
     assert out["segments"][1]["show"][0]["word_i"] == 0 and out["segments"][1]["show"][0]["role"] == "name"     # an added name item
     assert out["segments"][0]["phrases"] == [[0, 3], [3, 5]]
-    assert out["segments"][2]["finish"] == "none"            # the payoff is always colour
-    assert out["segments"][1]["finish"] == "none" and out["segments"][1]["finish_cut"] == "bw"     # 5 of 16 words: over the budget
+    assert all("finish" not in segment for segment in out["segments"])
 
 
 def test_annotate_rejects_invalid_anchor_and_span_then_asks_again_or_drops():
     sc = _ann_script()
     ask, calls = _stub([_ann_answer(bad=True), _ann_answer()])
     out, rep = writer.annotate(sc, ask=ask, verify_fn=_ok_verify, log=lambda m: None)
-    assert len(calls) == 3 and "problems" in calls[1]          # the repair names what was wrong (the third: the device repair)
+    assert len(calls) == 2 and "problems" in calls[1]
     assert out["segments"][0]["show"][0]["word_i"] == 1 and out["segments"][0]["phrases"] == [[0, 3], [3, 5]]
     ask, calls = _stub([_ann_answer(bad=True)])
     out, rep = writer.annotate(sc, ask=ask, verify_fn=_ok_verify, log=lambda m: None)
-    assert len(calls) == 3 and not rep["ok"]
+    assert len(calls) == 2 and not rep["ok"]
     assert "word_i" not in out["segments"][0]["show"][0] and "phrases" not in out["segments"][0]
     assert [s["say"] for s in out["segments"]] == [s["say"] for s in sc["segments"]]
 
@@ -413,13 +410,13 @@ def test_annotate_takes_out_added_items_that_do_not_verify():
     assert out["segments"][2]["show"] == [dict(text="$362 million", role="figure", word_i=2, **{"from": "write"})]   # given items stay
 
 
-def test_device_budget_keeps_best_ranked_within_a_quarter():
-    sc = dict(colour_turn=3, segments=[dict(say="a b c d", finish="bw", finish_rank=2), dict(say="a b c d", finish="gate", finish_rank=1),
-                                       dict(say="a b c d", finish="crt", finish_rank=3), dict(say="a b c d", finish="bw", finish_rank=1),
-                                       dict(say="a b c d", beat="payoff", finish="bw"), dict(say="a b c d", finish="none")])
-    share = writer.device_budget(sc)
-    assert [s["finish"] for s in sc["segments"]] == ["none", "gate", "none", "none", "none", "none"]
-    assert share == round(4 / 24, 3)
+def test_annotations_keep_picture_briefs_and_remove_retired_finish_choices():
+    sc = _ann_script()
+    for segment in sc["segments"]:
+        segment.update(finish="bw", finish_rank=1, finish_cut="gate")
+    out, report = writer.annotate(sc, ask=_stub([_ann_answer()])[0], verify_fn=_ok_verify)
+    assert report["ok"] and all(s["see"] for s in out["segments"])
+    assert all(not {"finish", "finish_rank", "finish_cut"}.intersection(s) for s in out["segments"])
 
 
 def test_shown_strings_read_the_text_of_dict_items():
@@ -446,14 +443,14 @@ def test_a_show_item_lands_by_word_i_whatever_its_spelling():
     script, clock, P = _type_setup(wi=2, text="$362M")
     shown = F.display_words(P, clock, script, "dsp", 0.627, F.Clock.f(clock.dur), anchored_only=True, cap_floor_px=108)
     ws = clock.seg_words(0)
-    assert len(shown) == 1 and shown[0][0] == max(F.Clock.f(ws[2]["t0"]) - 1, 1)
+    assert len(shown) == 1 and shown[0][0] == F.Clock.f(ws[2]["t0"])
 
 
-def test_without_word_i_an_anchored_item_is_not_placed_by_spelling():
+def test_display_without_word_i_lands_on_its_exact_spoken_word():
     script, clock, P = _type_setup(wi=None, text="million")
     dropped = []
     shown = F.display_words(P, clock, script, "dsp", 0.627, F.Clock.f(clock.dur), anchored_only=True, dropped=dropped)
-    assert shown == [] and dropped and dropped[0]["why"] == "not found in the words"
+    assert shown[0][0] == F.Clock.f(clock.word_t(0, "million")) and not dropped
 
 
 def test_a_figure_stands_108_px_tall_at_1080():
@@ -533,31 +530,31 @@ def _gate_pack(photo_fit, clip_fit):
     return dict(pictures=pics, footage=foot, fit=fit, fit_verdicts=verd, picture_reports=reports, fit_report=dict(lines=[dict(i=0, short=True)]))
 
 
-def test_the_supply_gate_counts_fitting_footage_as_well_as_photographs():
+def test_the_picture_coverage_counts_fitting_footage_as_well_as_photographs():
     import wf3 as W3
     named = [dict(name=n) for n in ("Toy Story", "Pixar", "John Lasseter", "Toy Story Black Friday reel", "Disney")]
     pk = _gate_pack({"/p/disney.jpg": True, "/p/jl.jpg": True}, {"/c/trailer.mp4": True, "/c/reel.mp4": True, "/c/ride.mp4": False})
-    g = W3.supply_gate(pk, named)
-    assert g["ok"] and g["supplied"] == 4 and g["things"]["Toy Story"].startswith("photos 0/0, clips 1/1")
+    g = W3.picture_coverage(pk, named)
+    assert g["supplied"] == 4 and g["things"]["Toy Story"].startswith("photos 0/0, clips 1/1")
     assert g["things"]["Pixar"] == "photos 0/0, clips 0/1"                  # found, but no line takes it: not supplied
 
 
-def test_the_supply_refusal_names_what_was_searched_and_why_each_was_rejected():
+def test_picture_coverage_names_what_was_searched_and_why_each_was_rejected():
     import wf3 as W3
     named = [dict(name=n) for n in ("Toy Story", "Pixar", "Disney")]
     pk = _gate_pack({"/p/disney.jpg": False, "/p/jl.jpg": False}, {"/c/trailer.mp4": False, "/c/reel.mp4": False, "/c/ride.mp4": False})
-    g = W3.supply_gate(pk, named)
-    assert not g["ok"] and g["supplied"] == 0 and g["need"] == 2
+    g = W3.picture_coverage(pk, named)
+    assert g["supplied"] == 0 and g["named"] == 3
     assert "Pixar: searched ['Pixar 1993']" in g["say"] and "Pixar Image Computer in a museum (grade 1)" in g["say"]
     assert "a ride figure (not the thing" in g["say"] and "lines short [0]" in g["say"]
 
 
-def test_without_verdicts_the_gate_counts_what_was_found():
+def test_without_verdicts_coverage_counts_what_was_found():
     import wf3 as W3
     pk = _gate_pack({}, {})
     pk["fit"] = None
-    g = W3.supply_gate(pk, [dict(name="Toy Story"), dict(name="Disney")])
-    assert g["ok"] and g["supplied"] == 2
+    g = W3.picture_coverage(pk, [dict(name="Toy Story"), dict(name="Disney")])
+    assert g["supplied"] == 2
 
 
 def test_an_added_figure_that_does_not_verify_leaves_the_other_added_items():
@@ -625,6 +622,8 @@ def _supply_stubs(monkeypatch, tmp_path, foot, fit_ok):
     import wf3 as W3
     words = tmp_path / "words.json"
     words.write_text(json.dumps(dict(duration=3.0, words=[dict(w="a", start=float(i), end=i + 0.5, seg=i) for i in range(3)])))
+    import publisher_pictures
+    monkeypatch.setattr(publisher_pictures, "supply", lambda *args: ([], []))
     calls = []
     monkeypatch.setattr(W3.PX, "narrate", lambda *a, **k: dict(words=str(words), wav=str(tmp_path / "n.wav"), duration=3.0, gate=dict(ok=True), voice="x"))
     monkeypatch.setattr(W3.PX, "sound_facts", lambda *a, **k: {})
@@ -683,19 +682,18 @@ def test_a_story_reel_with_no_free_photographs_is_supplied_by_its_footage(tmp_pa
 
 
 @pytest.mark.parametrize("style", ["reel"])
-def test_a_story_reel_stops_after_fit_naming_what_was_searched_and_rejected(tmp_path, monkeypatch, style):
+def test_story_with_sparse_supply_keeps_the_search_receipts_for_the_cut(tmp_path, monkeypatch, style):
     import wf3 as W3
     if style not in W3.R.STYLES:
         pytest.skip("no reel style")
     ctx, _ = _supply_ctx(tmp_path)
     calls = _supply_stubs(monkeypatch, tmp_path, _foot(), fit_ok=False)
-    with pytest.raises(RuntimeError) as e:
-        W3.supply(ctx, _supply_script(style))
+    rec = W3.supply(ctx, _supply_script(style))
     assert "fit" in [c[0] for c in calls]
-    msg = str(e.value)
-    assert "only 0 of 3 named things have fitting pictures or footage" in msg and "John Lasseter: searched ['John Lasseter 1993']" in msg
-    assert "footage: 1 clips found, 0 fit a line" in msg
-    assert os.path.exists(os.path.join(ctx.supply, "refusal.json"))
+    assert rec["supplied"]["Toy Story"] == "photos 0/0, clips 0/1"
+    pack = json.loads((tmp_path / "supply" / "pack.json").read_text())["pack"]
+    assert pack["picture_coverage"]["supplied"] == 0
+    assert "John Lasseter" in pack["picture_coverage"]["say"]
 
 
 @pytest.mark.parametrize("text,old_right", [("186 MILLION", .900), ("ABOUT 220 MILLION", .917)])

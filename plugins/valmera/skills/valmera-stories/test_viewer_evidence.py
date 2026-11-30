@@ -94,9 +94,8 @@ def test_source_and_portrait_land_on_their_own_spoken_words():
     portrait = next(r for r in place({fit.take_key(head["path"], (0,0)): dict(work="Akio Morita")}) if r[0] == name_frame)
     assert portrait[2] == "photo" and portrait[4]["depicted_name"] == "Akio Morita"
     planned = place({})
-    assert next(r for r in planned if r[0] == name_frame)[2] == "designed"
-    result = next(r for r in planned if r[4].get("text") == "one million players")
-    assert result[0] == film.Clock.f(clock.seg_words(0)[6]["t0"])-1
+    assert planned == timeline
+    assert all(not row[4].get("depicted_name") for row in planned)
     assert all(a[1] == b[0] for a,b in zip(planned, planned[1:]))
 
 

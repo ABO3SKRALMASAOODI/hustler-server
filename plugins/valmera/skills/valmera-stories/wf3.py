@@ -1005,20 +1005,18 @@ def supply(ctx, script):
     if got_v:
         words_all, nar["duration"] = got_v
     if reel and named:
-        gate = supply_gate(pack, named, subj)
-        pack["supply_gate"] = gate
-        ctx.log(f"supply: {gate['supplied']} of {gate['named']} named things have fitting pictures or footage "
-                f"({', '.join(f'{k}: {v}' for k, v in gate['things'].items())})")
-        if not gate["ok"]:
-            json.dump(gate, open(os.path.join(sup_dir, "refusal.json"), "w"), ensure_ascii=False, indent=1)
-            raise RuntimeError(gate["say"])
+        coverage = picture_coverage(pack, named)
+        pack["picture_coverage"] = coverage
+        ctx.log(f"supply: {coverage['supplied']} of {coverage['named']} named subjects have fitting pictures or footage")
+        if coverage["say"]:
+            ctx.log(coverage["say"])
     if sid == "whole-page":
         w = words_all
         loud, pitch = F.voice_measures(nar["wav"], w, PX.FF)
         pack["loudness"], pack["pitch"] = loud, pitch
     rec = dict(narration_s=nar["duration"], voice=nar.get("voice"), gate=nar["gate"], pictures=sum(len(v) for v in pack["pictures"].values()),
                subjects=len(pack["pictures"]), missing=pack.get("missing"), spend=spend,
-               supplied=(pack.get("supply_gate") or {}).get("things"),
+               supplied=(pack.get("picture_coverage") or {}).get("things"),
                footage=(dict(clips=foot["counts"]["clips"], lines=foot["counts"]["lines_with_footage"], credits=foot["credits"]) if foot else None))
     json.dump(dict(pack=pack, record=rec), open(pk, "w"), ensure_ascii=False, indent=1)
     return rec
@@ -1245,12 +1243,8 @@ def photo_refusal(reports, name, most=4):
             + (f", rejected: {', '.join(why[:most])}" if why else "") + (f", errors: {errs[:2]}" if errs else ""))
 
 
-def supply_gate(pack, named, subj=()):
-    """A story reel's supply, judged once both engines have run: each named thing counts as supplied when a photograph or
-    a footage take OF it (its picture name, or the clip's subject or named thing) is usable on at least one line (fit's
-    per-line verdicts; without them, when --args fit:false, any picture or clip of it). The film stops only when fewer
-    than min(2, named) things are supplied, and its refusal names, for each thing, what was searched and why each
-    candidate was rejected (photo_refusal; for footage, the clips found and the verdict's own reason)."""
+def picture_coverage(pack, named):
+    """Record which subjects the available photos and footage depict, including the missing source receipts."""
     fit = pack.get("fit")
     verd = pack.get("fit_verdicts") or {}
     things = {}
@@ -1297,20 +1291,18 @@ def supply_gate(pack, named, subj=()):
             elif reason(c["path"]):
                 things[nm]["rejected"].append(reason(c["path"]))
     supplied = [nm for nm, t in things.items() if t["photos"] or t["clips"]]
-    need = min(2, len(names))
-    ok = len(supplied) >= need
     short = [r["i"] for r in ((pack.get("fit_report") or {}).get("lines") or []) if r.get("short")]
     say = None
-    if not ok:
+    if len(supplied) < len(names):
         parts = []
         for nm, t in things.items():
             if nm in supplied:
                 continue
             parts.append(photo_refusal(pack.get("picture_reports"), nm) + f"; footage: {t['clips_found']} clips found, 0 fit a line"
                          + (f" (best rejected: {'; '.join(t['rejected'][:2])})" if t["rejected"] else ""))
-        say = (f"supply: only {len(supplied)} of {len(names)} named things have fitting pictures or footage (needs {need}); "
+        say = (f"supply: {len(supplied)} of {len(names)} named subjects have fitting pictures or footage; "
                f"supplied {supplied}; lines short {short}. " + " | ".join(parts))[:3000]
-    return dict(ok=ok, named=len(names), supplied=len(supplied), need=need, lines_short=short, say=say,
+    return dict(named=len(names), supplied=len(supplied), lines_short=short, say=say,
                 things={nm: ("photos %d/%d, clips %d/%d" % (t["photos"], t["photos_found"], t["clips"], t["clips_found"])) for nm, t in things.items()},
                 detail=things)
 

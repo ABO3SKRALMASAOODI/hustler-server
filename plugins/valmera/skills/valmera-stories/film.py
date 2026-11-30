@@ -119,8 +119,13 @@ class Clock:
 
     def __init__(self, words_json, script):
         d = json.load(open(words_json)) if isinstance(words_json, str) else words_json
-        self.words = [dict(w=w["w"], t0=float(w["start"]) + LEAD_F / FPS, t1=float(w["end"]) + LEAD_F / FPS, seg=int(w.get("seg", 0)))
-                      for w in d["words"]]
+        self.words = []
+        for w in d["words"]:
+            # Some reader clocks share a measured interval across several tokens and
+            # encode the conjunction with its endpoints reversed. Keep the same interval.
+            start, end = sorted((float(w["start"]), float(w["end"])))
+            self.words.append(dict(w=w["w"], t0=start + LEAD_F / FPS, t1=end + LEAD_F / FPS,
+                                   seg=int(w.get("seg", 0))))
         self.dur = float(d["duration"]) + LEAD_F / FPS
         self.nseg = len(script["segments"])
         self.segs = []
@@ -1191,6 +1196,10 @@ def display_words(P, clock, script, v, y, f_end, skip_text=(), ink="#FFFFFF", ac
                     end_word = next((w for w in ws[start:start + max((len(f) for f in forms), default=1) + 4]
                                      if norm_word(w["w"]) in tails), first)
                 b = min(f_end, max(a+1, Clock.f(end_word["t1"])))
+                if item.get("small"):
+                    # The spoken number anchors the card. Its printed qualifier also needs reading time.
+                    b = min(f_end, max(b, min(Clock.f(clock.segs[i][1]), a + round(figure_hold_s * FPS))))
+
             if out and out[-1][1] > a:          # never two at once: the one before yields
                 out[-1] = (out[-1][0], a, out[-1][2])
                 for layer in placed[-1]:
