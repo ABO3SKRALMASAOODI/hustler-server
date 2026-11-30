@@ -695,7 +695,7 @@ def test_verified_export_titles_fill_their_own_anchors_and_only_missing_lines_re
 
     def subjects(ctx, script, lines, context):
         assert lines == [0, 1, 2, 3]
-        return {3: [dict(name="crowd")]}, []
+        return {3: [dict(name="crowd", video_searches="queue", must_show=["crowd", "queue", "people in line"])]}, []
 
     monkeypatch.setattr(P, "footage_subjects", subjects)
     calls = []
@@ -714,6 +714,7 @@ def test_verified_export_titles_fill_their_own_anchors_and_only_missing_lines_re
     assert [lines for lines, _ in calls] == [[0, 1, 2, 3], [1, 2, 3]]
     assert all(options["optional"] for _, options in calls)
     assert calls[1][1]["avoid"] == [str(tmp_path / "footage/footage.json")]
+    assert request["script"]["named"][0]["video_searches"] == ["queue", "crowd", "people in line"]
     assert request["script"]["segments"][5]["pictures"] == []
     assert report["clips"] == report["lines"] == 2
     assert [r["clips"][0]["path"] for r in pack["footage"]] == [

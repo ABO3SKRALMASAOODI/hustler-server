@@ -2657,9 +2657,13 @@ def external_footage(ctx, script, pack, durs, anchors, reel_kw, spend):
     if foot and len(missing) > len(search_lines) / 2:
         # too little passed: once more with each subject as a plain thing to see (the writer's must_show can be too narrow)
         ctx.log(f"footage: {foot['counts']['lines_with_footage']} of {len(search_lines)} external-footage lines; searching again with plain subjects")
+        needed = {name for i in missing for name in fscript["script"]["segments"][i]["pictures"]}
         for n in fscript["script"].get("named") or []:
-            queries = n.get("video_searches") or []
-            n["video_searches"] = list(dict.fromkeys([*queries, n.get("must_show") or n["name"]]))
+            if n["name"] in needed:
+                queries = []
+                for value in (n.get("video_searches") or [], n.get("must_show") or n["name"]):
+                    queries.extend([value] if isinstance(value, str) else value)
+                n["video_searches"] = list(dict.fromkeys(q for q in queries if isinstance(q, str) and q.strip()))
         foot2 = chain.footage(ctx, fscript, durs, anchors=anchors, lines=missing, out_name="footage_plain", optional=True,
                               avoid=[os.path.join(sup_dir, "footage", "footage.json")], **W3.footage_kw(reel_kw))
         if foot2:
