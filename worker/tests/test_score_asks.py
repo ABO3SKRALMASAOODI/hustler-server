@@ -814,3 +814,8 @@ def test_saved_film_gets_a_delivery_reply_from_rendered_facts(monkeypatch):
     reply = asks.true_reply(NS(), {"lang":"pt","asks":[{"id":"a1","said":"B-roll"}]}, outcome,
                             "I stopped because the edit was no longer making progress.", delivery_summary=True)
     assert reply == "Coloquei 24 imagens no vídeo."
+
+def test_open_artistic_brief_is_checked_against_the_quoted_outcome():
+    ask = {"want": "kinetic titles", "pass": "titles at phrase turns", "where": "across the film"}
+    assert "titles at phrase turns" in asks._check_target(ask)
+    assert "kinetic titles" not in asks._check_target(dict(ask, creative_direction=True))

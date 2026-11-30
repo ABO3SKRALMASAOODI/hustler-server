@@ -464,9 +464,10 @@ LEDGER_SCHEMA = {
                   "description": "The picture shape of the film this request delivers when start is upload. first_cut when they ask for a vertical or short-form social film (a short, a reel, a TikTok, a story) or name the first cut's shape; upload when they name their video's own shape, or want a long film of the upload (a full edit, a condensed talk, lecture or presentation, a film minutes long), where the upload's own frame keeps what is on screen (projected slides, a board, several people) whole. first_cut when start is current."},
         "asks": {"type": "array", "maxItems": 24, "items": {
             "type": "object", "additionalProperties": False,
-            "required": ["id", "said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices", "write_tool", "source_assets"],
+            "required": ["id", "said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices", "write_tool", "source_assets", "creative_direction"],
             "properties": {
                 "id": {"type": "string", "description": "a1, a2, ..."},
+                "creative_direction": {"type": "boolean", "description": "True for an open artistic result where the customer leaves the implementation to the editor, such as a change in energy or mood. A separately requested operation, asset, count, placement or preservation gets its own concrete ask with false."},
                 "source_assets": {"type": "array", "items": {"type": "string"},
                                   "description": "Exact uploaded asset keys that supply this ask. Inspect the labeled pictures and identify which shows the requested look. Empty if none."},
                 "devices": {"type": "array", "items": {"type": "string", "enum": ["flash", "zoom", "sfx"]},
@@ -498,6 +499,7 @@ The upload's shape, framing and displayed content can be preserved at a differen
 
 Read the contract alongside the customer's words. Resolve a short answer against the last question the editor asked. Account for each earlier ask in previous. Carry unfinished work through complaints, clarifications and track selections. Reopen a completed ask if the customer disputes the result. Drop an unfinished ask when the customer withdraws or supersedes it. Include every carried or reopened ask in asks. Distinguish the requested outcome from whatever happens to be on the timeline now.
 
+For creative_direction quote the specific customer phrase that describes the desired experience. Put your intended treatment in want as editorial direction. Its pass condition describes the experience of watching the film. Separate explicit customer prescriptions (particular devices, assets, timing or quantities) as concrete asks. Your own treatment choices can evolve after viewing the film.
 The customer's words supply every requested outcome and alternative. Keep the visual pass condition about the visual result. Inventory and available editing techniques inform how to produce that result. A lack of ready-made footage is not a customer condition. Use an available uploaded photograph when it supplies the requested on-screen look, and describe the result as an animated photograph if that is what was made.
 
 One ask per thing they really asked for, none invented, none merged away. A list of five wishes is five asks. Small talk, thanks and descriptions of the upload are not asks. What they asked to keep or avoid is an ask of kind keep. A question is an ask of kind answer. An ask with a condition and its alternative ("make X; if you can't, explain why and stop") is one ask: the alternative goes in its otherwise, never in an ask of its own, and when the alternative covers several asks each of them carries it. A qualifier of an ask (what is not enough, what it must look like, how long) is part of that ask's pass, not a keep of its own.
@@ -703,7 +705,7 @@ def settle(value, edl, usage=None, source_keys=()):
     for n, a in enumerate(value.get("asks") or [], 1):
         if not isinstance(a, dict):
             continue
-        a = {k: a.get(k) for k in ("said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices", "write_tool", "source_assets")}
+        a = {k: a.get(k) for k in ("said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices", "write_tool", "source_assets", "creative_direction")}
         a["source_assets"] = [key for key in (a.get("source_assets") or []) if key in source_keys]
         a["id"] = f"a{n}"
         a["kind"] = a["kind"] if a["kind"] in ("film", "change", "edit", "keep", "answer") else "edit"
@@ -1430,6 +1432,14 @@ def reply_bound(a):
     return a.get("kind") == "answer" or bool(a.get("otherwise"))
 
 
+def _check_target(ask):
+    if ask.get("creative_direction"):
+        return ("Artistic direction in the customer's own words. Describe where the rendered "
+                "film achieves that experience and where it falls short. The editor chooses "
+                "the treatment. Judge the effect of what is actually seen and heard across the span.")
+    return f"wants: {ask['want']}; passes when: {ask['pass']}; where: {ask['where']}"
+
+
 def check(ctx, ledger, reply_text, edl, preview=None, changes="", fixed=None):
     """Every ask, checked on what was rendered. Returns {asks: [{id, state, seen, line}], usage}.
     fixed: {ask id: row} already judged on this same film; those rows are kept as they are and only
@@ -1464,7 +1474,7 @@ def check(ctx, ledger, reply_text, edl, preview=None, changes="", fixed=None):
         content = [{"type": "text", "text": "\n".join([
             f"Customer's language: {ledger.get('lang') or 'en'}",
             "Asks:\n" + "\n".join(f"{a['id']} [{a['kind']}, check by {a['how']}] said: {json.dumps(a['said'], ensure_ascii=False)}; "
-                                  f"done means: {a['want']}; pass: {a['pass']}; where: {a['where']}"
+                                  + _check_target(a)
                                   + ("; compare with project uploads " + ", ".join(a["source_assets"]) if a.get("source_assets") else "")
                                   + (f"; otherwise (their alternative when it can't be done): {a['otherwise']}" if a.get("otherwise") else "")
                                   for a in todo),

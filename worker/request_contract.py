@@ -49,7 +49,7 @@ CONTRACT_SCHEMA = {
             "required": ["id", "description", "quote", "action", "lanes"],
             "properties": {
                 "id": {"type": "string"},
-                "description": {"type": "string"},
+                "description": {"type": "string", "description": "The requested outcome supported by the customer quotation. Include a particular technique only if the customer named or adopted it."},
                 "quote": {"type": "string"},
                 "action": {"type": "string", "enum": ["change", "preserve", "avoid", "inspect"]},
                 "lanes": {"type": "array", "description": (
@@ -89,6 +89,7 @@ question to answer. Review criteria are not requests to change the video. Use
 mode=edit only if actually asked to make changes, including review-and-fix.
 Record every substantive requested treatment, including animation, typography,
 layered compositions, topic-matched B-roll, timing, supplied assets and outputs.
+A broad direction about pace, mood or style asks for its visible or audible effect. Describe the outcome in its own words. The editor chooses how to achieve it. A creative route suggested by the editor, by the automatic first cut, or by you does not become another customer deliverable. If the customer named a specific technique as well, give that its own requirement.
 Group equivalent stylistic adjectives; do not invent work from descriptive or
 negative examples. Requirements are semantic, not a checklist of nouns.
 An internal recovery instruction identifies defects in previously authorized
