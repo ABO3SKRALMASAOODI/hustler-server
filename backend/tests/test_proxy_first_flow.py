@@ -142,6 +142,9 @@ def env(monkeypatch):
     monkeypatch.setattr(video.storage, "get_range", lambda k, n=64: b"\x00" * 4 + b"ftypisom")
     monkeypatch.setattr(video.storage, "content_matches_kind", lambda h, k: True)
     monkeypatch.setattr(video.storage, "complete_multipart", lambda *a: None)
+    # Unknown by default: no test reaches the network for a track list.
+    monkeypatch.setattr(video.mp4probe, "has_sound_of_key",
+                        lambda s, k, n=None: None)
     monkeypatch.setattr(video.storage, "PROXY_FIRST_UPLOADS", True)
     monkeypatch.setattr(storage, "PROXY_FIRST_UPLOADS", True)
     return cur
@@ -459,3 +462,49 @@ def app_ctx(monkeypatch):
     if fn is None:
         pytest.skip("original_upload_ready is not unwrappable")
     return call
+
+
+# Ticket #77 (p6428, 30 Nov 2026): the browser proxy of a 13-minute OBS
+# recording came out with no sound while the original carried AAC stereo
+# voice; the project was indexed and edited silent. The landed original
+# re-indexes the project, the same repair as a duration drift.
+def _sound(proxy, original):
+    return lambda s, k, n=None: proxy if k.startswith("clientproxies/") else original
+
+
+def test_an_original_with_the_sound_its_proxy_lost_re_indexes(env, monkeypatch,
+                                                             app_ctx):
+    aid = _pending_asset(env)
+    monkeypatch.setattr(video.mp4probe, "duration_of_key", lambda s, k, n: 355.0)
+    monkeypatch.setattr(video.mp4probe, "has_sound_of_key", _sound(False, True))
+    body, status = app_ctx(aid)
+    assert status == 200
+    assert body["reindexing"] is True
+    assert env.assets[aid]["meta"]["proxy_lost_sound"] is True
+    assert len(env.enqueued) == 1
+    assert env.enqueued[0]["payload"].get("client_proxy_key") is None
+    assert env.enqueued[0]["payload"]["reindex"] is True
+
+
+def test_a_silent_original_behind_a_silent_proxy_is_adopted(env, monkeypatch,
+                                                            app_ctx):
+    aid = _pending_asset(env)
+    monkeypatch.setattr(video.mp4probe, "duration_of_key", lambda s, k, n: 355.0)
+    monkeypatch.setattr(video.mp4probe, "has_sound_of_key", _sound(False, False))
+    body, status = app_ctx(aid)
+    assert status == 200
+    assert body.get("reindexing") is None
+    assert not env.enqueued
+
+
+def test_a_proxy_with_sound_never_probes_the_original(env, monkeypatch, app_ctx):
+    aid = _pending_asset(env)
+    asked = []
+    monkeypatch.setattr(video.mp4probe, "duration_of_key", lambda s, k, n: 355.0)
+    monkeypatch.setattr(video.mp4probe, "has_sound_of_key",
+                        lambda s, k, n=None: asked.append(k) or True)
+    body, status = app_ctx(aid)
+    assert status == 200
+    assert body.get("reindexing") is None
+    assert asked == ["clientproxies/5/p.mp4"]
+    assert not env.enqueued

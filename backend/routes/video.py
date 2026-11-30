@@ -4014,12 +4014,23 @@ def _original_ready(user_id, project_id, data):
         if actual and abs(actual - float(claimed)) > _ORIGINAL_DRIFT_TOLERANCE_S:
             drift = {"claimed_s": round(float(claimed), 2),
                      "actual_s": round(actual, 2)}
+    # Ticket #77 (p6428): the browser's proxy can come out with no sound
+    # while the original has it (a browser with an AAC decoder but no AAC
+    # encoder). The project was indexed and edited silent. The original's own
+    # boxes settle it in a few ranged reads; when it has the sound the proxy
+    # lost, re-index from the original, the same repair as a duration drift.
+    lost_sound = False
+    proxy_key = (a.get("meta") or {}).get("client_proxy_key")
+    if proxy_key and mp4probe.has_sound_of_key(storage, proxy_key) is False:
+        lost_sound = mp4probe.has_sound_of_key(storage, key, nbytes) is True
 
     with vdb() as conn:
         cur = conn.cursor()
         patch = {"upload_state": "ready", "upload_progress": 1.0}
         if drift:
             patch["duration_drift"] = drift
+        if lost_sound:
+            patch["proxy_lost_sound"] = True
         cur.execute("""UPDATE assets SET bytes = %s, meta = meta || %s
                        WHERE id = %s""", (nbytes, Json(patch), asset_id))
         # Shorts (round 99): generated clips share this object BY KEY, and a
@@ -4063,7 +4074,7 @@ def _original_ready(user_id, project_id, data):
                 print(f"[uploads] project {project_id}: original landed — "
                       f"released {released} deferred short export(s)",
                       flush=True)
-        if drift and not account_gated:
+        if (drift or lost_sound) and not account_gated:
             # Re-index from the ORIGINAL. No client_proxy_key on the payload,
             # so the indexer takes the ordinary trusted path — which is the
             # same self-healing rule the worker already applies whenever the
@@ -4073,19 +4084,22 @@ def _original_ready(user_id, project_id, data):
             owner = cur.fetchone()
             _enqueue(cur, project_id, owner["user_id"], "index",
                      {"asset_id": asset_id, "reindex": True})
-            print(f"[uploads] project {project_id}: original is "
-                  f"{drift['actual_s']}s but the browser claimed "
-                  f"{drift['claimed_s']}s — re-indexing from the original",
-                  flush=True)
+            why = (f"original is {drift['actual_s']}s but the browser "
+                   f"claimed {drift['claimed_s']}s" if drift else
+                   "the browser's proxy lost the original's sound")
+            print(f"[uploads] project {project_id}: {why} — re-indexing "
+                  f"from the original", flush=True)
 
     record_client_event(user_id, project_id, "upload_original_ready", detail={
-        "bytes": nbytes, **({"duration_drift": drift} if drift else {})},
+        "bytes": nbytes, **({"duration_drift": drift} if drift else {}),
+        **({"proxy_lost_sound": True} if lost_sound else {})},
         origin="server")
     return jsonify({"asset_id": asset_id, "upload_state": "ready",
                     "bytes": nbytes,
                     "subscribe_gated": account_gated,
                     **({"reindexing": True}
-                       if drift and not account_gated else {})}), 200
+                       if (drift or lost_sound) and not account_gated
+                       else {})}), 200
 
 
 # ------------------------------------------------------------------ #

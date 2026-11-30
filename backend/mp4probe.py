@@ -127,6 +127,90 @@ def duration_of_key(storage, key, total_bytes):
         return None
 
 
+# ── Does this file carry sound? ──────────────────────────────────────────────
+#
+# Ticket #77 (p6428, 30 Nov 2026): a browser that decodes AAC but cannot
+# encode it built a proxy with NO audio track from a 13-minute OBS recording
+# whose AAC stereo voice was there all along. The whole project was then
+# indexed and edited silent ("where is my voice on the video?"). When the
+# original lands, its own boxes say whether it has sound: each `trak` names
+# its kind in `mdia/hdlr`, and a sound track's handler is `soun`. Walked by
+# header, like the duration, so a 10 GB original costs a few dozen small reads.
+_SOUND = b"soun"
+_HDLR_TYPE_AT = 8        # hdlr payload: version+flags(4), pre_defined(4), type
+
+
+def _children(fetch, start, end):
+    """(offset, size, type, header_len) of each box between start and end."""
+    out = []
+    offset = start
+    for _ in range(_WALK_CHILDREN):
+        if offset + _HEADER > end:
+            break
+        head = fetch(offset, 16)
+        parsed = _parse_header(head or b"")
+        if not parsed:
+            return None
+        size, btype, hlen = parsed
+        if size == 0:
+            size = end - offset
+        if size < hlen or offset + size > end:
+            return None
+        out.append((offset, size, btype, hlen))
+        offset += size
+    return out
+
+
+_WALK_CHILDREN = 256
+
+
+def track_kinds(fetch, total_bytes):
+    """Set of handler types (b"vide", b"soun", ...) of the file's tracks, or
+    None when the header cannot be read. Fails open like everything here."""
+    if not total_bytes or total_bytes < _HEADER:
+        return None
+    top = _children(fetch, 0, total_bytes)
+    if not top:
+        return None
+    moov = next((b for b in top if b[2] == b"moov"), None)
+    if not moov:
+        return None
+    kinds = set()
+    off, size, _, hlen = moov
+    for t_off, t_size, t_type, t_hlen in _children(fetch, off + hlen, off + size) or []:
+        if t_type != b"trak":
+            continue
+        for m_off, m_size, m_type, m_hlen in _children(
+                fetch, t_off + t_hlen, t_off + t_size) or []:
+            if m_type != b"mdia":
+                continue
+            for h_off, h_size, h_type, h_hlen in _children(
+                    fetch, m_off + m_hlen, m_off + m_size) or []:
+                if h_type == b"hdlr":
+                    body = fetch(h_off + h_hlen, _HDLR_TYPE_AT + 4)
+                    if body and len(body) >= _HDLR_TYPE_AT + 4:
+                        kinds.add(bytes(body[_HDLR_TYPE_AT:_HDLR_TYPE_AT + 4]))
+    return kinds
+
+
+def has_sound_of_key(storage, key, total_bytes=None):
+    """True/False: does the object carry a sound track. None when unknown."""
+    def fetch(off, length):
+        try:
+            return storage.get_range_at(key, off, length)
+        except Exception:
+            return None
+    try:
+        if total_bytes is None:
+            total_bytes = storage.head_bytes(key)
+        kinds = track_kinds(fetch, total_bytes)
+    except Exception:
+        return None
+    if not kinds:
+        return None
+    return _SOUND in kinds
+
+
 # ── Is this file finished? ───────────────────────────────────────────────────
 #
 # Without `moov` an MP4 cannot open, and re-reading it changes nothing. A file
