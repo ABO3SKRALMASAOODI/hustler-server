@@ -166,13 +166,21 @@ def test_cli_topic_reaches_both_screenplay_writers_after_checkpoint(tmp_path, mo
     assert state["args"]["line"] == topic
 
     (run / "dossier.json").write_text(json.dumps(dict(dossier=dict(facts=[]), verify=dict(verified=25, total=25))))
-    draft = dict(title="A discovery", chapters=[], segments=[dict(say="A discovery.", facts=[],
+    draft = dict(title="A discovery", chapters=[dict(id="c1", title="Discovery")], segments=[dict(chapter="c1", say="A discovery.", facts=[],
                  visual_beats=[dict(word_start=0, archive_ids=["v1"])])])
     prompts = {}
     def write(system, content, **kw):
         prompts[kw["what"]] = content
         return json.dumps(draft), {}
 
+    monkeypatch.setattr(wf4.story.writer, "ask", lambda *args, **kwargs: ('{"minutes":[12,16,20]}', {}))
+    def planner(kind, idea, evidence):
+        assert evidence["brief"] == topic
+        return dict(chain="A discovery.", hook_word="discovery", meaning_line="A discovery.",
+                    beats=dict(hook=0, setback=0, turn=0, payoff=0, meaning=0, coda=0),
+                    sheet=[dict(action="A discovery.", facts=[], role="hook", link="", job="introduce",
+                                plant="", pays="", display="")]), {}
+    monkeypatch.setattr(wf4.story.story_chain, "plan", planner)
     monkeypatch.setattr(wf4.story.writer, "ask_web", write)
     monkeypatch.setattr(wf4.story, "check_script", lambda *a: dict(ok=True, words=1, segments=1, problems=[]))
     monkeypatch.setattr(sys, "argv", [cli[0], "run", *cli[1:], "--resume", run.name, "--until", "script"])
@@ -184,12 +192,14 @@ def test_cli_topic_reaches_both_screenplay_writers_after_checkpoint(tmp_path, mo
     (archive / "additional-facts.json").write_text('{"facts":[]}')
     def conform(system, content, **kw):
         prompts[kw["what"]] = content
+        if kw["what"] == "WF4 sourced story development":
+            return json.dumps(dict(additions=[])), {}
         if kw["what"] == "WF4 conformed screenplay fact audit":
             return '{"faithful":true}', {}
         return json.dumps(dict(script=draft, why="fixture")), dict(stop="completed")
 
     monkeypatch.setattr(wf4.story.writer, "ask", conform)
-    clip = dict(seconds=3, source=dict(title="Lab tape"))
+    clip = dict(seconds=3, source=dict(title="Lab tape", url="https://example.org/lab-tape"))
     archive_script.propose(ctx, script, [dict(id="v1", usable=True, visible="equipment", form="video",
                                               real_moving_footage=True, clip=clip, limitations=[])])
     for stage in ("write", "WF4 archive-conformed screenplay"):

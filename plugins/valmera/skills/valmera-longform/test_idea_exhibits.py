@@ -40,6 +40,8 @@ def test_resume_mixed_evidence_into_script_and_supply(tmp_path, monkeypatch):
     ledger.write_text(json.dumps(dict(ideas=[idea], probes=[idea['supply']], usage={'web_searches':2})))
     before = ledger.read_bytes()
     def extract(system, content, **kw):
+        if kw.get("what") == "WF4 running time":
+            return json.dumps(dict(minutes=None)), {}
         assert output in content and quote in content
         rows = [('Certification', url, quote), ('Comparison result', log_url, output),
                 ('Other document', url, 'This passage was invented.'), ('Speaker', url, quote),

@@ -203,7 +203,7 @@ def test_coverage_repair_searches_missing_words_with_context_verification(tmp_pa
     monkeypatch.setattr(C,'narrated',lambda *a:dict(gate=dict(wer=0)))
     monkeypatch.setattr(archive_visual,'prepare',lambda *a:None)
     def uncovered(*a):
-        raise C.CoverageError([dict(seg=0,seconds=1.8,heard='Then the wing sprang open.',words=sentence)])
+        raise C.CoverageError([dict(seg=0,start=1.2,end=3.0,seconds=1.8,heard='Then the wing sprang open.',words=sentence)])
     monkeypatch.setattr(C,'schedule',uncovered)
     continued=[]
     monkeypatch.setattr(timeline_repair,'continue_still',lambda *a:continued.append(a[3]) or False)
