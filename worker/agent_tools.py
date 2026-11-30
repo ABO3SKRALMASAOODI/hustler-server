@@ -9617,8 +9617,16 @@ def _set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
             except Exception:
                 track_notes = []
     edl = dict(ctx.latest_edl()["json"])
-    if edl.get("canvas") and not edl.get("keep") and frame.ratio in CANVAS_DIMS:
-        width, height = CANVAS_DIMS[frame.ratio]
+    if _photo_programme(edl):
+        if frame.ratio == "source":
+            from timeline import program_blocks
+            first = program_blocks(edl)[0]
+            asset = ctx.db.run(dbx.asset_by_key, ctx.project_id, first["asset_key"]) or {}
+            width = int(asset.get("width") or edl["canvas"]["width"])
+            height = int(asset.get("height") or edl["canvas"]["height"])
+            width, height = renderer.frame_dims(width, height, "source")
+        else:
+            width, height = CANVAS_DIMS[frame.ratio]
         edl["canvas"] = dict(edl["canvas"], width=width, height=height)
         edl["inserts"] = [dict(i, fit=frame.mode) for i in edl.get("inserts", [])]
         return ctx.write_edl(edl, f"canvas set to {frame.ratio}, pictures {frame.mode}")
