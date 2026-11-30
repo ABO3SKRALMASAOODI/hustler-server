@@ -36,10 +36,12 @@ class LanguageEvidence(dict):
         except Exception as exc:
             self["preference_unavailable"] = type(exc).__name__
             return None
-        messages = [row["content"] for row in history if row.get("role") == "user" and row.get("content")]
+        messages = [{"scope": "this recording" if row.get("current_project", True) else "other recording",
+                     "text": row["content"]} for row in history if row.get("role") == "user" and row.get("content")]
         if not messages:
             return None
-        script = script_preference(history)
+        local = [r for r in history if r.get("current_project", True)]
+        script = script_preference(local) or script_preference(history)
         if candidates[0] in ("hi", "ur") and script in candidates:
             self.update(script_preference=script, preference_source="account_writing_system")
             return script
@@ -47,7 +49,8 @@ class LanguageEvidence(dict):
         answer = llm.ask_text(
             "Read the quoted customer's language directions. Among the acoustic candidates, which "
             "language does the customer identify for this recording's speech, captions or on-screen "
-            "wording? Use an explicitly named language even when the direction is written in another "
+            "wording? Other recordings are only evidence of a stated account-wide preference. A direction "
+            "for another film is not a direction for this one. Use a named language even when written in another "
             "script. A translation target alone does not identify the spoken language. Return one "
             "candidate ISO code, or und when there is no evidence.",
             json.dumps({"candidates": candidates, "customer_messages": messages}, ensure_ascii=False),

@@ -3904,7 +3904,7 @@ def add_index_greet(conn, session_id, content, meta, greet_key):
 def recording_language_messages(conn, project_id):
     """Only this owner's language evidence, prioritising the recording's own project."""
     with conn.cursor() as cur:
-        cur.execute("""SELECT m.role, m.content FROM projects target
+        cur.execute("""SELECT m.role, m.content, (p.id = target.id) AS current_project FROM projects target
                        JOIN projects p ON p.user_id = target.user_id
                        JOIN chat_messages m ON m.session_id = p.chat_session_id
                        WHERE target.id = %s AND m.role = 'user'
