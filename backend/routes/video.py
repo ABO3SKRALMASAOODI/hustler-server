@@ -5829,6 +5829,34 @@ def _split_insert(edl, tl, at):
                  f"({head}s + {tail}s)")
 
 
+def _text_group(text_id):
+    """The engine group a film-engine text belongs to: tx.b05.chip.t ->
+    b05.chip, tx.b04.big.0 -> b04.big. None for any other text."""
+    tid = str(text_id or "")
+    if not tid.startswith("tx.") or tid.startswith("tx.cap."):
+        return None
+    rest = tid[3:]
+    return rest.rsplit(".", 1)[0] if "." in rest else None
+
+
+def _text_backing_ids(edl, removed_id):
+    """Ids of the overlays that exist only to back the words of the group
+    `removed_id` belonged to (the chip's plate card, its pieces across cuts,
+    the title's pool), when no words of that group are left in `edl`."""
+    group = _text_group(removed_id)
+    if not group:
+        return set()
+    if any(_text_group(t.get("id")) == group for t in (edl.get("texts") or [])):
+        return set()
+    card = f"cd.{group}"
+    out = set()
+    for o in edl.get("overlays") or []:
+        oid = str(o.get("id") or "")
+        if oid == card or oid.startswith(card + ".j") or oid == f"pl.{group}.pool":
+            out.add(oid)
+    return out
+
+
 def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
                   speech_spans=None):
     """Apply one UI operation to an EDL dict. Returns (new_edl, desc) or
@@ -6173,6 +6201,18 @@ def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
         edl["texts"] = [t for t in before if t.get("id") != args.get("id")]
         if len(edl["texts"]) == len(before):
             return edl, "text already gone"
+        # The words' own backing goes with them. The film engine draws a
+        # label's white plate and a title's dark pool as separate image
+        # overlays (cd.<group>, pl.<group>.pool) beside its words
+        # (tx.<group>.<n>); deleting only the words left empty plates in the
+        # film (#2162, p6459). Once no words of that group remain, its
+        # backing layers are removed too.
+        gone = _text_backing_ids(edl, args.get("id"))
+        if gone:
+            edl["overlays"] = [o for o in (edl.get("overlays") or [])
+                               if o.get("id") not in gone]
+            return edl, (f"removed text {args.get('id')} and the plate "
+                         f"behind it")
         return edl, f"removed text {args.get('id')}"
 
     if op == "insert_media":
