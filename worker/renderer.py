@@ -9770,9 +9770,12 @@ def fitted_window_share(edl, video, width, height, fps, duration):
     zooms = (edl.get("effects") or {}).get("zooms") or []
     frame = edl.get("frame") or {}
     # Paint only opaque full-frame picture layers, in their actual stacking order.
+    # A cover or source_blur layer fills the canvas whatever its `scale`
+    # (render_edl sizes it to the frame and reads scale only for a PIP), so
+    # scale never decides whether it hides the base picture's margin.
     ratios = [aspect if frame.get("mode") == "pad_blur" else None] * count
     for o in sorted(edl.get("overlays") or [], key=lambda o: o.get("z_index") or 0):
-        if o.get("fit") not in {"cover", "source_blur"} or o.get("scale") not in (None, 1.):
+        if o.get("fit") not in {"cover", "source_blur"}:
             continue
         opacity = o.get("opacity")
         if opacity is not None and (not isinstance(opacity, numbers.Real) or opacity < .98):
