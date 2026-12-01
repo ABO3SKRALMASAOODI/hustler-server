@@ -1003,10 +1003,26 @@ def window_edl(edl, tl, w0, w1, keep_audio=False, fps=None,
             music.append(shifted)
         e["music"] = music
         sfx = []
+        from schemas import program_duration
+        piece_program = program_duration({
+            "keep": [[round(float(s), 2), round(float(t), 2)]
+                     for s, t in e.get("keep") or []],
+            "speed": e.get("speed") or [],
+            "inserts": e.get("inserts") or []})
         for item in e.get("sfx") or []:
             at = float(item.get("at") or 0.0)
             if w0 - 0.001 <= at < w1 - 0.001:
-                sfx.append(dict(item, at=round(at - w0, 3)))
+                local = round(at - w0, 3)
+                # Times canonicalize to centiseconds. A sound a few ms inside
+                # the window (1.326 in a 1.3314 s piece) rounds ONTO the
+                # piece's end, where it would play for under 5 ms, and
+                # validate_edl failed the whole proof on it (#2148, job
+                # 141250: "sfx[0].at 1.33 is past the end of the program
+                # (1.33s)"). Leave that sliver out of the proof piece,
+                # measured as validate_edl measures the piece.
+                if round(local, 2) > piece_program - 0.001:
+                    continue
+                sfx.append(dict(item, at=local))
                 continue
             # A library recording starts early so its peak HITS on time: one
             # whose hit falls in the window keeps its hit, skipping the

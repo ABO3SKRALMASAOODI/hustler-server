@@ -69,3 +69,24 @@ def test_proof_window_left_clip_moves_the_curve_clock():
     assert abs(first_v - CHIP[11]["v"]) < 1e-3     # the t=0.5 keyframe
     times = _times(ov["scale"])
     assert times == sorted(set(times)) and times[-1] <= ov["duration_s"]
+
+
+def test_sound_inside_a_proof_window_never_rounds_past_its_end():
+    """#2148 (job 141250): 'sfx[0].at 1.33 is past the end of the program
+    (1.33s)'. A sound a few ms inside a proof window rounded to centiseconds
+    onto the window's end and failed the proof. Sweep the class."""
+    kept = 0
+    for at_ms in range(1300, 1340):
+        for w1_ms in range(1330, 1345):
+            edl = validate_edl({"keep": [[0.0, 10.0]], "sfx": [{
+                "id": "s1", "storage_key": "sfx/x.mp3",
+                "at": at_ms / 1000}]}, 10.0).model_dump()
+            tl = Timeline(edl["keep"], [], [])
+            w = window_edl(edl, tl, 0.0, w1_ms / 1000 + 0.0004,
+                           keep_audio=True, fps=30.0, render_fragment=True)
+            if not w.get("sfx"):
+                continue
+            kept += 1
+            out = validate_edl(w, 10.0, render_fragment=True)
+            assert abs(out.sfx[0].at - at_ms / 1000) < 1 / 30   # within a frame
+    assert kept > 400
