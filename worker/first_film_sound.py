@@ -13,32 +13,64 @@ RELATIVE_DB = {'hero': 0.0, 'accent': -2.0, 'body': -3.0, 'tick': -6.0}
 BACKGROUND_DB = {'hero': 10.0, 'accent': 8.0, 'body': 7.0, 'tick': 6.0}
 
 
+# Programme samples fed to the leveller probe and gained per chunk: a whole
+# 48-min programme as one bytes copy plus a float64 gain curve was 1.1 GB of
+# the 3.1 GB that killed every first cut of p6466 on its 2 GiB slot (#2174).
+CHUNK_FRAMES = 1 << 20
+
+
 def renderer_source(signal, rate):
     """Predict the renderer's source leveller, before the cue mix.
 
     Its local gain can differ from a film-wide loudness shift by >10 dB.
     Measure stereo exactly as the renderer does, then use the same knots.
     The temporary metadata belongs to the worker's run-local TMPDIR.
+    The programme streams to the probe and is gained chunk by chunk, so the
+    only full-length array made here is the mono voice it returns.
     """
     import pathlib
     import subprocess
     import tempfile
+    import time
     import dialogue_level
     x = np.asarray(signal, np.float32)
     if x.ndim == 1:
         x = x[:, None]
+    # 20 s held a short film; a long programme needs time in proportion.
+    timeout = 20.0 + len(x) / float(rate) / 20.0
     with tempfile.TemporaryDirectory(prefix='first-film-level-') as temp:
         path = pathlib.Path(temp) / 'levels.txt'
-        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'f32le', '-ar', str(rate),
-                        '-ac', str(x.shape[1]), '-i', 'pipe:0', '-af',
-                        dialogue_level.probe_chain(str(path)), '-f', 'null', '-'],
-                       input=x.tobytes(), capture_output=True, check=True, timeout=20)
+        proc = subprocess.Popen(['ffmpeg', '-v', 'error', '-f', 'f32le', '-ar', str(rate),
+                                 '-ac', str(x.shape[1]), '-i', 'pipe:0', '-af',
+                                 dialogue_level.probe_chain(str(path)), '-f', 'null', '-'],
+                                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE)
+        deadline = time.monotonic() + timeout
+        try:
+            for i in range(0, len(x), CHUNK_FRAMES):
+                if time.monotonic() > deadline:
+                    raise subprocess.TimeoutExpired(proc.args, timeout)
+                proc.stdin.write(np.ascontiguousarray(x[i:i + CHUNK_FRAMES]).tobytes())
+            proc.stdin.close()
+            err = proc.stderr.read()
+            code = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        if code:
+            raise subprocess.CalledProcessError(code, proc.args, stderr=err)
         knots = dialogue_level.gain_knots(dialogue_level.parse_probe(path.read_text()))
-    if not knots:
-        return x.mean(axis=1), []
-    ts, gains = zip(*knots)
-    gain = np.interp(np.arange(len(x)) / rate, ts, gains)
-    return x.mean(axis=1) * 10 ** (gain / 20), knots
+    out = np.empty(len(x), np.float32)
+    if knots:
+        ts, gains = zip(*knots)
+    for i in range(0, len(x), CHUNK_FRAMES):
+        part = x[i:i + CHUNK_FRAMES].mean(axis=1)
+        if knots:
+            t = np.arange(i, i + len(part)) / float(rate)
+            part *= (10 ** (np.interp(t, ts, gains) / 20)).astype(np.float32)
+        out[i:i + len(part)] = part
+    return out, list(knots) if knots else []
 
 
 def peak_power(signal, rate, window_s=.2):

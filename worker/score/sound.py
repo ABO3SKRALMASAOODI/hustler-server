@@ -362,9 +362,47 @@ def allowance(cls, np10, dur_s, bed, delivery_tail_s=0.0):
 
 _pcm_cache = {}
 
+# A decode larger than this lives in a disk-backed map, never in the heap. A
+# 48-min upload's programme audio is 0.37 GB per stereo copy at the analysis
+# rate; capture_output plus .copy() held two copies, the spine buffer a third,
+# renderer_source's tobytes a fourth: 3.1 GB on a 2 GiB agent slot, and the
+# kernel killed every first cut of it (#2174, p6466, 1 Dec 2026). File-backed
+# pages are reclaimable, so the slot's limit bounds speed, not success.
+PCM_HEAP_BYTES = 32 << 20
+
+
+def _scratch(nbytes):
+    """An anonymous (already unlinked) scratch file for a large array, in the
+    run-local TMPDIR."""
+    import tempfile
+    fh = tempfile.TemporaryFile(prefix="pcm-")
+    if nbytes:
+        fh.truncate(nbytes)
+    return fh
+
+
+def _mapped(fh, shape, mode="c"):
+    """A plain ndarray over a disk-backed map of ``fh`` (copy-on-write by
+    default: callers may still write into it; their pages alone go to the
+    heap)."""
+    if not int(np.prod(shape)):
+        return np.zeros(shape, np.float32)
+    return np.memmap(fh, np.float32, mode=mode, shape=shape).view(np.ndarray)
+
+
+def zeros(shape):
+    """np.zeros(shape, float32), disk-backed when it is large (a programme
+    buffer as long as the upload)."""
+    nbytes = int(np.prod(shape)) * 4
+    if nbytes <= PCM_HEAP_BYTES:
+        return np.zeros(shape, np.float32)
+    with _scratch(nbytes) as fh:
+        return _mapped(fh, shape, mode="r+")
+
 
 def pcm(path, rate=SR, ch=2, t0=None, dur=None):
-    """Any file to float32 at `rate` (ch channels). Empty when it has no audio. Cached by path, mtime and cut."""
+    """Any file to float32 at `rate` (ch channels). Empty when it has no audio. Cached by path, mtime and cut.
+    ffmpeg writes straight to a scratch file; a long decode is mapped from it rather than read into the heap."""
     try:
         key = (path, os.path.getmtime(path), rate, ch, t0, dur)
     except OSError:
@@ -379,8 +417,15 @@ def pcm(path, rate=SR, ch=2, t0=None, dur=None):
         cmd += ["-t", f"{dur:.3f}"]
     cmd += ["-map", "0:a:0?", "-vn", "-ac", str(ch), "-ar", str(rate), "-f", "f32le", "pipe:1"]
     try:
-        r = subprocess.run(cmd, capture_output=True, timeout=600)
-        x = np.frombuffer(r.stdout, np.float32).reshape(-1, ch).copy()
+        with _scratch(0) as fh:
+            subprocess.run(cmd, stdout=fh, stderr=subprocess.DEVNULL, timeout=600)
+            size = os.fstat(fh.fileno()).st_size
+            frames = size // (4 * ch)
+            if frames * 4 * ch <= PCM_HEAP_BYTES:
+                fh.seek(0)
+                x = np.fromfile(fh, np.float32, frames * ch).reshape(-1, ch)
+            else:
+                x = _mapped(fh, (frames, ch))
     except (OSError, subprocess.SubprocessError, ValueError):
         x = np.zeros((0, ch), np.float32)
     if len(_pcm_cache) > 48:
@@ -400,7 +445,7 @@ def sample_pcm(sid, rate=AR):
 def spine_audio(spine, fps, src, n, rate=AR, ch=1):
     """The programme's own sound: the spine in programme order (L1 spine entries {f: [a, b], src: [s0, s1]})."""
     a = pcm(src, rate, ch) if src and os.path.exists(src) else np.zeros((0, ch), np.float32)
-    out = np.zeros((n, ch), np.float32)
+    out = zeros((n, ch))
     if not len(a):
         return out
     for e in spine or []:

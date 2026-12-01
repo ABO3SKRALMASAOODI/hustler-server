@@ -370,7 +370,9 @@ def _stopped_uploads(cur, since, now, p):
     assembled, and the second was filed as a stop and paged). Only a row about
     this file ends it: another file
     landing or failing in the project says nothing about this one. A row with no
-    size cannot be told apart, so it counts."""
+    size cannot be told apart, so it counts. The same file (same size, same
+    customer) landing in another project ends it as well: the customer moved
+    it there and it arrived (#1355, 1 Dec)."""
     q = dict(p, kinds=list(UPLOAD_ALIVE_KINDS),
              silent_from=_naive(since - UPLOAD_SILENT_AFTER),
              silent_to=_naive(now - UPLOAD_SILENT_AFTER))
@@ -394,8 +396,17 @@ def _stopped_uploads(cur, since, now, p):
            AND EXISTS (SELECT 1 FROM projects pr WHERE pr.id = last.project_id)
            AND NOT EXISTS (
                  SELECT 1 FROM client_events done
-                  WHERE done.project_id = last.project_id
-                    AND done.user_id = last.user_id
+                  WHERE done.user_id = last.user_id
+                    -- The same file landing in another of the customer's
+                    -- projects ends it too: the customer moved it there and it
+                    -- arrived (#1355, 1 Dec: user 2820 left p6382 mid-transfer
+                    -- for a new project, re-picked the same 2,273,721,418-byte
+                    -- file, and it landed there 14 min later).
+                    AND (done.project_id = last.project_id
+                         OR (done.project_id IS NOT NULL
+                             AND done.detail->>'bytes' IS NOT NULL
+                             AND done.detail->>'bytes' = last.detail->>'bytes'
+                             AND done.kind <> 'upload_failed'))
                     -- Since this transfer began, not since its last beat: a
                     -- beat the page sent as the parts finished can be recorded
                     -- after the server's own landing row (#401, 14 Nov: landed

@@ -165,3 +165,36 @@ def test_audio_handler_reads_only_track_headers(handlers, want):
         return obj[start:start+size]
     assert mp4probe.audio_of_key(SimpleNamespace(get_range_at=read), "movie", len(obj)) is want
     assert sum(calls) < 256
+
+
+# Ticket #77: which kinds of track a file carries, read from mdia/hdlr.
+def _box(t, body=b""):
+    import struct as _s
+    return _s.pack(">I", 8 + len(body)) + t + body
+
+
+def _trak(kind):
+    hdlr = _box(b"hdlr", b"\x00" * 8 + kind + b"\x00" * 12)
+    return _box(b"trak", _box(b"tkhd", b"\x00" * 20) + _box(b"mdia",
+                _box(b"mdhd", b"\x00" * 24) + hdlr))
+
+
+def _kinds(data):
+    return mp4probe.track_kinds(lambda off, n: data[off:off + n], len(data))
+
+
+def test_track_kinds_reads_each_traks_handler_after_a_big_mdat():
+    data = (_box(b"ftyp", b"isom") + _box(b"mdat", b"\x00" * 5000)
+            + _box(b"moov", _box(b"mvhd", b"\x00" * 100)
+                   + _trak(b"vide") + _trak(b"soun")))
+    assert _kinds(data) == {b"vide", b"soun"}
+
+
+def test_a_proxy_without_sound_says_so():
+    data = _box(b"ftyp", b"isom") + _box(b"moov", _trak(b"vide")) + _box(b"mdat")
+    assert _kinds(data) == {b"vide"}
+
+
+def test_track_kinds_fails_open_without_moov():
+    assert _kinds(_box(b"ftyp", b"isom") + _box(b"mdat", b"\x00" * 10)) is None
+    assert _kinds(b"") is None

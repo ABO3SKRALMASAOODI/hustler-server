@@ -4020,6 +4020,15 @@ def _original_ready(user_id, project_id, data):
         if actual and abs(actual - float(claimed)) > _ORIGINAL_DRIFT_TOLERANCE_S:
             drift = {"claimed_s": round(float(claimed), 2),
                      "actual_s": round(actual, 2)}
+    # Ticket #77 (p6428): the browser's proxy can come out with no sound
+    # while the original has it (a browser with an AAC decoder but no AAC
+    # encoder). The project was indexed and edited silent. The original's own
+    # boxes settle it in a few ranged reads; when it has the sound the proxy
+    # lost, re-index from the original, the same repair as a duration drift.
+    lost_sound = False
+    proxy_key = (a.get("meta") or {}).get("client_proxy_key")
+    if proxy_key and mp4probe.has_sound_of_key(storage, proxy_key) is False:
+        lost_sound = mp4probe.has_sound_of_key(storage, key, nbytes) is True
 
     with vdb() as conn:
         cur = conn.cursor()
@@ -4030,6 +4039,8 @@ def _original_ready(user_id, project_id, data):
                 patch["proxy_audio_repair"] = "indexed"
         if drift:
             patch["duration_drift"] = drift
+        if lost_sound:
+            patch["proxy_lost_sound"] = True
         cur.execute("""UPDATE assets SET bytes = %s, meta = meta || %s
                        WHERE id = %s""", (nbytes, Json(patch), asset_id))
         # Shorts (round 99): generated clips share this object BY KEY, and a
@@ -4078,7 +4089,7 @@ def _original_ready(user_id, project_id, data):
             cur.execute("""UPDATE assets SET meta = meta || '{"proxy_audio_repair":"queued"}'::jsonb
                            WHERE id=%s AND meta->>'proxy_audio_repair'='waiting' RETURNING id""", (asset_id,))
             repair_audio = bool(cur.fetchone())
-        if (drift or repair_audio) and not account_gated:
+        if (drift or repair_audio or lost_sound) and not account_gated:
             # Re-index from the ORIGINAL. No client_proxy_key on the payload,
             # so the indexer takes the ordinary trusted path — which is the
             # same self-healing rule the worker already applies whenever the
@@ -4089,16 +4100,22 @@ def _original_ready(user_id, project_id, data):
             _enqueue(cur, project_id, owner["user_id"], "index",
                      {"asset_id": asset_id, "reindex": True,
                       **({"repair_proxy_audio": True, "duration_drift": bool(drift)} if repair_audio else {})})
-            print(f"[uploads] project {project_id}: re-indexing the landed original", flush=True)
+            why = (f"original is {drift['actual_s']}s but the browser "
+                   f"claimed {drift['claimed_s']}s" if drift else
+                   "the browser's proxy lost the original's sound")
+            print(f"[uploads] project {project_id}: {why} — re-indexing "
+                  f"from the original", flush=True)
 
     record_client_event(user_id, project_id, "upload_original_ready", detail={
-        "bytes": nbytes, **({"duration_drift": drift} if drift else {})},
+        "bytes": nbytes, **({"duration_drift": drift} if drift else {}),
+        **({"proxy_lost_sound": True} if lost_sound else {})},
         origin="server")
     return jsonify({"asset_id": asset_id, "upload_state": "ready",
                     "bytes": nbytes,
                     "subscribe_gated": account_gated,
                     **({"reindexing": True}
-                       if (drift or repair_audio) and not account_gated else {})}), 200
+                       if (drift or repair_audio or lost_sound) and not account_gated
+                       else {})}), 200
 
 
 # ------------------------------------------------------------------ #
@@ -5828,6 +5845,34 @@ def _split_insert(edl, tl, at):
                  f"({head}s + {tail}s)")
 
 
+def _text_group(text_id):
+    """The engine group a film-engine text belongs to: tx.b05.chip.t ->
+    b05.chip, tx.b04.big.0 -> b04.big. None for any other text."""
+    tid = str(text_id or "")
+    if not tid.startswith("tx.") or tid.startswith("tx.cap."):
+        return None
+    rest = tid[3:]
+    return rest.rsplit(".", 1)[0] if "." in rest else None
+
+
+def _text_backing_ids(edl, removed_id):
+    """Ids of the overlays that exist only to back the words of the group
+    `removed_id` belonged to (the chip's plate card, its pieces across cuts,
+    the title's pool), when no words of that group are left in `edl`."""
+    group = _text_group(removed_id)
+    if not group:
+        return set()
+    if any(_text_group(t.get("id")) == group for t in (edl.get("texts") or [])):
+        return set()
+    card = f"cd.{group}"
+    out = set()
+    for o in edl.get("overlays") or []:
+        oid = str(o.get("id") or "")
+        if oid == card or oid.startswith(card + ".j") or oid == f"pl.{group}.pool":
+            out.add(oid)
+    return out
+
+
 def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
                   speech_spans=None):
     """Apply one UI operation to an EDL dict. Returns (new_edl, desc) or
@@ -6172,6 +6217,18 @@ def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
         edl["texts"] = [t for t in before if t.get("id") != args.get("id")]
         if len(edl["texts"]) == len(before):
             return edl, "text already gone"
+        # The words' own backing goes with them. The film engine draws a
+        # label's white plate and a title's dark pool as separate image
+        # overlays (cd.<group>, pl.<group>.pool) beside its words
+        # (tx.<group>.<n>); deleting only the words left empty plates in the
+        # film (#2162, p6459). Once no words of that group remain, its
+        # backing layers are removed too.
+        gone = _text_backing_ids(edl, args.get("id"))
+        if gone:
+            edl["overlays"] = [o for o in (edl.get("overlays") or [])
+                               if o.get("id") not in gone]
+            return edl, (f"removed text {args.get('id')} and the plate "
+                         f"behind it")
         return edl, f"removed text {args.get('id')}"
 
     if op == "insert_media":
