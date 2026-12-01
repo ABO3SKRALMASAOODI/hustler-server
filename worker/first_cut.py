@@ -2177,27 +2177,64 @@ def _await_first_cut_storyboard(ctx, worker_db):
     The Director reads its own frames, so a geometric false positive must
     not serialize its start behind a 50-second vision call. On fallback,
     join the same evidence the chain used to receive before project-ready.
-    Never turn a slow pending result into a different framing decision.
+
+    The wait never ends the First cut (P0 #76, p6497: a 37-min gameplay
+    upload's storyboard took 6.5 min; the Director and then the chain each
+    waited 120 s, raised "still pending" and the customer got no film). It
+    is one wait per turn (the Director and the chain share it), it stops as
+    soon as the analysis job that builds the storyboard is no longer live,
+    and after FIRST_CUT_STORYBOARD_WAIT_S the cut goes on without it: with
+    no storyboard the footage is framed as footage, never as a screen
+    (_screen_like), which is the framing it had before storyboards existed.
     """
     if not (ctx.index.get("visual_storyboard_pending") and dense_ui(ctx.index)):
         return
+    if getattr(ctx, "_storyboard_wait_done", False):
+        return
+    ctx._storyboard_wait_done = True
+    started = time.monotonic()
+
+    def _phase(**kv):
+        ctx.first_cut_phases = dict(getattr(ctx, "first_cut_phases", None) or {},
+                                    storyboard_wait_s=round(time.monotonic() - started, 3),
+                                    **kv)
+
     asset = worker_db.run(dbx.latest_asset, ctx.project_id, "original") or {}
     sha = asset.get("sha256")
     if not sha:
-        raise RuntimeError("The source storyboard has no index identity")
-    started = time.monotonic()
+        print("[first_cut] storyboard: no index identity, cutting without it",
+              flush=True)
+        _phase(storyboard_missing="no index identity")
+        return
+    limit = float(config.FIRST_CUT_STORYBOARD_WAIT_S)
     while True:
         row = worker_db.run(dbx.get_index_by_sha, sha) or {}
         fresh = row.get("json") or {}
         if fresh and not fresh.get("visual_storyboard_pending"):
             ctx.index["visual_storyboard"] = fresh.get("visual_storyboard")
             ctx.index["visual_storyboard_pending"] = False
-            ctx.first_cut_phases = dict(getattr(ctx, "first_cut_phases", None) or {},
-                                        storyboard_wait_s=round(time.monotonic() - started, 3))
+            _phase()
             return
-        if time.monotonic() - started >= 120:
-            raise RuntimeError("The source storyboard is still pending; retry this edit")
-        time.sleep(0.5)
+        waited = time.monotonic() - started
+        why = None
+        if waited >= limit:
+            why = f"still pending after {waited:.0f}s"
+        else:
+            try:
+                live = worker_db.run(dbx.live_index_job, ctx.project_id,
+                                     asset.get("id"))
+            except Exception as exc:  # noqa: BLE001 — keep waiting on the row
+                print(f"[first_cut] storyboard job check failed: "
+                      f"{str(exc)[:160]}", flush=True)
+                live = True
+            if not live:
+                why = "its analysis job is no longer running"
+        if why:
+            print(f"[first_cut] storyboard {why}: cutting without it",
+                  flush=True)
+            _phase(storyboard_missing=why)
+            return
+        time.sleep(config.FIRST_CUT_STORYBOARD_POLL_S)
 
 
 def video_chain(ctx, worker_db, started, spend, whole=False):

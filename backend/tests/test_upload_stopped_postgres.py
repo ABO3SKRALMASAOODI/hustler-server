@@ -28,7 +28,7 @@ CREATE TEMP TABLE projects(id int PRIMARY KEY, user_id int);
 CREATE TEMP TABLE client_events(id serial PRIMARY KEY, user_id int,
   project_id int, kind text, asset_id int, detail jsonb, created_at timestamptz);
 INSERT INTO users (id, email) VALUES (2837, 'a@example.com'), (2846, 'b@example.com');
-INSERT INTO projects VALUES (5499, 2837), (5600, 2846);
+INSERT INTO projects VALUES (5499, 2837), (5600, 2846), (5501, 2837);
 """
 NOW = datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc)
 SINCE = NOW - timedelta(minutes=1)
@@ -191,3 +191,30 @@ def test_a_stop_outside_this_window_is_someone_elses(cur):
 def test_a_project_the_customer_deleted_is_not_a_lost_upload(cur):
     event(cur, "upload_started", GONE + JUST, project=9999)
     assert stopped(cur) == []
+
+
+def test_the_same_file_landing_in_another_project_ends_the_stop(cur):
+    """#1355, 1 Dec: user 2820 left p6382 while a 2.27 GB clip was 12 MB in
+    (handed off, worker 'no'), opened a new project, re-picked the same file
+    and it landed there. The customer had the file; the watch paged a P0."""
+    started = GONE + timedelta(minutes=2)
+    event(cur, "upload_started", started, bytes_=2_273_721_418, kind="clip")
+    eid = event(cur, "upload_handed_off", GONE + JUST,
+                bytes_=2_273_721_418, kind="clip", worker="no")
+    assert [f["ref"] for f in stopped(cur)] == [f"stopped:{eid}"]
+    event(cur, "upload_started", GONE + timedelta(seconds=20),
+          bytes_=2_273_721_418, project=5501, kind="original")
+    event(cur, "upload_landed", GONE, bytes_=2_273_721_418, project=5501,
+          kind="original", original_pending=True)
+    assert [f["ref"] for f in stopped(cur)] == [f"stopped:{eid}"]
+    event(cur, "upload_original_ready", GONE - JUST, bytes_=2_273_721_418,
+          project=5501)
+    assert stopped(cur) == []
+
+
+def test_another_customer_or_a_failure_elsewhere_does_not_end_it(cur):
+    eid = event(cur, "upload_started", GONE + JUST, bytes_=900)
+    event(cur, "upload_landed", GONE, bytes_=900, user=2846, project=5600)
+    event(cur, "upload_failed", GONE, bytes_=900, project=5501)
+    event(cur, "upload_landed", GONE, bytes_=901, project=5501)
+    assert [f["ref"] for f in stopped(cur)] == [f"stopped:{eid}"]
