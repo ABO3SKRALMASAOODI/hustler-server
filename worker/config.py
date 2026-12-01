@@ -255,6 +255,11 @@ FIRST_CUT_MAX_S = float(os.getenv("FIRST_CUT_MAX_S", "480"))
 # before its render landed).
 FIRST_CUT_RENDER_GRACE_S = float(os.getenv("FIRST_CUT_RENDER_GRACE_S", "900"))
 FIRST_CUT_MAX_RENDERS = int(os.getenv("FIRST_CUT_MAX_RENDERS", "6"))
+# A First cut that reaches a screen decision while its late storyboard is
+# still being built waits this long at most, once per turn, then cuts
+# without it (P0 #76). The poll reads the whole index row, so not too often.
+FIRST_CUT_STORYBOARD_WAIT_S = float(os.getenv("FIRST_CUT_STORYBOARD_WAIT_S", "120"))
+FIRST_CUT_STORYBOARD_POLL_S = float(os.getenv("FIRST_CUT_STORYBOARD_POLL_S", "2"))
 # A website brief used to get ONE trial agent turn after its First cut (C2,
 # Q2). QB (30 Oct) measured it against the First cut alone, two runs each, two
 # Opus judgements per run, on the three real briefs, the brief-aware tour on

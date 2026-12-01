@@ -275,6 +275,8 @@ def test_screen_fallback_joins_the_same_storyboard_before_framing(monkeypatch):
         def run(self, fn, *args):
             if fn is dbx.latest_asset:
                 return {'sha256': 'same-source'}
+            if fn is dbx.live_index_job:
+                return {'id': 7, 'state': 'running'}
             assert fn is dbx.get_index_by_sha and args == ('same-source',)
             reads.append(1)
             return {'json': {'visual_storyboard_pending': len(reads) == 1,
@@ -295,18 +297,52 @@ def test_non_screen_chain_does_not_wait_for_unused_storyboard():
             {'faces': [[0, 0, 1, 1]]}]}}), DB())
 
 
-def test_pending_screen_evidence_cannot_silently_change_framing(monkeypatch):
-    import pytest
-    ctx = NS(project_id=1, index={'visual_storyboard_pending': True,
-             'spatial': {'samples': [{'dense_ui': True, 'faces': []}]}})
+def _pending_screen_ctx():
+    return NS(project_id=1, index={'visual_storyboard_pending': True,
+              'spatial': {'samples': [{'dense_ui': True, 'faces': []}]}})
+
+
+def test_a_slow_storyboard_never_ends_the_first_cut(monkeypatch):
+    """P0 #76 (p6497, 37-min gameplay): the storyboard took 6.5 min, the
+    Director and the chain each waited 120 s and raised, and the customer got
+    "I couldn't finish". Now the wait is shared, bounded and never raises; the
+    cut goes on framed as footage (no storyboard is never a screen)."""
+    ctx = _pending_screen_ctx()
+    reads = []
     class DB:
         def run(self, fn, *args):
-            return ({'sha256': 'same-source'} if fn is dbx.latest_asset
-                    else {'json': {'visual_storyboard_pending': True}})
-    times = iter([0, 121])
-    monkeypatch.setattr(first_cut.time, 'monotonic', lambda: next(times))
-    with pytest.raises(RuntimeError, match='still pending'):
-        first_cut._await_first_cut_storyboard(ctx, DB())
+            if fn is dbx.latest_asset:
+                return {'id': 5, 'sha256': 'same-source'}
+            if fn is dbx.live_index_job:
+                return {'id': 7, 'state': 'running'}
+            reads.append(1)
+            return {'json': {'visual_storyboard_pending': True}}
+    clock = iter([0, 0, 1, 121, 121])
+    monkeypatch.setattr(first_cut.time, 'monotonic', lambda: next(clock))
+    monkeypatch.setattr(first_cut.time, 'sleep', lambda _: None)
+    first_cut._await_first_cut_storyboard(ctx, DB())       # returns, no raise
+    assert 'still pending' in ctx.first_cut_phases['storyboard_missing']
+    assert not first_cut._screen_like(ctx.index)
+    n = len(reads)
+    first_cut._await_first_cut_storyboard(ctx, DB())       # the chain after the Director
+    assert len(reads) == n                                  # one wait per turn, not two
+
+
+def test_the_storyboard_wait_ends_when_its_analysis_job_does(monkeypatch):
+    ctx = _pending_screen_ctx()
+    class DB:
+        def run(self, fn, *args):
+            if fn is dbx.latest_asset:
+                return {'id': 5, 'sha256': 'same-source'}
+            if fn is dbx.live_index_job:
+                assert args == (1, 5)
+                return None
+            return {'json': {'visual_storyboard_pending': True}}
+    def no_sleep(_):
+        raise AssertionError('waited on a storyboard nobody is building')
+    monkeypatch.setattr(first_cut.time, 'sleep', no_sleep)
+    first_cut._await_first_cut_storyboard(ctx, DB())
+    assert 'no longer running' in ctx.first_cut_phases['storyboard_missing']
 
 
 def test_a_proof_window_rebases_the_beds_drop_or_leaves_it_out():
