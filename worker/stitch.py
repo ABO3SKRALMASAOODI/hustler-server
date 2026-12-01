@@ -901,7 +901,14 @@ def window_edl(edl, tl, w0, w1, keep_audio=False, fps=None,
             shifted["exit"] = None
         for prop in ("x", "y", "scale", "rotation", "opacity"):
             if prop in shifted:
-                shifted[prop] = clip_anim(shifted[prop], clipped_dur)
+                if left_trim > 0.001:
+                    # Keyframes are local to the overlay's own start: a left
+                    # clip moves their clock too, or the piece replays the
+                    # curve from its first keyframe at the wrong moment.
+                    shifted[prop] = _slice_local_anim(
+                        shifted[prop], left_trim, left_trim + clipped_dur)
+                else:
+                    shifted[prop] = clip_anim(shifted[prop], clipped_dur)
         # A tracked screen has its own time-indexed camera geometry. The
         # changed-section planner normally contains it whole; if the hard
         # budget ever clips one, omitting the partial proof is safer than
