@@ -75,8 +75,13 @@ def test_compositions_fit_and_keep_one_editable_hierarchy(kind,dims):
 def test_short_hold_and_dense_label_rejected():
     with pytest.raises(ValueError,match='read'):
         editorial_graphics.compose(id='x',kind='statement',text='This is a long sentence that needs a readable hold',start=0,end=1)
-    with pytest.raises(ValueError,match='dense'):
-        editorial_graphics.compose(id='x',kind='label',text='These words do not belong in a tiny badge',start=0,end=6,box=[.1,.1,.22,.22])
+    # Dense copy in a tiny badge is fitted, never refused (#2156): the card
+    # grows until every line reads at the floor, and says so.
+    fitted = editorial_graphics.compose(id='x',kind='label',text='These words do not belong in a tiny badge',start=0,end=6,box=[.1,.1,.22,.22])
+    x0, y0, x1, y1 = fitted['fit']['box']
+    assert (x1 - x0) * (y1 - y0) > .12 * .12
+    assert all(r['font_size'] >= editorial_graphics.MIN_CARD_FONT for r in fitted['texts'])
+    assert any('card enlarged' in n for n in fitted['fit']['notes'])
 
 
 def test_sparse_phone_heading_uses_space_instead_of_empty_supporting_rows():
