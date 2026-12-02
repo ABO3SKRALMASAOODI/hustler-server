@@ -1,0 +1,29 @@
+"""quality-1202: editing tools repair and report what they did."""
+import agent_tools
+import renderer
+from tests.test_edits_succeed_1025 import _VolCtx
+
+
+class _SameCtx(_VolCtx):
+    def write_edl(self, edl, desc):
+        if edl == self._edl["json"]:
+            return "NO CHANGE — the EDL is identical to v1"
+        return super().write_edl(edl, desc)
+
+
+def test_mute_is_silence_and_reports_it():
+    # p6407 (#2117): -60 left speech a checker heard; -90 said NO CHANGE.
+    ctx = _VolCtx({"keep": [[0.0, 6.31]], "frame": {"ratio": "9:16"}})
+    res = agent_tools.set_volume(ctx, 0, 6.31, -120)
+    assert "MUTED" in res
+    assert ctx.written["volume"][0]["gain_db"] == -60.0
+    assert renderer._source_gain_expr(-60.0) == "0"
+    assert renderer._source_gain_expr(-12.0) == "-12.0dB"
+
+
+def test_mute_again_says_already_silent():
+    edl = {"keep": [[0.0, 6.31]], "frame": {"ratio": "16:9"},
+           "volume": [{"start": 0.0, "end": 6.31, "gain_db": -60.0}]}
+    ctx = _SameCtx(edl, width=1920, height=1080)
+    res = agent_tools.set_volume(ctx, 0, 6.31, -90)
+    assert res.startswith("ALREADY SILENT")

@@ -9333,7 +9333,10 @@ def set_volume(ctx, start, end, gain_db):
     edl["volume"] = sorted(
         vol, key=lambda row: (float(row.get("start", 0)),
                               float(row.get("end", 0))))
-    action = (f"volume {g:+.1f}dB on {s}-{e}s (source time)"
+    muted = g <= GAIN_MIN_DB
+    action = (f"source audio MUTED (digital silence) on {s}-{e}s (source time)"
+              if muted else
+              f"volume {g:+.1f}dB on {s}-{e}s (source time)"
               if abs(g) >= 0.05 else
               f"volume automation cleared on {s}-{e}s (source time)")
     if replaced:
@@ -9363,6 +9366,12 @@ def set_volume(ctx, start, end, gain_db):
     res = ctx.write_edl(edl, action)
     if natural_note and isinstance(res, str) and res.startswith("EDL v"):
         res += natural_note
+    if muted and isinstance(res, str) and res.startswith("NO CHANGE"):
+        # -90 or -120 after a mute is the same silence: say so instead of a
+        # bare NO CHANGE the agent read as "cannot go lower" (p6407).
+        res = (f"ALREADY SILENT: the source audio on {s}-{e}s is muted "
+               "(any gain at or below -60 dB renders as digital silence); "
+               "nothing else to change for it.")
     return res
 
 
@@ -33005,7 +33014,8 @@ TOOLS = {
                                                         "string"}},
                            "motion_motif": _MOTION_MOTIF_PROP}),
     "set_volume": (set_volume, "Volume automation on the ORIGINAL footage's "
-                   "audio (the speaker) over a SOURCE-time span. NOT for "
+                   "audio (the speaker) over a SOURCE-time span. gain_db -60 "
+                   "or lower MUTES the span (digital silence). NOT for "
                    "music or voiceover loudness — use set_audio_gain for "
                    "those.",
                    {"start": {"type": "number"}, "end": {"type": "number"},
