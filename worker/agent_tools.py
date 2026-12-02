@@ -17305,8 +17305,9 @@ def add_kinetic_text(ctx, start=None, end=None, accent_color="#DC2626",
     seconds) supplies the words instead — the path for footage with no speech
     (gameplay, a product clip, music-only), where "kinetic captions" means big
     kinetic on-screen text the editor writes for what the viewer SEES."""
-    if not ctx.has_main_video:
-        return "REJECTED: there is no main video to put kinetic text on."
+    # A programme built from one image or from inserts has no main video,
+    # but it has a picture and a clock: authored phrases go on it (p6445,
+    # #2072 refused 'no main video to put kinetic text on').
     authored, perr = _authored_kinetic_phrases(phrases)
     if perr:
         return perr
@@ -17388,8 +17389,8 @@ def add_kinetic_text(ctx, start=None, end=None, accent_color="#DC2626",
             hold_end = max(hold_end, pa + 0.5)
             item_start = round(max(s, pa - 0.05), 2)
             item_end = round(hold_end, 2)
-        if isinstance(ctx, ToolContext) or getattr(ctx, "enforce_spatial",
-                                                   False):
+        if ctx.has_main_video and (isinstance(ctx, ToolContext) or getattr(
+                ctx, "enforce_spatial", False)):
             band, analyzed, unsafe, err = _fixed_text_band(
                 ctx, edl, item_start, item_end, preferred_band, lock=False)
             if err:
