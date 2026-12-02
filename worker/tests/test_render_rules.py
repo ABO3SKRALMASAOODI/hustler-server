@@ -154,7 +154,7 @@ def _s23(**extra):
     the repaint-patch clock it predates."""
     meta = {"outro_v": (config.OUTRO_VERSION
                         if renderer.outro_seconds(False) else 0),
-            "gfx_shape_v": 1, "delivery_v": 1, "trans_v": 4, "cam_v": 2,
+            "gfx_shape_v": config.GFX_SHAPING_VERSION, "delivery_v": 1, "trans_v": 4, "cam_v": 2,
             "handoff_v": 1, "follow_v": 1, "card_v": 3, "clock_v": 1,
             "cap_v": 3, "tail_v": 2, "legib_v": 5, "carry_v": 5, "look_v": 1,
             "finish_v": 1, "audio_peak_v": 1, "master_v": 1,

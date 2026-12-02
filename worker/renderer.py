@@ -6569,7 +6569,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         print(f"[render] behind-text {(item.get('item') or {}).get('id')}: "
               "its person matte is unavailable on this render — burning it "
               "as a plain title", flush=True)
-        parts.append(f"[{vlabel}]subtitles=filename='{item['ass']}'"
+        parts.append(f"[{vlabel}]ass=filename='{item['ass']}':shaping=complex"
                      f":fontsdir='{caplib.FONTS_DIR}'[bht{j}]")
         return f"bht{j}"
 
@@ -7034,18 +7034,18 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         if cap_burn_offset:
             parts.append(
                 f"[{vlabel}]setpts=PTS+{cap_burn_offset:.4f}/TB,"
-                f"subtitles=filename='{ass_path}'"
+                f"ass=filename='{ass_path}':shaping=complex"
                 f":fontsdir='{caplib.FONTS_DIR}',"
                 f"setpts=PTS-STARTPTS[vsub]")
         else:
-            parts.append(f"[{vlabel}]subtitles=filename='{ass_path}'"
+            parts.append(f"[{vlabel}]ass=filename='{ass_path}':shaping=complex"
                          f":fontsdir='{caplib.FONTS_DIR}'[vsub]")
         vlabel = "vsub"
     if gfx_ass_path:
         # The motion-graphics layer burns on its own pass ABOVE captions —
         # a title always wins over a caption crossing it (see graphics.py
         # for why it is a separate file, not extra caption events).
-        parts.append(f"[{vlabel}]subtitles=filename='{gfx_ass_path}'"
+        parts.append(f"[{vlabel}]ass=filename='{gfx_ass_path}':shaping=complex"
                      f":fontsdir='{caplib.FONTS_DIR}'[vgfx]")
         vlabel = "vgfx"
     # ...and designed moments above every text layer (still under the

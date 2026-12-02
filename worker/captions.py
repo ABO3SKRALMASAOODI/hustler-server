@@ -2688,6 +2688,12 @@ def events_premium(out_words, style=None, max_words=None,
                               line_chars * (1 if single_line else
                                             PREMIUM_MAX_LINES)))
     base = _base_tags(p, s, px, f)
+    # Letter-spacing splits a complex script's shaping run: Devanagari drew
+    # dotted circles and detached signs under \fsp on the box's libass.
+    # Shaped scripts keep their natural spacing (as graphics.py does).
+    from graphics import needs_shaping
+    if any(needs_shaping(str(w.get("w") or "")) for w in out_words):
+        base = _base_tags(p, dict(s, tracking=0.0), px, f) + r"\fsp0"
     mode = p["mode"]
     anim = _premium_anim_prefix(s.get("animation") or p.get("animation"), px) \
         if mode == "static" else ""

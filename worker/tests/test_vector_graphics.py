@@ -122,7 +122,7 @@ def test_vector_paths_burn_as_pixels_and_ring_centre_is_transparent(tmp_path):
     edl = validate_edl(dict(default_edl(1.0), vectors=vectors), 1.0).model_dump()
     ass, png = tmp_path / "pixel.ass", tmp_path / "pixel.png"
     graphics.build_gfx_ass(edl, 1.0, str(ass), (360, 640))
-    filt = f"subtitles=filename='{ass}':fontsdir='{graphics.FONTS_DIR}'"
+    filt = f"ass=filename='{ass}':shaping=complex:fontsdir='{graphics.FONTS_DIR}'"
     subprocess.run([
         LIBASS_FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i",
         "color=c=0x17365D:s=360x640:r=30:d=1", "-vf", filt,
@@ -156,7 +156,7 @@ def test_vector_motion_changes_real_rendered_position_and_scale(tmp_path):
                        2.0).model_dump()
     ass, video = tmp_path / "move.ass", tmp_path / "move.mp4"
     graphics.build_gfx_ass(edl, 2.0, str(ass), (640, 360))
-    filt = f"subtitles=filename='{ass}':fontsdir='{graphics.FONTS_DIR}'"
+    filt = f"ass=filename='{ass}':shaping=complex:fontsdir='{graphics.FONTS_DIR}'"
     subprocess.run([
         LIBASS_FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i",
         "color=c=black:s=640x360:r=30:d=2", "-vf", filt,

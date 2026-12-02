@@ -599,7 +599,7 @@ def composite_behind(parts, vlabel, mask_label, j, *, fps, motion=None,
         bht = overlay_clip(parts, f"bhb{j}", m_idx, m_item, m_clip, fps,
                            f"mgs{j}")
     else:
-        parts.append(f"[bhb{j}]subtitles=filename='{ass_path}'"
+        parts.append(f"[bhb{j}]ass=filename='{ass_path}':shaping=complex"
                      f":fontsdir='{fonts_dir}'[bht{j}]")
         bht = f"bht{j}"
     parts.append(f"[bhf{j}][{mask_label}]alphamerge[bhfa{j}]")

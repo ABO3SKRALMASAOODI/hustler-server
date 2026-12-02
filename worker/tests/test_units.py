@@ -214,7 +214,7 @@ check("graph trims both segments",
       "trim=start=0.000:end=10.000" in g and
       "trim=start=20.000:end=30.000" in g)
 check("graph concats", "concat=n=2:v=1:a=1" in g)
-check("graph burns subtitles", "subtitles=filename='/tmp/x.ass'" in g)
+check("graph burns subtitles", "ass=filename='/tmp/x.ass':shaping=complex" in g)
 check("graph applies volume automation in source time",
       "volume=-6.0dB:enable='between(t,2.00,4.00)'" in g)
 check("preview scales to 480", "min(480" in g)

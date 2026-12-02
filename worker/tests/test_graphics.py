@@ -179,7 +179,7 @@ def test_general_motion_renders_position_scale_rotation_and_opacity(
     ass = _build(texts, out_dur=2.0, play_res=(640, 360),
                  tmp_path=tmp_path, name="golden.ass")
     video = str(tmp_path / "golden.mp4")
-    filt = f"subtitles=filename='{ass}':fontsdir='{graphics.FONTS_DIR}'"
+    filt = f"ass=filename='{ass}':shaping=complex:fontsdir='{graphics.FONTS_DIR}'"
     subprocess.run([
         LIBASS_FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i",
         "color=c=black:s=640x360:r=30:d=2", "-vf", filt,

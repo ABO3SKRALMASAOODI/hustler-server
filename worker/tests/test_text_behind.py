@@ -229,7 +229,7 @@ def _render(src, mask_path, edl_dict, out, workdir, win=TEXT_WIN):
     if not HAVE_LIBASS:
         x, y, bw, bh = STAND_IN
         graph = graph.replace(
-            f"subtitles=filename='{ass}':fontsdir='{renderer.caplib.FONTS_DIR}'",
+            f"ass=filename='{ass}':shaping=complex:fontsdir='{renderer.caplib.FONTS_DIR}'",
             f"drawbox=x={x}:y={y}:w={bw}:h={bh}:color=magenta@1:t=fill"
             f":enable='between(t,{win[0]:.3f},{win[1]:.3f})'")
         assert "drawbox" in graph, "the stand-in did not replace the text burn"
@@ -344,7 +344,7 @@ def test_the_control_case_fails_the_same_assertion(rendered, shot, workdir):
                                  os.path.join(workdir, "front.ass"),
                                  play_res=(W, H))
     if HAVE_LIBASS:
-        layer = (f"subtitles=filename='{ass}'"
+        layer = (f"ass=filename='{ass}':shaping=complex"
                  f":fontsdir='{renderer.caplib.FONTS_DIR}'")
     else:
         layer = (f"drawbox=x={x}:y={y}:w={bw}:h={bh}:color=magenta@1:t=fill"
@@ -683,7 +683,7 @@ def test_render_edl_end_to_end_puts_the_mask_on_the_right_input(shot, workdir,
         # No libass here: swap the burn for a drawbox, exactly as _render does.
         import re as _re
         return _re.sub(
-            r"subtitles=filename='[^']*behind_0\.ass':fontsdir='[^']*'",
+            r"ass=filename='[^']*behind_0\.ass':shaping=complex:fontsdir='[^']*'",
             f"drawbox=x={x}:y={y}:w={bw}:h={bh}:color=magenta@1:t=fill"
             f":enable='between(t,{TEXT_WIN[0]:.3f},{TEXT_WIN[1]:.3f})'", g)
     monkeypatch.setattr(renderer, "build_filtergraph", _patched)
@@ -709,7 +709,7 @@ def _strip_libass(graph):
     Used where the claim under test is that the render SUCCEEDS, not what it
     draws."""
     import re as _re
-    return _re.sub(r"subtitles=filename='[^']*'(?::fontsdir='[^']*')?",
+    return _re.sub(r"ass=filename='[^']*'(?::shaping=complex)?(?::fontsdir='[^']*')?",
                    "null", graph)
 
 
