@@ -88,10 +88,37 @@ def normalise(stack):
     return (out * 65535.0 + 0.5).astype(np.uint16), (lo, hi)
 
 
+def coarse_to_fine(n):
+    """Keyframe indexes 0..n-1 in measuring order: both ends and every 8th
+    frame first, then every 4th, every 2nd, then the rest. A chunk stopped
+    at any point still spans its whole window, only more sparsely."""
+    order, seen = [], set()
+    for step in (8, 4, 2, 1):
+        for i in list(range(0, n, step)) + ([n - 1] if step == 8 else []):
+            if 0 <= i < n and i not in seen:
+                seen.add(i)
+                order.append(i)
+    return order
+
+
+# Seconds a chunk keeps back for normalising, compressing and handing the
+# file to the parent before its share of the budget runs out.
+SAVE_RESERVE_S = 20.0
+
+
 def child_depth(spec, ch):
     """One chunk: keyframes at ``fps``, the network at ``input_size``, the
     maps stored at the decode size (long side ``max_side``). Returns (path,
-    meta) for analysis_jobs._publish."""
+    meta) for analysis_jobs._publish.
+
+    Ticket 93 (p6513): on the render box a 41 s clip's 110-keyframe chunks
+    took 650-840 s at 6-7 s a frame, the child hit its budget and every frame
+    it had measured was thrown away, twice, so the film's first 13.7 s never
+    had depth. The chunk now measures its keyframes coarse to fine and, when
+    the parent's deadline (``ch["deadline_unix"]``) comes near, publishes
+    what it has: every keyframe carries its own time and the reader
+    interpolates between them, so a slow lane yields a sparser chunk, never
+    none."""
     import analysis_jobs as aj
     params, srcinfo, engine = spec["params"], spec["source"], spec["engine"]
     sw, sh = int(srcinfo["width"]), int(srcinfo["height"])
@@ -101,33 +128,43 @@ def child_depth(spec, ch):
     fps = float(params.get("fps") or 8.0)
     span = float(ch["t1"]) - float(ch["t0"])
     n = max(1, int(round(span * fps)))
+    deadline = ch.get("deadline_unix") or spec.get("deadline_unix")
     net = _net(engine["path"], engine.get("threads") or None)
-    maps, ts, t_model = [], [], 0.0
-    i = 0
     # A 40 ms photo disappears entirely in an 8 fps sampling filter.
     # For a single keyframe, decode the first source frame in the window.
-    for frame in aj._decode(spec["src"], ch["t0"], max(span, 0.04), w, h,
-                            None if n == 1 else fps, n):
-        t = time.perf_counter()
-        maps.append(infer(net, np.ascontiguousarray(frame),
-                          int(params.get("input_size") or 518)))
-        t_model += time.perf_counter() - t
-        ts.append(float(ch["t0"]) + i / fps)
-        i += 1
-    if not maps:
+    frames = [np.ascontiguousarray(f) for f in
+              aj._decode(spec["src"], ch["t0"], max(span, 0.04), w, h,
+                         None if n == 1 else fps, n)]
+    if not frames:
         raise aj.DecodeError("no frames decoded in the chunk window")
-    stack = np.stack(maps)
+    size = int(params.get("input_size") or 518)
+    got, t_model, slowest = {}, 0.0, 0.0
+    for i in coarse_to_fine(len(frames)):
+        if got and deadline and time.time() + 1.5 * slowest + \
+                SAVE_RESERVE_S > float(deadline):
+            break
+        t = time.perf_counter()
+        got[i] = infer(net, frames[i], size)
+        dt = time.perf_counter() - t
+        t_model += dt
+        slowest = max(slowest, dt)
+    idx = sorted(got)
+    stack = np.stack([got[i] for i in idx])
+    ts = [float(ch["t0"]) + i / fps for i in idx]
+    del frames, got
     q, (lo, hi) = normalise(stack)
     out = os.path.join(spec["outdir"], f"{ch['out_key']}.npz")
     np.savez_compressed(out, depth=q, t=np.asarray(ts, np.float32),
                         near_is_high=np.asarray(1, np.uint8))
     flicker = float(np.mean(np.abs(np.diff(q.astype(np.float32) / 65535.0,
                                            axis=0)))) if len(q) > 1 else 0.0
-    return out, {"fps": fps, "frames": len(maps), "width": w, "height": h,
-                 "ms_per_frame": round(1000.0 * t_model / max(1, i), 1),
+    return out, {"fps": round(len(idx) / max(span, 1e-3), 3) if len(idx) > 1
+                 else fps, "frames": len(idx), "width": w, "height": h,
+                 "ms_per_frame": round(1000.0 * t_model / max(1, len(idx)), 1),
+                 "keyframes_planned": n,
                  "qa": {"flicker": round(flicker, 5), "edge_chatter": None,
-                        "coverage": None, "range": [round(lo, 4),
-                                                    round(hi, 4)]}}
+                        "coverage": round(len(idx) / float(n), 3),
+                        "range": [round(lo, 4), round(hi, 4)]}}
 
 
 # ── readers (every lane) ─────────────────────────────────────────────────
