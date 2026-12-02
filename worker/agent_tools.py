@@ -20783,7 +20783,35 @@ def add_title_card(ctx, text, at_output_s, duration_s=2.2, template="title",
     return result
 
 
-def _freeze_frame_asset(ctx, src_t, blur=0.0, darken=0.0):
+def _freeze_insert_source(ctx, edl, at):
+    """(local media path, seconds into it, label) for the picture an INSERT
+    shows at program second ``at``, or None when no insert covers it. A
+    freeze that lands on inserted media freezes that picture (p6449,
+    #2152: refused at 0.6 s 'lands on inserted media')."""
+    inserts = edl.get("inserts") or []
+    if not inserts:
+        return None
+    tl = Timeline([list(k) for k in (edl.get("keep") or [])], inserts,
+                  edl.get("speed") or [])
+    windows = insert_windows(inserts, tl)
+    for it in inserts:
+        a, b = windows.get(it.get("id"), (None, None))
+        if a is None or not (a - 1e-6 <= at < b + 1e-6):
+            continue
+        asset, err = _resolve_media_asset(ctx, it.get("asset_key"),
+                                          ("video_clip", "image_ref", "image"))
+        if err or not asset:
+            return None
+        local = _asset_local_path(ctx, asset)
+        local_t = max(0.0, at - a) * float(it.get("speed") or 1.0) \
+            + float(it.get("source_start_s") or 0.0)
+        if it.get("kind") != "video":
+            local_t = 0.0
+        return local, round(local_t, 3), f"insert {it.get('id')}"
+    return None
+
+
+def _freeze_frame_asset(ctx, src_t, blur=0.0, darken=0.0, source=None):
     """Grab the frame at `src_t` from the ORIGINAL video and store it as a
     project image, optionally blurred and darkened.
 
@@ -20797,20 +20825,24 @@ def _freeze_frame_asset(ctx, src_t, blur=0.0, darken=0.0):
     footage around it, which is exactly what happened when the agent faked this
     with a windowed dream_blur over live video.
     """
-    ck = (round(float(src_t), 2), round(float(blur), 2), round(float(darken), 2))
+    ck = (round(float(src_t), 2), round(float(blur), 2), round(float(darken), 2),
+          source)
     cache = getattr(ctx, "_freeze_assets", None)
     if cache is None:
         cache = ctx._freeze_assets = {}
     if ck in cache:
         return cache[ck], None
-    try:
-        src = _original_local(ctx)
-    except Exception:
+    if source:
+        src = source
+    else:
         try:
-            src = ctx.proxy_path()
-        except Exception as e:
-            return None, (f"Could not read the video to freeze a frame "
-                          f"({str(e)[:120]}).")
+            src = _original_local(ctx)
+        except Exception:
+            try:
+                src = ctx.proxy_path()
+            except Exception as e:
+                return None, (f"Could not read the video to freeze a frame "
+                              f"({str(e)[:120]}).")
     raw = os.path.join(ctx.workdir, f"freeze_{uuid.uuid4().hex[:8]}.png")
     try:
         media.frame_at(src, float(src_t), raw)
@@ -21152,13 +21184,25 @@ def add_freeze_frame(ctx, at_output_s, duration_s=None, text=None,
     tl = Timeline([list(k) for k in (edl.get("keep") or [])],
                   edl.get("inserts") or [], edl.get("speed") or [])
     src_t = tl.out_to_src(at)
+    frozen_from, on_insert = None, None
     if src_t is None:
-        return (f"REJECTED: {at}s of the program does not sit on the main "
-                "video (it lands on inserted media), so there is no source "
-                "frame to freeze there. Pick a moment on the footage.")
-    key, err = _freeze_frame_asset(ctx, src_t, blur, darken)
+        on_insert = _freeze_insert_source(ctx, edl, at)
+        if on_insert is None:
+            return (f"REJECTED: {at}s of the program shows no picture to "
+                    "freeze. Pick a moment on the footage.")
+        frozen_from, src_t, label = on_insert
+    key, err = (_freeze_frame_asset(ctx, src_t, blur, darken,
+                                    source=frozen_from) if frozen_from
+                else _freeze_frame_asset(ctx, src_t, blur, darken))
     if err:
         return err
+    if on_insert:
+        call_note(ctx, f"{at}s shows {on_insert[2]}: froze its picture at "
+                       f"{src_t:.2f}s of that clip")
+    # Name the still by the key other tools take (depth, overlays): the
+    # replies named it 'freeze-4.10s.png' and add_depth_effect was refused
+    # 'not attached' for that name (p6449).
+    call_note(ctx, f"the frozen still is asset_key {key}")
 
     if audio_mode == "continue":
         # A full-frame still overlay replaces only the viewer's picture. The
