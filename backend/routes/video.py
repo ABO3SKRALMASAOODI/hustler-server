@@ -1500,7 +1500,16 @@ def _export_value_line(edl_json):
     if not total:
         return None
     length = f"{int(round(total))}-second "
-    line = f"Your {length}{shape}edit is ready to download"
+    # An unedited upload is not an edit (p6467: the bare upload was announced
+    # as "Your 21-second edit"). It is called an edit only when the EDL holds
+    # a change beyond the frame.
+    layers = ("texts", "overlays", "music", "sfx", "inserts", "fx", "motion",
+              "zooms", "speed", "vectors", "voiceovers", "patches")
+    edited = bool(have) or any(edl_json.get(k) for k in layers) or bool(
+        edl_json.get("color_grade") or edl_json.get("grade")
+        or edl_json.get("effects"))
+    noun = "edit" if edited else "video"
+    line = f"Your {length}{shape}{noun} is ready to download"
     if have:
         line += ": " + (", ".join(have[:-1]) + " and " + have[-1]
                         if len(have) > 1 else have[0])
