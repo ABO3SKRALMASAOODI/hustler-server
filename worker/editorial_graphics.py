@@ -84,87 +84,127 @@ def compose(*, id, kind, text, start, end, secondary=None, eyebrow=None,
         raise LayoutRejected(problems)
     if not timed:
         start, end = 0., max(minimum, 1.)
-    x0,y0,x1,y1 = box
-    width,height = x1-x0,y1-y0
-    cx,cy=(x0+x1)/2,(y0+y1)/2
-    bg,fg,muted,accent=PALETTES[palette]
-    prefix=f"eg_{id}__"
-    texts,vectors=[],[]
-    duration=end-start
-    edge=min(.38,duration*.16)
+    # Copy too dense for the box the caller gave is fitted, never refused:
+    # each row holds a fixed share of the card, so a 0.14-tall step card
+    # left its 6-character eyebrow 0.018 H and refused four times (p6460,
+    # #2156). The card grows (taller, then wider) until every row reads at
+    # MIN_CARD_FONT, and the result names the box it chose.
+    asked_box = tuple(box)
+    for _attempt in range(12):
+        dense = []
+        x0,y0,x1,y1 = box
+        width,height = x1-x0,y1-y0
+        cx,cy=(x0+x1)/2,(y0+y1)/2
+        bg,fg,muted,accent=PALETTES[palette]
+        prefix=f"eg_{id}__"
+        texts,vectors=[],[]
+        duration=end-start
+        edge=min(.38,duration*.16)
 
-    def movement(y):
-        if motion=="none":
-            return None
-        # All elements share one easing and direction; hierarchy is expressed
-        # by type scale and spacing, never four competing entrance presets.
-        return {"y":[{"t":0,"v":y+.012},{"t":edge,"v":y,"ease":"out"}],
-                "opacity":[{"t":0,"v":0},{"t":edge,"v":1,"ease":"out"},
-                           {"t":duration-.18,"v":1},{"t":duration,"v":0}]}
+        def movement(y):
+            if motion=="none":
+                return None
+            # All elements share one easing and direction; hierarchy is expressed
+            # by type scale and spacing, never four competing entrance presets.
+            return {"y":[{"t":0,"v":y+.012},{"t":edge,"v":y,"ease":"out"}],
+                    "opacity":[{"t":0,"v":0},{"t":edge,"v":1,"ease":"out"},
+                               {"t":duration-.18,"v":1},{"t":duration,"v":0}]}
 
-    def line(key, copy, y, size, color=fg, serif=False):
-        if not copy:
-            return
-        # Explicit type size/column width makes a metric and its label, or
-        # opposing terms, predictable at portrait, square and wide delivery.
-        # Fit from the actual compiler's block bounds, not only character count.
-        row=dict(id=prefix+key,text=copy,start=start,end=end,template="title",
-                 x=cx,y=y,font="Instrument Serif" if serif else "Inter Display Bold",
-                 font_size=size,max_width=max(.1,width*CARD_TEXT_COLUMN),uppercase=False,box=False,
-                 color=color,outline_width=0,shadow=0,entrance="none",exit="none",
-                 mute_captions=bool(mute_captions),motion=movement(y),motion_motif=motion_motif)
-        from graphics import _compile_item
-        if kind == "label":
-            height_share = .27 if secondary else .72
-        elif kind == "comparison" and key in ("main", "other"):
-            height_share = .25
-        elif key == "main":
-            # Empty supporting rows must not force a sparse two-line headline
-            # into the tiny central slot of a three-row card. Reserve space
-            # only for content that will actually be rendered.
-            height_share = (.36 if eyebrow and secondary else
-                            .48 if secondary else .56 if eyebrow else .78)
+        def line(key, copy, y, size, color=fg, serif=False):
+            if not copy:
+                return
+            # Explicit type size/column width makes a metric and its label, or
+            # opposing terms, predictable at portrait, square and wide delivery.
+            # Fit from the actual compiler's block bounds, not only character count.
+            row=dict(id=prefix+key,text=copy,start=start,end=end,template="title",
+                     x=cx,y=y,font="Instrument Serif" if serif else "Inter Display Bold",
+                     font_size=size,max_width=max(.1,width*CARD_TEXT_COLUMN),uppercase=False,box=False,
+                     color=color,outline_width=0,shadow=0,entrance="none",exit="none",
+                     mute_captions=bool(mute_captions),motion=movement(y),motion_motif=motion_motif)
+            from graphics import _compile_item
+            if kind == "label":
+                height_share = .27 if secondary else .72
+            elif kind == "comparison" and key in ("main", "other"):
+                height_share = .25
+            elif key == "main":
+                # Empty supporting rows must not force a sparse two-line headline
+                # into the tiny central slot of a three-row card. Reserve space
+                # only for content that will actually be rendered.
+                height_share = (.36 if eyebrow and secondary else
+                                .48 if secondary else .56 if eyebrow else .78)
+            else:
+                height_share = .13
+            max_height = height*H*height_share
+            for _ in range(25):
+                measured=_compile_item(row,end,(W,H))
+                if measured["height"]<=max_height and measured["right"]-measured["left"]<=width*W*.87:
+                    break
+                row["font_size"]*=.94
+            if row["font_size"] < MIN_CARD_FONT:
+                dense.append((key, measured["right"]-measured["left"] > width*W*.87))
+            texts.append(row)
+
+        if treatment == "panel":
+            vectors.append(dict(id=prefix+"panel",kind="rectangle",start=start,end=end,
+                            x=cx,y=cy,width=width,height=height,color=bg,
+                            rounding=.035 if kind=="label" else .012,
+                            stroke_color=muted,stroke_width=.0007,
+                            motion=movement(cy),motion_motif=motion_motif))
+        if kind=="comparison":
+            line("eyebrow",eyebrow,y0+height*.12,.029,accent)
+            line("main",text,y0+height*.32,.084)
+            line("other",secondary,y0+height*.72,.084)
+            vectors.append(dict(id=prefix+"rule",kind="line",start=start,end=end,
+                                x=cx,y=cy+height*.02,width=width*.72,height=.001,
+                                color=muted,stroke_width=.001,motion=movement(cy+height*.02),
+                                motion_motif=motion_motif))
+        elif kind=="label":
+            line("main",text,y0+height*(.39 if secondary else .5),.047)
+            line("detail",secondary,y0+height*.73,.029,muted)
         else:
-            height_share = .13
-        max_height = height*H*height_share
-        for _ in range(25):
-            measured=_compile_item(row,end,(W,H))
-            if measured["height"]<=max_height and measured["right"]-measured["left"]<=width*W*.87:
-                break
-            row["font_size"]*=.94
-        if row["font_size"] < MIN_CARD_FONT:
-            problems.append("Copy is too dense for this card; shorten it or use a larger box"
-                            f" ({key} line)")
-        texts.append(row)
-
-    if treatment == "panel":
-        vectors.append(dict(id=prefix+"panel",kind="rectangle",start=start,end=end,
-                        x=cx,y=cy,width=width,height=height,color=bg,
-                        rounding=.035 if kind=="label" else .012,
-                        stroke_color=muted,stroke_width=.0007,
-                        motion=movement(cy),motion_motif=motion_motif))
-    if kind=="comparison":
-        line("eyebrow",eyebrow,y0+height*.12,.029,accent)
-        line("main",text,y0+height*.32,.084)
-        line("other",secondary,y0+height*.72,.084)
-        vectors.append(dict(id=prefix+"rule",kind="line",start=start,end=end,
-                            x=cx,y=cy+height*.02,width=width*.72,height=.001,
-                            color=muted,stroke_width=.001,motion=movement(cy+height*.02),
-                            motion_motif=motion_motif))
-    elif kind=="label":
-        line("main",text,y0+height*(.39 if secondary else .5),.047)
-        line("detail",secondary,y0+height*.73,.029,muted)
-    else:
-        line("eyebrow",eyebrow,y0+height*.16,.029,accent)
-        main_y = (.48 if eyebrow and secondary else
-                  .38 if secondary else .59 if eyebrow else .5)
-        line("main",text,y0+height*main_y,.145 if kind=="metric" else .092,
-             serif=kind=="quote")
-        line("detail",secondary,y0+height*.80,.036,muted)
+            line("eyebrow",eyebrow,y0+height*.16,.029,accent)
+            main_y = (.48 if eyebrow and secondary else
+                      .38 if secondary else .59 if eyebrow else .5)
+            line("main",text,y0+height*main_y,.145 if kind=="metric" else .092,
+                 serif=kind=="quote")
+            line("detail",secondary,y0+height*.80,.036,muted)
+        if not dense:
+            break
+        grown = _grow_card_box(box, wide=any(w for _k, w in dense))
+        if grown == tuple(box):
+            for row in texts:
+                row["font_size"] = max(row["font_size"], MIN_CARD_FONT)
+            notes.append("copy set at the readable floor in the largest card the frame allows")
+            break
+        box = grown
+    if tuple(box) != asked_box:
+        notes.append("card enlarged from [%s] to [%s] so every line reads at the readable floor"
+                     % (", ".join(f"{v:.3f}" for v in asked_box),
+                        ", ".join(f"{v:.3f}" for v in box)))
     if problems:
         raise LayoutRejected(problems)
     return {"texts":texts,"vectors":vectors,"prefix":prefix,"minimum_hold_s":round(minimum,2),
             "fit":{"mode":fit,"box":list(box),"notes":notes}}
+
+
+def _grow_card_box(box, wide=False, lo=.03, hi=.97):
+    """``box`` grown about its centre (taller; wider when a row ran out of
+    width) and kept inside the frame's safe margin."""
+    x0, y0, x1, y1 = (float(v) for v in box)
+
+    def grow(a, b, f):
+        c, half = (a + b) / 2, min((b - a) * f, hi - lo) / 2
+        a, b = c - half, c + half
+        if a < lo:
+            a, b = lo, lo + 2 * half
+        if b > hi:
+            a, b = hi - 2 * half, hi
+        return round(a, 4), round(b, 4)
+
+    y0, y1 = grow(y0, y1, 1.3)
+    if wide:
+        x0, x1 = grow(x0, x1, 1.2)
+    return (x0, y0, x1, y1)
 
 
 def _headline(*, id, text, speaker, start, end, palette, box, font_size, W, H,
