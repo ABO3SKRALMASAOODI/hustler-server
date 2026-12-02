@@ -77,6 +77,18 @@ def test_continuation_picks_an_unattempted_write_and_persists_the_choice():
     assert agent_loop._next_ask_write(ctx) == ""
 
 
+def test_a_saved_result_write_is_dispatched_with_the_search_that_makes_its_id():
+    import agent_loop
+    asks = [{"id": "a1", "want": "a photo of Oscar Piastri in the McLaren", "write_tool": "place_search_result"}]
+    ctx = SimpleNamespace(ask_ledger={"asks": asks}, turn_tool_outcomes=[{"tool": "source_broll"}])
+    note = agent_loop._next_ask_write(ctx)
+    assert "Run search_stock" in note and "place_search_result" in note
+    searched = SimpleNamespace(ask_ledger={"asks": [dict(asks[0])]},
+                               turn_tool_outcomes=[{"tool": "search_stock"}])
+    note = agent_loop._next_ask_write(searched)
+    assert "Use place_search_result" in note and "Run search_stock" not in note
+
+
 def test_relative_pitch_leaves_the_timelapse_clock_alone(tmp_path):
     import subprocess
     import renderer

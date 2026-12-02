@@ -2841,6 +2841,10 @@ def _restore_tighten(ctx, cont):
 # Director on the full upload, a Patch on named items, or this loop), and before the reply checks
 # every ask on the rendered film. Checks cover typed requests by default; routing is opt-in.
 
+# Writes whose input is an id from a saved search, and the search that makes it.
+_SAVED_RESULT_SOURCES = {"place_search_result": "search_stock", "add_stock_media": "search_stock"}
+
+
 def _next_ask_write(ctx):
     """Resume the remaining creative work at a concrete, untried tool."""
     ledger = getattr(ctx, "ask_ledger", None) or {}
@@ -2853,6 +2857,13 @@ def _next_ask_write(ctx):
         if (name in agent_tools.WRITE_TOOLS and name not in attempted and
                 ask["id"] not in done and ask["id"] not in offered):
             ledger.setdefault("dispatched_asks", []).append(ask["id"])
+            source = _SAVED_RESULT_SOURCES.get(name)
+            if source and source not in attempted and "research_broll" not in attempted:
+                # p5591 (gate 1128): the note named place_search_result on a turn that had run no
+                # search, and the editor passed five invented ids. The ids come from a search.
+                return (f"Build this outstanding part next: {ask['want']}. Run {source} for it, then "
+                        f"{name} with an id exactly as those results list it, with the actual timing. "
+                        "Combine independent writes before rendering the updated film.")
             return (f"Build this outstanding part next: {ask['want']}. Use {name} "
                     "with the actual content and timing. Combine independent writes "
                     "before rendering the updated film.")
