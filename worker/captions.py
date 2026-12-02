@@ -3003,6 +3003,12 @@ def write_ass(events, path, global_style=None, play_res=BASE_PLAY_RES):
         ev["style_name"] = seen[key]
         ev["eff_style"] = merged
 
+    # Thai, Lao, Khmer, Burmese, Chinese and Japanese are written without
+    # spaces between words: the word-by-word caption joins drop them there.
+    import word_segment
+    for ev in events:
+        ev["text"] = word_segment.unspace(ev.get("text") or "")
+
     # Entrance animation for static events. Dynamic karaoke events carry
     # their own inline tags and are excluded (build_ass strips animation
     # from the dynamic branch; this check is the backstop). Premium events
