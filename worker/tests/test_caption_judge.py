@@ -144,7 +144,7 @@ def test_caption_proofs_render_every_live_preset_as_actual_pixels(
         # worker image has it. Keep the complete-slate/ASS/command contract
         # covered locally; environments with libass exercise the real burn.
         def fake_run(cmd, **_kwargs):
-            assert "subtitles=filename=" in cmd[cmd.index("-vf") + 1]
+            assert "ass=filename=" in cmd[cmd.index("-vf") + 1]
             out = cmd[-1]
             img = Image.open(base).convert("RGB")
             ImageDraw.Draw(img).rectangle((80, 190, 400, 235),

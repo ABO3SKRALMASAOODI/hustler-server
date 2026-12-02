@@ -2683,7 +2683,7 @@ SHORTS_CLIP_CREDITS = float(os.getenv("SHORTS_CLIP_CREDITS", "2.0"))
 # Scoping the bust to shaped EDLs keeps every Latin render cached — a blanket
 # invalidation would re-encode the whole platform on a ~1 vCPU box.
 # Bump when the shaped-text emission changes again.
-GFX_SHAPING_VERSION = 1
+GFX_SHAPING_VERSION = 2
 TITLE_SHADOW_VERSION = 1
 
 # ── Where transitions land (round 48) ─────────────────────────────────────

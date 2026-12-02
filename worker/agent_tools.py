@@ -5749,7 +5749,7 @@ def _caption_cast_proofs(ctx, edl, slate, max_words=None,
         # The exact ASS artifact, bundled fonts and production PlayRes are the
         # same inputs renderer.build_filtergraph burns into the video.
         vf = (f"setpts=PTS+{moment['out_t']:.4f}/TB,"
-              f"subtitles=filename='{built}'"
+              f"ass=filename='{built}':shaping=complex"
               f":fontsdir='{caplib.FONTS_DIR}'")
         media.run([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",

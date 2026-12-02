@@ -127,7 +127,7 @@ def render(ass_path, W, H, times, fontsdir, ffmpeg="ffmpeg", timeout=120):
     expr = "%.3f" % times[-1]
     for k in range(len(times) - 2, -1, -1):
         expr = "if(eq(N,%d),%.3f,%s)" % (k, times[k], expr)
-    vf = (f"setpts='({expr})/TB',subtitles=filename='{_ff_escape(ass_path)}'"
+    vf = (f"setpts='({expr})/TB',ass=filename='{_ff_escape(ass_path)}':shaping=complex"
           f":fontsdir='{_ff_escape(fontsdir)}'")
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
            "-f", "lavfi", "-i",

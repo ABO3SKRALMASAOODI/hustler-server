@@ -469,7 +469,7 @@ def test_composite_behind_emits_todays_filters_exactly():
     assert out == "vbh0"
     assert parts == [
         "[v0]split[bhb0][bhf0]",
-        "[bhb0]subtitles=filename='/w/b.ass':fontsdir='/fonts'[bht0]",
+        "[bhb0]ass=filename='/w/b.ass':shaping=complex:fontsdir='/fonts'[bht0]",
         "[bhf0][bhm0]alphamerge[bhfa0]",
         "[bht0][bhfa0]overlay=0:0:format=auto:eof_action=pass[vbh0]"]
 
