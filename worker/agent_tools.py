@@ -13074,6 +13074,10 @@ def find_burned_text(ctx, scope="all", start=None, end=None):
         path = ctx.proxy_path()
     except Exception:
         path = _original_local(ctx)
+    start, end, window_note = _erase_source_window(
+        ctx, ctx.latest_edl()["json"], start, end)
+    if window_note:
+        call_note(ctx, window_note.replace("erased source", "scanned source"))
     try:
         regions = inpaint.detect_text_regions(
             path, start=start, end=end,
@@ -13396,6 +13400,10 @@ def erase_burned_text(ctx, scope="captions", start=None, end=None):
         path = ctx.proxy_path()
     except Exception:
         path = _original_local(ctx)
+    start, end, window_note = _erase_source_window(
+        ctx, ctx.latest_edl()["json"], start, end)
+    if window_note:
+        call_note(ctx, window_note)
     found = inpaint.detect_text_regions(path, start=start, end=end,
                                         samples=config.CLEAN_DETECT_SAMPLES)
     if sc != "all":
@@ -13440,7 +13448,7 @@ def erase_burned_text(ctx, scope="captions", start=None, end=None):
                   for q in prior + added)
         if dup:
             continue
-        item = {"id": _next_item_id(prior + added, "er"),
+        item = {"id": _next_erase_id(ctx, prior + added),
                 "x": r["x"], "y": r["y"], "w": r["w"], "h": r["h"],
                 "start": None if w0 is None else round(w0, 2),
                 "end": None if w1 is None else round(w1, 2),
@@ -13481,7 +13489,7 @@ def erase_burned_text(ctx, scope="captions", start=None, end=None):
                 "NOT claim the text was removed.")
 
 
-def _erase_rect_item(existing, x, y, w, h, start, end, fill):
+def _erase_rect_item(existing, x, y, w, h, start, end, fill, ctx=None):
     """Validate one erase rectangle -> item dict, or an error string."""
     f = (fill or "text").strip().lower()
     if f not in ("text", "box"):
@@ -13512,7 +13520,8 @@ def _erase_rect_item(existing, x, y, w, h, start, end, fill):
             return "REJECTED: start/end must be numbers of seconds."
         if span["end"] <= span["start"]:
             return "REJECTED: end must be after start."
-    return {"id": _next_item_id(existing, "er"), "x": round(rx, 3),
+    return {"id": (_next_erase_id(ctx, existing) if ctx is not None
+                   else _next_item_id(existing, "er")), "x": round(rx, 3),
             "y": round(ry, 3), "w": round(rw, 3), "h": round(rh, 3),
             "start": span.get("start"), "end": span.get("end"),
             "fill": f, "kind": None}
@@ -13546,6 +13555,82 @@ def _subsumed_by(old, new):
         return False
     return (new["start"] <= old["start"] + 1e-6
             and new["end"] >= old["end"] - 1e-6)
+
+
+def _program_window_source(edl, start, end):
+    """The SOURCE span the program shows at program seconds [start, end],
+    when both ends sit on one continuous kept segment; else None."""
+    try:
+        tl = Timeline([list(k) for k in (edl.get("keep") or [])],
+                      edl.get("inserts") or [], edl.get("speed") or [])
+        a, b = tl.out_to_src(float(start)), tl.out_to_src(float(end))
+    except Exception:  # noqa: BLE001 - no mapping, no alternative
+        return None, None
+    if a is None or b is None or b <= a:
+        return None, tl
+    if tl.seg_program_range(a) != tl.seg_program_range(b - 1e-3):
+        return None, tl
+    return (round(a, 2), round(b, 2)), tl
+
+
+def _rect_ink(ctx, path, t, rect):
+    """Share of stroke pixels inside ``rect`` (x, y, w, h fractions) of the
+    frame at source second ``t``; None when the frame cannot be read."""
+    try:
+        import cv2
+        tmp = os.path.join(ctx.workdir, f"erase_probe_{uuid.uuid4().hex[:8]}.png")
+        media.frame_at(path, float(t), tmp)
+        img = cv2.imread(tmp)
+        os.remove(tmp)
+        H, W = img.shape[:2]
+        x0, y0 = int(rect[0] * W), int(rect[1] * H)
+        x1, y1 = int((rect[0] + rect[2]) * W), int((rect[1] + rect[3]) * H)
+        crop = img[max(0, y0):min(H, y1), max(0, x0):min(W, x1)]
+        if crop.size == 0:
+            return None
+        return float((inpaint.ink_mask(crop) > 0).mean())
+    except Exception:  # noqa: BLE001 - unmeasured, not a failure
+        return None
+
+
+def _erase_source_window(ctx, edl, start, end, rect=None):
+    """(start, end, note) in SOURCE seconds for an erase window.
+
+    The erase tools take SOURCE seconds while every timeline the agent reads
+    is in program seconds. p6493 passed the end card's program window
+    (54.2-57.6 s of a 54.6 s cut of a 167 s source), so the repaint ran on
+    source 54 s and the handle stayed; the agent then circled for 20 min.
+    When the source window is not what the program shows at those seconds,
+    the mark's ink is measured in the rectangle at both spans and the erase
+    goes where the mark is; a source window that never plays in the program
+    yields to the program window outright. The note says which was used."""
+    if start is None or end is None:
+        return start, end, ""
+    try:
+        s, e = float(start), float(end)
+    except (TypeError, ValueError):
+        return start, end, ""
+    mapped, tl = _program_window_source(edl, s, e)
+    if mapped is None or (abs(mapped[0] - s) < 0.05 and abs(mapped[1] - e) < 0.05):
+        return start, end, ""
+    shown = tl is not None and (tl.src_to_out((s + e) / 2) is not None)
+    use_program = not shown
+    if shown and rect is not None:
+        try:
+            path = ctx.proxy_path()
+        except Exception:  # noqa: BLE001
+            path = None
+        if path:
+            here = _rect_ink(ctx, path, (s + e) / 2, rect)
+            there = _rect_ink(ctx, path, sum(mapped) / 2, rect)
+            use_program = (here is not None and there is not None
+                           and there > max(here * 1.5, here + 0.01))
+    if not use_program:
+        return start, end, ""
+    return mapped[0], mapped[1], (
+        f"{s:g}-{e:g}s read as PROGRAM seconds (the mark is there): erased "
+        f"source {mapped[0]:g}-{mapped[1]:g}s, which plays at program "
+        f"{s:g}-{e:g}s")
 
 
 def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
@@ -13590,7 +13675,7 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
             item = _erase_rect_item(
                 existing + batch, r.get("x"), r.get("y"), r.get("w"),
                 r.get("h"), r.get("start", start), r.get("end", end),
-                r.get("fill", fill))
+                r.get("fill", fill), ctx=ctx)
             if isinstance(item, str):
                 return f"regions[{i}]: {item}"
             batch.append(item)
@@ -13598,7 +13683,8 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
             return "REJECTED: regions is empty — pass at least one rectangle."
         new_items = batch
     else:
-        item = _erase_rect_item(existing, x, y, w, h, start, end, fill)
+        item = _erase_rect_item(existing, x, y, w, h, start, end, fill,
+                                ctx=ctx)
         if isinstance(item, str):
             return item
         new_items = [item]
@@ -13609,6 +13695,19 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
     face_line = face_guard.erase_refusal_line(on_face)
     if not new_items:
         return "REJECTED: " + face_line
+    window_notes = []
+    for it in new_items:
+        if it.get("start") is None:
+            continue
+        a, b, note = _erase_source_window(
+            ctx, edl, it["start"], it["end"],
+            (it["x"], it["y"], it["w"], it["h"]))
+        if note:
+            it["start"], it["end"] = a, b
+            if note not in window_notes:
+                window_notes.append(note)
+    for note in window_notes:
+        call_note(ctx, note)
     descs = []
     for it in new_items:
         window = (f" {it['start']}-{it['end']}s" if it["start"] is not None
@@ -13732,6 +13831,17 @@ def remove_erase(ctx, id=None):
              or any(r.get("id") == id for r in (p.get("regions") or []))),
             None)
         if hit_patch is not None:
+            keep_regions = [dict(r) for r in (hit_patch.get("regions") or [])
+                            if r.get("id") != id]
+            if hit_patch.get("id") != id and keep_regions:
+                # Removing er5 dropped the whole merged patch, er4 and er6
+                # with it (p6493). Only er5 goes: the rest are repainted
+                # from the untouched source under their own ids.
+                return _apply_patches(
+                    ctx, keep_regions,
+                    f"put back the pixels erased by {id}; kept "
+                    + ", ".join(r.get("id", "?") for r in keep_regions),
+                    drop=[hit_patch])
             edl["patches"] = [p for p in patches
                               if p["id"] != hit_patch["id"]]
             return ctx.write_edl(
@@ -13740,6 +13850,8 @@ def remove_erase(ctx, id=None):
         hit = next((r for r in regions if r.get("id") == id), None)
         if not hit:
             have = ([r.get("id", "?") for r in regions]
+                    + [f"{r.get('id', '?')} (in {p.get('id', '?')})"
+                       for p in patches for r in (p.get("regions") or [])]
                     + [p.get("id", "?") for p in patches])
             return _already_absent("erased region", id, ", ".join(have))
         regions = [r for r in regions if r.get("id") != id]
@@ -13920,6 +14032,26 @@ def remove_blur(ctx, id=None):
         desc = f"removed all {len(regions)} censor region(s)"
     edl["effects"] = fx
     return ctx.write_edl(edl, desc)
+
+
+def _next_erase_id(ctx, items):
+    """A region id never handed out before in this turn nor present now:
+    first-free ids reissued er1 after a patch holding er1-er6 was replaced,
+    so the agent could not tell which erase it was removing (p6493)."""
+    issued = getattr(ctx, "_erase_ids_issued", None)
+    if not isinstance(issued, set):
+        issued = set()
+        try:
+            ctx._erase_ids_issued = issued
+        except Exception:  # noqa: BLE001 - a frozen ctx still gets an id
+            pass
+    top = 0
+    for i in [it.get("id") for it in items] + list(issued):
+        if isinstance(i, str) and i.startswith("er") and i[2:].isdigit():
+            top = max(top, int(i[2:]))
+    rid = f"er{top + 1}"
+    issued.add(rid)
+    return rid
 
 
 def _next_item_id(items, prefix):
