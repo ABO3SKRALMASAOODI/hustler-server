@@ -12506,7 +12506,19 @@ def _run_render_job(worker_db, job):
         if mw:
             print(f"[render {job_id}] MID-WORD AUDIT: {'; '.join(mw)}",
                   flush=True)
+        look = None
+        if variant == "preview" and not proof_only:
+            # Grain, colour and tone on full-resolution frames: a look request's change is
+            # measured here, where the screening tiles are too small to show it.
+            try:
+                import picture_look
+                look = picture_look.measure(
+                    out_local, max(0.1, out_dur - outro_seconds(True)),
+                    out_info["width"], out_info["height"])
+            except Exception as exc:  # noqa: BLE001 - an unmeasured look leaves the frames to show it
+                print(f"[render {job_id}] picture look not measured: {str(exc)[:160]}", flush=True)
         return {"render_asset_id": asset_id, "sheet_key": sheet_key,
+                **({"picture_look": look} if look else {}),
                 **({"render_dependency_key": dependency_key} if dependency_key else {}),
                 **({"export_size": size_fit} if size_fit else {}),
                 "render_job_id": job_id, "quality": _quality_label(),
