@@ -60,7 +60,7 @@ import storage
 import timeline as timeline_mod
 import travel
 import true_peak
-from schemas import (clean_fingerprint, patch_fingerprint, patch_clip_key,
+from schemas import (GAIN_MIN_DB, clean_fingerprint, patch_fingerprint, patch_clip_key,
                      EDLValidationError,
                      is_canvas_program, keep_boundaries, master_loudness,
                      quad_bbox, speed_pieces, strip_unknown_fx,
@@ -4529,8 +4529,11 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             asrc = "0:a" if has_audio else f"{silence_idx}:a"
         # Source-time volume automation runs before trimming, so between(t,a,b)
         # windows are in source seconds — exactly what the agent wrote.
+        # At or below the floor the span is muted outright (volume=0): -60 dB
+        # still left speech a detector could hear, so "no sound" never
+        # reached silence (p6407, #2117).
         vol_filters = "" if dialogue_probe else "".join(
-            f",volume={v['gain_db']}dB:enable='between(t,{v['start']:.2f},{v['end']:.2f})'"
+            f",volume={_source_gain_expr(v['gain_db'])}:enable='between(t,{v['start']:.2f},{v['end']:.2f})'"
             for v in edl.get("volume", []))
         parts.append(f"[{asrc}]anull{vol_filters}[asrc]")
 
@@ -12276,3 +12279,14 @@ def _run_render_job(worker_db, job):
         except Exception:  # noqa: BLE001
             pass
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _source_gain_expr(gain_db):
+    """ffmpeg volume value for a source-volume span: the floor is silence."""
+    try:
+        g = float(gain_db)
+    except (TypeError, ValueError):
+        return "0dB"
+    if g <= GAIN_MIN_DB + 1e-6:
+        return "0"
+    return f"{g}dB"
