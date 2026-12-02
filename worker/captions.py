@@ -932,7 +932,12 @@ def rejoin_split_words(words):
     a clean transcript's captions are untouched to the byte."""
     if not words:
         return words
-    out, changed = [], False
+    original = words
+    # Scripts written without spaces arrive as sub-word tokens; their runs
+    # are cut at real word boundaries first (p6484, #1897).
+    import word_segment
+    words = word_segment.regroup(words)
+    out, changed = [], words is not original
     for w in words:
         if out and _continues(out[-1], w):
             prev = out[-1]
@@ -947,7 +952,7 @@ def rejoin_split_words(words):
             w = dict(w, w=str(w["w"])[1:], parts=[w["w"]])
             changed = True
         out.append(w)
-    return out if changed else words
+    return out if changed else original
 
 
 def has_split_words(words):
