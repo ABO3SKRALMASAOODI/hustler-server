@@ -74,6 +74,47 @@ def prepare(ctx):
     return ctx.index.get("source_typography") or {}
 
 
+PRINT_WINDOW_S = 3.0     # a printed line and the voice saying it sit within this many seconds of each other
+PRINT_LEAST_WORDS = 12   # fewer spoken words near the read frames than this is no measure
+
+
+def _tokens(text):
+    import unicodedata
+    out, cur = [], []
+    for ch in str(text or "").casefold():
+        if unicodedata.category(ch)[0] in "LN":
+            cur.append(ch)
+        elif cur:
+            out.append("".join(cur))
+            cur = []
+    if cur:
+        out.append("".join(cur))
+    return out
+
+
+def printed_speech_share(index):
+    """Share of the spoken words, near the storyboard's read frames, that the frame itself prints at that moment:
+    the upload's narration already on screen (p6329 prints every sentence on its cards, anywhere in the frame, so the
+    lower-band subtitle geometry measured 0.0 and the film added a second track over it). The frames' read text
+    against the transcript's words, compared token by token; never what the words mean. None when too few words."""
+    rows = [(float(r.get("representative_t")), set(_tokens(r.get("visible_text"))))
+            for r in ((index or {}).get("visual_storyboard") or {}).get("evidence") or []
+            if isinstance(r.get("representative_t"), (int, float))]
+    words = [(float(w.get("t0", 0)), _tokens(w.get("w"))) for w in (index or {}).get("words") or []]
+    seen = printed = 0
+    for t, toks in words:
+        if not toks:
+            continue
+        near = [text for rt, text in rows if abs(rt - t) <= PRINT_WINDOW_S]
+        if not near:
+            continue
+        seen += 1
+        printed += all(any(tok in text for text in near) for tok in toks)
+    if seen < PRINT_LEAST_WORDS:
+        return None
+    return printed / seen
+
+
 def captioned(index):
     return ((index or {}).get("source_typography") or {}).get("caption_track") == "complete"
 

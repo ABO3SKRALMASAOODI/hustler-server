@@ -357,12 +357,35 @@ def _recover_missing_dialogue(wav_path, words, lang, warnings):
     return words, lang
 
 
+WORD_MOST_S = 2.0       # no single word is spoken for longer than this
+WORD_PER_CHAR_S = 0.15  # a stretched word keeps about this much time per letter
+
+
+def _unstretched(words):
+    """Whisper can drop a stretch of speech and stretch the word before it over the hole: p6338's "ครับ" ran
+    18.6-30.06 s at confidence 1.0 while the speaker went on talking, so its caption held 11.5 s and the gap scan,
+    which starts after each word, never heard the hole. Such a word keeps the length it can be spoken in, on the
+    side that touches its neighbour; the rest of the span is a gap again, and _recover_missing_dialogue decodes it."""
+    out = list(words)
+    for i, w in enumerate(out):
+        if w.t1 - w.t0 <= WORD_MOST_S:
+            continue
+        spoken = min(WORD_MOST_S, max(0.3, WORD_PER_CHAR_S * len(w.w)))
+        before = out[i - 1].t1 if i else None
+        after = out[i + 1].t0 if i + 1 < len(out) else None
+        if after is not None and abs(after - w.t1) < 0.05 and (before is None or abs(w.t0 - before) >= 0.05):
+            out[i] = w.model_copy(update={"t0": round(w.t1 - spoken, 3)})
+        else:
+            out[i] = w.model_copy(update={"t1": round(w.t0 + spoken, 3)})
+    return out
+
+
 def transcribe(wav_path, warnings=None, progress_cb=None):
     """Returns (words: [Word], language: str)."""
     _report_progress(progress_cb, 0.0)
     try:
         words, lang = _primary_transcription(wav_path, warnings, progress_cb)
-        return _recover_missing_dialogue(wav_path, words, lang, warnings)
+        return _recover_missing_dialogue(wav_path, _unstretched(words), lang, warnings)
     finally:
         if config.TRANSCRIBER == "deepgram" and _model is not None:
             _release_model()

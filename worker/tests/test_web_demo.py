@@ -198,7 +198,8 @@ def test_follow_holds_the_centre_outside_its_window():
     """Every other zoom sums onto 0.5; a follow that forgot its between()
     would drag the whole video off-centre for its entire length."""
     g = _graph(FOLLOW)
-    assert "between(ld(9),1.000,5.000)" in g
+    # half-open, like test_screen_demo: the zoom's own end frame belongs to what follows it
+    assert "gte(ld(9),1.000)*lt(ld(9),5.000)" in g
 
 
 def test_a_plain_zoom_graph_keeps_its_framing_and_stays_untargeted():

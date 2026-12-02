@@ -974,7 +974,64 @@ def seat_slide_item(item, page):
     item["start"] = page["start"]
 
 
+def _picture_edges(edl):
+    """(kind, id, side) -> programme seconds, for every overlay and zoom."""
+    out = {}
+    for o in edl.get("overlays") or []:
+        if isinstance(o.get("start"), (int, float)) and isinstance(o.get("duration_s"), (int, float)):
+            out[("ov", o.get("id"), "a")] = float(o["start"])
+            out[("ov", o.get("id"), "z")] = float(o["start"]) + float(o["duration_s"])
+    for z in ((edl.get("effects") or {}).get("zooms") or []):
+        if isinstance(z.get("start"), (int, float)) and isinstance(z.get("end"), (int, float)):
+            out[("zm", z.get("id"), "a")] = float(z["start"])
+            out[("zm", z.get("id"), "z")] = float(z["end"])
+    return out
+
+
+JOIN_SLACK_S = 2.5 / 30     # edges that drift less than this apart after a remap were one join before it
+
+
+def _rejoin_picture_edges(edl, met):
+    """Edges that met before the remap meet after it. Each layer is mapped through its own window, and a
+    centisecond apart is a frame of the bare base between them: p6329's slide ended at 54.84 s and the camera that
+    takes it over started at 54.85 s, so frame 1371 dropped to the small whole-source window."""
+    now = _picture_edges(edl)
+    by = {}
+    for o in edl.get("overlays") or []:
+        by[("ov", o.get("id"))] = o
+    for z in ((edl.get("effects") or {}).get("zooms") or []):
+        by[("zm", z.get("id"))] = z
+    for end, start in met:
+        if end not in now or start not in now:
+            continue
+        gap = now[start] - now[end]
+        if gap == 0 or abs(gap) > JOIN_SLACK_S:
+            continue
+        kind, iid, _ = start
+        item = by.get((kind, iid))
+        t = round(now[end], 3)
+        if item is None:
+            continue
+        if kind == "ov":
+            stop = float(item["start"]) + float(item["duration_s"])
+            if stop - t > 0.02:
+                item["start"], item["duration_s"] = t, round(stop - t, 3)
+        elif float(item["end"]) - t > 0.02:
+            item["start"] = t
+
+
 def remap_program_items(edl, old_tl, new_tl):
+    before = _picture_edges(edl)
+    ends = [(k, v) for k, v in before.items() if k[2] == "z"]
+    starts = [(k, v) for k, v in before.items() if k[2] == "a"]
+    met = [(e, a) for e, te in ends for a, ta in starts if a[:2] != e[:2] and abs(ta - te) < 1e-3]
+    notes = _remap_program_items(edl, old_tl, new_tl)
+    if met:
+        _rejoin_picture_edges(edl, met)
+    return notes
+
+
+def _remap_program_items(edl, old_tl, new_tl):
     """Re-anchor every program-time collection after the program's time base
     changed — a keep write, a speed write, or ANY insert add/move/resize/
     removal (all of them shift where footage lands in the output). Mutates

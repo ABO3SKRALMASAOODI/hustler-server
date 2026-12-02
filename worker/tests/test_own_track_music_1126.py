@@ -180,7 +180,7 @@ def test_removing_the_bed_brings_the_uploads_own_sound_back(tmp_path):
                                 "music": [{"id": "bed", "storage_key": "music/1/a.mp3", "start": 0.0, "end": 20.0,
                                            "gain_db": -18.0, "duck": False}],
                                 "volume": duck + [hand]}, 20.0).model_dump()
-    assert [v["music_id"] for v in edl["volume"]].count("bed") == len(duck)
+    assert [v.get("music_id") for v in edl["volume"]].count("bed") == len(duck)     # an unlinked level dumps without the key
 
     class Ctx:
         written = None
@@ -199,7 +199,7 @@ def test_removing_the_bed_brings_the_uploads_own_sound_back(tmp_path):
     ctx.project_id = 1
     out = remove_music(ctx, "bed")
     assert out.startswith("EDL v") and "own sound" in out
-    assert ctx.written["volume"] == [dict(hand, music_id=None)]
+    assert ctx.written["volume"] == [hand]
 
     # an EDL that lost its bed some other way (or muted it) never plays the duck
     index = {"video": {"duration": 20}, "words": [], "sentences": []}
@@ -211,7 +211,7 @@ def test_removing_the_bed_brings_the_uploads_own_sound_back(tmp_path):
     assert deep not in g and "volume=-6.0dB:enable='between(t,10.00,12.00)'" in g
     muted = dict(edl, music=[dict(edl["music"][0], mute=True)])
     assert deep not in build_filtergraph(muted, 20.0, True, tl, None, [], index, preview=True)
-    assert schemas.sounding_volume(orphan) == [dict(hand, music_id=None)]
+    assert schemas.sounding_volume(orphan) == [hand]
 
 
 def test_the_music_measure_reads_ten_minutes_in_bounded_memory(monkeypatch):

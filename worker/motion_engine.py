@@ -319,11 +319,30 @@ def font_families():
     return seen
 
 
+# The script faces a page declares only when it names them or holds a letter
+# of their script: a Latin caption page stays the size it was (p6338's Thai
+# faces pushed a 48-cue plate page past its budget for every language).
+_SCRIPT_FACES = {
+    "Noto Sans Thai": ((0x0E00, 0x0E7F),),
+    "Noto Sans JP": ((0x3040, 0x30FF), (0x31F0, 0x31FF), (0x4E00, 0x9FFF), (0xFF66, 0xFF9F)),
+    "Noto Sans SC": ((0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0x3000, 0x303F), (0xFF00, 0xFF65)),
+}
+
+
+def _needs_script(fam, page_text):
+    if fam in page_text:
+        return True
+    ranges = _SCRIPT_FACES[fam]
+    return any(lo <= ord(ch) <= hi for ch in page_text if ord(ch) > 0x2FF for lo, hi in ranges)
+
+
 def _font_css(page_text=None):
     rules = []
     for fam, path, weight, style, stretch in font_faces():
         if page_text is not None and fam in _MANIFEST_FAMILIES and \
                 fam not in page_text:
+            continue
+        if page_text is not None and fam in _SCRIPT_FACES and not _needs_script(fam, page_text):
             continue
         rules.append(
             "@font-face{font-family:'%s';src:url('%s/%s') format('truetype');"

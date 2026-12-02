@@ -593,7 +593,8 @@ def upload_captions(ctx):
         return 1.0
     if not ctx.words:
         return 0.0
-    return source_typography.subtitle_share(ctx.index, ctx.words[0]["t0"], ctx.words[-1]["t1"])
+    printed = source_typography.printed_speech_share(ctx.index) or 0.0
+    return max(printed, source_typography.subtitle_share(ctx.index, ctx.words[0]["t0"], ctx.words[-1]["t1"]))
 
 
 # ----------------------------------------------------------------- the decision

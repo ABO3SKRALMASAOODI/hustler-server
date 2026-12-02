@@ -2836,12 +2836,12 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
         fcv.refresh_band_crop(ctx, steps, started, _run)
     if q1 and not cut_speech and not screen_kept and not whole:
         from timeline import Timeline
-        edl = ctx.latest_edl()["json"]
         grade = getattr(ctx, "first_cut_grade", {}) or {}
         if grade and not continuous:
             _run(ctx, steps, "set_grade_custom", grade, started)
         detail = getattr(ctx, "first_cut_detail", None)
         if detail and detail[1] and detail[1] != ctx.first_cut_hook:
+            edl = ctx.latest_edl()["json"]
             tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [], edl.get("speed"))
             at = tl.src_to_out(detail[0])
             if at is not None and at >= hook_end and at + 0.8 < tl.out_duration:
@@ -4209,10 +4209,10 @@ def _score_visual_sequence(ctx, steps):
     import schemas
     import music_choose
     from score import bed, perceive
-    edl = ctx.latest_edl()["json"]
-    if edl.get("music") or not bed.available():
-        return
     try:
+        edl = ctx.latest_edl()["json"]
+        if edl.get("music") or not bed.available():
+            return
         idx = ctx.index or {}
         per = (idx.get("director_preparation") or {}).get("perception") or {}
         audio = per.get("audio") or perceive.audio_facts(ctx.proxy_path(), (idx.get("video") or {}).get("has_audio"))

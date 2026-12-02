@@ -259,6 +259,8 @@ class Bake:
 
 # ------------------------------------------------------------------ the spine
 
+CUE_RING_S = 0.8        # a cue starts at least this long before the film ends, so it is heard before the closing fade
+
 def lower_spine(l1, bake, rep):
     """keep from the spine. Spans out of source order, and silence, go in as inserts. A span of the
     voice that plays out of order keeps its sound through an insert of main."""
@@ -1417,6 +1419,13 @@ def lower(l1, work):
     if src_dur:
         keep = [[a, round(min(b, src_dur), 6)] for a, b in keep if min(b, src_dur) - a > 0.04]
     prog = sum(k[1] - k[0] for k in keep) + sum(float(i.get("duration_s") or 0) for i in inserts)
+    # A cue sounds before the film closes: p6092's closing swell sat on the last frame, started 0.08 s before the
+    # end inside the closing fade, and was never heard. One that would start inside its ring-out comes earlier.
+    for item in sfx:
+        latest = prog - CUE_RING_S
+        if latest > 0 and float(item["at"]) > latest:
+            rep.setdefault("cues_brought_in", []).append({"id": item["id"], "from": item["at"], "to": r2(latest)})
+            item["at"] = r2(latest)
     # Every overlay lane, joined-script type included: a Persian word on the last frame, held to today's
     # 0.2 s minimum, outran the programme by 0.01 s and validate_edl refused the whole film (p5374).
     script_type = lower_script_type(l1, bake, rep)

@@ -698,6 +698,12 @@ def film_text(work, idx, sess, per, x, scout, styles, cards, bin_items=None, spe
                    "End at a complete sentence or the visible resolution, with a short sound tail. Illustrate changes in resolution by holding a recognisable source picture before a flash gesture with mode:mosaic on that same picture. Use a hard cut between faces. Select clean source frames either side of a "
                    "baked transition. For a desktop, name the relevant dialog or reading column "
                    "as a source view for the shot, using its measured bounds. Rebuild wide title slides using their exact printed words in native portrait type and their source colours. Preserve logos as complete images.")
+    talk = [w for w in idx.get("words") or [] if not w.get("filler")]
+    if idx.get("first_film") and talk and float(talk[-1]["t1"]) - float(talk[0]["t0"]) > 75:
+        out.append(f"This talk runs {float(talk[-1]['t1']) - float(talk[0]['t0']):.0f} s. Its first film is the strongest 30 to 60 s of it: "
+                   "one complete thought told in the talk's own order, with only the hook moved to the front, and "
+                   "everything else dropped. It ends on the sentence that concludes that thought, or on the "
+                   "speaker's own farewell when they sign off, never on what follows it.")
     if idx.get("first_film") and not idx.get("words"):
         out.append("Build this highlight from the visible moments alone. Write each beat's exact "
                    "source in and out, and its finite picture lengths in frames. End when the "
@@ -706,9 +712,13 @@ def film_text(work, idx, sess, per, x, scout, styles, cards, bin_items=None, spe
                    "be short or long as its action requires. There is no target runtime. Mark "
                    "chapter counters with chapter:true; keep factual counters as numbers.")
     typography = idx.get("source_typography") or {}
-    if typography.get("caption_track") == "complete":
+    import source_typography
+    printed = source_typography.printed_speech_share(idx)
+    if typography.get("caption_track") == "complete" or (printed or 0) >= 0.5:
+        evidence = str(typography.get("reason") or "") if typography.get("caption_track") == "complete" else \
+            f"the frames print {round(100 * printed)}% of the spoken words as they are said"
         out.append("The upload already carries its spoken narrative in changing printed type. Preserve that reading track, without adding a second caption track or repeating its words as display titles. "
-                   "This does not replace the edit: develop its story, footage, sound and intentional visual design around the existing type. Evidence: " + str(typography.get("reason") or ""))
+                   "This does not replace the edit: develop its story, footage, sound and intentional visual design around the existing type. Evidence: " + evidence)
     if typography.get("designed_layout"):
         shape = (idx.get("first_film") or {}).get("frame")
         layout = (f"Compose it for the required {shape} canvas, giving its pictures and words readable space in a deliberate arrangement. "

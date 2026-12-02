@@ -336,7 +336,9 @@ OPENAI_OUT_HAIKU_PURPOSES = tuple(p.strip() for p in os.getenv(
     # Wikimedia Commons AI-made check in a photo search, the downloaded-clip review, the
     # fallback looks (look_at's vision provider, the candidate thumbnails' review) and the
     # screen-corner read.
-    "vision_visual_search,commons_ai_items,broll_rendition_review,vision_look,vision_screen",
+    "vision_visual_search,commons_ai_items,broll_rendition_review,vision_look,vision_screen,"
+    # The transcript's doubted words, read in their sentence before captions (transcript_reading, p6338).
+    "transcript_reading",
 ).split(",") if p.strip())
 
 # ── The Claude-funded trial lane (owner decision D2, 25 Oct 2026) ────────────

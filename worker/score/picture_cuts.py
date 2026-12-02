@@ -236,22 +236,36 @@ def native_cut_times(path, record, budget=8.):
     return dict(record, cuts=[exact.get(t,t) for t in cuts], native_cuts=edges)
 
 
-def align_source_spans(l1, record):
-    """Apply the measured source edge while the output frames remain fixed."""
+def align_source_spans(l1, record, talk=None):
+    """Apply the measured source edge while the output frames remain fixed.
+
+    The spine's picture stretches too: the base keep is lowered from them, not
+    from the shots. p6092's keep [102.45, 102.95] ran one frame past the
+    upload's cut at 102.93 s, and one frame of the next screen (a chat) showed
+    between the VS screen and the map. A stretch of the voice (``talk``) keeps
+    its exact word edges."""
     edges=(record or {}).get("native_cuts") or []
     if not edges:
         return
     tolerance=min(.05, .5/max(1.,record["fps"]))
-    for item in l1.get("items") or []:
-        span=item.get("src")
-        if item.get("pic")!="main" or not span or len(span)!=2:
-            continue
+
+    def snapped(span):
         fixed=[]
         for t in span:
             sampled,native=min(edges,key=lambda pair:min(abs(t-pair[0]),abs(t-pair[1])))
             fixed.append(native if min(abs(t-sampled),abs(t-native)) <= tolerance else t)
-        if fixed[1]>fixed[0] or span[1]==span[0]:
-            item["src"]=fixed
+        return fixed if fixed[1]>fixed[0] or span[1]==span[0] else list(span)
+
+    for item in l1.get("items") or []:
+        span=item.get("src")
+        if item.get("pic")!="main" or not span or len(span)!=2:
+            continue
+        item["src"]=snapped(span)
+    for i, piece in enumerate(l1.get("spine") or []):
+        span=piece.get("src")
+        if not span or len(span)!=2 or (talk is not None and i < len(talk) and talk[i]):
+            continue
+        piece["src"]=snapped(span)
 
 
 def measure(path, video, timeout=12.0):

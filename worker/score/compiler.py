@@ -2127,11 +2127,38 @@ def emit_ref(ctx, b, ref, a, z, sid):
         if k and parts and all(k[0] - 1e-3 <= p[2] and p[3] <= k[1] + 1e-3 for p in parts):
             ref = {**ref, "k": None}
             return emit_ref(ctx, b, ref, a, z, sid)
+    ref = on_the_take_clock(ctx, ref, a, z)
     if framed_still(ctx, ref) and z - a >= 9:
         return emit_framed(ctx, b, ref, a, z, sid)
     it = {"id": sid, "k": "shot", "f": [a, z]}
     it.update(picture_fields(ctx, b, ref, a, z))
     return [it]
+
+
+TAKE_STUTTER_S = 1.5       # a moment of the same stretch this close to the clock reads as the take stuttering, not a cut
+
+
+def on_the_take_clock(ctx, ref, a, z):
+    """A picture of another moment of the take (`view:N`, `main@t`) whose seconds lie in the very stretch of source
+    the spine plays under it is that moment, reframed: it runs on the take's clock. Shown from its own t0 it replayed
+    the second the viewer had just seen (p6337: three views of the walk restarted 0.7-1.0 s behind the base, so the
+    same steps played twice) or showed one the base was about to play."""
+    if ref.get("kind") != "main" or ref.get("asset") != "main" or ref.get("sync") or ref.get("t0") is None \
+            or ref.get("k") is not None or not ctx.spine:
+        return ref
+    span = next((s for s in ctx.spine if s["f"][0] <= a < s["f"][1]), None)
+    if span is None or span["src"][1] - span["src"][0] <= 1e-6:
+        return ref
+    need = (z - a) / ctx.fps * (ref.get("rate") if isinstance(ref.get("rate"), (int, float)) and ref.get("rate") > 0 else 1.0)
+    t0 = float(ref["t0"])
+    if t0 + need <= span["src"][0] + 1.0 / ctx.fps or t0 >= span["src"][1] - 1.0 / ctx.fps:
+        return ref                                  # a moment outside this stretch: a cut to another moment
+    now = source_at(span, a, ctx.fps)
+    if abs(now - t0) < 1.0 / ctx.fps or abs(now - t0) > TAKE_STUTTER_S:
+        return ref                                  # on the clock already, or far enough away to read as another moment
+    ctx.find(f"{ref.get('_view') or 'main@' + format(t0, 'g')}: a moment of the stretch playing under it, shown at {now:.2f} s on the take's clock")
+    t1 = ref.get("t1")
+    return {**ref, "t0": now, "t1": None if t1 is None else max(float(t1) + now - t0, now + need)}
 
 
 FRAMED_LOSS = 2.0          # a still this many times wider than the frame's shape shows under half of itself in a cover crop
@@ -2992,7 +3019,10 @@ def final_type_clearance(ctx, l1):
             s = shot_at(final, f)
             if s:
                 obstacles += taste._heads_near(final, s, f) + marks_of(final, s, f)
-                if ctx.index.get("first_film") and (s.get("reading_move") or s.get("source_full_frame")):
+                # A window over its blurred backdrop that holds printed words is a reading surface too:
+                # p6345's title sat on the chat's own lines for its first 0.8 s (round 5).
+                if ctx.index.get("first_film") and (s.get("reading_move") or s.get("source_full_frame")
+                                                    or marks_of(final, s, f)):
                     # The sharp reading surface includes UI panels, small print and controls
                     # between detected glyphs. Use the fitted margins for the entire lockup.
                     crop = s.get("crop")
@@ -7502,7 +7532,7 @@ def compile_score(text, index=None, work_dir=None, bin_items=None, tray=None, fa
     if ctx.index.get("first_film") and baked:
         picture_cuts.cut_dissolves(l1, baked, ctx.src_dur, ctx.index["video"].get("fps") or ctx.fps)
     if ctx.index.get("first_film"):
-        picture_cuts.align_source_spans(l1, ctx.index.get("director_cut_measure"))
+        picture_cuts.align_source_spans(l1, ctx.index.get("director_cut_measure"), talk=ctx.spine_talk)
     if ctx.index.get("first_film_pixel_words"):
         _source_pixel_demo(ctx, l1)
     m["source_guard"] = source_guard.apply(l1, ctx.index, ctx.perc, views=ctx.views)

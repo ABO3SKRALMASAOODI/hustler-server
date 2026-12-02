@@ -42,6 +42,9 @@ def sample_times(duration, fps, shots):
                    for t in times})
 
 
+DEPARTURE_TAIL_S = 0.4    # after the last word before the subject leaves: the breath, not the empty set
+
+
 def interpret(answer, times, duration, fps):
     start, end = answer.find("{"), answer.rfind("}")
     data = json.loads(answer[start:end + 1])
@@ -62,8 +65,13 @@ def interpret(answer, times, duration, fps):
         safe_end = math.floor(times[safe] * fps + 1e-5) / fps
     if safe_end <= 0:
         raise ValueError("no source content has been cleared")
-    return {"version": VERSION, "status": "verified", "safe_end_s": round(safe_end, 6),
-            "source_duration_s": duration, "sample_times": times, "verdict": data}
+    out = {"version": VERSION, "status": "verified", "safe_end_s": round(safe_end, 6),
+           "source_duration_s": duration, "sample_times": times, "verdict": data}
+    if branding and data.get("end_kind") == "departure":
+        # The subject left the frame: what follows is the empty set, not a card that must never flash. Its first
+        # frame bounds the film; the words said before it (a farewell) may run up to it (first_film_index).
+        out["departure_s"] = round(float(times[data["first_branding_frame_id"]]), 6)
+    return out
 
 
 def build(src, duration, fps, shots, sha, workdir, recorder=None, video_info=None):
@@ -107,10 +115,15 @@ def build(src, duration, fps, shots, sha, workdir, recorder=None, video_info=Non
         "or closing card) is content, not branding: it stays in the film. Flag only screens "
         "an app, platform or channel adds: an editing app's or social platform's outro or "
         "watermark screen, a channel's subscribe/sign-off card. Read the actual pictures, not "
-        "a list of brand words. Frames are ordered by source time and labeled F0 etc. "
+        "a list of brand words. A tail where the person or subject the piece is about has left "
+        "the frame for good and only the empty set, backdrop or black remains also follows the "
+        "story: flag its earliest frame the same way and give end_kind \"departure\" "
+        "(\"branding\" for an outro, slate or sign-off screen). "
+        "Frames are ordered by source time and labeled F0 etc. "
         "Return ONLY JSON: {\"reviewed_all_frames\":true,"
         "\"branding_screen_present\":boolean,\"last_content_frame_id\":integer or null,"
-        "\"first_branding_frame_id\":integer or null,\"reason\":\"brief visual evidence\"}. "
+        "\"first_branding_frame_id\":integer or null,\"end_kind\":\"branding|departure|null\","
+        "\"reason\":\"brief visual evidence\"}. "
         "When a branding screen is present, give its EARLIEST frame ID and the LAST "
         "definitely clear content frame before it; mixed, transitioning or uncertain "
         "frames are not clear. If none is present, both IDs are null. All frames must "
@@ -148,6 +161,14 @@ def first_film_index(index):
     # cannot round the last safe source frame outward across this boundary.
     if end < float(out["video"]["duration"]) - 1e-6:
         end = math.floor(end * 100 + 1e-7) / 100
+    departure = evidence.get("departure_s")
+    if isinstance(departure, (int, float)) and end < float(departure):
+        # p6338: the speaker's farewell ran to 164.1 s, past the last sampled clear frame (162.56 s), and he had
+        # left by 164.56 s. The film ends on his last word before the empty backdrop, with a short tail.
+        said = [float(w["t1"]) for w in out.get("words") or [] if float(w["t1"]) <= float(departure)]
+        if said:
+            end = max(end, min(float(departure), said[-1] + DEPARTURE_TAIL_S))
+            end = math.floor(end * 100 + 1e-7) / 100
     out["video"]["duration"] = end
     out["_first_film_source_guard"] = True
     out["shots"] = [dict(s, end=min(float(s["end"]), end)) for s in out.get("shots", [])
@@ -166,7 +187,7 @@ def check_render(edl, evidence, source_key, source_sha):
         raise ValueError("first film requires source screen clearance")
     if evidence.get("source_sha256") != source_sha:
         raise ValueError("source screen evidence belongs to different footage")
-    end = float(evidence["safe_end_s"])
+    end = max(float(evidence["safe_end_s"]), float(evidence.get("departure_s") or 0))
     # Full-source clearance has no forbidden footage beyond EOF. Preserve
     # normal EDL rounding there, without cutting a final transcript word.
     if end >= float(evidence.get("source_duration_s") or float("inf")):

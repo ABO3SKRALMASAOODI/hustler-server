@@ -353,3 +353,32 @@ def test_the_source_screen_review_keeps_a_pieces_own_credits():
     src = inspect.getsource(source_screen.build)
     assert "belongs" in src
     assert "is content, not branding" in src
+
+
+def test_a_speaker_leaving_the_set_ends_the_first_film_on_his_last_word_before_it():
+    """p6338: the empty backdrop after the farewell (with an English clip under it) played in the first film."""
+    import json
+    import source_screen
+    times = [0.0, 156.56, 158.56, 160.56, 162.56, 164.56, 166.56, 168.52]
+    answer = json.dumps({"reviewed_all_frames": True, "branding_screen_present": True, "last_content_frame_id": 4,
+                         "first_branding_frame_id": 5, "end_kind": "departure", "reason": "the speaker exits"})
+    ev = source_screen.interpret(answer, times, 168.56, 25.0)
+    assert ev["safe_end_s"] == 162.56 and ev["departure_s"] == 164.56
+    words = [{"w": "ขอบคุณ", "t0": 163.18, "t1": 163.6}, {"w": "ครับ", "t0": 163.86, "t1": 164.1},
+             {"w": "fuck", "t0": 166.17, "t1": 166.55}]
+    index = {"source_screen": ev, "video": {"duration": 168.56}, "shots": [{"start": 0, "end": 168.56}],
+             "words": words, "sentences": [{"wi0": 0, "wi1": 2, "t0": 163.18, "t1": 166.55}]}
+    out = source_screen.first_film_index(index)
+    assert out["video"]["duration"] == 164.5
+    assert [w["w"] for w in out["words"]] == ["ขอบคุณ", "ครับ"]
+    source_screen.check_render({"keep": [[160.0, 164.5]]}, ev, None, ev.get("source_sha256"))
+
+
+def test_a_branding_card_keeps_the_last_clear_frame_bound():
+    import json
+    import source_screen
+    times = [0.0, 10.0, 12.0, 14.0]
+    answer = json.dumps({"reviewed_all_frames": True, "branding_screen_present": True, "last_content_frame_id": 1,
+                         "first_branding_frame_id": 2, "end_kind": "branding", "reason": "app outro"})
+    ev = source_screen.interpret(answer, times, 14.0, 25.0)
+    assert ev["safe_end_s"] == 10.0 and "departure_s" not in ev

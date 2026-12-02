@@ -149,6 +149,14 @@ def _transcribe_wav(job_id, wav_local, duration, warnings,
             # before sentences inherit the bad spans.
             words = clamp_word_times(words, duration)
             sentences = transcribe.group_sentences(words)
+            # Words the recognizer doubted are read in their sentence: the
+            # same seconds decoded again come back wrong again (p6338).
+            import transcript_reading
+            read = clock.timed("snd_reading_s", transcript_reading.read,
+                               words, sentences, language, warnings)
+            if read is not words:
+                words = read
+                sentences = transcribe.group_sentences(words)
             break
         except Exception as e:
             if attempt == 0:

@@ -21,8 +21,11 @@ def test_lower_preserves_source_bounds_without_changing_run_duration():
     rep = {}
     overlays = lower.lower_pictures(l1, '/tmp', SimpleNamespace(locals={}), rep)[0]
     item = OverlayItem(**overlays[0]).model_dump()
-    assert item['duration_s'] == .73
-    assert item['source_start_s'] + item['duration_s'] * item['rate'] == pytest.approx(5.05)
+    # the out-point is the base's own frame boundary (122/30 s), so the overlay ends on its cut
+    assert round(item['start'] + item['duration_s'], 2) == round(122 / 30, 2)
+    # the rate is the exact source rate over the 22 frames; the centisecond out-point reads under one frame past 5.05
+    assert item['rate'] == pytest.approx(.35 / (22 / 30))
+    assert item['source_start_s'] + item['duration_s'] * item['rate'] == pytest.approx(5.05, abs=item['rate'] / 30)
     assert item['source_crop'] == [.68,0,1,1]
 
 

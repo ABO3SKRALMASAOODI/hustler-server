@@ -765,7 +765,9 @@ def test_a_missing_font_never_stops_a_film():
     l1 = film([plate(2, "#000000"), {"id": "w", "k": "word", "f": [0, 2], "t": "ainda aqui", "v": "t", "x": 0.2, "y": 0.5, "ink": "#FFFFFF"}], dur=2, voices=v)
     e = Engine(l1, "/")
     a = e.stills([0])[0]
-    assert a[..., 0].max() > 200 and any("not installed" in w for w in e.plan.warn)
+    # the type is drawn in an installed fallback and the note says so, in words scene.compile does not
+    # treat as a fault (a missing font repairs itself; it never sends a first film to the chain)
+    assert a[..., 0].max() > 200 and any("fallback" in w for w in e.plan.warn)
     e.close()
 
 
