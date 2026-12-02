@@ -17149,9 +17149,12 @@ def add_text(ctx, text, start, end, template="title", x=None, y=None,
         muted_note = ("\nTranscript captions are muted under this designed "
                       "text window by the text item itself, so the mute moves "
                       "or disappears with it and two word layers never stack.")
+    # Report the words as the renderer draws them, not as they were passed:
+    # a title template drew capitals while this echoed lowercase (#2132).
+    drawn = graphics.drawn_text(item, graphics.TEMPLATES.get(tpl, {}))
     return ctx.write_edl(
-        edl, f"{tpl} text \"{t[:40]}\" at {s}-{e}s (program time) "
-             f"[{item['id']}]") + clamped + placement_note + muted_note + px_note
+        edl, f"{tpl} text drawn as \"{drawn[:40]}\" at {s}-{e}s (program "
+             f"time) [{item['id']}]") + clamped + placement_note + muted_note + px_note
 
 
 # ── Typography choreography (round 82e) ─────────────────────────────────
@@ -20762,7 +20765,7 @@ def add_title_card(ctx, text, at_output_s, duration_s=2.2, template="title",
                # moves this card, and the words must move with it.
                "anchor_insert": item["id"]}
     texts.append(item_tx)
-    made.append(f"{tpl} \"{t[:40]}\"")
+    made.append(f"{tpl} drawn as \"{graphics.drawn_text(item_tx, graphics.TEMPLATES.get(tpl, {}))[:40]}\"")
     sub = (subtitle or "").strip()
     if sub:
         texts.append({"id": _next_item_id(texts, "tx"), "text": sub[:200],
@@ -21251,7 +21254,7 @@ def add_freeze_frame(ctx, at_output_s, duration_s=None, text=None,
                "entrance": "fade", "exit": "fade", "uppercase": None,
                "box": None, "anchor_insert": item["id"]}
     texts.append(tx_item)
-    made.append(f"{tpl} \"{t[:40]}\"")
+    made.append(f"{tpl} drawn as \"{graphics.drawn_text(tx_item, graphics.TEMPLATES.get(tpl, {}))[:40]}\"")
     sub = (subtitle or "").strip()
     if sub:
         texts.append({"id": _next_item_id(texts, "tx"), "text": sub[:200],

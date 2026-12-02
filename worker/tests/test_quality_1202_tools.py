@@ -27,3 +27,17 @@ def test_mute_again_says_already_silent():
     ctx = _SameCtx(edl, width=1920, height=1080)
     res = agent_tools.set_volume(ctx, 0, 6.31, -90)
     assert res.startswith("ALREADY SILENT")
+
+
+def test_lowercase_title_is_drawn_lowercase_and_reported_as_drawn():
+    import graphics
+    tpl = graphics.TEMPLATES["title"]
+    assert tpl["uppercase"] is True
+    assert graphics.drawn_text({"text": "just a little vibe"}, tpl) \
+        == "just a little vibe"
+    assert graphics.drawn_text({"text": "Open the Website"}, tpl) \
+        == "OPEN THE WEBSITE"
+    assert graphics.drawn_text({"text": "keep me", "uppercase": True}, tpl) \
+        == "KEEP ME"
+    assert graphics.drawn_text({"text": "Keep Me", "uppercase": False}, tpl) \
+        == "Keep Me"

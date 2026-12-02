@@ -455,8 +455,7 @@ def _compile_item(tx, out_dur, play_res, y_shift=0.0, enforce_min=True,
     sp = 0.0 if shaped else round(tpl["spacing"] * type_scale, 1)
     if tx.get("tracking") is not None and not shaped:
         sp = float(tx["tracking"]) * type_scale
-    upper = tx.get("uppercase")
-    upper = tpl["uppercase"] if upper is None else bool(upper)
+    upper = resolve_uppercase(tx, tpl)
     accent = _inline_hl(tx.get("accent_color") or DEFAULT_HIGHLIGHT)
     box = tx.get("box")
     box = tpl["box"] if box is None else bool(box)
@@ -491,7 +490,7 @@ def _compile_item(tx, out_dur, play_res, y_shift=0.0, enforce_min=True,
     px2 = sp2 = 0
     sec_lines = []
     if sec_text is not None and d2:
-        if d2["uppercase"]:
+        if d2["uppercase"] and upper:
             sec_text = sec_text.upper()
         px2 = max(8, round(px * d2["scale"]))
         # A readable floor for the second deck (ticket #38, 30 Oct): an
@@ -1293,3 +1292,26 @@ def build_watermark_ass(path, out_duration_s, play_res, text, alternate_text,
             fh.write(f"Dialogue: 0,{_ass_time(s)},{_ass_time(e)},"
                      f"{WATERMARK_STYLE},,0,0,0,,{body}\n")
     return path
+
+
+def resolve_uppercase(tx, tpl):
+    """Whether a text item is drawn in capitals.
+
+    An explicit ``uppercase`` wins. Otherwise text passed all in lower case
+    is drawn as passed: the template's capitals default turned a requested
+    lowercase title into capitals while the tool echoed the lowercase string
+    (p6443, #2132). Other text keeps the template's designed case."""
+    explicit = tx.get("uppercase")
+    if explicit is not None:
+        return bool(explicit)
+    text = tx.get("text") or ""
+    if any(ch.isalpha() and ch.lower() != ch.upper() for ch in text) \
+            and text == text.lower():
+        return False
+    return bool(tpl.get("uppercase"))
+
+
+def drawn_text(tx, tpl):
+    """The item's words in the case the renderer draws them."""
+    text = (tx.get("text") or "").strip()
+    return text.upper() if resolve_uppercase(tx, tpl) else text
