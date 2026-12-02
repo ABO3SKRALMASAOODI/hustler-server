@@ -34,7 +34,7 @@ def test_the_value_line_names_only_what_the_edit_holds():
                     "cut out. "
                     "Choose a plan and the full-quality export starts right away.")
     bare = video._export_value_line({"keep": [[0.0, 12.0]]})
-    assert bare == ("Your 12-second edit is ready to download. Choose a plan "
+    assert bare == ("Your 12-second video is ready to download. Choose a plan "
                     "and the full-quality export starts right away.")
     assert video._export_value_line({"keep": []}) is None
     assert video._export_value_line(None) is None
@@ -49,7 +49,7 @@ def test_back_to_back_spans_are_not_called_pauses_cut():
     whole = {"keep": [[0.0, 8.0], [8.0, 18.0], [18.0, 26.0], [26.0, 34.04],
                       [34.04, 42.04], [42.04, 98.0]]}
     line = video._export_value_line(whole)
-    assert line.startswith("Your 98-second edit") and "pauses" not in line
+    assert line.startswith("Your 98-second video") and "pauses" not in line
     cut = {"keep": [[0.0, 8.0], [9.2, 18.0]]}
     assert "1 second of the footage cut out" in video._export_value_line(cut)
 
@@ -118,3 +118,14 @@ def test_a_stock_cutaway_the_edit_does_not_use_leaves_the_media_list():
     assert video._unused_broll(dropped, edl) is True
     assert video._unused_broll(upload, edl) is False
     assert video._unused_broll(dropped, None) is False
+
+
+def test_unedited_upload_is_not_called_an_edit():
+    # p6467 (#2179): the bare upload's card said "Your 21-second edit".
+    from routes import video
+    line = video._export_value_line({"keep": [[0.0, 21.0]],
+                                     "frame": {"ratio": "9:16"}})
+    assert line.startswith("Your 21-second vertical video is ready")
+    line = video._export_value_line({"keep": [[0.0, 21.0]],
+                                     "texts": [{"id": "tx1"}]})
+    assert "edit is ready" in line

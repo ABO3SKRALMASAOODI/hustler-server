@@ -2044,6 +2044,24 @@ def _finish_setup(worker_db, project_id, session_id, info, index,
     except Exception as e:
         print(f"[index] shorts routing failed: {e}", flush=True)
 
+    # FIRST CUT (PLAN.md P2, owner decision D2): an admitted project's first
+    # analysis starts the automatic finished result. A message typed during
+    # analysis no longer replaces it (p6467 "I'm not done", p6496 an ask the
+    # product declines: both got the bare upload). The first cut is queued
+    # FIRST and the message runs as the next turn on top of it (one agent
+    # turn per project at a time, in order), so the customer always gets the
+    # film and the message is still answered or carried out.
+    first_cut_job = None
+    if session_id and user_id and not quiet and not awaiting_shorts_brief:
+        try:
+            import first_cut
+            admission = worker_db.run(first_cut.project_admission, project_id)
+            if admission and admission.get("first_cut"):
+                first_cut_job = worker_db.run(first_cut.enqueue, project_id,
+                                              user_id)
+        except Exception as e:
+            print(f"[index] first cut enqueue failed: {e}", flush=True)
+
     pending, out_of_credits, subscribe_gated = None, False, False
     pending_job_id = gated_message_id = None
     # Not behind any provider's key: the turn picks its own lane, and a request
@@ -2073,20 +2091,6 @@ def _finish_setup(worker_db, project_id, session_id, info, index,
         except Exception as e:
             print(f"[index] auto-resume check failed: {e}", flush=True)
 
-    # FIRST CUT (PLAN.md P2, owner decision D2): an admitted project's first
-    # analysis starts the automatic finished result, unless the user already
-    # sent a request (that request is the brief and runs instead).
-    first_cut_job = None
-    if session_id and user_id and not quiet and not pending \
-            and not awaiting_shorts_brief:
-        try:
-            import first_cut
-            admission = worker_db.run(first_cut.project_admission, project_id)
-            if admission and admission.get("first_cut"):
-                first_cut_job = worker_db.run(first_cut.enqueue, project_id,
-                                              user_id)
-        except Exception as e:
-            print(f"[index] first cut enqueue failed: {e}", flush=True)
 
     dur_txt = _dur_text(info["duration"])
     n_shots = len(index.get("shots", []))
@@ -2127,6 +2131,9 @@ def _finish_setup(worker_db, project_id, session_id, info, index,
         summary = (f"Your video is ready — {stats}. I'm making your first cut "
                    "now: a finished vertical version you can watch here in "
                    "about two minutes.")
+        if pending:
+            summary += (" Then I'll take the message you sent while I was "
+                        "analyzing.")
         if subscribe_gated:
             summary += (" I found the request you sent too; to have it done "
                         "as well, choose a plan.")

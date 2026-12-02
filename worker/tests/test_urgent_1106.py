@@ -515,7 +515,9 @@ def test_a_waiting_request_is_the_first_edit_whatever_key_is_set(monkeypatch,
     db, resolved, first_cuts = _setup(monkeypatch, {"id": 157774})
     indexer._finish_setup(db, 1, 9, {"duration": 12.0},
                           {"words": [], "shots": []}, user_id=3, asset_id=4)
-    assert resolved == [157774] and first_cuts == []
+    # The waiting request still runs, and the First cut is queued first so a
+    # message typed during analysis never replaces it (p6467, #2179).
+    assert resolved == [157774] and len(first_cuts) == 1
 
 
 def test_the_editor_does_what_is_clear_in_a_cut_off_request():
