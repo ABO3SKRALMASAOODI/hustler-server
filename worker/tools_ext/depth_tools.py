@@ -238,6 +238,87 @@ def _asset_row(ctx, key):
         return None
 
 
+def _asset_by_name(ctx, key):
+    """The project's asset whose file name or storage-key name is the name
+    in ``key``, when exactly one matches."""
+    import os
+    name = os.path.basename(str(key or "")).strip()
+    if not name:
+        return None
+    try:
+        import db as dbx
+        rows = ctx.db.run(dbx.assets_by_kinds, ctx.project_id,
+                          ["image_ref", "video_clip"]) or []
+    except Exception:  # noqa: BLE001
+        return None
+    hits = [r for r in rows
+            if os.path.basename(str(r.get("storage_key") or "")) == name
+            or str((r.get("meta") or {}).get("filename") or "") == name]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _fit_depth_item(item):
+    """Bring ``item`` inside the depth schema in place and say what changed:
+    an enum value outside its list takes the closest listed spelling, a
+    number outside its range the nearest bound, and a field this kind does
+    not take is left out (p6449: ease 'ease_in_out', blur 6 and a dof with a
+    still were each refused)."""
+    import difflib
+    import typing
+    from fx_schemas import depth as dsch
+    notes = []
+
+    def closest(value, choices):
+        hit = difflib.get_close_matches(str(value), choices, n=1, cutoff=0)
+        return hit[0] if hit else choices[0]
+
+    def bounded(name, value, field):
+        lo = hi = None
+        for m in getattr(field, "metadata", []) or []:
+            lo = getattr(m, "ge", lo)
+            hi = getattr(m, "le", hi)
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return value
+        w = v
+        if lo is not None and w < lo:
+            w = lo
+        if hi is not None and w > hi:
+            w = hi
+        if w != v:
+            notes.append(f"{name} {v:g} -> {w:g}")
+        return w
+
+    move = item.get("move")
+    if isinstance(move, dict):
+        move = dict(move)
+        for name, field in dsch.DepthMove.model_fields.items():
+            if name not in move or move[name] is None:
+                continue
+            choices = list(typing.get_args(field.annotation))
+            if choices and all(isinstance(c, str) for c in choices):
+                if move[name] not in choices:
+                    new = closest(move[name], choices)
+                    notes.append(f"move.{name} '{move[name]}' -> '{new}'")
+                    move[name] = new
+            else:
+                move[name] = bounded(f"move.{name}", move[name], field)
+        item["move"] = move
+    for name in ("blur", "strength", "density"):
+        if item.get(name) is not None:
+            item[name] = bounded(name, item[name], dsch.DepthFx.model_fields[name])
+    allowed = dsch._DEPTH_FIELDS.get(item.get("kind"), set())
+    for name in dsch._OPTIONAL:
+        if name in ("fit", "rack_f"):
+            continue
+        if item.get(name) is not None and name not in allowed:
+            notes.append(f"{name} left out (a {item.get('kind')} effect works "
+                         "on the picture on screen and takes none)")
+            item[name] = None
+    return notes
+
+
 # ── add_depth_effect ────────────────────────────────────────────────────
 
 def add_depth_effect(ctx, kind, start=None, end=None, word=None,
@@ -349,6 +430,13 @@ def add_depth_effect(ctx, kind, start=None, end=None, word=None,
     asset = None
     if asset_key:
         asset = _asset_row(ctx, asset_key)
+        if asset is None:
+            # A still the product just made is named in replies by its file
+            # name (freeze-4.10s.png), so the agent passed that as a key and
+            # was refused 'not attached' (p6449, #2152): find it by name.
+            asset = _asset_by_name(ctx, asset_key)
+            if asset is not None:
+                asset_key = asset["storage_key"]
         source = {"kind": "asset", "asset_key": str(asset_key)}
     elif src_t is not None:
         source = {"kind": "source", "src_t": round(float(src_t), 3)}
@@ -403,11 +491,14 @@ def add_depth_effect(ctx, kind, start=None, end=None, word=None,
             "backdrop": backdrop if kind == "point_cloud" else None,
             "density": density if kind == "point_cloud" else None,
             "device": f"depth_{kind}", "bind": bind}
+    fitted = _fit_depth_item(item)
     gone = _unavailable("depth")
     if gone:
         return gone
     out = _commit(ctx, [_upsert(item)], f"{kind} depth effect {item['id']} "
                   f"{s:g}-{e:g}s")
+    if fitted and out.startswith("EDL "):
+        out += "\nApplied at the nearest supported values: " + "; ".join(fitted)
     if out.startswith("EDL "):
         note = _ensure_depth(ctx, edl, [(s, e)], asset=asset) \
             if kind != "ken_burns" else ""
