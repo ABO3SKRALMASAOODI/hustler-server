@@ -3020,16 +3020,25 @@ def add_motion_graphic(ctx, template, start, end=None, params=None, html=None,
     """Place a premium browser-rendered motion graphic on the program clock."""
     at = _at()
     template = str(template or "").strip()
-    _note_left_out(at, ctx, template, params)
-    try:
-        spec = motion_templates.spec(template)
-    except ValueError as e:
-        return f"REJECTED: {e}"
+    # A near template name and the caller's words in fields the template
+    # lacks are carried onto what it has, and reported (p6460, #2159:
+    # 'chapter' and chapter_title {text, eyebrow} were both refused).
+    template, resolved = motion_templates.resolve(template)
+    if resolved:
+        at.call_note(ctx, resolved)
     if isinstance(params, str):
         try:
             params = json.loads(params) if params.strip() else {}
         except ValueError:
             return "REJECTED: params must be a JSON object."
+    params, carried = motion_templates.adapt_params(template, params)
+    if carried:
+        at.call_note(ctx, f"{template}: carried {', '.join(carried)}")
+    _note_left_out(at, ctx, template, params)
+    try:
+        spec = motion_templates.spec(template)
+    except ValueError as e:
+        return f"REJECTED: {e}"
     params, allow_face_overlap = _hoist_face_flag(spec, params, allow_face_overlap)
     try:
         motion_templates.check_params(template, params or {}, html=html)

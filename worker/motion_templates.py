@@ -94,6 +94,72 @@ def spec(name):
     return s
 
 
+def resolve(name):
+    """(registered template name, note) for ``name``. A name that is not
+    registered but matches exactly one registered template (one contains
+    the other, else one close spelling) resolves to it and the note says so;
+    otherwise the name comes back unchanged for spec() to word."""
+    name = str(name or "").strip()
+    if name == "html" or name in _load():
+        return name, None
+    all_names = names()
+    close = [n for n in all_names if name and (name in n or n in name)]
+    if len(close) != 1:
+        import difflib
+        close = difflib.get_close_matches(name, all_names, n=2, cutoff=.8) \
+            if not close else close
+    if len(close) == 1:
+        return close[0], f"template '{name}' resolved to '{close[0]}'"
+    return name, None
+
+
+def adapt_params(name, params):
+    """(params, notes): the caller's words carried onto the fields the
+    template has. A required text field left empty takes the caller's
+    longest text from a field the template does not have; other such texts
+    fill the template's unset optional text fields in its own order where
+    they fit that field's length. Decided from the registry's field types,
+    never from field names."""
+    if name == "html" or not isinstance(params, dict):
+        return params, []
+    try:
+        fields = spec(name).get("params") or {}
+    except ValueError:
+        return params, []
+    params = dict(params)
+    spare = [k for k, v in params.items()
+             if k not in fields and isinstance(v, str) and v.strip()]
+    if not spare:
+        return params, []
+    spare.sort(key=lambda k: -len(params[k].strip()))
+    notes = []
+
+    def unset(key):
+        v = params.get(key)
+        return v is None or (isinstance(v, str) and not v.strip())
+
+    def fits(key, value):
+        mx = fields[key].get("max")
+        return mx is None or len(value) <= int(mx)
+
+    text_fields = [k for k, p in fields.items() if p.get("type", "str") == "str"]
+    for key in [k for k in text_fields if fields[k].get("required")] + \
+            [k for k in text_fields if not fields[k].get("required")]:
+        if not spare or not unset(key):
+            continue
+        src = next((k for k in spare if fits(key, params[k].strip())), None)
+        if src is None and fields[key].get("required"):
+            src = spare[0]
+        if src is None:
+            continue
+        spare.remove(src)
+        value = params.pop(src).strip()
+        mx = fields[key].get("max")
+        params[key] = value[:int(mx)] if mx is not None else value
+        notes.append(f"{src} → {key}")
+    return params, notes
+
+
 def persistent(item_or_name):
     """True for a PERSISTENT template (spec ``persistent``: the headline band
     of a card/letterbox layout): it holds for the program, yields its band
