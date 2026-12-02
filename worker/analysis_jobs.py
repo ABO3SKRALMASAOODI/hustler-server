@@ -244,6 +244,25 @@ def _ext_kind(kind):
         return None
 
 
+def effective_cpus():
+    """CPUs this container may really use: its affinity, capped by its cgroup
+    CPU quota. Torch and ONNX Runtime default to every host core, so on the
+    render box a slot limited to 3 CPUs ran 8 threads and spent ~1.7x the
+    CPU per depth frame thrashing its quota (ticket 93)."""
+    try:
+        n = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        n = os.cpu_count() or 1
+    try:
+        with open("/sys/fs/cgroup/cpu.max") as f:
+            quota, period = f.read().split()[:2]
+        if quota != "max" and float(period) > 0:
+            n = min(n, max(1, int(float(quota) / float(period) + 0.5)))
+    except (OSError, ValueError):
+        pass
+    return max(1, int(n))
+
+
 def _engine(kind, faultinject):
     """{name, model_id, model_version, path} for this lane, or None."""
     import config
@@ -257,14 +276,16 @@ def _engine(kind, faultinject):
     if path:
         return {"name": name, "model_id": sp["model_id"],
                 "model_version": sp["model_version"], "path": path,
-                "threads": config.SIDECAR_ORT_THREADS, "fallback": False}
+                "threads": config.SIDECAR_ORT_THREADS or effective_cpus(),
+                "fallback": False}
     if kind == "matte.person" and not missing:
         ver = u2net_version()
         if ver:
             import personseg
             return {"name": "u2net", "model_id": U2NET_ID,
                     "model_version": ver, "path": personseg.model_path(),
-                    "threads": config.SIDECAR_ORT_THREADS, "fallback": True}
+                    "threads": config.SIDECAR_ORT_THREADS or effective_cpus(),
+                    "fallback": True}
     return None
 
 
@@ -346,11 +367,14 @@ def _run_child(kind, engine, source, params, chunks, warm, src_path, workdir,
                              "duration_s": source.duration_s},
                   "src": src_path, "chunks": keyed, "outdir": workdir,
                   "results": results_path}
+    budget = float(payload.get("budget_s") or
+                   max(60.0, config.executor_timeout_for("sidecar") - 60.0))
+    # The child sees the wall-clock deadline too, so a slow lane finishes a
+    # sparser chunk instead of being killed with nothing (ticket 93).
+    child_spec["deadline_unix"] = time.time() + budget
     spec_path = os.path.join(workdir, f"spec_{run_id}.json")
     with open(spec_path, "w") as f:
         json.dump(child_spec, f)
-    budget = float(payload.get("budget_s") or
-                   max(60.0, config.executor_timeout_for("sidecar") - 60.0))
     deadline = time.monotonic() + budget
     err_path = os.path.join(workdir, f"child_{run_id}.err")
     with open(err_path, "wb") as err_file:
@@ -693,8 +717,15 @@ def _child_main(spec_path):
     if fn is None:
         import sidecar_kinds
         fn = sidecar_kinds.child(spec["kind"])
+    deadline = spec.get("deadline_unix")
+    chunks = spec["chunks"]
     with open(spec["results"], "a") as res:
-        for ch in spec["chunks"]:
+        for n_done, ch in enumerate(chunks):
+            if deadline:
+                # each chunk left gets an equal share of the time left
+                left = float(deadline) - time.time()
+                ch = dict(ch, deadline_unix=time.time() + left / max(
+                    1, len(chunks) - n_done))
             row = {"key": ch["key"], "out_key": ch["out_key"],
                    "t0": ch["t0"], "t1": ch["t1"],
                    "warmup": ch.get("warmup", 0.0)}
