@@ -194,3 +194,18 @@ def regroup(words, lang=None):
             out.append(w)
     flush()
     return out if changed else words
+
+
+
+_CLASS = "[" + "".join(f"{chr(a)}-{chr(b)}" for a, b in _NOSPACE) + "]"
+_SPACE_BETWEEN = regex.compile(
+    "(" + _CLASS + r"\p{M}*)((?:\{[^}]*\})*) ((?:\{[^}]*\})*)(?=" + _CLASS + ")")
+
+
+def unspace(text):
+    """``text`` (ASS event text, override tags allowed) without the space a
+    word-by-word join put between two words of a script written without
+    spaces; every other space stays."""
+    if not text or not any(_nospace_char(c) for c in text):
+        return text
+    return _SPACE_BETWEEN.sub(r"\1\2\3", text)
