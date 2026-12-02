@@ -834,9 +834,29 @@ def _chunk_state(store, handle, chunk, listing, now):
         if isinstance(f, dict):
             terminal = (not f.get("retryable", True)
                         or int(f.get("attempts") or 0) >= MAX_ATTEMPTS)
-            if terminal and float(f.get("retry_after") or 0) > now:
+            if terminal and _retry_after(f) > now:
                 return "failed", None, f
     return "absent", None, None
+
+
+def _timeout_retry_s():
+    try:
+        import config
+        return float(config.SIDECAR_SKEW_RETRY_S)
+    except Exception:  # noqa: BLE001
+        return 600.0
+
+
+def _retry_after(f):
+    """When a terminal failure may be launched again. A timeout says the lane
+    was slow or busy, not that the window cannot be measured: it waits the
+    short skew pause, not the 6 h of a broken input (ticket 93: a busy box
+    held a film's first 13.7 s of depth back for six hours). Applies to
+    markers written before this rule too."""
+    ra = float(f.get("retry_after") or 0)
+    if f.get("reason") == "timeout":
+        ra = min(ra, float(f.get("at") or 0) + _timeout_retry_s())
+    return ra
 
 
 def _states(handle, fresh=False, strict=False):
@@ -1657,11 +1677,13 @@ def failed_marker(reason, attempts, retryable=True, why=None, fallback=None):
     import_ok = True
     try:
         import config
-        retry_s = (config.SIDECAR_SKEW_RETRY_S if reason == "executor_skew"
+        retry_s = (config.SIDECAR_SKEW_RETRY_S
+                   if reason in ("executor_skew", "timeout")
                    else config.SIDECAR_FAILED_RETRY_S)
     except Exception:  # noqa: BLE001
         import_ok = False
-        retry_s = 600.0 if reason == "executor_skew" else 21600.0
+        retry_s = 600.0 if reason in ("executor_skew", "timeout") \
+            else 21600.0
     body = {"reason": reason, "attempts": int(attempts),
             "retryable": bool(retryable), "at": time.time(),
             "retry_after": time.time() + float(retry_s)}
