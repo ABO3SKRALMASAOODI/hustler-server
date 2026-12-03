@@ -6946,7 +6946,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         if not opacity_animated and op is not None and float(op) < 0.999:
             chain.append(f"colorchannelmixer=aa={float(op):.3f}")
         ent, ext = item.get("entrance"), item.get("exit")
-        ed = min(0.35, o_dur / 3)
+        ed = min(float(item.get("transition_s") or 0.35), o_dur / 3)
         if ent == "fade":
             chain.append(f"fade=t=in:st=0:d={ed:.2f}:alpha=1")
         if ext == "fade":
