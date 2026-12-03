@@ -3053,6 +3053,12 @@ def _upload_carrying_first_cut(edl, duration, keep_frame=True):
         # were cut off; this film keeps the upload's own frame.
         dropped.append(f"the first cut's {(edl['frame'] or {}).get('ratio') or 'output'} crop "
                        "(this film keeps the upload's own frame)")
+    if isinstance(edl.get("captions"), list) and edl["captions"]:
+        # word captions laid as items for the first cut's seconds (p6507): the full film is captioned
+        # from its transcript in the same style, so every word of the new film has its caption
+        first = next((c for c in edl["captions"] if isinstance(c, dict) and isinstance(c.get("style"), dict)), None)
+        edl = dict(edl, captions={"mode": "from_transcript",
+                                  **({"style": copy.deepcopy(first["style"])} if first else {})})
     if isinstance(edl.get("captions"), dict):
         fresh["captions"] = copy.deepcopy(edl["captions"])
         carried.append("caption style")
@@ -3063,6 +3069,7 @@ def _upload_carrying_first_cut(edl, duration, keep_frame=True):
             caps.pop("placement_track", None)
             if isinstance(caps.get("style"), dict):
                 caps["style"].pop("anchor_y", None)
+                caps["style"].pop("anchor_x", None)
                 caps["style"]["position"] = "bottom"
             carried[-1] = "caption style (placed at the bottom of the upload's own frame)"
     if edl.get("master"):
@@ -3085,23 +3092,99 @@ def _upload_carrying_first_cut(edl, duration, keep_frame=True):
     if moved:
         fresh["sfx"] = moved
         carried.append(f"{len(moved)} sound effect{'s' if len(moved) != 1 else ''} on the same picture moments")
+    def on_source(a, b=None):
+        """A first-cut window re-laid on the full upload: its start moves to the source moment it
+        sat on (the full upload plays the source on its own clock), its length kept. An item that
+        opens the first cut opens the new film. None when it sat on an insert."""
+        try:
+            a = float(a)
+            n = None if b is None else max(0.0, float(b) - a)
+        except (TypeError, ValueError):
+            return None
+        if a <= 0.05:
+            s = 0.0
+        else:
+            s = tl.out_to_src(a) if tl is not None else None
+            if s is None:
+                return None
+        s = round(min(max(0.0, float(s)), max(0.0, duration - 0.1)), 2)
+        if n is None:
+            return s, None
+        return s, round(min(s + n, duration), 2)
+
+    # p6507 (#1824): "make a 54 second original orientation version" of a 22 s first cut started again
+    # from the upload and lost what the first cut had laid on it: titles, graphics, b-roll, zooms and
+    # music bed. A change of length or format re-lays them on the new film, each on the picture
+    # moment it sat on, and the music bed runs under the whole film.
     zooms = []
     for z in ((edl.get("effects") or {}).get("zooms") or []):
         try:
             whole = float(z.get("start") or 0.0) <= 0.05 and float(z.get("end")) >= program - 0.05
         except (TypeError, ValueError):
             whole = False
-        if whole and program > 0:
+        if whole and program > 0 and keep_frame:
             zooms.append(dict(copy.deepcopy(z), start=0.0, end=round(float(duration), 2)))
+            continue
+        if not keep_frame:
+            # the first cut's zooms frame its own crop (p6507: 2.16x paths that cut a 9:16 window
+            # out of the 16:9 picture); on the upload's own frame they would crop it again
+            dropped.append(f"zoom {z.get('id')} (it framed the first cut's crop)")
+            continue
+        span = on_source(z.get("start"), z.get("end")) if keep_frame else None
+        if span and span[1] - span[0] >= 0.2:
+            zooms.append(dict(copy.deepcopy(z), start=span[0], end=span[1]))
         else:
             dropped.append(f"zoom {z.get('id')}")
     if zooms:
         fresh["effects"] = dict(fresh.get("effects") or {}, zooms=zooms)
-        carried.append(f"{len(zooms)} whole-film zoom{'s' if len(zooms) != 1 else ''}")
-    for layer, word in (("texts", "title"), ("vectors", "graphic"), ("motion", "motion graphic"),
-                        ("overlays", "overlay"), ("inserts", "insert"), ("music", "music track")):
+        carried.append(f"{len(zooms)} zoom{'s' if len(zooms) != 1 else ''} on the same moments")
+    for layer, word in (("texts", "title"), ("vectors", "graphic"), ("motion", "motion graphic")):
+        laid = []
         for item in edl.get(layer) or []:
-            dropped.append(f"{word} {item.get('id') if isinstance(item, dict) else ''}".strip())
+            span = on_source(item.get("start"), item.get("end")) if isinstance(item, dict) else None
+            if span and span[1] - span[0] >= 0.2:
+                laid.append(dict(copy.deepcopy(item), start=span[0], end=span[1]))
+            else:
+                dropped.append(f"{word} {item.get('id') if isinstance(item, dict) else ''}".strip())
+        if laid:
+            fresh[layer] = laid
+            carried.append(f"{len(laid)} {word}{'s' if len(laid) != 1 else ''} on the same moments")
+    laid = []
+    for item in edl.get("overlays") or []:
+        if not keep_frame and isinstance(item, dict) and item.get("source_crop"):
+            # a window of the upload cropped for the first cut's frame (its closer camera)
+            dropped.append(f"overlay {item.get('id')} (a crop for the first cut's frame)")
+            continue
+        span = on_source(item.get("start"), float(item.get("start") or 0) + float(item.get("duration_s") or 0)) \
+            if isinstance(item, dict) else None
+        if span and span[1] - span[0] >= 0.2:
+            laid.append(dict(copy.deepcopy(item), start=span[0], duration_s=round(span[1] - span[0], 2)))
+        else:
+            dropped.append(f"overlay {item.get('id') if isinstance(item, dict) else ''}".strip())
+    if laid:
+        fresh["overlays"] = laid
+        carried.append(f"{len(laid)} b-roll overlay{'s' if len(laid) != 1 else ''} on the same moments")
+    beds = []
+    for item in edl.get("music") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            under_all = float(item.get("start") or 0) <= 0.5 and float(item.get("end")) >= program - 0.5
+        except (TypeError, ValueError):
+            under_all = False
+        if under_all:
+            beds.append(dict(copy.deepcopy(item), start=0.0, end=round(float(duration), 2), loop=True))
+        else:
+            span = on_source(item.get("start"), item.get("end"))
+            if span and span[1] - span[0] >= 0.5:
+                beds.append(dict(copy.deepcopy(item), start=span[0], end=span[1]))
+            else:
+                dropped.append(f"music track {item.get('id')}")
+    if beds:
+        fresh["music"] = beds
+        carried.append("the music bed under the whole film" if len(beds) == 1 else f"{len(beds)} music tracks")
+    for item in edl.get("inserts") or []:
+        dropped.append(f"insert {item.get('id') if isinstance(item, dict) else ''}".strip())
     return fresh, carried, dropped
 
 
