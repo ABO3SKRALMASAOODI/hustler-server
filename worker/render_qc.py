@@ -625,6 +625,9 @@ def plan(edl, index, *, W, H, fps, outro_s=0.0, want_wm=False,
             "true_cuts": true_cuts, "has_shots": has_shots,
             "hook": _hook_plan(edl, index, tl),
             "tail": _safe(tail_plan, edl, tl, float(program_s)),
+            # where music plays, programme seconds: a black ending with a
+            # song under it is held on its last picture, never cut
+            "music_spans": _music_spans(edl),
             # programme seconds -> source seconds (None inside an insert),
             # so a finding at the ending can name the keep to change
             "out_to_src": tl.out_to_src}
@@ -3137,6 +3140,20 @@ def black_tail(path, plan_, deadline, stall_rows=None):
     return [round(max(t0, 0.0), 3), round(prog, 3), True]
 
 
+def _music_spans(edl):
+    out = []
+    for m in (edl or {}).get("music") or []:
+        if not isinstance(m, dict) or m.get("muted"):
+            continue
+        try:
+            a, b = float(m.get("start") or 0.0), float(m.get("end"))
+        except (TypeError, ValueError):
+            continue
+        if b > a:
+            out.append([a, b])
+    return out
+
+
 def black_tail_finding(tail, plan_):
     """The BLACK TAIL finding for black_tail's row, naming the one call that
     ends the programme on its last picture, or None."""
@@ -3154,6 +3171,23 @@ def black_tail_finding(tail, plan_):
     if s0 is not None:
         src = f" (the picture goes black at source {s0:.2f}s)"
     card = " before the end card" if plan_.get("endcard") else ""
+    under = [b for a, b in plan_.get("music_spans") or ()
+             if a <= t0 + .1 and b > t0 + .1]
+    if under:
+        # p6494: the song the user asked to keep plays under the black.
+        # Cutting it ends the song early, and the user's "keep the music"
+        # brings the black back: cut, restore, cut. The outcome is the last
+        # picture held while the music plays out.
+        fps = float(plan_.get("fps") or 30.0)
+        at = max(0.0, t0 - 1.0 / fps)
+        till = min(max(under), t1)
+        return (f"BLACK TAIL {t0:.2f}-{t1:.2f}s: the programme ends on "
+                f"{'at least ' if not exact else ''}{n:.2f}s of black picture"
+                f"{card}{src} while the music plays under it — hold the last "
+                f"picture to the end: add_freeze_frame(at_output_s={at:.2f}, "
+                f"duration_s={till - at:.2f}, audio_mode='continue') lays "
+                f"the frame at {at:.2f}s over the black and the music plays "
+                "on. Cutting the stretch would end the music early")
     return (f"BLACK TAIL {t0:.2f}-{t1:.2f}s: the programme ends on "
             f"{'at least ' if not exact else ''}{n:.2f}s of black picture"
             f"{card}{src} — end it on its last picture: "
