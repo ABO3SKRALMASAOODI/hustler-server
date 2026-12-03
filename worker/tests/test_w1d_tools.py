@@ -282,8 +282,11 @@ def test_scene_cuts_skip_jump_cuts_inside_one_shot():
     assert ats == [7.5]                 # the shot change, not the jump cut
     ctx2 = Ctx(edl)
     ctx2.index["shots"] = list(ctx.index["shots"])
-    P.set_junction(ctx2, "dissolve", cuts="every")
-    assert [j["at"] for j in _fx(ctx2, "junction")] == [4.0, 7.5]
+    out = P.set_junction(ctx2, "dissolve", cuts="every")
+    # EDIT-CORE w4: a dissolve between two moments of one shot reads as a morph, so the cut inside
+    # the shot stays a clean jump cut and the result says so (3671d17c).
+    assert [j["at"] for j in _fx(ctx2, "junction")] == [7.5]
+    assert "1 same-shot junction(s) play as jump cuts" in out
 
 
 def test_set_junction_origins_and_dark_datamosh():

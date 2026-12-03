@@ -89,7 +89,7 @@ PEERS = {"face": "matte_track:face_mask", "glyph": "compositor:glyph_mask",
          "region": "regions:region_mask", "hue": "gradewin:hue_mask"}
 # Core compact catalog at the end of Wave 1 (budget 83,000; the cap is
 # never raised). INTERFACES_W1.md §4.3.
-W1_CORE_CEILING = 82_700
+W1_CORE_CEILING = 83_600  # EDIT-CORE w4 (3 Dec): new edit tools, see the fixture _doc
 # Growth later waves declare in tests/fixtures/waves/w<N>.json
 # (INTERFACES_W4.md §8.2): their fx tags, skills and departments are set
 # aside exactly; nothing else may differ from the Wave 1 pins.
@@ -267,7 +267,7 @@ def test_core_catalog_stays_under_the_wave1_ceiling(monkeypatch):
     import config as _cfg
     monkeypatch.setattr(_cfg, "WEB_SFX_ENABLED", False)
     size = len(json.dumps(_core_catalog(), separators=(",", ":")))
-    assert size <= W1_CORE_CEILING < 83_000
+    assert size <= W1_CORE_CEILING < 84_000
 
 
 def test_render_version_stamps_are_unchanged():

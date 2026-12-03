@@ -67,6 +67,13 @@ def _without_inert(dump):
     # stored EDL, as in test_w0_seams._without_inert.
     for v in d.get("vectors") or []:
         assert v.pop("fill_opacity", None) is None
+    # EDIT-CORE w4: volume and speed span fields, inert (None) on every stored
+    # EDL, as in test_w0_seams._without_inert.
+    for v in d.get("volume") or []:
+        assert v.pop("music_id", None) is None
+    for v in d.get("speed") or []:
+        for key in ("interpolate", "audio_mode", "audio_start", "audio_end"):
+            assert v.pop(key, None) is None
     return d
 
 
