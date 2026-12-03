@@ -1450,6 +1450,12 @@ def _has_transition(edl):
     if any(isinstance(item, dict) and item.get("type") == "junction"
            for item in edl.get("fx") or []):
         return True
+    # A cutaway that dissolves or slides in and out is the transition at
+    # its seams (#2035: p6522's replay laid four 0.5 s dissolves on its
+    # cutaways and the reply still got "no transition treatment").
+    if any(isinstance(item, dict) and (item.get("entrance") or item.get("exit"))
+           for item in edl.get("overlays") or []):
+        return True
     import motion_templates
     for item in edl.get("motion") or []:
         try:
