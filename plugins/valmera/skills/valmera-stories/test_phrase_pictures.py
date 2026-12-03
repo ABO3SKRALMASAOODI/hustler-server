@@ -119,3 +119,30 @@ def test_publisher_licence_belongs_to_the_specific_original():
       {"@type":"ImageObject","contentUrl":"second.jpg"}]}</script></html>""")
     assert image_licence(page,"https://archive.org/item","https://archive.org/first.jpg") == "https://archive.org/first-rights"
     assert image_licence(page,"https://archive.org/item","https://archive.org/second.jpg") is None
+
+
+def test_phrase_without_its_own_picture_takes_one_that_fits_its_line():
+    # 2 Dec, Walkman: 48 of 62 phrases had no phrase-level picture while their lines held fitting ones.
+    words=["Ibuka","flew","with","headphones","on"]
+    clock=SimpleNamespace(segs=[(0,5)],seg_words=lambda _:[dict(w=w,t0=i) for i,w in enumerate(words)])
+    sc=dict(segments=[dict(say=" ".join(words),see=[dict(thing="Ibuka",word_i=0),
+                                                   dict(thing="Passenger aircraft cabin",entity="Passenger aircraft cabin",word_i=2)])])
+    yes=dict(fits_line=True,exact_thing=True,time_ok=True,version_ok=True,contradicts=False,grade=5)
+    no=dict(yes,fits_line=False,exact_thing=False,grade=0)
+    table={"portrait":{0:{0:dict(yes,phrases={0:yes,2:no})}},"walkman-photo":{0:{0:dict(yes,grade=4,phrases={0:no,2:no})}}}
+    sp=reel.Supply({"Ibuka":[dict(path="portrait")],"Walkman":[dict(path="walkman-photo")]},{},fit=fit.fits(table))
+    sp.verdicts=table
+    rows=reel.cut_fit(sc,clock,sp,150,[])
+    assert [r[2] for r in rows]==["photo","photo"]
+    assert {r[4]["path"] for r in rows}=={"portrait","walkman-photo"}
+    assert not sp.shortfall
+
+
+def test_a_phrase_with_no_picture_prints_the_spoken_words_never_the_search_label():
+    words=["The","press","preview","was","in","Yoyogi"]
+    clock=SimpleNamespace(segs=[(0,6)],seg_words=lambda _:[dict(w=w,t0=i) for i,w in enumerate(words)])
+    sc=dict(segments=[dict(say=" ".join(words),see=[dict(thing="Sony Walkman press preview",entity="Sony Walkman press preview",word_i=0)])])
+    sp=reel.Supply({},{},fit=fit.fits({}))
+    sp.verdicts={}
+    rows=reel.cut_fit(sc,clock,sp,180,[])
+    assert rows[0][2]=="designed" and rows[0][4]["text"]=="The press preview was in Yoyogi"
