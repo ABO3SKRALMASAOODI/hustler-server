@@ -265,7 +265,16 @@ def align_source_spans(l1, record, talk=None):
         span=piece.get("src")
         if not span or len(span)!=2 or (talk is not None and i < len(talk) and talk[i]):
             continue
-        piece["src"]=snapped(span)
+        fixed=snapped(span)
+        if fixed[0]==span[0] and fixed[1]!=span[1]:
+            # The stretch keeps its length: the base is lowered from source lengths while every overlay keeps
+            # its programme frames, so a shortened stretch slid the whole base behind them (p6092 round 6: two
+            # exposed-base frames and a 0.13 s replay). Its picture moves by under a frame to end on the cut.
+            d=fixed[1]-span[1]
+            fixed=[max(0., span[0]+d), fixed[1]]
+        elif fixed[0]!=span[0] and fixed[1]!=span[1]:
+            fixed=list(span)                  # both edges on cuts: one whole shot, already within a frame of them
+        piece["src"]=fixed
 
 
 def measure(path, video, timeout=12.0):
