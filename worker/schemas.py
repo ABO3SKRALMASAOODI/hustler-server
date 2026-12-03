@@ -2257,6 +2257,12 @@ class OverlayItem(BaseModel):
                                "slide_up"]] = None
     exit: Optional[Literal["fade", "slide_left", "slide_right",
                            "slide_up"]] = None
+    # Seconds the entrance and exit take (set_junction lays a dissolve or a
+    # slide on an overlay's seams with the duration asked for). None = the
+    # renderer's 0.35 s, so no stored EDL changes; capped at a third of the
+    # overlay's own length.
+    transition_s: Optional[float] = Field(default=None, gt=0, le=2.0,
+                                          allow_inf_nan=False)
     # Video overlays are silent v1 (their audio never mixes) — a PIP that
     # suddenly talks over the program is almost never what "add b-roll"
     # means, and the honest tool result says so.
