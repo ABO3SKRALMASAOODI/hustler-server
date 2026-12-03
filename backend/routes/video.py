@@ -490,7 +490,70 @@ def _parse_act(raw):
             return str(obj.get("reply") or "").strip(), bool(obj.get("act"))
     except Exception:
         pass
+    # #2102 p6498: an object with prose around it, or one the output limit
+    # cut, reached the customer as a raw '{"act": ...' fragment. The object
+    # is read where it starts, and a cut one gives back its reply string.
+    start = s.find("{")
+    if start >= 0:
+        try:
+            obj, _end = json.JSONDecoder().raw_decode(s[start:])
+            if isinstance(obj, dict) and "reply" in obj:
+                return str(obj.get("reply") or "").strip(), bool(obj.get("act"))
+        except Exception:
+            pass
+        text = _cut_json_string(s[start:], "reply")
+        if text is not None:
+            act = _cut_json_bool(s[start:], "act")
+            return text, bool(act)
     return raw, False
+
+
+def _cut_json_string(s, key):
+    """The value of ``key``'s JSON string in ``s``, decoded, even when the
+    object ends before the string closes (then up to its last full
+    sentence); None when ``s`` has no such string."""
+    at = s.find('"%s"' % key)
+    if at < 0:
+        return None
+    i = s.find(":", at + len(key) + 2)
+    if i < 0:
+        return None
+    i += 1
+    while i < len(s) and s[i] in " \t\r\n":
+        i += 1
+    if i >= len(s) or s[i] != '"':
+        return None
+    out, i, closed = [], i + 1, False
+    while i < len(s):
+        c = s[i]
+        if c == '"':
+            closed = True
+            break
+        if c == "\\" and i + 1 < len(s):
+            try:
+                piece = json.loads('"' + s[i:i + (6 if s[i + 1] == "u" else 2)] + '"')
+            except Exception:
+                piece = s[i + 1]
+            out.append(piece)
+            i += 6 if s[i + 1] == "u" else 2
+            continue
+        out.append(c)
+        i += 1
+    text = "".join(out).strip()
+    if not closed:
+        ends = [text.rfind(p) for p in (". ", "! ", "? ", ".", "!", "?")]
+        cut = max(ends)
+        if cut > len(text) // 3:
+            text = text[:cut + 1].strip()
+    return text or None
+
+
+def _cut_json_bool(s, key):
+    at = s.find('"%s"' % key)
+    if at < 0:
+        return False
+    rest = s[at + len(key) + 2:].lstrip().lstrip(":").lstrip()
+    return rest.startswith("true")
 
 
 def _concierge_reply(stage, history, attachments, index_error=None,
@@ -755,9 +818,11 @@ def _concierge_reply(stage, history, attachments, index_error=None,
                    "response": {"error": str(e)[:300]},
                    "prompt_tokens": None, "completion_tokens": None}
             continue
-        text, act = (raw, False)
-        if want_act:
-            text, act = _parse_act(raw)
+        # The model may answer with the {act, reply} object even in chat
+        # mode: its reply is read out of it either way (#2102), and only a
+        # blank canvas may act.
+        text, act = _parse_act(raw)
+        act = act and want_act
         # The ACT ack IS posted to the user, so it must clear the same honesty
         # bar as a chat reply: a drifted past-tense "I've generated…" is a lie
         # (the turn is only being queued now). The agent then does the real work
