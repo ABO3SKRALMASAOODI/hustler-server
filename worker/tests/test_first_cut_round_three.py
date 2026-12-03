@@ -39,13 +39,9 @@ def test_source_dissolve_becomes_clean_frames_on_the_same_audio_clock():
     l1 = {"items":[{"id":"take","k":"shot","pic":"main","src":[0,3],"f":[0,90]}]}
     picture_cuts.cut_dissolves(l1, spans, 3, 30)
     shots = l1["items"]
-    assert all(left["f"][1] == right["f"][0] for left, right in zip(shots, shots[1:]))
-    assert shots[0]["f"][0] == 0 and shots[-1]["f"][1] == 90
-    assert all(e <= spans[0][0]+1e-6 or s >= spans[0][1]-1e-6 for s,e in (it["src"] for it in shots))
-    # a 1 s dissolve is not held (a held picture is a freeze): its mixed seconds leave the piece and the clean
-    # seconds play evenly across the same frames, so nothing repeats and the clock never stops
-    assert not any(it.get("source_hold") for it in shots)
-    assert sum(it["src"][1] - it["src"][0] for it in shots) < 3 - spans[0][1] + spans[0][0] + 1e-6
+    # a 1 s dissolve is the upload's own transition: it plays as recorded, never held (a freeze) and never cut
+    # out of the piece (that put the piece ahead of the base under it)
+    assert shots == [{"id":"take","k":"shot","pic":"main","src":[0,3],"f":[0,90]}]
 
 
 def test_a_dissolve_the_voice_speaks_across_plays_as_recorded():

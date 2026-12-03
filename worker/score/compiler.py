@@ -3016,6 +3016,8 @@ def final_type_clearance(ctx, l1):
     step = max(1, round(ctx.fps / 4))
     cuts = {s["f"][0] for s in final.shots}
     for key, members, a, z in rows:
+        if all(it.get("role") == "source_print" for it in members):
+            continue                    # a native slide's own lines are its layout: they stand, and others clear them
         r = bounds(members)
         if ctx.index.get("first_film") and any(it.get("chapter") for it in members):
             dx = .5 - (r[0]+r[2])/2

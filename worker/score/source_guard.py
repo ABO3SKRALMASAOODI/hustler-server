@@ -298,6 +298,19 @@ def reading_move(target, ratio, count, fps, elapsed=0):
     return path
 
 
+def reading_lines(scene, samples, start, end):
+    """The printed lines a viewer reads in this piece: the storyboard's measured lines where it read words, and the
+    index samples' lines over the piece's own seconds that sit on one of those rows (a chat scrolls on; a detector's
+    box on leaves, cloud or a shirt logo is on no read row)."""
+    rows = printed_lines({"text": scene.get("text_geometry") or []})
+    out = list(rows)
+    for sample in samples:
+        if start - .75 <= sample.get("t", -9) <= end + .75:
+            out += [b for b in printed_lines(sample)
+                    if any(min(b[3], r[3]) - max(b[1], r[1]) >= .5 * min(b[3] - b[1], r[3] - r[1]) for r in rows)]
+    return out
+
+
 LINE_WIDE = .25     # a printed line this wide (of the source) is read across the frame: a subtitle, a slide line, chat
 
 
@@ -348,6 +361,8 @@ def apply(l1, index, perception, *, views=None):
     measure = index.get("director_cut_measure") or (index.get("director_preparation") or {}).get("cut_measure") or {}
     cuts = sorted({float(pair[1]) for pair in measure.get("native_cuts") or []})
     faces_by_shot = {}
+    import source_typography
+    printed_narration = (source_typography.printed_speech_share(index) or 0) >= .5
     report = []
     for item in l1.get("items") or []:
         if item.get("pic") != "main" or not item.get("src"):
@@ -403,12 +418,8 @@ def apply(l1, index, perception, *, views=None):
             talking_head = bool(index.get("words") and scene.get("faces") and not scene.get("dense_ui"))
             focus = (index.get("first_film_reading_focus") or {}).get(scene.get("evidence_id"))
             crop = None if talking_head else reading_window(scene, ratio, subjects, region, focus)
-            if crop:
-                # the chat scrolls on after the storyboard's one frame: its lines over the piece's own seconds
-                seen = printed_lines({"text": scene.get("text_geometry") or []})
-                seen += [b for sample in samples if start - .75 <= sample.get("t", -9) <= end + .75
-                         for b in printed_lines(sample)]
-                crop = whole_lines(crop, seen, ratio) or crop
+            if crop and scene.get("visible_text"):
+                crop = whole_lines(crop, reading_lines(scene, samples, start, end), ratio) or crop
                 frames = item.get("f") or []
                 if scene.get("dense_ui") and len(frames) == 2 and frames[1]-frames[0] >= 8:
                     item["crop"] = reading_move(crop, ratio, frames[1]-frames[0], l1.get("fps") or 30,
@@ -492,14 +503,9 @@ def apply(l1, index, perception, *, views=None):
                 points.append(centered(point, ratio))
             item["crop"] = points if track else points[0]
         item.setdefault("crop", full)
-        if item.get("k") == "shot":
-            lines = []
-            if scene:
-                lines += printed_lines({"text": scene.get("text_geometry") or []})
-            for sample in samples:
-                if start - .75 <= sample.get("t", -9) <= end + .75:
-                    lines += printed_lines(sample)
-            held = whole_lines(item["crop"], lines, ratio)
+        if item.get("k") == "shot" and scene and scene.get("visible_text") and (
+                not (index.get("words") and scene.get("faces") and not scene.get("dense_ui")) or printed_narration):
+            held = whole_lines(item["crop"], reading_lines(scene, samples, start, end), ratio)
             if held is not None:
                 item["crop"] = held
                 reason = "whole_printed_lines"
