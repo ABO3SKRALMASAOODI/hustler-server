@@ -253,6 +253,96 @@ def _cut_moments(edl, tl, baked=()):
     return out
 
 
+def _overlay_seams(edl, total=None):
+    """Where a cutaway (an overlay) comes in or goes out: a change of picture
+    the programme's blocks do not carry. A one-span talking head with its
+    B-roll laid as overlays has every picture change here (p6395, p6522:
+    'this program has no cut to decorate' four days running).
+
+    [(t, 1.0, {"on": "overlay", "ref": id, "side": "entrance"|"exit"})]. The
+    full-frame cutaways when there are any, else every free overlay. Where
+    one cutaway ends as the next begins, the seam is the later one's
+    entrance (drawn over the earlier one), so the dissolve goes picture to
+    picture and never flashes the speaker between them."""
+    ovs = [o for o in edl.get("overlays") or []
+           if isinstance(o, dict) and o.get("id") and not o.get("screen")
+           and o.get("start") is not None and o.get("duration_s")]
+    full = [o for o in ovs if o.get("fit") in ("cover", "picture")]
+    ovs = full or ovs
+    out = []
+    for o in ovs:
+        a = float(o["start"])
+        b = a + float(o["duration_s"])
+        if a > 0.05:
+            out.append((round(a, 3), 1.0,
+                        {"on": "overlay", "ref": o["id"], "side": "entrance"}))
+        if total is not None and b >= float(total) - 0.05:
+            continue
+        if any(p is not o and abs(float(p["start"]) - b) <= 0.05
+               for p in ovs):
+            continue            # the next cutaway's entrance is this seam
+        out.append((round(b, 3), 1.0,
+                    {"on": "overlay", "ref": o["id"], "side": "exit"}))
+    return sorted(out, key=lambda m: m[0])
+
+
+# An overlay comes in and goes out by a fade or a slide (OverlayItem); a
+# junction style is drawn on an overlay's seam as the nearest of those.
+_OVERLAY_SLIDES = {"left": "slide_left", "right": "slide_right",
+                   "up": "slide_up", "slide_left": "slide_left",
+                   "slide_right": "slide_right", "slide_up": "slide_up"}
+
+
+def _overlay_motion(style, direction):
+    """(entrance/exit value, note or '') for a junction style on an overlay
+    seam."""
+    if style in ("slide", "slide_left", "slide_right"):
+        d = str(direction or (style.split("_", 1)[1] if "_" in style
+                              else "left")).strip().lower()
+        if d in _OVERLAY_SLIDES:
+            return _OVERLAY_SLIDES[d], ""
+        return "slide_up", (f"a {d} slide on a cutaway is drawn as slide_up "
+                            "(a cutaway slides left, right or up)")
+    if style in ("dissolve", "fade_black", "fadegrays", "double_exposure"):
+        return "fade", ""
+    return "fade", (f"{style} needs a cut in the programme; on a cutaway's "
+                    "seam it is drawn as the cutaway's dissolve")
+
+
+def _overlay_seam_ops(edl, seams, style, direction, d):
+    """apply_edit_batch operations laying ``style`` on the overlay seams,
+    and the notes saying what was drawn. Abutting cutaways: the earlier one
+    stays opaque to its end, so the later one dissolves over picture."""
+    value, note = _overlay_motion(style, direction)
+    by_id = {o.get("id"): o for o in edl.get("overlays") or []
+             if isinstance(o, dict)}
+    patch = {}
+    for _t, _s, bind in seams:
+        o = by_id.get(bind["ref"])
+        if o is None:
+            continue
+        row = patch.setdefault(o["id"], {"id": o["id"]})
+        row[bind["side"]] = value
+        row["transition_s"] = round(d, 3)
+        if bind["side"] == "entrance":
+            end_t = float(o["start"])
+            for p in by_id.values():
+                if p is o or p.get("exit") is None or p.get("screen"):
+                    continue
+                if abs(float(p.get("start") or 0) + float(
+                        p.get("duration_s") or 0) - end_t) <= 0.05:
+                    patch.setdefault(p["id"], {"id": p["id"]})["exit"] = None
+    ops, changed = [], []
+    for oid, row in patch.items():
+        o = by_id[oid]
+        if all(o.get(k) == v for k, v in row.items()):
+            continue
+        ops.append({"action": "upsert", "layer": "overlays", "id": oid,
+                    "value": row})
+        changed.append(oid)
+    return ops, changed, note
+
+
 def _subdivide(beats, n):
     """Every 1/n of the beat grid (8ths: n=2, 16ths: n=4)."""
     out = []
@@ -723,6 +813,29 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
         import tools_ext._write as w
         gone = _clear_junctions(edl, at, cuts, lo, hi, only, fps)
         if not gone:
+            # Hard cuts on the cutaways: their own fades and slides go.
+            seams = [m for m in _overlay_seams(edl)
+                     if _in_range(m[0], lo, hi)]
+            if at is not None:
+                names = at if isinstance(at, (list, tuple)) else [at]
+                seams = [m for m in seams if any(
+                    abs(m[0] - float(t)) <= 0.15 for t in names)]
+            by_id = {o.get("id"): o for o in edl.get("overlays") or []
+                     if isinstance(o, dict)}
+            rows = {}
+            for _t, _s, bind in seams:
+                o = by_id.get(bind["ref"])
+                if o is not None and o.get(bind["side"]) is not None:
+                    rows.setdefault(o["id"], {"id": o["id"]})[
+                        bind["side"]] = None
+            if rows:
+                return w.commit(ctx, [
+                    {"action": "upsert", "layer": "overlays", "id": k,
+                     "value": v} for k, v in rows.items()],
+                    f"set_junction: hard cuts on {len(rows)} cutaway"
+                    f"{'s' if len(rows) != 1 else ''} "
+                    f"({', '.join(list(rows)[:10])}): their fades and "
+                    "slides removed")
             return ("NO CHANGE: no junction device sits there. Do NOT tell "
                     "the user you changed anything.")
         ids = [i["id"] for i in gone]
@@ -741,21 +854,25 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
         edl, keep_ops = _expose(ctx, edl, baked)
     tl = _timeline(edl)
     all_cuts = _cut_moments(edl, tl, baked)
-    if not all_cuts:
+    # The cutaways' entries and exits are changes of picture too.
+    seams = _overlay_seams(edl, getattr(tl, "out_duration", None))
+    if not all_cuts and not seams:
         return _r("this program has no cut to decorate.")
     if start is not None or end is not None:
         lo = float(start) if start is not None else 0.0
         hi = float(end) if end is not None else float("inf")
         all_cuts = [c for c in all_cuts if lo <= c[0] <= hi]
-        if not all_cuts:
+        seams = [c for c in seams if lo <= c[0] <= hi]
+        if not all_cuts and not seams:
             return _r(f"no cut between {lo:g}s and {hi:g}s.")
+    every = sorted(all_cuts + seams, key=lambda c: c[0])
     targets = []
     if at is not None:
         ats = at if isinstance(at, (list, tuple)) else [at]
         for t in ats:
-            near = min(all_cuts, key=lambda c: abs(c[0] - float(t)))
+            near = min(every, key=lambda c: abs(c[0] - float(t)))
             if abs(near[0] - float(t)) > 0.15:
-                listed = ", ".join(f"{c[0]:.2f}" for c in all_cuts[:12])
+                listed = ", ".join(f"{c[0]:.2f}" for c in every[:12])
                 return _r(f"no cut at {float(t):g}s; the program cuts at "
                           f"{listed}s.")
             targets.append(near)
@@ -775,13 +892,15 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
                 mode = "scene"
         if isinstance(mode, (list, tuple)):
             for t in mode:
-                near = min(all_cuts, key=lambda c: abs(c[0] - float(t)))
+                near = min(every, key=lambda c: abs(c[0] - float(t)))
                 if abs(near[0] - float(t)) <= 0.15:
                     targets.append(near)
         elif mode == "every":
-            targets = list(all_cuts)
+            targets = list(every)
         elif mode == "scene":
-            targets = _scene_cuts(ctx, edl, all_cuts, baked)
+            # a cutaway coming in or going out is always a change of scene
+            targets = (_scene_cuts(ctx, edl, all_cuts, baked)
+                       if all_cuts else []) + list(seams)
             if not targets:
                 return _r("no scene change in this program (every cut is a "
                           "jump cut inside one shot, which stays bare). Name "
@@ -790,11 +909,14 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
             return _r("cuts is 'scene', 'every' or a list of program "
                       "seconds.")
     targets = sorted({round(t[0], 3): t for t in targets
-                      if _in_range(t[0], lo, hi)}.values())
+                      if _in_range(t[0], lo, hi)}.values(),
+                     key=lambda c: c[0])
     if not targets:
         return _r("no cut in that range; "
                   + (f"the program cuts at "
-                     f"{', '.join(f'{c[0]:.2f}' for c in all_cuts[:12])}s."))
+                     f"{', '.join(f'{c[0]:.2f}' for c in every[:12])}s."))
+    seam_targets = [t for t in targets if t[2].get("on") == "overlay"]
+    targets = [t for t in targets if t[2].get("on") != "overlay"]
     import tools_ext._write as w
     ops, taken, removed = [], set(), []
     existing = [i for i in edl.get("fx") or []
@@ -844,7 +966,10 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
     items = [it for it in items if _same(it) is None]
     removed = [i for i in removed if i not in kept]
     ops = [w.remove_fx(i) for i in removed]
-    if not items and not ops and not keep_ops:
+    seam_ops, seam_ids, seam_note = _overlay_seam_ops(
+        edl, seam_targets, style, direction, d) if seam_targets \
+        else ([], [], "")
+    if not items and not ops and not keep_ops and not seam_ops:
         return (f"NO CHANGE: {style} is already on those cuts. If a preview "
                 "is rendering, wait for it. Do NOT tell the user you changed "
                 "anything.")
@@ -854,12 +979,24 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
     note = ""
     if style in ("hit_flash", "box_steps", "matte_cut"):
         note = _flash_note(ctx, edl, items, replaced=removed)
-    ops = keep_ops + ops + [w.upsert_fx(it) for it in items]
+    ops = keep_ops + ops + [w.upsert_fx(it) for it in items] + seam_ops
     where = ", ".join(f"{it['at']:g}" for it in items[:10])
     if len(items) > 10:
         where += f", ... {items[-1]['at']:g}"
+    seam_line = ""
+    if seam_targets:
+        at_s = ", ".join(f"{t[0]:g}" for t in seam_targets[:10])
+        if len(seam_targets) > 10:
+            at_s += f", ... {seam_targets[-1][0]:g}"
+        seam_line = (f"; {len(seam_targets)} cutaway seam"
+                     f"{'s' if len(seam_targets) != 1 else ''} at {at_s}s "
+                     f"laid as the overlays' own {style} ("
+                     f"{', '.join(seam_ids[:10]) or 'already so'}"
+                     f"{', ...' if len(seam_ids) > 10 else ''}, {d:g}s)"
+                     + (f"; {seam_note}" if seam_note else ""))
     out = w.commit(ctx, ops, f"set_junction: {style} ({len(items)} of "
-                   f"{len(all_cuts)} cuts, {d:g}s each) at {where}s"
+                   f"{len(all_cuts)} cuts, {d:g}s each)"
+                   + (f" at {where}s" if items else "") + seam_line
                    + (f" (replaced {', '.join(removed[:6])}"
                       f"{', ...' if len(removed) > 6 else ''})"
                       if removed else "")
@@ -871,6 +1008,10 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
     shown = [it["id"] for it in items[:12]]
     more = f" and {len(items) - len(shown)} more" if len(items) > 12 else ""
     measured = _junction_measure(edl, tl, items, style, d)
+    if not shown:
+        shown = seam_ids[:12]
+        more = (f" and {len(seam_ids) - 12} more"
+                if len(seam_ids) > 12 else "")
     return (f"{out}\nids: {', '.join(shown)}{more}{note}\nTotal length and "
             "sound are unchanged. A render shows these; the Studio's live "
             "draft cannot draw them."
