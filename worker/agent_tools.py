@@ -26001,6 +26001,8 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
                 request_text=quality_verifier.request_text_for(ctx),
                 advisory_findings=advisory_record_findings,
                 prior_records=getattr(ctx, "verification_records", None),
+                justified=list(getattr(ctx, "carried_justifications", None)
+                               or []) or None,
                 media_keys=getattr(ctx, "request_media_keys", None),
                 baseline_keys=_baseline_keys(ctx),
                 semantic_contract=getattr(ctx, "semantic_contract", None),
@@ -26070,6 +26072,33 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
             "to adopt and review the existing result. Do not restart the edit.")
 
 
+def _record_holding(ctx, version, finding_ids):
+    """(record, its version) of the latest record before ``version`` with
+    one of ``finding_ids`` unresolved, or (None, None)."""
+    wanted = {str(v).strip() for v in finding_ids or [] if str(v).strip()}
+    if not wanted:
+        return None, None
+    cache = getattr(ctx, "verification_records", None) or {}
+
+    def holds(rec):
+        rec = (rec or {}).get("record", rec) or {}
+        return any(str(r.get("finding_id")) in wanted
+                   or str(r.get("code")) in wanted
+                   for r in rec.get("unresolved_findings") or [])
+    for v in sorted((int(k) for k in cache if int(k) < version),
+                    reverse=True):
+        if holds(cache[v]):
+            return cache[v], v
+    for v in range(version - 1, max(0, version - 12), -1):
+        try:
+            rec = ctx.db.run(dbx.get_verification_record, ctx.project_id, v)
+        except Exception:  # noqa: BLE001
+            rec = None
+        if rec and holds(rec):
+            return rec, v
+    return None, None
+
+
 def justify_verification_findings(ctx, finding_ids, justification,
                                   evidence_ids=None):
     """Resolve genuine review false positives with durable direct evidence."""
@@ -26081,11 +26110,51 @@ def justify_verification_findings(ctx, finding_ids, justification,
                 dbx.get_verification_record, ctx.project_id, version)
         except Exception:
             record = None
+    carried_from = None
+    if not record:
+        # The finding was read on an earlier version's record and the edit
+        # moved on since (p6511: a grade tweak after the render; refused
+        # twice "no complete verification record", a full render each time
+        # just to file the same judgement). The judgement is recorded on the
+        # latest record that holds that finding, and carried to this
+        # version: it resolves exactly that finding (same id, the same
+        # measured observation) when this version's record is built.
+        record, carried_from = _record_holding(ctx, version, finding_ids)
     if not record:
         return ("PREREQUISITE: no complete verification record exists for "
                 f"EDL v{version}. Render and inspect the complete preview first.")
     if isinstance(record.get("record"), dict):
         record = record["record"]
+    if carried_from is not None:
+        try:
+            updated = quality_verifier.justify_findings(
+                record, finding_ids, justification,
+                evidence_ids=evidence_ids)
+        except (ValueError, TypeError) as exc:
+            return ("CORRECTION NEEDED: " + str(exc) + ". Use the finding_id/"
+                    "code from the latest VERSION VERIFICATION RECORD.")
+        try:
+            ctx.db.run(dbx.upsert_verification_record, ctx.project_id,
+                       carried_from, updated)
+        except Exception:  # noqa: BLE001 - the carry below still applies
+            pass
+        if not hasattr(ctx, "verification_records") or \
+                ctx.verification_records is None:
+            ctx.verification_records = {}
+        ctx.verification_records[carried_from] = updated
+        rows = [dict(r, inherited_from_version=carried_from)
+                for r in updated.get("justifications") or []
+                if r.get("finding_id")]
+        have = {r.get("finding_id") for r in
+                getattr(ctx, "carried_justifications", None) or []}
+        ctx.carried_justifications = list(
+            getattr(ctx, "carried_justifications", None) or []) + [
+            r for r in rows if r["finding_id"] not in have]
+        return (f"Justification recorded on EDL v{carried_from}'s verification "
+                f"record (the latest rendered version that holds it) and "
+                f"carried to v{version}: the same finding is resolved when "
+                f"v{version}'s complete preview is verified. No render is "
+                "needed for this justification.")
     try:
         updated = quality_verifier.justify_findings(
             record, finding_ids, justification, evidence_ids=evidence_ids)
