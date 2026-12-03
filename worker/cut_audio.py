@@ -472,7 +472,12 @@ def refine_keep(keep, words, duration=None, prev_keep=None, level=None,
     spans.sort(key=lambda x: x[0])
     merged = []
     for s, e in spans:
-        if merged and s <= merged[-1][1] + 1e-6:
+        # Only spans an edge move made overlap are joined. Spans that just
+        # touch are a split the edit keeps on purpose (a montage's scenes
+        # exposed for their dissolves): joining them collapsed p6494's 197
+        # scene spans to one on every cut_output_range and silently dropped
+        # its 196 dissolves.
+        if merged and s < merged[-1][1] - 1e-6:
             merged[-1][1] = max(merged[-1][1], e)
         else:
             merged.append([s, e])
