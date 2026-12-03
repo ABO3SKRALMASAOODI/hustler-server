@@ -521,7 +521,11 @@ def _ends_sentence(w):
     text = str(w or "").rstrip()
     while text and unicodedata.category(text[-1]) in ("Pe", "Pf", "Zs"):
         text = text[:-1]
-    return bool(text) and text[-1] in ".?!\u061f\u0964\u3002\uff1f\uff01\u2026\u06d4"
+    # an ellipsis trails off: the phrase was abandoned ('these are... These
+    # are not'), which is what a restart is
+    if text.endswith("..") or text.endswith("\u2026"):
+        return False
+    return bool(text) and text[-1] in ".?!\u061f\u0964\u3002\uff1f\uff01\u06d4"
 
 
 def _delivered_echo(seq, i, first, second):
@@ -538,7 +542,11 @@ def _delivered_echo(seq, i, first, second):
     sp_b = {r[6] for r in second if r[6] is not None}
     if sp_a and sp_b and sp_a.isdisjoint(sp_b):
         return True
-    if not first[-1][5] or i == 0:
+    if not first[-1][5] or i == 0 or len(first) < 2:
+        # one word said twice across a full stop is as often a restart the
+        # recogniser punctuated ('even if it's. It's a lighter') as a
+        # performed one ('Chao. Chao.'): it keeps its finding, which only
+        # cuts where a quiet gap allows a clean cut
         return False
     prev = seq[i - 1]
     # the sentence began before the first saying, in the same kept span,
