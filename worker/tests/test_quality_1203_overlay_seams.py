@@ -130,3 +130,16 @@ def test_the_renderer_draws_the_asked_duration():
     assert schemas.OverlayItem(id="o", asset_key="k.mov", kind="video",
                                start=1, duration_s=2,
                                transition_s=0.8).transition_s == 0.8
+
+
+def test_a_sub_frame_gap_between_cutaways_is_closed_and_reported():
+    # p6522 replay on main: ov1 19.0+3.0 then ov2 at 22.1, a 0.1 s gap
+    edl = {"keep": [[0.0, DUR]], "overlays": [
+        _ov(1, 19.0, 3.0, "a"), _ov(2, 22.1, 2.9, "b")]}
+    ctx = Ctx(edl)
+    out = P.set_junction(ctx, "dissolve", duration=0.4)
+    assert out.startswith("EDL"), out
+    ovs = _ovs(ctx)
+    assert ovs["ov1"]["duration_s"] == 3.1 and ovs["ov1"]["exit"] is None
+    assert ovs["ov2"]["entrance"] == "fade"
+    assert "closed the gap between cutaways ov1->ov2 0.10s" in out
