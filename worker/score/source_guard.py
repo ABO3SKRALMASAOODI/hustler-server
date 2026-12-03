@@ -298,6 +298,29 @@ def reading_move(target, ratio, count, fps, elapsed=0):
     return path
 
 
+LINE_WIDE = .25     # a printed line this wide (of the source) is read across the frame: a subtitle, a slide line, chat
+
+
+def whole_lines(crop, lines, ratio=None):
+    """The crop grown, in the frame's shape, until every wide printed line it cuts through is whole, or None when it
+    cuts none. Wider than the source it becomes the whole width over its backdrop. p6329's window cut its subtitles
+    ("nking.", "Merry Christ"); p6345's crop cut every chat line at its right edge."""
+    if isinstance(crop[0], (list, tuple)):
+        grown = [whole_lines(c, lines, ratio) for c in crop]
+        return None if all(g is None for g in grown) else [g or list(c) for g, c in zip(grown, crop)]
+    x0, y0, x1, y1 = crop
+    cut = [b for b in lines if b[2] - b[0] >= LINE_WIDE and b[1] < y1 and b[3] > y0 and b[0] < x1 and b[2] > x0
+           and (b[0] < x0 - .005 or b[2] > x1 + .005)]
+    if not cut:
+        return None
+    left, right = min([x0] + [b[0] for b in cut]), max([x1] + [b[2] for b in cut])
+    width = min(1., right - left + .02)
+    height = (y1 - y0) * width / max(x1 - x0, 1e-6)        # the crop's own shape: the frame's, or a fitted window's
+    cx = min(1. - width / 2, max(width / 2, (left + right) / 2))
+    cy = (y0 + y1) / 2
+    return [cx - width / 2, cy - height / 2, cx + width / 2, cy + height / 2]
+
+
 def apply(l1, index, perception, *, views=None):
     if not index.get("_first_film_source_guard"):
         return []
@@ -381,6 +404,11 @@ def apply(l1, index, perception, *, views=None):
             focus = (index.get("first_film_reading_focus") or {}).get(scene.get("evidence_id"))
             crop = None if talking_head else reading_window(scene, ratio, subjects, region, focus)
             if crop:
+                # the chat scrolls on after the storyboard's one frame: its lines over the piece's own seconds
+                seen = printed_lines({"text": scene.get("text_geometry") or []})
+                seen += [b for sample in samples if start - .75 <= sample.get("t", -9) <= end + .75
+                         for b in printed_lines(sample)]
+                crop = whole_lines(crop, seen, ratio) or crop
                 frames = item.get("f") or []
                 if scene.get("dense_ui") and len(frames) == 2 and frames[1]-frames[0] >= 8:
                     item["crop"] = reading_move(crop, ratio, frames[1]-frames[0], l1.get("fps") or 30,
@@ -464,6 +492,17 @@ def apply(l1, index, perception, *, views=None):
                 points.append(centered(point, ratio))
             item["crop"] = points if track else points[0]
         item.setdefault("crop", full)
+        if item.get("k") == "shot":
+            lines = []
+            if scene:
+                lines += printed_lines({"text": scene.get("text_geometry") or []})
+            for sample in samples:
+                if start - .75 <= sample.get("t", -9) <= end + .75:
+                    lines += printed_lines(sample)
+            held = whole_lines(item["crop"], lines, ratio)
+            if held is not None:
+                item["crop"] = held
+                reason = "whole_printed_lines"
         actual = item["crop"] if isinstance(item["crop"][0], (list, tuple)) else [item["crop"]]
         if any(c[1] < -.001 or c[3] > 1.001 for c in actual):
             item["source_full_frame"] = True
