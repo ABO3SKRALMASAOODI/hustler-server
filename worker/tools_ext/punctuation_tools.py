@@ -278,12 +278,17 @@ def _overlay_seams(edl, total=None):
                         {"on": "overlay", "ref": o["id"], "side": "entrance"}))
         if total is not None and b >= float(total) - 0.05:
             continue
-        if any(p is not o and abs(float(p["start"]) - b) <= 0.05
+        if any(p is not o and -0.05 <= float(p["start"]) - b <= SEAM_GAP_S
                for p in ovs):
             continue            # the next cutaway's entrance is this seam
         out.append((round(b, 3), 1.0,
                     {"on": "overlay", "ref": o["id"], "side": "exit"}))
     return sorted(out, key=lambda m: m[0])
+
+
+# Two cutaways this close are one change of picture: the gap between them
+# would flash the speaker for a few frames (p6522 replay: 22.0 -> 22.1 s).
+SEAM_GAP_S = 0.3
 
 
 # An overlay comes in and goes out by a fade or a slide (OverlayItem); a
@@ -316,7 +321,7 @@ def _overlay_seam_ops(edl, seams, style, direction, d):
     value, note = _overlay_motion(style, direction)
     by_id = {o.get("id"): o for o in edl.get("overlays") or []
              if isinstance(o, dict)}
-    patch = {}
+    patch, closed = {}, []
     for _t, _s, bind in seams:
         o = by_id.get(bind["ref"])
         if o is None:
@@ -327,11 +332,19 @@ def _overlay_seam_ops(edl, seams, style, direction, d):
         if bind["side"] == "entrance":
             end_t = float(o["start"])
             for p in by_id.values():
-                if p is o or p.get("exit") is None or p.get("screen"):
+                if p is o or p.get("screen") or p.get("start") is None:
                     continue
-                if abs(float(p.get("start") or 0) + float(
-                        p.get("duration_s") or 0) - end_t) <= 0.05:
-                    patch.setdefault(p["id"], {"id": p["id"]})["exit"] = None
+                p_end = float(p.get("start") or 0) + float(
+                    p.get("duration_s") or 0)
+                gap = end_t - p_end
+                if -0.05 <= gap <= SEAM_GAP_S:
+                    row_p = patch.setdefault(p["id"], {"id": p["id"]})
+                    row_p["exit"] = None
+                    if gap > 0.01:
+                        # the earlier cutaway runs on to the next one
+                        row_p["duration_s"] = round(
+                            end_t - float(p["start"]), 3)
+                        closed.append(f"{p['id']}->{o['id']} {gap:.2f}s")
     ops, changed = [], []
     for oid, row in patch.items():
         o = by_id[oid]
@@ -340,6 +353,11 @@ def _overlay_seam_ops(edl, seams, style, direction, d):
         ops.append({"action": "upsert", "layer": "overlays", "id": oid,
                     "value": row})
         changed.append(oid)
+    if closed:
+        note = "; ".join(x for x in (note, "closed the gap between cutaways "
+                                     + ", ".join(closed)
+                                     + " so the speaker does not flash "
+                                     "between them") if x)
     return ops, changed, note
 
 
