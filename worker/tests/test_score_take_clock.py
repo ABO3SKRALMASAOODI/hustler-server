@@ -66,3 +66,22 @@ def test_a_label_with_no_clear_seat_goes_where_it_covers_the_least_print():
     moved = [label[0] + dx, label[1] + dy, label[2] + dx, label[3] + dy]
     assert left == 0.0 and not any(moved[1] < q[3] and q[1] < moved[3] and moved[0] < q[2] and q[0] < moved[2] for q in dialog)
     assert least_covered([.35, .56, .65, .62], dialog, .08, .90) is None      # already clear: it stays
+
+
+def test_a_title_too_tall_for_the_free_band_is_set_smaller_until_it_has_a_clear_seat():
+    """p6345: the two-line title above a tall window sat on the window's status rows."""
+    from types import SimpleNamespace
+    from score import compiler as C
+    voices = {"t": {"font": "Anton-Regular.ttf", "px": 160}}
+    ctx = SimpleNamespace(voices=voices, W=1080, H=1920)
+    members = [{"k": "word", "v": "t", "t": "OBS", "x": .4, "y": .14}]
+    window = [[0., .16, 1., .84]]
+
+    def bounds(ms):
+        return [min(C.type_rect(ctx, it)[0] for it in ms), min(C.type_rect(ctx, it)[1] for it in ms),
+                max(C.type_rect(ctx, it)[2] for it in ms), max(C.type_rect(ctx, it)[3] for it in ms)]
+    l1 = {"voices": dict(voices)}
+    got = C.fit_smaller(ctx, l1, members, window, .02, .98, bounds)
+    assert got is not None and got[0] < 1
+    r = bounds(members)
+    assert r[3] <= .16 and r[1] >= .02 and members[0]["v"] != "t" and voices["t"]["px"] == 160

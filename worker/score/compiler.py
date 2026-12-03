@@ -3072,6 +3072,14 @@ def final_type_clearance(ctx, l1):
                 for it in members:
                     _shift_x(it, dx)
         if dy is None:
+            # No seat is wholly clear at this size: the lockup is set smaller, never under a readable size, until
+            # a seat is (p6345: a two-line title taller than the band above its window sat on the status rows).
+            fitted = fit_smaller(ctx, l1, members, obstacles, top, bottom, bounds)
+            if fitted is not None:
+                moved.append({"id": key, "scale": fitted[0], "dy": round(fitted[1], 4)})
+                continue
+            r = bounds(members)
+        if dy is None:
             # No seat is wholly clear (a game dialog, a page of chat). The lockup goes where it covers the least of
             # what was measured under it, never left on whatever it was written over: p6092's HEAL stayed on the
             # dialog's Complete button, p6329's chapter labels on the upload's subtitles.
@@ -3090,6 +3098,43 @@ def final_type_clearance(ctx, l1):
             _shift_item(it, dy)
         moved.append({"id": key, "dy": round(dy, 4)})
     return {"moved": moved, "unresolved": unresolved}
+
+
+READABLE_PX = 0.032        # display type is never set smaller than this share of the frame's height
+
+
+def fit_smaller(ctx, l1, members, obstacles, top, bottom, bounds):
+    """(scale, dy) after setting the lockup smaller about its centre so a wholly clear seat exists, or None (the
+    lockup is left exactly as it was). Each voice gets a scaled copy, so other type in that voice keeps its size."""
+    words = [it for it in members if it.get("k") == "word" and ctx.voices.get(it.get("v"))]
+    if not words or len(words) != len(members):
+        return None
+    saved = [(it, it.get("v"), it.get("x"), it.get("y")) for it in members]
+    r = bounds(members)
+    cx, cy = (r[0] + r[2]) / 2, (r[1] + r[3]) / 2
+
+    for k in (.85, .72, .6):
+        if any(ctx.voices[v]["px"] * k < READABLE_PX * ctx.H for _, v, _, _ in saved):
+            break
+        for it, v, x, y in saved:
+            key = f"{v}~{int(k * 100)}"
+            if key not in ctx.voices:
+                ctx.voices[key] = dict(ctx.voices[v], px=round(ctx.voices[v]["px"] * k, 2))
+                l1.setdefault("voices", {})[key] = ctx.voices[key]
+            it["v"] = key
+            it["x"] = [cx + (q - cx) * k for q in x] if isinstance(x, list) else cx + (x - cx) * k
+            it["y"] = [cy + (q - cy) * k for q in y] if isinstance(y, list) else cy + (y - cy) * k
+        q = bounds(members)
+        tries = sorted({o[3] + TRAFFIC_GAP - q[1] for o in obstacles} | {o[1] - TRAFFIC_GAP - q[3] for o in obstacles} | {0.0}, key=abs)
+        dy = next((d for d in tries if q[1] + d >= top and q[3] + d <= bottom
+                   and not any(rects_touch([q[0], q[1] + d, q[2], q[3] + d], o) for o in obstacles)), None)
+        if dy is not None:
+            for it in members:
+                _shift_item(it, dy)
+            return k, dy
+    for it, v, x, y in saved:
+        it["v"], it["x"], it["y"] = v, x, y
+    return None
 
 
 def _overlap(a, b):
