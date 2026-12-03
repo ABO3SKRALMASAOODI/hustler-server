@@ -46,3 +46,12 @@ def test_two_speakers_saying_it_is_dialogue():
              _w("why", 1.7, 2.0, 1), _w("now", 2.0, 2.3, 1)]
     assert audit.repeated_phrases([[0.0, 5.0]], words) == []
 
+
+
+def test_a_phrase_that_trails_off_is_a_restart():
+    # golden p5592 at 2590.2 s: 'Because these are... These are not'
+    words = [_w("because", 2589.6, 2590.2), _w("these", 2590.2, 2590.5),
+             _w("are...", 2590.5, 2590.93), _w("these", 2591.3, 2591.5),
+             _w("are", 2591.5, 2591.7), _w("not", 2591.7, 2592.0)]
+    hits = audit.repeated_phrases([[2580.0, 2600.0]], words)
+    assert hits and hits[0]["text"] == "these are these are"
