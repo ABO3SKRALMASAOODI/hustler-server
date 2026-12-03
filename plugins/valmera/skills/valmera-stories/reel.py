@@ -703,17 +703,28 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
     # A picture whose verdict fits the whole line but was not tied to this exact phrase: the phrase's second
     # source when no picture names the phrase itself (2 Dec, Walkman: 48 of 62 phrases had no phrase-level picture
     # while their lines held fitting ones, and the film printed search labels on 80 of 89 seconds).
-    line_ranks = {}
+    # A shot the plan audit failed on this line ("file@line", sp.deny) gives way to every other picture, but a phrase
+    # with nothing else keeps it rather than a text card (3 Dec, Walkman: the audit failed 44 of 53 shots the supply
+    # had passed, and each dropped shot became a card: 80 of 89 seconds).
+    line_ranks, doubted_ranks = {}, {}
     for index, (line, wi, lo, hi, brief) in enumerate(slots):
         ranks[index], assigned[index] = [], []
-        line_ranks[index] = []
+        line_ranks[index], doubted_ranks[index] = [], []
         for (path, ti), (kind, name, rec, bounds) in catalogue.items():
             recording = recording_candidates.get(line,{}).get((path,ti))
             if recording is not None and sp.ok(rec,line) and not sp.take_used(path,ti):
                 if len(script["segments"][line].get("see") or [])<=1 or brief.get("thing")=="THE EXPORT":
                     ranks[index].append((2,1/(recording+1),path,ti))
                 continue
-            if not sp.fits(path, line, ti) or not sp.ok(rec, line) or sp.take_used(path, ti):
+            doubted = (os.path.basename(str(path)), line) in sp.deny
+            if doubted:
+                sp.deny.discard((os.path.basename(str(path)), line))
+            try:
+                admitted = sp.fits(path, line, ti) and sp.ok(rec, line) and not sp.take_used(path, ti)
+            finally:
+                if doubted:
+                    sp.deny.add((os.path.basename(str(path)), line))
+            if not admitted:
                 continue
             by_take = getattr(sp, "verdicts", {}).get(path, {})
             rows = by_take.get(ti, by_take.get(str(ti), {}))
@@ -723,13 +734,13 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
                 v = vs.get(wi, vs.get(str(wi), {}))
                 if not fit.carries(v):
                     if fit.carries(line_fit):
-                        line_ranks[index].append((line_fit.get("grade", sp.grade(path, ti, line)) - 1,
+                        (doubted_ranks if doubted else line_ranks)[index].append((line_fit.get("grade", sp.grade(path, ti, line)) - 1,
                                                   take_motion(rec, bounds) if kind == "clip" else 0., path, ti))
                     continue
             else:
                 if len({b.get("word_i",0) for b in script["segments"][line].get("see",[])}) > 1 and name not in (brief.get("thing"), brief.get("entity")):
                     if fit.carries(line_fit):
-                        line_ranks[index].append((line_fit.get("grade", sp.grade(path, ti, line)) - 1,
+                        (doubted_ranks if doubted else line_ranks)[index].append((line_fit.get("grade", sp.grade(path, ti, line)) - 1,
                                                   take_motion(rec, bounds) if kind == "clip" else 0., path, ti))
                     continue
                 v = line_fit
@@ -737,7 +748,7 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
             identity = getattr(sp,"identities",{}).get(fit.take_key(path,bounds), {})
             if identity.get("overlays") and not identity.get("clean_crop"):
                 grade -= 1
-            ranks[index].append((grade, take_motion(rec,bounds) if kind == "clip" else 0., path, ti))
+            (doubted_ranks if doubted else ranks)[index].append((grade, take_motion(rec,bounds) if kind == "clip" else 0., path, ti))
         ranks[index].sort(reverse=True)
 
     owned, intervals, reserved_room = {}, {}, {}
@@ -808,6 +819,9 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
         for index in order:
             if not assigned[index] and line_ranks[index] and not has_plant(index):
                 reserve(index, sorted(line_ranks[index], reverse=True), same_line_photo=same_line_photo)
+    for index in order:
+        if not assigned[index] and doubted_ranks[index] and not has_plant(index):
+            reserve(index, sorted(doubted_ranks[index], reverse=True))
     out, plants = [], {}
     sp.shortfall, sp.fill_by_line, sp.fill_over = {}, {}, {}
     sp.plan = dict(phrases=[])

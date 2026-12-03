@@ -146,3 +146,21 @@ def test_a_phrase_with_no_picture_prints_the_spoken_words_never_the_search_label
     sp.verdicts={}
     rows=reel.cut_fit(sc,clock,sp,180,[])
     assert rows[0][2]=="designed" and rows[0][4]["text"]=="The press preview was in Yoyogi"
+
+
+def test_a_shot_the_audit_doubted_fills_its_phrase_only_when_nothing_else_can():
+    # 3 Dec, Walkman: the plan audit failed 44 of 53 shots the supply passed and each became a text card.
+    words=["The","press","preview","in","Yoyogi","Park"]
+    clock=SimpleNamespace(segs=[(0,6)],seg_words=lambda _:[dict(w=w,t0=i) for i,w in enumerate(words)])
+    sc=dict(segments=[dict(say=" ".join(words),see=[dict(thing="press preview",word_i=0)])])
+    v=dict(fits_line=True,exact_thing=True,time_ok=True,version_ok=True,contradicts=False,grade=5)
+    table={"preview.jpg":{0:{0:dict(v,grade=4)}},"better.jpg":{0:{0:v}}}
+    pics={"preview":[dict(path="preview.jpg")],"better":[dict(path="better.jpg")]}
+    sp=reel.Supply(pics,{},fit=fit.fits(table),deny={("preview.jpg",0),("better.jpg",0)})
+    sp.verdicts=table
+    rows=reel.cut_fit(sc,clock,sp,180,[])
+    assert [r[2] for r in rows]==["photo"] and rows[0][4]["path"]=="better.jpg"
+    sp=reel.Supply(pics,{},fit=fit.fits(table),deny={("better.jpg",0)})
+    sp.verdicts=table
+    rows=reel.cut_fit(sc,clock,sp,180,[])
+    assert [r[4]["path"] for r in rows]==["preview.jpg"]
