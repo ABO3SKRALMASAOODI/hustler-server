@@ -152,12 +152,24 @@ def baked_dissolves(frames, fps, soft):
     return spans
 
 
-def cut_dissolves(l1, spans, source_duration, source_fps):
+HOLD_MOST_S = .2     # a mixed stretch this short is held on a clean frame; a longer one plays: a held face is a freeze
+
+
+def cut_dissolves(l1, spans, source_duration, source_fps, spoken=()):
     """Replace the mixed source frames with a cut between the two clean pictures.
 
     Only the mixed frames change. The surviving dialogue, captions and every
-    later visual event retain their exact programme clock.
+    later visual event retain their exact programme clock. A mixed stretch up
+    to HOLD_MOST_S holds a clean frame; a longer one plays the live clean
+    frames either side of it, so the picture never freezes (holding one frame
+    froze p6329's cards for 2.5 s). A dissolve the voice speaks across
+    (``spoken`` word spans) is the speaker's own picture and plays as recorded:
+    held, it froze p6338's face for 0.88 s while he talked.
     """
+    spans = [(lo, hi) for lo, hi in spans
+             if not any(w0 < hi and w1 > lo for w0, w1 in (spoken or ()))]
+    long_spans = [(lo, hi) for lo, hi in spans if hi - lo > HOLD_MOST_S]
+    spans = [(lo, hi) for lo, hi in spans if hi - lo <= HOLD_MOST_S]
     out = []
     for it in l1["items"]:
         if it.get("k") != "shot" or it.get("pic") != "main" or not it.get("src"):
@@ -168,6 +180,32 @@ def cut_dissolves(l1, spans, source_duration, source_fps):
         if e <= s:
             out.append(it)
             continue
+        cut = [(max(lo, s), min(hi, e)) for lo, hi in long_spans if lo < e and hi > s]
+        if cut:
+            # The mixed seconds leave this piece and its clean seconds play evenly across its frames: a little
+            # slower, never frozen, never a frame the previous piece already showed.
+            clean, at = [], s
+            for lo, hi in sorted(cut):
+                if lo > at:
+                    clean.append((at, lo))
+                at = max(at, hi)
+            if e > at:
+                clean.append((at, e))
+            total = sum(q - p for p, q in clean)
+            if total > 1/source_fps:
+                f, done = a, 0.
+                for i, (p, q) in enumerate(clean):
+                    done += q - p
+                    z = b if i == len(clean)-1 else a + round((b-a) * done / total)
+                    if z > f:
+                        row = dict(it, id=f"{it['id']}.cut{i}", f=[f, z], src=[p, q])
+                        for k in ("crop", "rect", "x", "y", "s", "op", "rot", "blur"):
+                            v = it.get(k)
+                            if isinstance(v, list) and len(v) == b-a and (k not in ("crop","rect") or isinstance(v[0], list)):
+                                row[k] = v[f-a:z-a]
+                        out.append(row)
+                    f = z
+                continue
         frame_at = lambda t: min(b, max(a, round(a+(b-a)*(t-s)/(e-s))))
         stops = {a, b}
         for lo, hi in spans:

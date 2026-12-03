@@ -11,7 +11,7 @@ def _ctx():
     found = []
     # programme frames 0-75 play source 9.6-12.1 at 30 fps; frames 75-150 play 18.6-21.1
     spine = [{"f": [0, 75], "src": [9.6, 12.1]}, {"f": [75, 150], "src": [18.6, 21.1]}]
-    return SimpleNamespace(spine=spine, fps=30.0, find=found.append, found=found)
+    return SimpleNamespace(spine=spine, spine_talk=[False, False], index={"shots": []}, fps=30.0, find=found.append, found=found)
 
 
 def _view(t0, t1=None):
@@ -38,3 +38,31 @@ def test_the_voice_and_the_take_on_its_clock_are_untouched():
     assert on_the_take_clock(ctx, sync, 27, 57) is sync
     now = _view(10.5)
     assert on_the_take_clock(ctx, now, 27, 57) is now
+
+
+def test_a_view_of_the_speaker_from_his_own_shot_plays_the_words_he_is_saying():
+    """p6338: a view from source 102.4 s (another microphone) played over his words from 30.6 s."""
+    ctx = _ctx()
+    ctx.spine_talk = [True, True]
+    ctx.index = {"shots": [{"start": 0.0, "end": 168.5}]}
+    ref = on_the_take_clock(ctx, _view(102.4, 103.2), 27, 57)
+    assert abs(ref["t0"] - 10.5) < 1e-6
+
+
+def test_a_view_from_another_shot_under_the_voice_stays_a_cutaway():
+    ctx = _ctx()
+    ctx.spine_talk = [True, True]
+    ctx.index = {"shots": [{"start": 0.0, "end": 50.0}, {"start": 50.0, "end": 168.5}]}
+    ref = _view(102.4, 103.2)
+    assert on_the_take_clock(ctx, ref, 27, 57) is ref
+
+
+def test_a_label_with_no_clear_seat_goes_where_it_covers_the_least_print():
+    """p6092: with a game dialog filling the frame, HEAL stayed on the dialog's Complete button."""
+    from score.compiler import least_covered
+    label = [.35, .70, .65, .76]
+    dialog = [[.05, .15, .95, .30], [.05, .32, .95, .55], [.10, .66, .90, .80], [.05, .86, .95, .92]]
+    dx, dy, left = least_covered(label, dialog, .08, .90)
+    moved = [label[0] + dx, label[1] + dy, label[2] + dx, label[3] + dy]
+    assert left == 0.0 and not any(moved[1] < q[3] and q[1] < moved[3] and moved[0] < q[2] and q[0] < moved[2] for q in dialog)
+    assert least_covered([.35, .56, .65, .62], dialog, .08, .90) is None      # already clear: it stays

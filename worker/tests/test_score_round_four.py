@@ -125,8 +125,11 @@ def test_a_film_gets_its_look_as_one_plain_window_and_the_shadow_hue_and_the_key
     # take's keyed windows (renderer.takes_tone), so the film keeps its keyed tone (final review of 27 Nov: the collage
     # spine's photo fills, #1830, turned it off for every collage film whose window moved)
     import renderer
-    c2 = S.compile_score(film(beats_over(idx, 3, lambda k, a, z: {"cut": [30, 999], "pic": ["main@2.0-3.0", "main"]} if k == 1 else {"pic": "main"}),
-                              dna={"look": "cream_teal"}), index=idx, work_dir=work, bin_items={}, perception={})
+    # the cut-in comes from another camera shot of the upload (a moment of the speaker's own shot under his voice
+    # now plays on the take's clock, round 7)
+    idx2 = dict(idx, shots=[{"start": 0.0, "end": 4.0}, {"start": 4.0, "end": 20.0}])
+    c2 = S.compile_score(film(beats_over(idx2, 3, lambda k, a, z: {"cut": [30, 999], "pic": ["main@2.0-3.0", "main"]} if k == 1 else {"pic": "main"}),
+                              dna={"look": "cream_teal"}), index=idx2, work_dir=work, bin_items={}, perception={})
     edl2, _, rep2 = lower.lower(c2.l1, work)
     takes = [o for o in edl2["overlays"] if o.get("asset_key") == "main"]
     assert takes and all(renderer.takes_tone(o) for o in takes)

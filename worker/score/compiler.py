@@ -2140,7 +2140,8 @@ TAKE_STUTTER_S = 1.5       # a moment of the same stretch this close to the cloc
 
 def on_the_take_clock(ctx, ref, a, z):
     """A picture of another moment of the take (`view:N`, `main@t`) whose seconds lie in the very stretch of source
-    the spine plays under it is that moment, reframed: it runs on the take's clock. Shown from its own t0 it replayed
+    the spine plays under it, or that shows the speaker from the shot the voice is speaking in, is that moment,
+    reframed: it runs on the take's clock. Shown from its own t0 it replayed
     the second the viewer had just seen (p6337: three views of the walk restarted 0.7-1.0 s behind the base, so the
     same steps played twice) or showed one the base was about to play."""
     if ref.get("kind") != "main" or ref.get("asset") != "main" or ref.get("sync") or ref.get("t0") is None \
@@ -2151,11 +2152,18 @@ def on_the_take_clock(ctx, ref, a, z):
         return ref
     need = (z - a) / ctx.fps * (ref.get("rate") if isinstance(ref.get("rate"), (int, float)) and ref.get("rate") > 0 else 1.0)
     t0 = float(ref["t0"])
-    if t0 + need <= span["src"][0] + 1.0 / ctx.fps or t0 >= span["src"][1] - 1.0 / ctx.fps:
-        return ref                                  # a moment outside this stretch: a cut to another moment
     now = source_at(span, a, ctx.fps)
-    if abs(now - t0) < 1.0 / ctx.fps or abs(now - t0) > TAKE_STUTTER_S:
-        return ref                                  # on the clock already, or far enough away to read as another moment
+    if abs(now - t0) < 1.0 / ctx.fps:
+        return ref
+    i = ctx.spine.index(span)
+    talking = i < len(ctx.spine_talk) and ctx.spine_talk[i]
+    shots = [(float(q.get("start", 0)), float(q.get("end", 0))) for q in (ctx.index.get("shots") or [])]
+    speaker = talking and any(lo <= now < hi and lo <= t0 < hi for lo, hi in shots)
+    inside = not (t0 + need <= span["src"][0] + 1.0 / ctx.fps or t0 >= span["src"][1] - 1.0 / ctx.fps)
+    if not speaker and (not inside or abs(now - t0) > TAKE_STUTTER_S):
+        return ref                                  # another moment: outside this stretch, or far enough to read as one
+    # Under the voice, a view from the same camera shot as the words being said shows the speaker: it is the
+    # moment of those words. p6338's view from 102.4 s (another microphone) played over his words from 30.6 s.
     ctx.find(f"{ref.get('_view') or 'main@' + format(t0, 'g')}: a moment of the stretch playing under it, shown at {now:.2f} s on the take's clock")
     t1 = ref.get("t1")
     return {**ref, "t0": now, "t1": None if t1 is None else max(float(t1) + now - t0, now + need)}
@@ -3062,12 +3070,53 @@ def final_type_clearance(ctx, l1):
                 for it in members:
                     _shift_x(it, dx)
         if dy is None:
-            unresolved.append(key)
+            # No seat is wholly clear (a game dialog, a page of chat). The lockup goes where it covers the least of
+            # what was measured under it, never left on whatever it was written over: p6092's HEAL stayed on the
+            # dialog's Complete button, p6329's chapter labels on the upload's subtitles.
+            place = least_covered(r, obstacles, top, bottom)
+            if place is None:
+                unresolved.append(key)
+                continue
+            dx, dy, left = place
+            for it in members:
+                _shift_x(it, dx)
+            for it in members:
+                _shift_item(it, dy)
+            moved.append({"id": key, "dx": round(dx, 4), "dy": round(dy, 4), "covered": round(left, 5)})
             continue
         for it in members:
             _shift_item(it, dy)
         moved.append({"id": key, "dy": round(dy, 4)})
     return {"moved": moved, "unresolved": unresolved}
+
+
+def _overlap(a, b):
+    return max(0.0, min(a[2], b[2]) - max(a[0], b[0])) * max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+
+
+def least_covered(r, obstacles, top, bottom, step=.01):
+    """(dx, dy, area) moving rect r to where it overlaps the least obstacle area inside the frame's safe band, or
+    None when that is no better than where it stands."""
+    w, h = r[2] - r[0], r[3] - r[1]
+    here = sum(_overlap(r, q) for q in obstacles)
+    best = None
+    xs = sorted({0.0, .5 - (r[0] + r[2]) / 2} | {q[2] + TRAFFIC_GAP - r[0] for q in obstacles}
+                | {q[0] - TRAFFIC_GAP - r[2] for q in obstacles})
+    y = top
+    while y + h <= bottom + 1e-9:
+        for dx in xs:
+            x0 = r[0] + dx
+            if x0 < .04 or x0 + w > .96:
+                continue
+            c = [x0, y, x0 + w, y + h]
+            area = sum(_overlap(c, q) for q in obstacles)
+            move = dx * dx + (y - r[1]) ** 2
+            if best is None or (area, move) < (best[2], best[3]):
+                best = (dx, y - r[1], area, move)
+        y += step
+    if best is None or best[2] >= here - 1e-6:
+        return None
+    return best[0], best[1], best[2]
 
 
 def _mended(ctx, it):
@@ -7530,7 +7579,8 @@ def compile_score(text, index=None, work_dir=None, bin_items=None, tray=None, fa
     from . import source_guard, picture_cuts
     baked = (ctx.index.get("director_cut_measure") or {}).get("baked_dissolves")
     if ctx.index.get("first_film") and baked:
-        picture_cuts.cut_dissolves(l1, baked, ctx.src_dur, ctx.index["video"].get("fps") or ctx.fps)
+        picture_cuts.cut_dissolves(l1, baked, ctx.src_dur, ctx.index["video"].get("fps") or ctx.fps,
+                                   spoken=[(float(w["t0"]), float(w["t1"])) for w in ctx.words])
     if ctx.index.get("first_film"):
         picture_cuts.align_source_spans(l1, ctx.index.get("director_cut_measure"), talk=ctx.spine_talk)
     if ctx.index.get("first_film_pixel_words"):
