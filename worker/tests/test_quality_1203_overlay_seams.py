@@ -143,3 +143,14 @@ def test_a_sub_frame_gap_between_cutaways_is_closed_and_reported():
     assert ovs["ov1"]["duration_s"] == 3.1 and ovs["ov1"]["exit"] is None
     assert ovs["ov2"]["entrance"] == "fade"
     assert "closed the gap between cutaways ov1->ov2 0.10s" in out
+
+
+def test_the_verifier_counts_a_cutaways_dissolve_as_a_transition():
+    import quality_verifier
+    edl = schemas.validate_edl(copy.deepcopy(P6522), DUR).model_dump()
+    assert quality_verifier._has_transition(edl)
+    bare = copy.deepcopy(P6522)
+    for o in bare["overlays"]:
+        o.pop("entrance"), o.pop("exit")
+    assert not quality_verifier._has_transition(
+        schemas.validate_edl(bare, DUR).model_dump())
