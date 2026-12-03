@@ -1396,9 +1396,17 @@ TRUTH_SCHEMA = {
     "properties": {
         "corrections": {"type": "array", "items": {"type": "object", "additionalProperties": False,
                         "required": ["original", "replacement"], "properties": {
-                            "original": {"type": "string"}, "replacement": {"type": "string"}}}},
+                            "original": {"type": "string",
+                                         "description": "The contradicted words, copied exactly from the reply."},
+                            "replacement": {"type": "string", "description": (
+                                "The same statement made true, as the editor speaking to the customer "
+                                "about their film (first person, the reply's language and tone). It "
+                                "tells the customer what the film now is; it never describes the reply, "
+                                "a check or a checker.")}}}},
         "missing": {"type": "array", "items": {"type": "string"}},
-        "addition": {"type": "string", "description": "Localized sentence naming measured omissions, or empty."},
+        "addition": {"type": "string", "description": (
+            "One sentence the editor says to the customer naming the measured changes the reply left "
+            "out, with their numbers, in the reply's language; or empty.")},
     },
 }
 
@@ -1408,7 +1416,12 @@ specific deliverable and replaces it in the same language. Preserve disclosures 
 A checker row about overall format or length says nothing about a requested scene, graphic, sound or
 script. A change to a layer does not establish that a particular effect appeared. Preserve uncertainty
 where the evidence is silent. In missing and addition report specific measured changes left out of
-the reply, using their recorded quantities. Return only the localized edits and addition."""
+the reply, using their recorded quantities. Return only the localized edits and addition.
+
+Every replacement and the addition are read by the customer as the editor's own words about their
+film. p6508: a correction that read "The reply claims the free trial ran out ..., but the checker
+found ..." reached the customer as the first line of the reply. Write what is true of the film,
+never a remark about the reply or the evidence."""
 
 
 def checked_reply(ledger, verdict):
