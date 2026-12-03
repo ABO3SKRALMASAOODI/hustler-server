@@ -513,6 +513,40 @@ def _tok(w):
                    unicodedata.category(c)[0] in "LNM").strip("'")
 
 
+def _ends_sentence(w):
+    """Does the recogniser close a sentence on this word? Read from the
+    character class of its last mark (Unicode 'Po' terminal punctuation in
+    any script: . ? ! ؟ । 。 ？ ！ …), never from what the word says."""
+    import unicodedata
+    text = str(w or "").rstrip()
+    while text and unicodedata.category(text[-1]) in ("Pe", "Pf", "Zs"):
+        text = text[:-1]
+    return bool(text) and text[-1] in ".?!\u061f\u0964\u3002\uff1f\uff01\u2026\u06d4"
+
+
+def _delivered_echo(seq, i, first, second):
+    """A repeat a performance delivers, not a restart (#2278, p6511 at
+    43.38 s: 'ma 3am befham leh metter? leh metter...', a line of drama the
+    verification called a retake; cut and restored for an hour).
+
+    A restart abandons a fragment: the first saying stops mid-sentence and
+    the speaker begins again. A delivered echo completes a sentence that
+    began before it, the recogniser closes that sentence on its last word,
+    and the next sentence opens by repeating it. Two different speakers
+    saying the same words is dialogue, never a retake."""
+    sp_a = {r[6] for r in first if r[6] is not None}
+    sp_b = {r[6] for r in second if r[6] is not None}
+    if sp_a and sp_b and sp_a.isdisjoint(sp_b):
+        return True
+    if not first[-1][5] or i == 0:
+        return False
+    prev = seq[i - 1]
+    # the sentence began before the first saying, in the same kept span,
+    # without a sentence end of its own and without a long pause
+    return (prev[3] == first[0][3] and not prev[5]
+            and first[0][1] - prev[2] <= 1.0)
+
+
 def repeated_phrases(keep, words, ducks=None):
     """Words or phrases heard twice in a row in the KEPT programme: the
     speaker's restart left in ('you don't you don't', Earnings 4563 v21) or
@@ -549,7 +583,8 @@ def repeated_phrases(keep, words, ducks=None):
                 continue
             tok = _tok(w.get("w"))
             if tok:
-                seq.append((tok, t0, t1, k, id(w) in reliable))
+                seq.append((tok, t0, t1, k, id(w) in reliable,
+                            _ends_sentence(w.get("w")), w.get("speaker")))
     seq.sort(key=lambda r: (r[3], r[1]))
     spans = [[float(a), float(b)] for a, b in keep]
 
@@ -587,6 +622,8 @@ def repeated_phrases(keep, words, ducks=None):
                     not joined(first[-1][3], second[0][3]):
                 continue
             across = joined(first[-1][3], second[0][3])
+            if not across and _delivered_echo(seq, i, first, second):
+                continue
             out.append({"n": n,
                         "text": " ".join(r[0] for r in first + second),
                         "first": (round(first[0][1], 2),
