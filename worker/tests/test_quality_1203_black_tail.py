@@ -36,3 +36,17 @@ def test_the_plan_carries_the_music():
     assert render_qc._music_spans({"music": [
         {"start": 0, "end": 30}, {"start": 5, "end": 9, "muted": True}]}) \
         == [[0.0, 30.0]]
+
+
+def test_p6528_three_black_frames_under_a_kept_word_are_held():
+    # the edge repair kept 'Plot' whole: end 917.14 -> 917.235 (source),
+    # so the programme's last 3 frames are black with the word under them
+    p = {"fps": 30.0, "music_spans": [], "tail_words": [[526.6, 526.967]]}
+    text = render_qc.black_tail_finding((526.867, 526.967, True), p)
+    assert text and "add_freeze_frame(at_output_s=526.67" in text
+    assert "a word plays under it" in text
+
+
+def test_a_short_black_breath_with_no_sound_is_still_not_a_finding():
+    p = {"fps": 30.0, "music_spans": [], "tail_words": [[520.0, 526.0]]}
+    assert render_qc.black_tail_finding((526.867, 526.967, True), p) is None
