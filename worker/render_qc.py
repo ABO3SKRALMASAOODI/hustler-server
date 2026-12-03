@@ -628,6 +628,9 @@ def plan(edl, index, *, W, H, fps, outro_s=0.0, want_wm=False,
             # where music plays, programme seconds: a black ending with a
             # song under it is held on its last picture, never cut
             "music_spans": _music_spans(edl),
+            # kept words in the programme's last seconds (programme time):
+            # a black end a word plays under is held, never cut into it
+            "tail_words": _safe(_tail_words, edl, index, tl, float(program_s)),
             # programme seconds -> source seconds (None inside an insert),
             # so a finding at the ending can name the keep to change
             "out_to_src": tl.out_to_src}
@@ -3154,6 +3157,21 @@ def _music_spans(edl):
     return out
 
 
+def _tail_words(edl, index, tl, program_s, span=3.0):
+    out = []
+    for w in (index or {}).get("words") or []:
+        try:
+            a, b = tl.src_to_out(float(w["t0"])), tl.src_to_out(float(w["t1"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if a is None:
+            continue
+        b = program_s if b is None else b
+        if b > program_s - span and b > a:
+            out.append([round(a, 3), round(min(b, program_s), 3)])
+    return out
+
+
 def black_tail_finding(tail, plan_):
     """The BLACK TAIL finding for black_tail's row, naming the one call that
     ends the programme on its last picture, or None."""
@@ -3161,7 +3179,13 @@ def black_tail_finding(tail, plan_):
         return None
     t0, t1, exact = tail
     n = t1 - t0
-    if n < BLACK_TAIL_MIN_S:
+    # A word still sounding over the black: an edge placed to keep it whole
+    # (p6528: 'Plot' kept whole put 3 black frames at the end; the agent's
+    # cut of them came back NO CHANGE and the film shipped ending on black).
+    spoken = [b for a, b in plan_.get("tail_words") or ()
+              if b > t0 + .02 and a < t1]
+    if n < BLACK_TAIL_MIN_S and (not spoken or n < .5 / float(
+            plan_.get("fps") or 30.0)):
         return None
     src = ""
     try:
@@ -3172,22 +3196,27 @@ def black_tail_finding(tail, plan_):
         src = f" (the picture goes black at source {s0:.2f}s)"
     card = " before the end card" if plan_.get("endcard") else ""
     under = [b for a, b in plan_.get("music_spans") or ()
-             if a <= t0 + .1 and b > t0 + .1]
+             if a <= t0 + .1 and b > t0 + .1] + spoken
     if under:
         # p6494: the song the user asked to keep plays under the black.
         # Cutting it ends the song early, and the user's "keep the music"
         # brings the black back: cut, restore, cut. The outcome is the last
         # picture held while the music plays out.
         fps = float(plan_.get("fps") or 30.0)
-        at = max(0.0, t0 - 1.0 / fps)
+        # add_freeze_frame holds at least 0.3 s: a shorter black is
+        # covered by a hold that starts on picture and ends with the film
+        at = max(0.0, min(t0 - 1.0 / fps, t1 - 0.3))
         till = min(max(under), t1)
         return (f"BLACK TAIL {t0:.2f}-{t1:.2f}s: the programme ends on "
                 f"{'at least ' if not exact else ''}{n:.2f}s of black picture"
-                f"{card}{src} while the music plays under it — hold the last "
+                f"{card}{src} while "
+                f"{'a word' if spoken and not plan_.get('music_spans') else 'the sound'}"
+                " plays under it — hold the last "
                 f"picture to the end: add_freeze_frame(at_output_s={at:.2f}, "
                 f"duration_s={till - at:.2f}, audio_mode='continue') lays "
                 f"the frame at {at:.2f}s over the black and the music plays "
-                "on. Cutting the stretch would end the music early")
+                "on. Cutting the stretch would cut the sound short, and the "
+                "cut tools keep a word whole, so the black comes back")
     return (f"BLACK TAIL {t0:.2f}-{t1:.2f}s: the programme ends on "
             f"{'at least ' if not exact else ''}{n:.2f}s of black picture"
             f"{card}{src} — end it on its last picture: "
