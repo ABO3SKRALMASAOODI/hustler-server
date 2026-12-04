@@ -54,7 +54,8 @@ def _no_track():
 def _music_asset(ctx, item):
     import agent_tools
     asset, err = agent_tools._resolve_media_asset(
-        ctx, item.get("asset_key"), ("music", "audio", "video_clip"))
+        ctx, item.get("storage_key") or item.get("asset_key"),
+        ("music", "audio", "video_clip"))
     if err:
         raise ValueError(err)
     path = agent_tools._asset_local_path(ctx, asset)
