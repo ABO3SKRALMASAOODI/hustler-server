@@ -2417,6 +2417,10 @@ def _transfer_of_content(project_id, kind, ext, nbytes, content_type,
     stem = storage.content_key_stem(project_id, kind, content_id, nbytes)
     found = storage.find_open_upload(stem)
     if found:
+        # A start is never a running transfer: another open upload of these
+        # bytes in this project that holds more of them is the one to carry
+        # on (#883, user 3624: 231 parts under a key the browser forgot).
+        found = storage.fuller_twin(found[0], found[1], int(nbytes)) or found
         try:
             return storage.resume_multipart(found[0], found[1], int(nbytes),
                                             content_type)
@@ -2580,6 +2584,24 @@ def resume_upload(user_id, project_id):
                 out = storage.resume_multipart(
                     key, upload_id, int(nbytes), content_type,
                     part_size=data.get("part_size"))
+                # Only a Studio carrying an upload ON (adopt), never a URL
+                # refresh under a running transfer: another open upload of
+                # the same bytes here that holds more of them takes over
+                # (#883, user 3624: 231 parts under a forgotten key).
+                if data.get("adopt") and pending is None and \
+                        kind != "proxy" and out.get("upload_id"):
+                    twin = storage.fuller_twin(key, upload_id, int(nbytes),
+                                               data.get("part_size"))
+                    if twin and _upload_key_for_project(twin[0], kind,
+                                                        project_id):
+                        try:
+                            took = storage.resume_multipart(
+                                twin[0], twin[1], int(nbytes), content_type,
+                                part_size=data.get("part_size"))
+                            took["adopted_from"] = key
+                            out = took
+                        except Exception:  # noqa: BLE001 — keep our own
+                            pass
             except storage.UploadGone:
                 if pending is None:
                     raise
@@ -2598,7 +2620,9 @@ def resume_upload(user_id, project_id):
         "assembled": bool(out.get("assembled")),
         "parts_done": len(out.get("completed_parts") or []),
         "n_parts": len(out.get("part_urls") or []),
-        "bytes_done": out.get("bytes_done")}, origin="server")
+        "bytes_done": out.get("bytes_done"),
+        **({"adopted_from": out["adopted_from"]}
+           if out.get("adopted_from") else {})}, origin="server")
     return jsonify(out)
 
 
