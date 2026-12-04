@@ -80,5 +80,13 @@ def guard(path, workdir, bitrate='192k'):
             if os.path.exists(tmp):
                 os.remove(tmp)
     if abs(current['i']-TARGET) > TOLERANCE:
-        raise ValueError(f"social master did not hold {TARGET} LUFS: {current['i']}")
+        # A mix that limiting keeps from converging (p6579: 24 min of
+        # gunshots ended at -14.9 LUFS) still ships at its measured level,
+        # within the true-peak ceiling each pass verified. Raising here
+        # failed the whole render; the retry rendered the same 24 min and
+        # missed the same way, so the customer's first film never arrived.
+        print(f"[mastering] social master settled at {current['i']} LUFS "
+              f"(target {TARGET}) after {report['passes']} pass(es); "
+              "delivering the measured mix", flush=True)
+        return dict(report, **current, held=False)
     return dict(report, **current, held=True)

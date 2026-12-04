@@ -81,8 +81,9 @@ def test_codec_headroom_can_settle_twice_before_loudness_converges(monkeypatch, 
     assert not list(tmp_path.glob('master_guard_*'))
 
 
-def test_nonconverging_mix_is_still_bounded_and_rejected(monkeypatch, tmp_path):
-    import pytest
+def test_nonconverging_mix_is_bounded_and_delivered(monkeypatch, tmp_path):
+    # p6579 (job 142392, 4 Dec 2026): a 24 min first film missed by 0.9 LU
+    # after every pass; raising failed the render twice and re-rendered it.
     path = tmp_path / 'film.mp4'
     path.write_bytes(b'film')
     monkeypatch.setattr(mastering, 'measure', lambda _: {'i': -20., 'tp': -2.})
@@ -92,7 +93,10 @@ def test_nonconverging_mix_is_still_bounded_and_rejected(monkeypatch, tmp_path):
         encodes.append(cmd)
         Path(cmd[-1]).write_bytes(b'corrected')
     monkeypatch.setattr(mastering.subprocess, 'run', encode)
-    with pytest.raises(ValueError, match='social master did not hold'):
-        mastering.guard(str(path), str(tmp_path))
+    report = mastering.guard(str(path), str(tmp_path))
+    assert report['held'] is False
+    assert report['i'] == -20. and report['tp'] <= -1.0
+    assert report['passes'] == mastering.MAX_PASSES
+    assert path.exists()
     assert len(encodes) == mastering.MAX_PASSES == 5
     assert not list(tmp_path.glob('master_guard_*'))
