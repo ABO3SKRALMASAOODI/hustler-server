@@ -101,7 +101,7 @@ def test_a_cut_on_a_length_the_ledger_reads_as_kept_saves_with_a_note():
     edl["keep"] = [[0.0, 15.0]]
     out = ctx.write_edl(edl, "cut the tail")
     assert out.startswith("EDL v7 -> v8"), out
-    assert "NOTE (saved)" in out and "15.0 s of the 20.0 s" in out
+    assert "Measured:" in out and "15.0 s of the 20.0 s" in out   # #2390: no steer
     assert fake.rows[-1]["json"]["keep"] == [[0.0, 15.0]]
 
 
