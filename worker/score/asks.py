@@ -539,7 +539,7 @@ def build(ctx, request, history=None, edl=None):
     return ledger
 
 
-LONG_BRIEF_CHARS = 280
+LONG_BRIEF_CHARS = 120     # p6568: a 5-ask Arabic brief of ~200 chars was read as 1 ask
 MISSING_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["asks"],
                   "properties": {"asks": LEDGER_SCHEMA["properties"]["asks"]}}
 
