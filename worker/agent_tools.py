@@ -5262,6 +5262,19 @@ def _stabilize_caption_positions(picks, switch_cost=1.15):
     return picks
 
 
+def _locked_seat(style):
+    """The band an explicit caption seat names: its position, else the band
+    its anchor_y falls in."""
+    pos = style.get("position")
+    if pos in ("top", "middle", "bottom"):
+        return pos
+    try:
+        y = float(style.get("anchor_y"))
+    except (TypeError, ValueError):
+        return "bottom"
+    return "top" if y < 0.38 else "middle" if y < 0.66 else "bottom"
+
+
 def _caption_placement_track(ctx, edl, sidecar, preferred="bottom"):
     """Measured source-time placement spans plus unsafe/analyzed counts."""
     keep = [(float(a), float(b)) for a, b in (edl.get("keep") or [])]
@@ -6221,7 +6234,28 @@ def add_captions(ctx, mode=None, items=None, style=None,
                         "burned-in captions during "
                         f"{int(round(burned_score * 100))}% of sampled "
                         "speaking moments; the new layer may stack words.")
-                if not placement_locked:
+                if placement_locked:
+                    # #904 (p6538): a typed turn's captions with an explicit
+                    # seat ran over the upload's printed poster text at
+                    # 23-26 s; the measured keep-out only ran when the seat
+                    # was left open. The asked seat stays everywhere else;
+                    # only the moments where it would cover text printed in
+                    # the picture move to the clearest band, and the result
+                    # says where. (A face under an asked seat stays the
+                    # customer's call.)
+                    seat = _locked_seat(parsed_style or {})
+                    track, _u, _a = _caption_placement_track(
+                        ctx, edl, spatial_track, seat)
+                    placement = [r for r in track
+                                 if r.get("position") != seat
+                                 and "source text" in str(r.get("reason"))]
+                    if placement:
+                        spatial_notes.append(
+                            "\nMOVED off the picture's own printed text (the asked "
+                            "seat is kept everywhere else): " + "; ".join(
+                                f"{r['t0']:g}-{r['t1']:g}s to {r['position']} "
+                                f"({r['reason']})" for r in placement[:8]))
+                else:
                     preferred = ((parsed_style or {}).get("position") or
                                  ("middle" if preset in ("spotlight", "lyric")
                                   else "bottom"))
