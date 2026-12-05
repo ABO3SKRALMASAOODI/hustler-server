@@ -737,3 +737,40 @@ def test_spatial_keeps_cascade_fallback_without_a_baked_neural_model(monkeypatch
     monkeypatch.setattr(spatial, '_face_detectors', lambda cv: [object()])
     monkeypatch.setattr(spatial.subject, '_faces_in', lambda *a: [(40, 30, 50, 60)])
     assert spatial.analyze_frame(frame)['faces'] == [[.2, .15, .45, .45]]
+
+
+def test_an_explicit_seat_moves_only_where_it_would_cover_printed_text_904(monkeypatch):
+    """p6538: typed-turn captions at an asked seat ran over the upload's
+    printed poster text at 23-26 s. Those moments move; the seat stays."""
+    class Ctx:
+        enforce_spatial = True
+        duration = 30.0
+        user_message = "add captions at the bottom"
+        edit_plan = None
+        index = {"video": {"duration": 30.0, "width": 1080, "height": 1920},
+                 "words": [{"w": "hi", "t0": 2.0, "t1": 2.4},
+                           {"w": "caps", "t0": 24.0, "t1": 24.4}]}
+
+        def __init__(self):
+            self.edl = default_edl(self.duration)
+
+        def latest_edl(self):
+            return {"version": 1, "json": self.edl}
+
+        def write_edl(self, edl, _summary):
+            self.edl = edl
+            return "EDL v1 -> v2"
+    sidecar = {"samples": [
+        {"t": 2.0, "faces": [], "text": [], "dense_ui": False},
+        {"t": 24.0, "faces": [], "text": [[0.1, 0.72, 0.9, 0.9]], "dense_ui": False}]}
+    monkeypatch.setattr(agent_tools, "_get_spatial", lambda _ctx: sidecar)
+    ctx = Ctx()
+    out = agent_tools.add_captions(ctx, mode="from_transcript",
+                                   style={"preset": "clean", "position": "bottom"})
+    assert out.startswith("EDL v1 -> v2"), out
+    track = ctx.edl["captions"]["placement_track"] or []
+    assert ctx.edl["captions"]["style"]["position"] == "bottom"
+    assert track and all(r["position"] != "bottom" for r in track)
+    assert any(r["t0"] <= 24.0 <= r["t1"] for r in track)
+    assert not any(r["t0"] <= 2.0 <= r["t1"] for r in track)
+    assert "MOVED off the picture's own printed text" in out
