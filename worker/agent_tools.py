@@ -4602,9 +4602,23 @@ def cut_silences(ctx, min_silence_s=0.5, padding_s=0.12,
         hi = max(float(b) for _a, b in cur)
         measured = _read_liveness(ctx, gaps, within=(lo, hi)) is None
     cuts, noisy, quiet_cuts, sounded, live_kept, live_cut = [], 0, [], [], [], []
+    still_cut = []
     for g in gaps:
         cs, ce = round(g["start"] + pad, 2), round(g["end"] - pad, 2)
         if ce - cs >= 0.1:
+            if "still_parts" in g and not allow_nonquiet_n:
+                # #2357: a long stretch without words is read part by part.
+                # The parts where the picture holds still and nothing sounds
+                # are waits: cut those; every change (a page load, a scroll,
+                # a typed word, a move) stays, in order.
+                parts = [(max(a, cs), min(b, ce)) for a, b in g["still_parts"]
+                         if min(b, ce) - max(a, cs) >= max(min_s, 1.0)]
+                still_cut.extend(parts)
+                cuts.extend([list(p) for p in parts])
+                quiet_cuts.extend([list(p) for p in parts])
+                if g.get("live") is True:
+                    live_kept.append(g)
+                continue
             if g.get("live") is True and not allow_nonquiet_n:
                 live_kept.append(g)
                 continue
@@ -4617,13 +4631,19 @@ def cut_silences(ctx, min_silence_s=0.5, padding_s=0.12,
             else:
                 quiet_cuts.append([cs, ce])
     live_note = ""
+    if still_cut:
+        gone = sum(b - a for a, b in still_cut)
+        live_note = (f"CUT {len(still_cut)} wait(s) inside the footage where the "
+                     f"picture holds still and nothing sounds (~{gone:.1f}s); every "
+                     "change of the picture is kept, in order. ")
     if live_kept:
-        held = sum(g["end"] - g["start"] for g in live_kept)
+        held = sum(g["end"] - g["start"] for g in live_kept) - \
+            sum(b - a for a, b in still_cut)
         where = "; ".join(f"{g['start']:.2f}-{g['end']:.2f}s ({g.get('why')})"
                           for g in live_kept[:8])
         if len(live_kept) > 8:
             where += f" (+{len(live_kept) - 8} more)"
-        live_note = (
+        live_note += (
             f"KEPT {len(live_kept)} stretch(es) without words (~{held:.1f}s) "
             f"because they are footage, not dead air: {where}. To drop them "
             "anyway, cut_silences(allow_nonquiet=true) or cut_range.")
