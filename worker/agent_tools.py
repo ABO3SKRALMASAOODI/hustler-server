@@ -15279,10 +15279,107 @@ def _parse_text_motion(motion, allow_empty=False):
     return parsed, None
 
 
+def _num_or(v, default):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _program_rgb(ctx, edl, t):
+    """RGB array of the main footage under program second ``t``, or None."""
+    try:
+        import numpy as np
+        from PIL import Image
+        from timeline import Timeline
+        tl = Timeline(edl.get("keep") or [[0, ctx.duration]],
+                      edl.get("inserts") or [], edl.get("speed") or [])
+        src = tl.out_to_src(float(t))
+        if src is None:
+            return None
+        fp = os.path.join(ctx.workdir, f"phbox_{int(round(float(t) * 100))}.jpg")
+        if not os.path.exists(fp):
+            media.frame_at(ctx.proxy_path(), src, fp, width=480)
+        return np.asarray(Image.open(fp).convert("RGB"))
+    except Exception:  # noqa: BLE001 - unreadable here
+        return None
+
+
+def _media_aspect(ctx, asset):
+    """width/height of a clip or image, measured once."""
+    a = _asset_aspect(ctx, asset)
+    if a:
+        return a
+    if asset.get("kind") == "video_clip":
+        return _ensure_asset_dims(ctx, asset)
+    try:
+        from PIL import Image
+        with Image.open(_asset_local_path(ctx, asset)) as im:
+            return im.width / float(im.height)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _overlay_box(ctx, edl, asset, rect, start, fitv):
+    """(x, y, scale, source_crop, fit, note, span) placing an overlay INTO a
+    box: rect=[x0, y0, x1, y1] frame fractions, or 'placeholder' /
+    'placeholder@<s>' for the flat designed card measured on the picture at
+    that program second (default the overlay's start). cover fills the box
+    (the clip is cropped to its shape), contain fits it whole inside."""
+    import motion_tools
+    import placeholder_rect
+    span = None
+    note = ""
+    if isinstance(rect, str) and rect.strip().lower().startswith("placeholder"):
+        at = start
+        if "@" in rect:
+            at = _num_or(rect.split("@", 1)[1], start)
+        got = placeholder_rect.card_at(lambda tt: _program_rgb(ctx, edl, tt),
+                                       at, program_duration(edl))
+        if not got:
+            return ("NO CHANGE: no flat placeholder card was measured on the "
+                    f"picture at {at:g}s (a large uniform rectangle). Pass "
+                    "rect=[x0,y0,x1,y1] in frame fractions, or another "
+                    "second as rect='placeholder@<s>'.")
+        box = got["box"]
+        span = (got["start"], got["end"])
+        note = (f" (placeholder card measured at {at:g}s: box "
+                f"[{', '.join(f'{v:g}' for v in box)}], on screen "
+                f"{span[0]:g}-{span[1]:g}s)")
+    else:
+        try:
+            box = [float(v) for v in (rect.values() if isinstance(rect, dict)
+                                      else rect)]
+            if len(box) != 4:
+                raise ValueError
+        except (TypeError, ValueError, AttributeError):
+            return ("REJECTED: rect is [x0, y0, x1, y1] in frame fractions, "
+                    "or 'placeholder' / 'placeholder@<seconds>'.")
+        box = [min(1.0, max(0.0, v)) for v in box]
+        if box[2] < box[0]:
+            box[0], box[2] = box[2], box[0]
+        if box[3] < box[1]:
+            box[1], box[3] = box[3], box[1]
+        if box[2] - box[0] < 0.03 or box[3] - box[1] < 0.03:
+            return "REJECTED: rect is under 3% of the frame on one side."
+    W, H = motion_tools._canvas_size(ctx, edl)
+    bw, bh = box[2] - box[0], box[3] - box[1]
+    box_aspect = (bw * W) / max(1.0, bh * H)
+    aspect = _media_aspect(ctx, asset)
+    cx, cy = round(box[0] + bw / 2, 4), round(box[1] + bh / 2, 4)
+    if fitv == "contain":
+        width = bw if not aspect else min(bw, bh * H * aspect / W)
+        return (cx, cy, round(width, 4), None, None,
+                note + " (contained whole inside the box)", span)
+    crop = placeholder_rect.cover_crop(aspect, box_aspect)
+    return (cx, cy, round(bw, 4), crop, None,
+            note + " (fills the box, cropped to its shape)", span)
+
+
 def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
                 scale=0.4, opacity=None, entrance=None, exit=None,
                 source_start_s=None, fit=None, allow_repeat=False,
-                motion_motif=None, source_crop=None, z_index=None):
+                motion_motif=None, source_crop=None, z_index=None, rect=None):
     """Draw an asset OVER the program picture for a program-time window —
     picture-in-picture, a corner logo, or (fit='cover') a full-frame B-ROLL
     cutaway while the program's audio keeps playing."""
@@ -15364,10 +15461,34 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         fitv = str(fit).strip().lower()
         if fitv in ("", "none", "pip"):
             fitv = None
-        elif fitv not in ("cover", "picture"):
+        elif fitv not in ("cover", "picture", "contain"):
             return ("REJECTED: fit must be 'cover' (full-frame b-roll "
                     "cutaway), 'picture' (the frame's picture rectangle) "
                     "or omitted (width-fraction PIP).")
+    # #2331 (p6535): a clip asked INTO a box (a designed placeholder card)
+    # fills that box, cover or contain, at its position and size. A cover
+    # that names its own scale keeps that scale instead of losing it to a
+    # full-frame cutaway.
+    box_note = ""
+    if rect is not None:
+        got = _overlay_box(ctx, edl, asset, rect, s, fitv)
+        if isinstance(got, str):
+            return got
+        x, y, scale, source_crop, fitv, box_note, span = got
+        if span and duration_s is None:
+            duration_s = round(max(0.2, span[1] - s), 2)
+    elif fitv == "cover" and scale is not None and _num_or(scale, 1.0) < 0.98:
+        fitv = None
+        box_note = (f" (fit='cover' with scale {scale}: drawn at that scale "
+                    f"and position, not full-frame; pass rect=[x0,y0,x1,y1] "
+                    "or rect='placeholder' to fill an exact box)")
+    elif fitv == "contain":
+        fitv = None
+    if duration_s is not None and rect is not None:
+        try:
+            dur = round(min(max(float(duration_s), 0.2), remaining), 2)
+        except (TypeError, ValueError):
+            pass
     xv, xerr = _parse_anim_float(x if x is not None else 0.5, "x")
     if xerr:
         return xerr
@@ -15422,7 +15543,7 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
     what = ("FULL-FRAME b-roll cover" if fitv == "cover"
             else "PICTURE-RECTANGLE b-roll cover" if fitv == "picture"
             else f"{sc:g}x frame width at {pos}")
-    extra = clamp_note
+    extra = clamp_note + box_note
     if dropped_anim:
         extra += " (ignored unknown " + ", ".join(dropped_anim) + ")"
     res = ctx.write_edl(
@@ -34094,8 +34215,8 @@ TOOLS = {
                     "entrance/exit: fade, slide_left, slide_right, "
                     "slide_up. source_start_s seeks into a video overlay. "
                     "Higher z_index draws above other overlays regardless of start time. source_crop=[left,top,right,bottom] selects a region of "
-                    "the ASSET in 0..1 fractions, before scaling. The original "
-                    "uploaded video is also allowed. To preserve burned-in "
+                    "the ASSET in 0..1 fractions, before scaling. "
+                    "rect=[x0,y0,x1,y1] or 'placeholder@<s>' fills that box (cover). To preserve burned-in "
                     "subtitles/logos over a cutaway, overlay their actual "
                     "source regions after the B-roll, matching source_start_s "
                     "to each kept interval and their original screen position. "
@@ -34106,8 +34227,7 @@ TOOLS = {
                     "do NOT track objects in the footage. "
                     "insert_media PAUSES the talk and adds time; "
                     "fit='cover' does not — pick by whether the speech "
-                    "should continue. Assets may be reused whenever the edit "
-                    "benefits from repetition or a different source window.",
+                    "should continue.",
                     {"asset_key": {"type": "string"},
                      "start": {"type": "number"},
                      "duration_s": {"type": "number"},
@@ -34115,6 +34235,7 @@ TOOLS = {
                      "y": {"type": ["number", "array"]},
                      "scale": {"type": "number"},
                      "fit": {"type": "string", "enum": ["cover", "picture"]},
+                     "rect": {"type": ["array", "string"]},
                      "opacity": {"type": "number"},
                      "entrance": {"type": "string",
                                   "enum": list(OVERLAY_ANIMS)},
