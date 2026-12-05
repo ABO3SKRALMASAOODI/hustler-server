@@ -13468,9 +13468,7 @@ def erase_burned_text(ctx, scope="captions", start=None, end=None):
         # Patches keep faces whole (face_guard, 14 Nov 2026).
         import face_guard
         added, on_face = face_guard.erase_split(ctx, added)
-        face_line = face_guard.erase_refusal_line(on_face)
-        if not added and face_line:
-            return "REJECTED: " + face_line
+        face_line = face_guard.erase_report_line(on_face)
     if not added:
         return ("NO CHANGE: every detected region is already erased — the "
                 "repaint is in place. If the user still sees text THERE, "
@@ -13619,13 +13617,11 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
         if isinstance(item, str):
             return item
         new_items = [item]
-    # Patches keep faces whole (face_guard, 14 Nov 2026): a rectangle on a
-    # face is never repainted; the others in the call go ahead.
+    # Patches keep faces whole (face_guard): a rectangle that meets a face
+    # is split, off-face erased as asked, on-face repainted face-safe (#2369).
     import face_guard
     new_items, on_face = face_guard.erase_split(ctx, new_items)
-    face_line = face_guard.erase_refusal_line(on_face)
-    if not new_items:
-        return "REJECTED: " + face_line
+    face_line = face_guard.erase_report_line(on_face)
     descs = []
     for it in new_items:
         window = (f" {it['start']}-{it['end']}s" if it["start"] is not None

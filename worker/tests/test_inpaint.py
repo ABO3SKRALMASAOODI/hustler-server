@@ -696,3 +696,36 @@ if __name__ == "__main__":
                 print(f"FAIL {name}: {e}")
     print("done", "with failures" if fails else "- all passed")
     sys.exit(1 if fails else 0)
+
+
+def test_face_region_repaints_the_static_mark_not_the_moving_face_2369(monkeypatch):
+    """#2369: on a face only the mark's persistent ink is repainted; a moving
+    feature (an eye line, a mouth) that the stroke detector also sees as ink
+    never enters the mask."""
+    W, H = 320, 240
+
+    def frame(t):
+        img = np.full((H, W, 3), 150, np.uint8)
+        cv2.putText(img, "LUBBAB", (60, 130), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+                    (255, 255, 255), 2, cv2.LINE_AA)
+        x = 40 + int(t * 37) % 200            # a dark stroke that moves
+        cv2.line(img, (x, 150), (x + 30, 150), (20, 20, 20), 3)
+        return img
+    monkeypatch.setattr(inpaint, "_grab", lambda path, t, w, h: frame(t))
+    spec = {"x": 0.1, "y": 0.35, "w": 0.8, "h": 0.4, "start": 0.0, "end": 6.0,
+            "fill": "text", "face": True}
+    reg = inpaint._Region(spec, W, H)
+    inpaint._build_plate("unused", reg, W, H, 6.0)
+    assert reg.persist is not None
+    f = frame(2.3)
+    m = reg.repaint_mask(reg.crop(f)) > 0
+    full = np.zeros((H, W), bool)
+    full[reg.y0:reg.y1, reg.x0:reg.x1] = m
+    text = np.zeros((H, W), np.uint8)
+    cv2.putText(text, "LUBBAB", (60, 130), cv2.FONT_HERSHEY_SIMPLEX, 1.0, 255, 2)
+    text = text > 0
+    x = 40 + int(2.3 * 37) % 200
+    stroke = np.zeros((H, W), bool)
+    stroke[149:152, x + 3:x + 27] = True
+    assert full[text].mean() > 0.8, "the burned-in mark is not repainted"
+    assert full[stroke].mean() < 0.2, "a moving feature of the face was repainted"
