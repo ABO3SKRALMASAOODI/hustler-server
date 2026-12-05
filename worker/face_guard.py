@@ -13,8 +13,9 @@ Neither is a question of which model edits: a tool let a rectangle land on a per
 write, the tools measure the faces under the rectangle, and a rectangle that covers one is not
 written:
 
-* a repaint (erase_region, erase_burned_text) is never written over a face, whatever was asked:
-  the other rectangles of the same call go ahead, and the tool says which one stayed and why;
+* a repaint (erase_region, erase_burned_text) that meets a face is split (#2369, 5 Dec): what
+  lies off the face is erased as asked, and what lies on it is repainted face-safe (only the
+  mark's persistent ink, from the clean plate of neighbouring frames), and the tool reports which;
 * a regional effect (add_region_effect on a rect / ellipse / polygon) over a face is written only
   when the editor says the customer asked for exactly that (``on_face`` true): the model reads the
   request, the code measures the frame. add_region_effect's own ``face`` region is that choice
@@ -131,39 +132,100 @@ def program_source_times(edl, start, end, duration):
         return sample_times(None, None, duration)
 
 
+MIN_PART = 0.012      # an off-face piece thinner than this (source fraction) is not worth a repaint
+
+
+def _face_union(box, faces_by_t):
+    """Union of the padded face zones this rectangle covers across the sampled frames, or None."""
+    zs = []
+    for faces in faces_by_t:
+        for f in faces or ():
+            z = keepout.face_zone(f)
+            if keepout.on_face(box, [z]):
+                zs.append(z)
+    if not zs:
+        return None
+    return (min(z[0] for z in zs), min(z[1] for z in zs),
+            max(z[2] for z in zs), max(z[3] for z in zs))
+
+
+def _row(item, box, suffix, **extra):
+    x0, y0, x1, y1 = box
+    row = dict(item, id=f"{item.get('id')}{suffix}" if suffix else item.get("id"),
+               x=round(x0, 4), y=round(y0, 4), w=round(x1 - x0, 4), h=round(y1 - y0, 4))
+    row.update(extra)
+    return row
+
+
+def split_on_face(item, box, zone):
+    """(off-face pieces with the asked fill, the on-face piece) of one erase rectangle.
+
+    The off-face pieces are the rectangle minus the face zone (above, below, left, right of it);
+    the on-face piece is their intersection, repainted the face-safe way (inpaint.py ``face``:
+    only the mark's own persistent ink, rebuilt from the clean plate of neighbouring frames, so
+    an eye, a mouth or skin that moves is never repainted)."""
+    x0, y0, x1, y1 = box
+    fx0, fy0, fx1, fy1 = (max(x0, zone[0]), max(y0, zone[1]), min(x1, zone[2]), min(y1, zone[3]))
+    pieces = [(x0, y0, x1, fy0), (x0, fy1, x1, y1), (x0, fy0, fx0, fy1), (fx1, fy0, x1, fy1)]
+    off = [p for p in pieces if p[2] - p[0] >= MIN_PART and p[3] - p[1] >= MIN_PART]
+    rows = [_row(item, p, chr(ord("a") + i)) for i, p in enumerate(off)]
+    on = None
+    if fx1 - fx0 > 0 and fy1 - fy0 > 0:
+        on = _row(item, (fx0, fy0, fx1, fy1), "f" if rows else "", fill="text", face=True)
+    return rows, on
+
+
 def erase_split(ctx, items, measure=None):
-    """(kept, refused): erase rectangles (source fractions, source-second windows) split by
-    whether they lie on a face. refused rows are (item, src_t, face box)."""
+    """(rows to repaint, faced): every erase rectangle is repainted (#2369). One that lies on a
+    face is split: the part off the face is erased as asked, the part on it is repainted the
+    face-safe way (``face``: the mark's own ink only, from neighbouring frames). faced rows are
+    (item, src_t, face zone) for the report. Nothing is refused."""
     measure = measure or _measure(ctx)
     if measure is None:
         return list(items), []
-    kept, refused = [], []
+    out, faced = [], []
     for it in items:
         try:
             box = _box(it)
         except (KeyError, TypeError, ValueError):
-            kept.append(it)
+            out.append(it)
             continue
-        hit = source_hit(ctx, box, sample_times(it.get("start"), it.get("end"),
-                                                getattr(ctx, "duration", None)), measure)
-        if hit is None:
-            kept.append(it)
-        else:
-            refused.append((it, hit[0], hit[1]))
-    return kept, refused
+        times = sample_times(it.get("start"), it.get("end"), getattr(ctx, "duration", None))
+        seen = [(t, measure(t)) for t in times]
+        zone = _face_union(box, [f for _t, f in seen])
+        if zone is None:
+            out.append(it)
+            continue
+        hit_t = next((t for t, f in seen if f and covering(box, f) is not None), times[0])
+        off, on = split_on_face(it, box, zone)
+        out.extend(off)
+        if on is not None:
+            out.append(on)
+        faced.append((it, hit_t, zone, off, on))
+    return out, faced
 
 
-def erase_refusal_line(refused):
-    if not refused:
+def erase_report_line(faced):
+    """What was done where a rectangle met a face (a report, never a refusal)."""
+    if not faced:
         return ""
-    where = "; ".join(f"[{it.get('id')}] x={it['x']:g},y={it['y']:g} size {it['w']:g}x{it['h']:g} "
-                      f"(a face at {t:g} s)" for it, t, _f in refused)
-    return ("NOT REPAINTED, it lies on a person's face: " + where + ". A repaint rebuilds the "
-            "picture from what is around it and cannot rebuild an eye, a mouth or skin: it smears "
-            "the face. Leave whatever sits on the face where it is, erase only what lies off it, "
-            "and tell the customer plainly that the part on the face stays (cropping it out with "
-            "set_frame, or a cover they choose, are the honest alternatives). Do NOT say it was "
-            "removed.")
+    parts = []
+    for it, t, _zone, off, on in faced:
+        bits = []
+        if off:
+            bits.append(f"erased as asked off the face ({', '.join(r['id'] for r in off)})")
+        if on is not None:
+            bits.append(f"on the face [{on['id']}] x={on['x']:g},y={on['y']:g} size "
+                        f"{on['w']:g}x{on['h']:g} only the mark's own ink is repainted, from the "
+                        "clean picture of neighbouring frames, so the face stays intact")
+        parts.append(f"[{it.get('id')}] meets a face at {t:g} s: " + "; ".join(bits))
+    return ("FACE-SAFE ERASE: " + " | ".join(parts) + ". look_at the face inside the window to "
+            "confirm; if any of the mark still shows on the face, set_frame can crop it or a "
+            "small cover can sit on it.")
+
+
+# Kept for callers of the 14 Nov name.
+erase_refusal_line = erase_report_line
 
 
 def output_hit(ctx, edl, box, start, end):
