@@ -220,6 +220,14 @@ def set_grade_window(ctx, start=None, end=None, saturation=None, ev=None,
     if isinstance(protect, str):
         protect = [p.strip() for p in protect.split(",") if p.strip()]
     contrast, c_note = _contrast_factor(contrast)
+    vals, clamp_note = _clamp_grade(
+        {"saturation": saturation, "ev": ev, "temperature": temperature,
+         "tint": tint, "ramp_in_f": ramp_in_f, "ramp_out_f": ramp_out_f})
+    saturation, ev, temperature, tint = (vals["saturation"], vals["ev"],
+                                         vals["temperature"], vals["tint"])
+    ramp_in_f, ramp_out_f = vals["ramp_in_f"], vals["ramp_out_f"]
+    split_tone, st_note = _split_tone_value(split_tone)
+    c_note = c_note + clamp_note + st_note
     acc = _accent(edl)
     if isinstance(split_tone, dict) and acc:
         # 'accent' is the Look's accent: solved now, stored as its hex
@@ -240,6 +248,98 @@ def set_grade_window(ctx, start=None, end=None, saturation=None, ev=None,
         return gone
     return _commit(ctx, [_upsert(item)], f"grade window {item['id']} "
                    f"{s:g}-{e:g}s") + c_note
+
+
+# #2177 (p6576): temperature -1.2/-2/-4 and a split_tone shape were refused
+# four times ("EDL shape invalid"). A value past its range is the strongest
+# move the grade can make in that direction: clamp it and say so.
+GRADE_RANGES = {"saturation": (0.0, 2.0), "ev": (-4.0, 4.0),
+                "temperature": (-1.0, 1.0), "tint": (-1.0, 1.0),
+                "ramp_in_f": (0, 48), "ramp_out_f": (0, 48)}
+
+
+def _clamp_grade(values):
+    out, notes = {}, []
+    for k, v in values.items():
+        if v is None or v == "":
+            out[k] = None
+            continue
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            out[k] = None
+            notes.append(f"{k}={v!r} is not a number, left unchanged")
+            continue
+        lo, hi = GRADE_RANGES[k]
+        c = min(hi, max(lo, f))
+        if k.startswith("ramp"):
+            c = int(round(c))
+        if abs(c - f) > 1e-9:
+            notes.append(f"{k} {f:g} -> {c:g} (its range is {lo:g}..{hi:g})")
+        out[k] = c
+    if not notes:
+        return out, ""
+    return out, (" NOTE: clamped " + "; ".join(notes) + ". For a cast "
+                 "stronger than the range, match_grade(to='neutral') measures and "
+                 "removes it per shot.")
+
+
+def _colour_hex(v):
+    """A colour in any common shape ('#rgb', 'rrggbb', [r,g,b] 0-255 or 0-1,
+    {r,g,b}) as '#rrggbb', a known colour name as itself, else None."""
+    import fx_schemas
+    if isinstance(v, str):
+        t = v.strip().lower()
+        if t in fx_schemas.COLOUR_NAMES:
+            return t
+        h = t.lstrip("#")
+        if len(h) == 3:
+            h = "".join(c * 2 for c in h)
+        if len(h) == 6:
+            try:
+                int(h, 16)
+                return "#" + h
+            except ValueError:
+                return None
+        return None
+    if isinstance(v, dict):
+        v = [v.get("r"), v.get("g"), v.get("b")]
+    if isinstance(v, (list, tuple)) and len(v) == 3:
+        try:
+            rgb = [float(x) for x in v]
+        except (TypeError, ValueError):
+            return None
+        if max(rgb) <= 1.0:
+            rgb = [x * 255 for x in rgb]
+        return "#" + "".join(f"{int(min(255, max(0, round(x)))):02x}"
+                             for x in rgb)
+    return None
+
+
+def _split_tone_value(st):
+    """(split_tone, note): colours coerced to '#rrggbb', balance clamped; a
+    missing side takes neutral grey so the other side still lands."""
+    if not isinstance(st, dict):
+        return st, ""
+    out, notes = dict(st), []
+    for side in ("shadows", "highlights"):
+        raw = st.get(side)
+        if raw == "accent":
+            continue
+        h = _colour_hex(raw) if raw is not None else None
+        if h is None:
+            out[side] = "#808080"
+            notes.append(f"split_tone.{side} {raw!r} read as neutral")
+        elif h != raw:
+            out[side] = h
+            notes.append(f"split_tone.{side} {raw!r} -> {h}")
+    if st.get("balance") is not None:
+        try:
+            b = float(st["balance"])
+            out["balance"] = min(1.0, max(-1.0, b))
+        except (TypeError, ValueError):
+            out.pop("balance", None)
+    return out, (" NOTE: " + "; ".join(notes) + "." if notes else "")
 
 
 # Contrast is a FACTOR (1.0 leaves it; the schema floor is 0.25). Earnings
@@ -497,10 +597,14 @@ def _insert_frame(ctx, windows, t, i):
     return None
 
 
-def match_grade(ctx, hero_t, start=None, end=None, strength=1.0,
-                method="mkl"):
+def match_grade(ctx, hero_t=None, start=None, end=None, strength=1.0,
+                method="mkl", to=None):
     import numpy as np
     import lutlib
+    if str(to or "").strip().lower() == "neutral" or \
+            (hero_t is None and to is None):
+        # #2177: matching to neutral grey is the measured white balance
+        return neutralize_cast(ctx, start=start, end=end, strength=strength)
     edl, _v = _edl(ctx)
     if not getattr(ctx, "has_main_video", False):
         return _rejected("shot match needs the main video")
@@ -547,6 +651,141 @@ def match_grade(ctx, hero_t, start=None, end=None, strength=1.0,
     return _commit(ctx, [_upsert(item)], f"matched {s:g}-{e:g}s to the "
                    f"frame at {h:g}s ({method}; mean colour gap dE "
                    f"{before:.1f} -> {after:.1f})")
+
+
+# ── neutralize_cast (#2177) ──────────────────────────────────────────────
+# "Remove the yellow tint" took 114 calls and 75 minutes of guessed colour
+# chains on p6576 and ended grey-green: nothing measured the cast. This
+# measures it per shot (inserts included) on the picture's near-neutral
+# pixels and bakes the white balance that brings them to grey.
+
+NEUTRAL_FRAMES = 4
+NEUTRAL_SHARE = 0.35          # the least-chromatic share of a shot's pixels
+NEUTRAL_GAIN = (0.6, 1.6)     # per-channel balance limits
+NEUTRAL_MIN_SHOT = 0.5
+
+
+def _neutral_sections(edl, s, e):
+    """[(a, b)] program spans of the shots in [s, e): cut to cut, every
+    spliced insert its own section."""
+    from timeline import Timeline
+    inserts = edl.get("inserts") or []
+    try:
+        tl = Timeline(edl.get("keep") or [], inserts, edl.get("speed") or [])
+        edges = {float(o) for o in tl.offsets}
+        for a, b, _it in _insert_spans(inserts, tl):
+            edges |= {float(a), float(b)}
+    except Exception:  # noqa: BLE001 - one section
+        edges = set()
+    cuts = sorted(x for x in edges if s + 1e-6 < x < e - 1e-6)
+    spans, a = [], s
+    for c in cuts + [e]:
+        if c - a >= NEUTRAL_MIN_SHOT or not spans:
+            spans.append([a, c])
+        else:
+            spans[-1][1] = c
+        a = c
+    if len(spans) > 1 and spans[-1][1] - spans[-1][0] < NEUTRAL_MIN_SHOT:
+        spans[-2][1] = spans.pop()[1]
+    return [(round(a, 3), round(b, 3)) for a, b in spans]
+
+
+def neutral_cast(rgb):
+    """(a*, b*) of the cast and the near-neutral pixel set's linear RGB mean,
+    measured on ``rgb`` (N x 3, 0-255): a gray-world estimate over the
+    least-chromatic share of mid-tone pixels, re-centred twice on the
+    current estimate so saturated objects never vote."""
+    import numpy as np
+    import lutlib
+    px = np.asarray(rgb, float).reshape(-1, 3) / 255.0
+    lab = lutlib.rgb_to_lab(px)
+    mid = (lab[:, 0] > 18) & (lab[:, 0] < 96) & (px.max(axis=1) < 0.985)
+    if mid.sum() < 200:
+        mid = np.ones(len(px), bool)
+    lab, px = lab[mid], px[mid]
+    ca, cb = float(np.median(lab[:, 1])), float(np.median(lab[:, 2]))
+    keep = np.ones(len(px), bool)
+    for _ in range(3):
+        d = np.hypot(lab[:, 1] - ca, lab[:, 2] - cb)
+        keep = d <= np.quantile(d, NEUTRAL_SHARE)
+        ca, cb = float(lab[keep, 1].mean()), float(lab[keep, 2].mean())
+    lin = lutlib.srgb_to_linear(px[keep]).mean(axis=0)
+    return ca, cb, lin
+
+
+def balance_lut(lin_mean, strength=1.0):
+    """A white-balance cube: per-channel linear gains that bring the
+    measured neutral to grey at its own luminance (von Kries)."""
+    import numpy as np
+    import lutlib
+    m = np.maximum(np.asarray(lin_mean, float), 1e-4)
+    y = 0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]
+    gains = np.clip(y / m, *NEUTRAL_GAIN)
+    gains = 1.0 + (gains - 1.0) * float(strength)
+    ident = lutlib.identity()
+    lin = lutlib.srgb_to_linear(ident.table.astype(np.float64))
+    out = lutlib.linear_to_srgb(np.clip(lin * gains, 0.0, 1.0))
+    return lutlib.Lut(out, title="neutral balance"), gains
+
+
+def neutralize_cast(ctx, start=None, end=None, strength=1.0):
+    """Measure the colour cast of every shot in [start, end) (inserts
+    included) and set each shot's white balance from its own neutral."""
+    import numpy as np
+    import lutlib
+    from tools_ext import _write
+    edl, _v = _edl(ctx)
+    try:
+        s, e = _window(edl, start, end)
+        st = 1.0 if strength is None else min(1.0, max(0.0, float(strength)))
+    except (TypeError, ValueError) as x:
+        return _rejected(str(x))
+    gone = _unavailable("grade_window")
+    if gone:
+        return gone
+    ops, lines, used = [], [], {str(i.get("id")) for i in edl.get("fx") or []
+                                if isinstance(i, dict)}
+    # a second pass replaces the first, never stacks on it
+    for it in edl.get("fx") or []:
+        if isinstance(it, dict) and str(it.get("id", "")).startswith("gwn") and \
+                float(it.get("start", 0)) < e and float(it.get("end", 0)) > s:
+            ops.append(_write.remove_fx(it["id"]))
+            used.discard(str(it["id"]))
+    n = 0
+    for a, b in _neutral_sections(edl, s, e):
+        span = b - a
+        frames = _frames(ctx, edl, [a + span * (k + 0.5) / NEUTRAL_FRAMES
+                                    for k in range(NEUTRAL_FRAMES)])
+        if not frames:
+            lines.append(f"{a:g}-{b:g}s: no frames could be read, left as is")
+            continue
+        px = np.concatenate([f.reshape(-1, 3) for f in frames])
+        ca, cb, lin = neutral_cast(px)
+        lut, gains = balance_lut(lin, st)
+        after = lutlib.apply(lut, px / 255.0) * 255.0
+        ca2, cb2, _l = neutral_cast(after)
+        key = _store_lut(ctx, lutlib.cube_text(lut, title="neutral balance"),
+                         "neutral", {"cast_ab": [round(ca, 2), round(cb, 2)]})
+        n += 1
+        gid = f"gwn{n}"
+        while gid in used:
+            n += 1
+            gid = f"gwn{n}"
+        used.add(gid)
+        ops.append(_upsert({
+            "id": gid, "type": "grade_window", "stage": "world",
+            "start": a, "end": b,
+            "lut": {"asset_key": key, "strength": 1.0, "origin": "match"},
+            # the shot-match card: matching each shot to neutral grey
+            "device": "grade_shot_match"}))
+        lines.append(f"{a:g}-{b:g}s [{gid}]: cast a*{ca:+.1f} b*{cb:+.1f} -> "
+                     f"a*{ca2:+.1f} b*{cb2:+.1f} (gains R{gains[0]:.2f} "
+                     f"G{gains[1]:.2f} B{gains[2]:.2f})")
+    if not any(o for o in ops):
+        return "NO CHANGE: " + "; ".join(lines)
+    return _commit(ctx, ops, f"neutral white balance on {n} shot(s) "
+                   f"{s:g}-{e:g}s") + "\nMeasured (b*>0 is yellow, a*>0 "\
+        "magenta; 0 is neutral): " + "; ".join(lines)
 
 
 def _shot_of(edl, t, prog):
@@ -714,9 +953,13 @@ TOOL_SPECS = {
         match_grade,
         "Match the colour of section [start, end) to the hero frame at "
         "hero_t (outside it): a shot-match LUT (mkl or reinhard) baked to "
-        "33^3. Reports the colour gap before and after.",
+        "33^3. Reports the colour gap before and after. to='neutral' (no "
+        "hero_t) removes a colour cast (a yellow/green tint) instead: each "
+        "shot, inserts included, gets the white balance measured from its "
+        "own near-neutral pixels, with the cast before and after.",
         {"hero_t": _S, "start": _S, "end": _S, "strength": _T,
-         "method": {"type": "string", "enum": ["mkl", "reinhard"]}}),
+         "method": {"type": "string", "enum": ["mkl", "reinhard"]},
+         "to": {"type": "string", "enum": ["hero", "neutral"]}}),
     "add_finish": (
         add_finish,
         "A picture finish over [start, end): lcd/crt/led re-photography, "
@@ -752,7 +995,7 @@ TOOL_SPECS = {
         {"ids": {"type": "array", "items": {"type": "string"}}}),
 }
 
-REQUIRED_ARGS = {"add_finish": ["kind"], "match_grade": ["hero_t"],
+REQUIRED_ARGS = {"add_finish": ["kind"],
                  "make_variant_set": ["t"], "remove_finish": ["ids"]}
 WRITE_TOOLS = {"set_grade_window", "isolate_colour", "import_lut",
                "match_grade", "add_finish", "remove_finish"}
