@@ -985,6 +985,13 @@ def window_edl(edl, tl, w0, w1, keep_audio=False, fps=None,
             if b <= w0 + 0.001 or a >= w1 - 0.001:
                 continue
             clipped_a, clipped_b = max(a, w0), min(b, w1)
+            # A song ending (or starting) a few hundredths inside the window
+            # leaves an inaudible sliver below the schema's shortest span;
+            # keeping it made the whole proof invalid (#2404, preview_check
+            # job 142288: "music[0] span 0.0-0.01 is shorter than 0.05s").
+            if round(clipped_b - w0, 3) - round(clipped_a - w0, 3) \
+                    < MIN_SPAN_S - 1e-9:
+                continue
             shifted = dict(item, start=round(clipped_a - w0, 3),
                            end=round(clipped_b - w0, 3))
             if clipped_a > a:
@@ -1040,6 +1047,9 @@ def window_edl(edl, tl, w0, w1, keep_audio=False, fps=None,
                 local_start = max(start, w0)
                 shifted["duration_s"] = round(min(
                     float(shifted["duration_s"]), w1 - local_start), 3)
+                # The same inaudible sliver for a bounded voiceover (#2404).
+                if shifted["duration_s"] < MIN_SPAN_S - 1e-9:
+                    continue
             voiceovers.append(shifted)
         e["voiceover"] = voiceovers
     else:
