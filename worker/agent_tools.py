@@ -6378,8 +6378,65 @@ def add_captions(ctx, mode=None, items=None, style=None,
         if result.startswith("EDL v"):
             _trace_caption_state(ctx, None, "captions_off")
         return result
+    if str(mode or "").strip().lower() in ("items", "manual", "custom") \
+            and not items:
+        # #2360 (p6545): mode='items' with no items was refused. The
+        # captions on screen become editable items (their own text and
+        # times); with none on screen, transcript captions are laid.
+        got = _captions_as_items(ctx)
+        if got:
+            res = add_captions(ctx, items=got, style=style,
+                               max_words_per_caption=max_words_per_caption,
+                               emphasis_words=emphasis_words,
+                               motion_motif=motion_motif,
+                               min_words_per_caption=min_words_per_caption)
+            if isinstance(res, str) and res.startswith("EDL v"):
+                res += (f"\nCONVERTED the {len(got)} captions on screen to "
+                        "manual items (same text and times); change any one "
+                        "with add_captions(items=[...]).")
+            return res
+        res = add_captions(ctx, mode="from_transcript", style=style,
+                           max_words_per_caption=max_words_per_caption,
+                           emphasis_words=emphasis_words,
+                           motion_motif=motion_motif,
+                           min_words_per_caption=min_words_per_caption)
+        return res + ("\nNOTE: mode='items' came without items and no "
+                      "captions were on screen; laid transcript captions.")
     return ("REJECTED: mode must be 'from_transcript' or 'off', or pass "
             "items=[{text,start,end}].")
+
+
+def _captions_as_items(ctx):
+    """The captions now on screen as manual items [{text, start, end}] on
+    the SOURCE clock (consecutive states of one chunk merged), or []."""
+    try:
+        audit = json.loads(audit_captions(ctx, limit=400))
+        edl = ctx.latest_edl()["json"]
+        from timeline import Timeline
+        tl = Timeline(edl.get("keep") or [[0, ctx.duration]],
+                      edl.get("inserts") or [], edl.get("speed") or [])
+    except Exception:  # noqa: BLE001 - nothing to convert
+        return []
+    states = [st for st in (audit.get("event_page") or [])
+              if isinstance(st, dict) and st.get("text_lines")]
+    merged = []
+    for st in states:
+        text = " ".join(st["text_lines"]).strip()
+        if merged and merged[-1]["text"] == text and \
+                abs(merged[-1]["end_o"] - float(st["start"])) < 0.05:
+            merged[-1]["end_o"] = float(st["end"])
+            continue
+        merged.append({"text": text, "start_o": float(st["start"]),
+                       "end_o": float(st["end"])})
+    out = []
+    for m in merged:
+        a = tl.out_to_src(m["start_o"] + 0.005)
+        b = tl.out_to_src(max(m["start_o"] + 0.01, m["end_o"] - 0.005))
+        if a is None or b is None or b <= a:
+            continue
+        out.append({"text": m["text"], "start": round(a, 3),
+                    "end": round(b, 3)})
+    return out[:400]
 
 
 def _parse_partial_style(style, ctx=None):
@@ -6510,10 +6567,21 @@ def set_caption_fixes(ctx, replacements=None, clear=False, operation="replace"):
     """Replace the full correction set, append/upsert, clear, or inspect it."""
     edl = dict(ctx.latest_edl()["json"])
     caps = edl.get("captions")
-    if not isinstance(caps, dict) or caps.get("mode") != "from_transcript":
-        return "REJECTED: enable from_transcript captions first."
     if clear:
         operation = "clear"
+    if not isinstance(caps, dict) or caps.get("mode") != "from_transcript":
+        # #2360: nothing transcript-based to correct. A clear has nothing to
+        # clear; a correction lays transcript captions first, then applies.
+        if operation in ("clear", "list"):
+            return ("NO CHANGE: no transcript captions are on, so there are "
+                    "no corrections to " + operation + ".")
+        laid = add_captions(ctx, mode="from_transcript")
+        if not (isinstance(laid, str) and laid.startswith("EDL v")):
+            return laid
+        res = set_caption_fixes(ctx, replacements=replacements,
+                                operation=operation)
+        return "Laid transcript captions first (" + laid.split("\n")[0] + \
+            ").\n" + res
     if operation not in ("replace", "append", "clear", "list"):
         return "REJECTED: operation must be replace, append, clear, or list."
     existing = list(caps.get("corrections") or [])
@@ -22294,6 +22362,37 @@ def _gen_budget_reject(ctx, projected_usd, what):
     return None
 
 
+def _video_within_allowance(ctx, prompt, from_image_asset_key, projected):
+    """#2360 (p6545): the account's allowance cannot cover a generated clip.
+    Reach the picture another way the allowance covers, and say which: a
+    generated still (or the given image) to be placed WITH camera motion."""
+    need = model_prices.usd_to_credits(projected)
+    if from_image_asset_key:
+        return (f"NOT GENERATED as a clip: a clip costs about {need:.0f} "
+                "credits, more than this account's remaining allowance. "
+                f"Use the image itself as the moving picture: insert_media("
+                f"'{from_image_asset_key}', motion='zoom_in') or add_overlay "
+                "fit='cover' then animate_still; say it is the still with a "
+                "camera move, not generated motion.")
+    if llm.image_available() and not _gen_budget_reject(
+            ctx, config.IMAGE_PRICE_USD, "generate an image"):
+        got = generate_image(ctx, prompt)
+        if isinstance(got, str) and "generated/" in got and \
+                not got.startswith(("REJECTED", "Image generation")):
+            return (f"WITHIN ALLOWANCE: a generated clip costs about "
+                    f"{need:.0f} credits, more than this account has left, so "
+                    "this made a generated STILL of the same description "
+                    "instead (it fits the allowance). Place it with camera "
+                    "motion: insert_media(<its storage_key>, motion='zoom_in' "
+                    "or 'pan_left'), or add_overlay fit='cover' + animate_still."
+                    " Tell the user it is a still with a camera move.\n" + got)
+    return (f"NOT GENERATED: a clip costs about {need:.0f} credits and even a "
+            "still does not fit this account's remaining allowance. Reach the "
+            "picture with footage instead: search_stock / research_broll "
+            "for the scene, then place_search_result. Tell the user "
+            "generation needs more credits.")
+
+
 def generate_video(ctx, prompt, from_image_asset_key=None, duration_s=5):
     """Generate a video clip with AI (text-to-video, or animate an existing
     image via from_image_asset_key). Saved as a project clip the model then
@@ -22319,7 +22418,7 @@ def generate_video(ctx, prompt, from_image_asset_key=None, duration_s=5):
         projected += config.IMAGE_PRICE_USD
     over = _gen_budget_reject(ctx, projected, "generate a video")
     if over:
-        return over
+        return _video_within_allowance(ctx, p, from_image_asset_key, projected)
     image_url = None
     seeded_note = ""
     if from_image_asset_key:
