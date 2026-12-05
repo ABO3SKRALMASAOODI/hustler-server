@@ -2370,6 +2370,14 @@ def run_agent_job(worker_db, job):
                 _claude_trial_settle(ctx, result)
             return result
         attachment_note = _attachment_context(worker_db, ctx, user_message)
+        try:
+            # #2330: audio the user uploaded with the project (not attached
+            # to this message) is theirs to use; say so where they ask.
+            own_audio = agent_tools.project_audio_line(ctx)
+        except Exception:  # noqa: BLE001 - the turn runs as before
+            own_audio = ""
+        if own_audio:
+            attachment_note = (attachment_note or "") + "\n\n[" + own_audio + "]"
         import request_contract as semantic_request
         prior_chat = worker_db.run(dbx.recent_chat, ctx.session_id, 24, user_message["id"])
         ctx.request_contract_history = semantic_request.history(prior_chat, user_message["id"])

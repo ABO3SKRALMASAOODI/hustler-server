@@ -7635,7 +7635,42 @@ def _search_named_youtube(ctx, query, mode):
             song_find.search_footage(query))
 
 
+def project_audio_line(ctx, exclude=()):
+    """#2330 (p6534): the user's own audio uploads in this project that are
+    not in the edit, as one line; '' when there are none. The song the user
+    named was uploaded as an mp3 and the agent fetched it from YouTube,
+    because nothing showed it the upload."""
+    try:
+        rows = ctx.db.run(lambda conn: _music_assets(conn, ctx.project_id)) or []
+        edl = ctx.latest_edl()["json"] or {}
+    except Exception:  # noqa: BLE001 - no listing here
+        return ""
+    placed = {str(m.get("storage_key")) for m in edl.get("music") or []
+              if isinstance(m, dict)}
+    files = []
+    for r in rows[:8]:
+        key = str(r.get("storage_key") or "")
+        if not key or key in placed or key in exclude:
+            continue
+        name = (r.get("meta") or {}).get("filename") or os.path.basename(key)
+        dur = f", {float(r['duration_s']):.0f}s" if r.get("duration_s") else ""
+        files.append(f'"{name}"{dur} storage_key={key}')
+    if not files:
+        return ""
+    return ("The user's own audio upload(s) in this project, not in the edit "
+            "yet: " + "; ".join(files) + ". If one is the track they mean, "
+            "use it (add_music, plan_to_music(music_id=<storage_key>)): it "
+            "is their file, no download needed.")
+
+
 def find_song(ctx, query):
+    """READ: candidate links for a named song, after the user's own uploads."""
+    out = _find_song_links(ctx, query)
+    own = project_audio_line(ctx)
+    return (own + "\n" + out) if own and isinstance(out, str) else out
+
+
+def _find_song_links(ctx, query):
     """READ: candidate web links for a song the user named. The pick is
     downloaded by fetch_url, so this tool moves no bytes itself."""
     if not song_find.available():
