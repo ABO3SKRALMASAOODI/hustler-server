@@ -1,0 +1,5 @@
+{
+  "wave": "quality/overlay-rect-1205",
+  "core_growth_bytes": 34,
+  "doc": "#2331 (p6535): add_overlay rect=[x0,y0,x1,y1]|'placeholder@<s>' fills a box (the property \"rect\":{\"type\":[\"array\",\"string\"]}, 34 bytes)"
+}
