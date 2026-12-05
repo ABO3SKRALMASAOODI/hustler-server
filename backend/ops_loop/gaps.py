@@ -28,6 +28,8 @@ RENDER_FLOOR_S = 1200
 RENDER_JOBS = ("final", "preview", "shorts_plan")
 EXPORT_WAIT = timedelta(minutes=10)
 CHECKOUT_WAIT = timedelta(seconds=60)
+# A stage sent together with `opened` can arrive first (#403).
+CHECKOUT_RACE = timedelta(seconds=2)
 TURN_SILENCE = timedelta(seconds=120)
 REVIEW_SETTLE = timedelta(minutes=10)   # the Reviewer files its own cause first
 MODEL_STREAK = 3
@@ -164,7 +166,7 @@ def _checkout(cur, since, now, p):
     """Five never-paid accounts, all Pro or Max, lost at checkout: 2821 and 2824
     at setup_failed, three with a checkout that never loaded. 0 tickets."""
     q = dict(p, stages=list(CHECKOUT_FAILED), lo=since - CHECKOUT_WAIT,
-             hi=now - CHECKOUT_WAIT)
+             hi=now - CHECKOUT_WAIT, race=CHECKOUT_RACE)
     cur.execute(f"""
         SELECT ce.id, ce.user_id, ce.project_id, ce.created_at AS at, ce.detail
           FROM client_events ce JOIN users u ON u.id = ce.user_id
@@ -192,8 +194,15 @@ def _checkout(cur, since, now, p):
            AND NOT EXISTS (
                  SELECT 1 FROM client_events n
                   WHERE n.user_id = ce.user_id AND n.kind = 'checkout_stage'
-                    AND n.id > ce.id AND n.created_at <= %(now)s
-                    AND n.detail->>'stage' <> 'opened')
+                    AND n.id <> ce.id AND n.created_at <= %(now)s
+                    AND n.detail->>'stage' <> 'opened'
+                    -- #403, 2 Dec (user 2555): the page sends `opened` and an
+                    -- instant `setup_failed` together, and the second can land
+                    -- first (48 ms earlier, lower id). Order by arrival time
+                    -- with a small allowance, same plan, not by id.
+                    AND (n.id > ce.id OR (
+                         n.created_at >= ce.created_at - %(race)s
+                         AND n.detail->>'plan' IS NOT DISTINCT FROM ce.detail->>'plan')))
          ORDER BY ce.created_at LIMIT %(limit)s""", q)
     for r in cur.fetchall():
         d = _i()._detail(r)
