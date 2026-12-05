@@ -38,8 +38,61 @@ def _tl(edl):
 
 
 def _user_music(edl):
-    return [m for m in edl.get("music") or [] if isinstance(m, dict)
-            and str(m.get("provenance") or "legacy") in USER_PROVENANCE]
+    """Every sounding music item on the timeline, the user's own first.
+
+    #2330 (p6534): a track fetched from a link carried no user provenance,
+    so analyze_music/plan_to_music answered "no music item the user
+    supplied" while the song was playing in the edit. Whatever music is in
+    the film is the music to read; provenance only orders the choice."""
+    items = [m for m in edl.get("music") or [] if isinstance(m, dict)
+             and not m.get("mute")]
+    rank = {p: i for i, p in enumerate(USER_PROVENANCE)}
+    return sorted(items, key=lambda m: rank.get(str(m.get("provenance")
+                                                    or "legacy"), 99))
+
+
+def _asset_number(ref):
+    digits = "".join(c for c in str(ref) if c.isdigit())
+    return int(digits) if digits and len(digits) == len(str(ref).strip()
+                                                       .lstrip("#")) else None
+
+
+def find_music(ctx, edl, music_id=None):
+    """(items, note): the music items ``music_id`` names, matched by item
+    id, storage key or asset id; with no music_id, every sounding item.
+    A music_id that names an uploaded audio file that is not on the
+    timeline comes back as a synthetic item {storage_key, id: None,
+    unplaced: True} so the caller can read or place it."""
+    items = _user_music(edl)
+    if not music_id:
+        return items, ""
+    ref = str(music_id).strip()
+    hit = [m for m in items if ref in (str(m.get("id")),
+                                       str(m.get("storage_key")),
+                                       str(m.get("asset_key")))]
+    if hit:
+        return hit, ""
+    try:
+        import agent_tools
+        rows = ctx.db.run(lambda conn: agent_tools._music_assets(
+            conn, ctx.project_id)) or []
+    except Exception:  # noqa: BLE001 - no asset table here
+        rows = []
+    num = _asset_number(ref)
+    for row in rows:
+        if ref == str(row.get("storage_key")) or (num is not None and
+                                                  num == row.get("id")):
+            placed = [m for m in items if m.get("storage_key") ==
+                      row["storage_key"]]
+            if placed:
+                return placed, ""
+            return [{"id": None, "storage_key": row["storage_key"],
+                     "unplaced": True}], ""
+    if items:
+        return items[:1], (f"NOTE: no music item or upload is named "
+                           f"'{ref}'; used '{items[0].get('id')}', the music "
+                           "in the edit.")
+    return [], ""
 
 
 def _no_track():
@@ -54,7 +107,8 @@ def _no_track():
 def _music_asset(ctx, item):
     import agent_tools
     asset, err = agent_tools._resolve_media_asset(
-        ctx, item.get("asset_key"), ("music", "audio", "video_clip"))
+        ctx, item.get("storage_key") or item.get("asset_key"),
+        ("music", "audio", "video_clip"))
     if err:
         raise ValueError(err)
     path = agent_tools._asset_local_path(ctx, asset)
@@ -109,9 +163,7 @@ def structure_map(rmap, item=None, program_s=None, max_lines=14):
 def analyze_music(ctx, music_id=None):
     """READ: the structure of the user's track."""
     edl = _latest(ctx)
-    items = _user_music(edl)
-    if music_id:
-        items = [m for m in items if m.get("id") == music_id]
+    items, note = find_music(ctx, edl, music_id)
     if not items:
         return _no_track()
     item = items[0]
@@ -131,7 +183,16 @@ def analyze_music(ctx, music_id=None):
     ctx._w2_rhythm = getattr(ctx, "_w2_rhythm", {})
     ctx._w2_rhythm[item.get("id")] = rmap
     prog = float(_tl(edl).out_duration or 0.0)
-    return ("Structure of the user's track '" + str(item.get("id")) +
+    if item.get("unplaced"):
+        return ("Structure of the uploaded track " + str(item["storage_key"]) +
+                " (not on the timeline yet; track seconds):\n" +
+                structure_map(rmap, None, prog) +
+                "\nplan_to_music(music_id='" + str(item["storage_key"]) +
+                "') places it under the film and cuts to it in one call.")
+    used = (f"Used: '{item.get('id')}' ({item.get('storage_key')}, "
+            f"{item.get('provenance') or 'placed'}). ")
+    return ((note + "\n" if note else "") + used +
+            "Structure of the track '" + str(item.get("id")) +
             "' (track seconds; program positions in brackets):\n" +
             structure_map(rmap, item, prog) +
             "\nCut on the kick one frame early (plan_to_music does it); land "

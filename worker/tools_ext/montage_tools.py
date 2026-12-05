@@ -47,12 +47,39 @@ def _fps(ctx, edl):
     return device_planner.program_fps(edl, getattr(ctx, "index", None))
 
 
-def _user_music(edl, music_id=None):
+def _user_music(edl, music_id=None, ctx=None):
+    """The music items to cut to (#2330): any sounding item on the timeline,
+    matched by id, storage key or asset id."""
     from tools_ext import rhythm_tools
-    items = rhythm_tools._user_music(edl)
-    if music_id:
-        items = [m for m in items if m.get("id") == music_id]
-    return items
+    if ctx is None:
+        items = rhythm_tools._user_music(edl)
+        if music_id:
+            items = [m for m in items if music_id in (m.get("id"),
+                                                      m.get("storage_key"))]
+        return items
+    items, _note = rhythm_tools.find_music(ctx, edl, music_id)
+    return [m for m in items if not m.get("unplaced")]
+
+
+def place_named_music(ctx, edl, music_id):
+    """(edl, note): an uploaded track named by music_id that is not on the
+    timeline is laid under the whole film first (add_music), so a cut to it
+    can be planned in the same call. (edl, '') when nothing was needed."""
+    if not music_id:
+        return edl, ""
+    from tools_ext import rhythm_tools
+    items, _n = rhythm_tools.find_music(ctx, edl, music_id)
+    if not items or not items[0].get("unplaced"):
+        return edl, ""
+    import agent_tools
+    key = items[0]["storage_key"]
+    res = str(agent_tools.add_music(ctx, key))
+    if not res.startswith("EDL v"):
+        return edl, f"NOTE: placing {key} first answered: {res[:200]}"
+    new = _latest(ctx)
+    placed = [m for m in new.get("music") or [] if m.get("storage_key") == key]
+    return new, (f"Placed the uploaded track {key} under the film as "
+                 f"'{placed[-1].get('id') if placed else '?'}' first. ")
 
 
 def _remember(key, rmap):
@@ -86,7 +113,9 @@ def _speech_map(ctx, edl):
 def _clock(ctx, edl, music_id=None, clock="auto"):
     """(program-clock map, music item | None, label) or (None, None, err)."""
     import rhythm_types
-    items = _user_music(edl, music_id)
+    items = _user_music(edl, music_id, ctx)
+    if music_id and items:
+        music_id = items[0].get("id")
     if clock == "speech" or not items:
         if music_id and not items:
             return None, None, ("REJECTED: no music item '" + str(music_id) +
@@ -433,7 +462,10 @@ def plan(ctx, edl, start, end, *, music_id=None, shots=None, modes=None,
                       "window, or cut every 2nd beat (every=2).")
     rep = {"slots": sl, "roles": rl, "assign": asg, "on": on,
            "clock": label, "fps": fps, "notes": notes, "prefix": prefix,
-           "cuts": n_cut, "pool": len(pool)}
+           "cuts": n_cut, "pool": len(pool),
+           "music_used": ("Cut to: '" + str(item.get("id")) + "' (" +
+                          str(item.get("storage_key")) + ")") if item else
+           "Cut to: the speech (no music in the edit)"}
     return ops, rep
 
 
@@ -486,12 +518,15 @@ def plan_to_music(ctx, start=None, end=None, shots=None, modes=None,
             modes = json.loads(modes)
         except ValueError:
             return "REJECTED: modes is {section label: strobe|pulse|hold}."
+    placed_note = ""
+    if not dry_run:
+        edl, placed_note = place_named_music(ctx, edl, music_id)
     ops, rep = plan(ctx, edl, start, end, music_id=music_id, shots=shots,
                     modes=modes, lead_f=lead_f, on=on, style=style,
                     seed=seed, every=every, prefix=prefix, clock=clock,
                     pool=pool)
     if ops is None:
-        return rep
+        return placed_note + rep
     if replan:
         # items the new plan writes again are replaced in place; only the
         # ones it no longer needs are removed
@@ -509,8 +544,9 @@ def plan_to_music(ctx, start=None, end=None, shots=None, modes=None,
                         f"{rep['cuts']} cuts on the {rep['on']} "
                         f"({rep['clock']})")
     if res.startswith(("REJECTED", "NO CHANGE")):
-        return res
-    return res + "\n" + head
+        return placed_note + res
+    used = rep.get("music_used") or ""
+    return placed_note + res + "\n" + (used + "\n" if used else "") + head
 
 
 def _plan_text(rep):
@@ -643,7 +679,7 @@ def shape_music(ctx, payoff=None, music_id=None, hold_s=None,
     import arrangement
     import rhythm_types
     edl = _latest(ctx)
-    items = _user_music(edl, music_id)
+    items = _user_music(edl, music_id, ctx)
     if not items:
         from tools_ext import rhythm_tools
         return rhythm_tools._no_track()

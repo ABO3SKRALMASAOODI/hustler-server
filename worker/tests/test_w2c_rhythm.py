@@ -203,7 +203,9 @@ def test_without_a_track_the_rhythm_tools_say_so_and_never_send_to_ask_user():
     assert "ask_user" not in out and "add_library_music" in out
     legacy = edl(music=[{"id": "m1", "storage_key": "media/p/x.mp3",
                          "start": 0.0, "end": 10.0}])
-    assert "no music in this edit" in rt.analyze_music(Ctx(legacy))
+    # #2330: a track in the film is read whoever chose it (it was answered
+    # "no music" while the song played on p6534)
+    assert "no music in this edit" not in rt.analyze_music(Ctx(legacy))
 
 
 # ── syllables and lyrics ─────────────────────────────────────────────────
