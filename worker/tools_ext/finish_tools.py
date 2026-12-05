@@ -302,6 +302,18 @@ def _colour_hex(v):
             except ValueError:
                 return None
         return None
+    if isinstance(v, dict) and v.get("hue") is not None:
+        # {hue, strength|amount|saturation} (p6562, p6576): the hue at that
+        # strength as a colour
+        import colorsys
+        try:
+            h = (float(v["hue"]) % 360.0) / 360.0
+            amt = next((float(v[k]) for k in ("strength", "amount", "saturation",
+                                               "sat") if v.get(k) is not None), 0.5)
+        except (TypeError, ValueError):
+            return None
+        r, g, b = colorsys.hsv_to_rgb(h, min(1.0, max(0.05, amt)), 1.0)
+        return "#" + "".join(f"{int(round(c * 255)):02x}" for c in (r, g, b))
     if isinstance(v, dict):
         v = [v.get("r"), v.get("g"), v.get("b")]
     if isinstance(v, (list, tuple)) and len(v) == 3:

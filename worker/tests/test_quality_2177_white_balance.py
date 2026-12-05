@@ -92,3 +92,13 @@ def test_colorbalance_yellow_is_repaired_to_minus_blue():
     assert any("bogus" in n for n in notes)
     same, none = agent_tools._repair_chain_options("hue=s=0,eq=gamma=1.1")
     assert same == "hue=s=0,eq=gamma=1.1" and not none
+
+
+def test_a_split_tone_given_as_hue_and_strength_becomes_that_colour(tmp_path, uploads):  # noqa: F811
+    """p6562 / p6576 passed {'hue': 30, 'strength': 0.4}: refused as invalid."""
+    ctx = Ctx(tmp_path)
+    out = ft.set_grade_window(ctx, start=0, end=5, split_tone={
+        "shadows": {"hue": 210, "amount": 0.4}, "highlights": {"hue": 30, "strength": 0.4}})
+    assert out.startswith("EDL"), out
+    st = ctx.writes[-1][0]["fx"][-1]["split_tone"]
+    assert st["shadows"] == "#99ccff" and st["highlights"] == "#ffcc99"
