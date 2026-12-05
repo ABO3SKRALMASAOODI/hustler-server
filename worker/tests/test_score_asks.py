@@ -761,3 +761,44 @@ def test_the_check_sees_which_pauses_are_the_film_playing(monkeypatch):
     assert "[8.8-24.5] 15.7 s, footage, not dead air" in text
     assert asks.pauses(NS(index={"words": [], "silences": [], "video": {"duration": 9.0}}, duration=9.0),
                        {"keep": [[0.0, 9.0]]}) == ""
+
+
+def test_asks_sent_as_a_json_string_are_read_or_asked_again_2071(monkeypatch):
+    """p6577: Haiku returned asks as a (truncated) string of JSON; settle read
+    it as no asks, route 'reply', and a 13-item brief ended with music and
+    sound undone. A readable string is parsed; an unreadable one is asked
+    again."""
+    import json as _json
+    good = [_ask("edit", said="add music"), _ask("edit", said="add soft sfx")]
+    answers = [{"lang": "pt", "asks": _json.dumps(good)}]
+    monkeypatch.setattr(asks, "_call", lambda *a, **k: (answers.pop(0), {"usd": 0.001, "s": 1.0, "model": "m"}))
+    ctx = NS(latest_edl=lambda: {"version": 3, "json": EDL}, index={}, duration=20.0)
+    ledger = asks.build(ctx, "add music and soft sound effects")
+    assert len(ledger["asks"]) == 2 and ledger["route"] != "reply"
+    answers[:] = [{"lang": "pt", "asks": '[{"id":"a1","said":"x","otherwise":"\',\'devices\':[]}]}]'},
+                  {"lang": "pt", "asks": good}]
+    ledger = asks.build(ctx, "add music and soft sound effects")
+    assert len(ledger["asks"]) == 2 and ledger["usage"]["usd"] == 0.002
+
+
+def test_a_long_brief_is_read_again_for_the_asks_not_listed_1218(monkeypatch):
+    """p6582: a 13-item brief was read as 2 asks. A brief over LONG_BRIEF_CHARS
+    is read a second time against the listed asks; what it adds joins."""
+    calls = []
+
+    def fake(ctx, name, schema, system, content, max_tokens=4000, **kw):
+        calls.append(name)
+        if name == "record_ask_ledger":
+            return {"lang": "en", "asks": [_ask("edit", said="clean the audio")]}, {"usd": 0.001, "s": 1.0, "model": "m"}
+        assert "clean the audio" in (content if isinstance(content, str) else str(content))
+        return {"asks": [_ask("edit", said="clean the audio"), _ask("edit", said="add subtle zooms"),
+                         _ask("edit", said="low elegant music")]}, {"usd": 0.001, "s": 1.0, "model": "m"}
+    monkeypatch.setattr(asks, "_call", fake)
+    ctx = NS(latest_edl=lambda: {"version": 3, "json": EDL}, index={}, duration=20.0)
+    brief = "Clean the audio. " + "Add subtle zooms, low elegant music, transitions synced to music. " * 6
+    ledger = asks.build(ctx, brief)
+    assert calls == ["record_ask_ledger", "record_missing_asks"]
+    assert [a["said"] for a in ledger["asks"]] == ["clean the audio", "add subtle zooms", "low elegant music"]
+    calls.clear()
+    asks.build(ctx, "clean the audio")
+    assert calls == ["record_ask_ledger"]

@@ -13786,10 +13786,10 @@ def _length_ask_note(ctx, prev, proposed):
     before, after = _kept_seconds(prev.get("json")), _kept_seconds(proposed)
     if after >= before - 0.25:
         return ""
-    said = "; ".join(f"{a.get('id')}: \"{str(a.get('said') or '')[:120]}\"" for a in asks_[:3])
-    return (f"NOTE (saved): the ask ledger reads the request as keeping the upload's whole length "
-            f"({said}); this write keeps {after:.1f} s of the {before:.1f} s it had. Keep it if the "
-            "request wants this cut, or restore_range what it should keep.")
+    # #2390 (p6550): the note told the editor to restore_range, and it put
+    # back all 34.8 s after keeping the right 7.0-20.5 s. A measurement, not
+    # a steer: the editor read the ask and chose this cut.
+    return (f"Measured: this write keeps {after:.1f} s of the {before:.1f} s it had.")
 
 
 def reset_edit(ctx):

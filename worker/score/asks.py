@@ -420,7 +420,7 @@ LEDGER_SCHEMA = {
     "properties": {
         "lang": {"type": "string", "description": "ISO code of the language the customer typed in."},
         "start": {"type": "string", "enum": ["current", "upload"],
-                  "description": "upload when the current film is an automatic first cut the product made by itself and the customer's words are about their uploaded video, not that cut (they ask to keep the upload's length, format or narration, or to work on a part of it the first cut left out); current otherwise, and always when the customer has built on the current film. A request that changes how the film on screen looks or sounds (a grade, a look, grain, music, captions, effects, text) and needs nothing of the upload the cut left out is current: it applies to the film they see (p6303: a grade-only ask reset a finished first cut to the bare upload and lost its titles, overlays and music)."},
+                  "description": "upload when the current film is an automatic first cut the product made by itself and the customer's words are about their uploaded video, not that cut (they ask to keep the upload's length, format or narration, or to work on a part of it the first cut left out); current otherwise, and always when the customer has built on the current film. A request that changes how the film on screen looks or sounds (a grade, a look, grain, music, captions, effects, text) and needs nothing of the upload the cut left out is current: it applies to the film they see (p6303: a grade-only ask reset a finished first cut to the bare upload and lost its titles, overlays and music). A list of polish for the film (clean or isolate the voice, denoise, sharpen, stabilise, transitions, zooms, music, remove pauses, a format such as 9:16) is current too: 'the original audio' or 'my video' in such a list is the sound and picture of the film they see (p6582: a 13-item polish brief reset a 32-shot first cut to one bare 39 s segment)."},
         "frame": {"type": "string", "enum": ["first_cut", "upload"],
                   "description": "The picture shape of the film this request delivers when start is upload. first_cut when they ask for a vertical or short-form social film (a short, a reel, a TikTok, a story) or name the first cut's shape; upload when they name their video's own shape, or want a long film of the upload (a full edit, a condensed talk, lecture or presentation, a film minutes long), where the upload's own frame keeps what is on screen (projected slides, a board, several people) whole. first_cut when start is current."},
         "asks": {"type": "array", "maxItems": 24, "items": {
@@ -438,7 +438,7 @@ LEDGER_SCHEMA = {
                 "cut": {"type": "string", "enum": ["new", "keep", "none"],
                         "description": "For kind film: new when they want a new cut made from the upload, keep when the upload's length and order stay and the work goes over it. none for every other kind."},
                 "length": {"type": "string", "enum": ["upload", "none"],
-                           "description": "upload when this ask wants the film as long as their whole upload: nothing of it cut (keep my full narration, my duration, don't shorten it, keep the whole song). none otherwise."},
+                           "description": "upload when this ask wants the film as long as their whole upload: nothing of it cut (keep my full narration, my duration, don't shorten it, keep the whole song). none otherwise, and always none when the ask chooses parts of the upload: the best, most perfect or clearest frames, moments or takes, a highlight, only where something shows (p6550: 'the most perfect frames where the foot is visible' picks a stretch, so the rest is cut), or when it only asks for quality (resolution, sharpness, maximum graphics)."},
                 "items": {"type": "array", "items": {"type": "string"},
                           "description": "For kind change: the digest ids of the existing items it changes. Otherwise []."},
                 "how": {"type": "string", "enum": ["look", "measure", "reply"]},
@@ -464,6 +464,8 @@ kind:
 span: whole when the ask runs through the entire film or a long stretch of it (on every photo, b-roll throughout, every transition, a look for the whole video, inserts every few seconds); part when it is about one moment, one item or a short stretch.
 
 cut, for a film ask: new when they want a new cut made from the upload (a short, a reel, highlights, a shorter or reordered film); keep when the upload's length and order stay and the work goes over it (keep my full narration and add pictures, keep the song and the photo order and add movement). none for the other kinds.
+
+Read the whole request to its end before answering: a long brief lists many asks, and each one is its own row (p6577 and p6582: briefs of 13 items were read as 1 and 2 asks, and the turns ended with music, sound effects and zooms undone).
 
 start: the current film may be an automatic first cut the product made by itself (its origin says made_by automatic_first_cut): a short piece of the upload, often reframed. When the customer has not built on it (customer_requests_since 0) and their words are about their video rather than that cut (a part of the upload the cut left out, the transcript or story as a whole, their full narration or length, the upload's own format), start is upload. start is current when they talk about the cut they saw, or have edited it since, and when they only change how that film looks or sounds (a grade, a look, music, captions, effects, text) without needing footage, length or format the cut does not have.
 
@@ -517,21 +519,85 @@ def build(ctx, request, history=None, edl=None):
                 content.extend([{"type": "text", "text": f"Upload #{r['n']}: {r['name']} ({r['kind']}), key {r['key']}"},
                                 llm.image_part(r["frame"])])
     value, usage = _call(ctx, "record_ask_ledger", LEDGER_SCHEMA, LEDGER_SYSTEM, content, max_tokens=8000)
-    if not value.get("asks") and str(request or "").strip():
+    value = _readable_asks(value)
+    if not settle(value, edl)["asks"] and str(request or "").strip():
         # The model answered with no ledger for a typed request (p5520's second request on a replay:
         # {"lang": "en"} and nothing else). Asked once more; an empty ledger is no ledger, never a
         # request that asked for nothing.
         value, again = _call(ctx, "record_ask_ledger", LEDGER_SCHEMA, LEDGER_SYSTEM,
-                             (content + [{"type": "text", "text": "List every ask in the request; the previous ledger was empty."}]
-                              if isinstance(content, list) else content + "\nList every ask in the request; the previous ledger was empty."),
+                             (content + [{"type": "text", "text": "List every ask in the request, each one an object in the asks array (an array, never a string of JSON); the previous ledger was empty or unreadable."}]
+                              if isinstance(content, list) else content + "\nList every ask in the request, each one an object in the asks array (an array, never a string of JSON); the previous ledger was empty or unreadable."),
                              max_tokens=8000)
         usage = {"usd": round(usage["usd"] + again["usd"], 6), "s": round(usage["s"] + again["s"], 2), "model": again["model"]}
-        if not value.get("asks"):
+        value = _readable_asks(value)
+        if not settle(value, edl)["asks"]:
             raise ValueError("the ledger came back empty twice")
+    value, usage = _complete(ctx, request, content, value, usage)
     ledger = settle(value, edl, usage)
     if track_titles:
         ledger["soundtrack_options"] = track_titles
     return ledger
+
+
+LONG_BRIEF_CHARS = 120     # p6568: a 5-ask Arabic brief of ~200 chars was read as 1 ask
+MISSING_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["asks"],
+                  "properties": {"asks": LEDGER_SCHEMA["properties"]["asks"]}}
+
+
+def _complete(ctx, request, content, value, usage):
+    """A long brief is read a second time against the asks already listed, by the same model:
+    'which asks in the request are not in this list yet?'. p6577 and p6582 (#2071, #1218): 13-item
+    briefs were read as 1 and 2 asks and the turns ended with most of the items undone. Any fault
+    keeps the first reading."""
+    if len(str(request or "")) < LONG_BRIEF_CHARS or not value.get("asks"):
+        return value, usage
+    listed = [{"said": a.get("said"), "want": a.get("want")} for a in value["asks"] if isinstance(a, dict)]
+    note = ("The asks already listed for this request:\n" + json.dumps(listed, ensure_ascii=False)
+            + "\nRead the request again to its end. List every ask in it that is NOT in that list yet, each "
+              "one an object in the asks array, in the same shape. [] when every ask is listed.")
+    try:
+        more, extra = _call(ctx, "record_missing_asks", MISSING_SCHEMA, LEDGER_SYSTEM,
+                            (content + [{"type": "text", "text": note}]) if isinstance(content, list)
+                            else content + "\n" + note, max_tokens=8000)
+    except Exception as exc:  # noqa: BLE001 - the first reading stands
+        print(f"[asks] second reading skipped: {type(exc).__name__}: {str(exc)[:160]}", flush=True)
+        return value, usage
+    more = _readable_asks(more).get("asks") or []
+    seen = {str(a.get("said") or "").strip().lower() for a in value["asks"] if isinstance(a, dict)}
+    added = [a for a in more if str(a.get("said") or "").strip().lower() not in seen]
+    value = dict(value, asks=list(value["asks"]) + added)
+    usage = {"usd": round(float(usage.get("usd") or 0) + float(extra.get("usd") or 0), 6),
+             "s": round(float(usage.get("s") or 0) + float(extra.get("s") or 0), 2),
+             "model": usage.get("model") or extra.get("model")}
+    return value, usage
+
+
+def _readable_asks(value):
+    """The asks as a list of objects. #2071 (p6577): a 13-item brief's ledger
+    came back with asks the settle step could not read (a JSON string, or
+    rows as strings), so it settled to asks [] and route 'reply', and the
+    turn ended with music, sound and ducking undone. A string is parsed; an
+    unreadable row is dropped."""
+    value = dict(value or {})
+    asks = value.get("asks")
+    if isinstance(asks, str):
+        try:
+            asks = json.loads(asks)
+        except ValueError:
+            asks = []
+    if isinstance(asks, dict):
+        asks = asks.get("asks") if isinstance(asks.get("asks"), list) else [asks]
+    rows = []
+    for a in asks if isinstance(asks, list) else []:
+        if isinstance(a, str):
+            try:
+                a = json.loads(a)
+            except ValueError:
+                continue
+        if isinstance(a, dict):
+            rows.append(a)
+    value["asks"] = rows
+    return value
 
 
 def settle(value, edl, usage=None):

@@ -227,7 +227,9 @@ def test_a_length_ask_is_a_note_on_a_write_that_cuts_the_upload_shorter():
     ctx = NS(ask_ledger=ledger, has_main_video=True)
     prev = {"version": 9, "json": {"keep": [[0.0, 473.3]]}}
     note = agent_tools._length_ask_note(ctx, prev, {"keep": [[0.0, 100.0], [102.0, 473.3]]})
-    assert note.startswith("NOTE (saved)") and "471.3 s of the 473.3 s" in note and "keep my full narration" in note
+    # #2390: a measurement, never a steer back to the whole length
+    assert note.startswith("Measured:") and "471.3 s of the 473.3 s" in note
+    assert "restore_range" not in note
     assert agent_tools._length_ask_note(ctx, prev, {"keep": [[0.0, 473.3]]}) == ""
     ctx.ask_ledger = {"asks": [{"id": "a1", "length": "none"}]}
     assert agent_tools._length_ask_note(ctx, prev, {"keep": [[0.0, 100.0]]}) == ""
