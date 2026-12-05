@@ -21503,6 +21503,75 @@ def _executor_can_custom():
     return ok
 
 
+_FILTER_OPTS = {}
+# colorbalance has red/green/blue sliders only; yellow, cyan and magenta are
+# their opposites (yellow = less blue). #2177: ys/ym passed twice, refused.
+_COMPLEMENT = {"y": "b", "c": "r", "m": "g"}
+
+
+def _filter_options(name):
+    """Option names ffmpeg's own build lists for filter ``name`` (cached),
+    or None when it cannot be asked."""
+    if name in _FILTER_OPTS:
+        return _FILTER_OPTS[name]
+    got = None
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-h", f"filter={name}"],
+                           capture_output=True, text=True, timeout=10)
+        lines = (r.stdout or "").splitlines()
+        if any("AVOptions" in ln for ln in lines):
+            got = set()
+            for ln in lines:
+                m = re.match(r"^\s{2,}([A-Za-z0-9_]+)\s+<", ln)
+                if m:
+                    got.add(m.group(1))
+    except Exception:  # noqa: BLE001 - unknown: the dry run judges
+        got = None
+    _FILTER_OPTS[name] = got
+    return got
+
+
+def _repair_chain_options(chain):
+    """(chain, notes): options a filter does not have are repaired at the
+    tool, from ffmpeg's own option list: colorbalance's yellow/cyan/magenta
+    become the opposite blue/red/green slider; any other unknown option is
+    dropped and named with the options that exist. Chains with quoting,
+    escapes or graph labels pass through unchanged."""
+    if not isinstance(chain, str) or any(c in chain for c in "'\"[];"):
+        return chain, []
+    out, notes = [], []
+    for part in chain.split(","):
+        name, eq, args = part.strip().partition("=")
+        opts = _filter_options(name.strip()) if eq else None
+        if not opts:
+            out.append(part.strip())
+            continue
+        kept = []
+        for kv in args.split(":"):
+            k, has, v = kv.partition("=")
+            k = k.strip()
+            if not has or k in opts:
+                kept.append(kv)
+                continue
+            if name.strip() == "colorbalance" and len(k) == 2 and \
+                    k[0] in _COMPLEMENT and f"{_COMPLEMENT[k[0]]}{k[1]}" in opts:
+                try:
+                    nk = f"{_COMPLEMENT[k[0]]}{k[1]}"
+                    nv = max(-1.0, min(1.0, -float(v)))
+                    kept.append(f"{nk}={nv:g}")
+                    notes.append(f"colorbalance {k}={v} -> {nk}={nv:g} "
+                                 "(yellow/cyan/magenta are minus blue/red/"
+                                 "green)")
+                    continue
+                except ValueError:
+                    pass
+            notes.append(f"{name.strip()} has no option '{k}' (dropped; it "
+                         f"has {', '.join(sorted(opts))})")
+        out.append(f"{name.strip()}=" + ":".join(kept) if kept
+                   else name.strip())
+    return ",".join(out), notes
+
+
 def _probe_custom_chain(ctx, chain):
     """Dry-run `chain` on the real preview source. Returns (error, ratio):
     error is an agent-actionable string (None when the chain is fine) and
@@ -21629,7 +21698,8 @@ def add_custom_filter(ctx, chain, start=None, end=None, label=None,
     if motif and s is None:
         return ("REJECTED: motion_motif can only bind a bounded custom "
                 "effect; pass start/end so it belongs to a real beat.")
-    perr, ratio = _probe_custom_chain(ctx, chain.strip())
+    chain, repairs = _repair_chain_options(chain.strip())
+    perr, ratio = _probe_custom_chain(ctx, chain)
     if perr:
         return "REJECTED: " + perr
     fx = dict(edl.get("effects") or {})
@@ -21655,6 +21725,9 @@ def add_custom_filter(ctx, chain, start=None, end=None, label=None,
                 "effect to the user; if the look is not what you meant, "
                 f"remove_custom_filter('{item['id']}') and write a better "
                 "chain.")
+        if repairs:
+            res += "\nREPAIRED the chain before writing it: " + \
+                "; ".join(repairs) + f". Written as: {chain}"
     return res
 
 
