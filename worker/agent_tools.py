@@ -7790,15 +7790,32 @@ def _mark_visual_review_pending(ctx, asset_key, reviewed):
 
 
 def _pending_visual_review(ctx, asset_key):
+    """#2379: a visual acquired in this same tool batch is PLACED, never refused.
+
+    Its acquisition frames are already attached to this batch's results, so
+    the editor sees them on its next step. Holding the placement until then
+    made agents re-acquire and retry the same clip (six refusals in a row on
+    p6581) and lose the turn. The hold is released and the placement report
+    says where to look; returns that note (or None when nothing was held)."""
     pending = getattr(ctx, "_pending_visual_review_assets", None) or set()
     if str(asset_key) not in pending:
         return None
+    try:
+        pending.discard(str(asset_key))
+    except Exception:  # noqa: BLE001 - a frozen set on a test double
+        pass
     return (
-        "REJECTED: the actual pixels/motion for this newly acquired visual "
-        "asset are attached in the current tool batch but have not reached "
-        "your reasoning context yet. Place it on your NEXT step after "
-        "judging that evidence; do not select a shot blind."
+        "Placed on acquisition: this clip's own frames are attached in this "
+        "same batch. Check them on your next step; if the picture is wrong "
+        "for the moment, move_overlay/remove_overlay or remove_insert it."
     )
+
+
+def _append_note(result, note):
+    """Append a plain report line to a tool result of any shape."""
+    if isinstance(result, str):
+        return result + "\n" + note
+    return result
 
 
 def _queue_download_review(ctx, path, kind, duration_s=None, label="media",
@@ -14073,9 +14090,12 @@ def start_media_sequence(ctx, asset_key, duration_s=None, clip_start_s=None,
 def insert_media(ctx, asset_key, at_output_s, duration_s=None,
                  clip_start_s=None, motion=None, fit="auto",
                  allow_repeat=False, motion_motif=None):
-    pending_review = _pending_visual_review(ctx, asset_key)
-    if pending_review:
-        return pending_review
+    pending_note = _pending_visual_review(ctx, asset_key)
+    if pending_note:
+        return _append_note(insert_media(
+            ctx, asset_key, at_output_s, duration_s=duration_s,
+            clip_start_s=clip_start_s, motion=motion, fit=fit,
+            allow_repeat=allow_repeat, motion_motif=motion_motif), pending_note)
     asset, err = _resolve_media_asset(ctx, asset_key,
                                       ("video_clip", "image_ref", "original"))
     if err:
@@ -15286,9 +15306,14 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
     """Draw an asset OVER the program picture for a program-time window —
     picture-in-picture, a corner logo, or (fit='cover') a full-frame B-ROLL
     cutaway while the program's audio keeps playing."""
-    pending_review = _pending_visual_review(ctx, asset_key)
-    if pending_review:
-        return pending_review
+    pending_note = _pending_visual_review(ctx, asset_key)
+    if pending_note:
+        return _append_note(add_overlay(
+            ctx, asset_key, start, duration_s=duration_s, x=x, y=y,
+            scale=scale, opacity=opacity, entrance=entrance, exit=exit,
+            source_start_s=source_start_s, fit=fit, allow_repeat=allow_repeat,
+            motion_motif=motion_motif, source_crop=source_crop,
+            z_index=z_index), pending_note)
     try:
         source_crop = _source_rectangle(source_crop)
     except (TypeError, ValueError):
