@@ -112,3 +112,46 @@ def test_recycle_retires_restarts_and_readmits(ctl, monkeypatch):
     for n in ("batch4", "batch2"):
         assert ("/admin/slot", {"name": n, "retiring": True}) in calls
         assert ("/admin/slot", {"name": n, "retiring": False}) in calls
+
+
+def test_waiting_call_presses_memory(ctl):
+    """#555 (5 Dec 2026): a call waiting for room lowers the threshold."""
+    slots = [_slot("agent1"), _slot("mcp1")]
+    mem = ctl.parse_slot_memory(STATS)
+    waiting = {"memory": {"available_gib": 9.0, "reserve_gib": 3.5},
+               "queue": {"depth": 1}, "slot_detail": slots}
+    assert ctl.memory_pressed(waiting)
+    assert ctl.recycle_candidates(waiting, mem, {}) == ["agent1"]
+    assert not ctl.memory_pressed(
+        {"memory": {"available_gib": 9.0, "reserve_gib": 3.5},
+         "queue": {"depth": 0}})
+    assert not ctl.memory_pressed({})
+
+
+def test_recycle_command_acts_only_under_pressure(ctl, monkeypatch):
+    """The 45 s ``recycle`` tick restarts nothing while memory is calm."""
+    calm = {"memory": {"available_gib": 9.0, "reserve_gib": 3.5},
+            "queue": {"depth": 0},
+            "slot_detail": [_slot("batch4"), _slot("batch2")]}
+    calls = []
+    monkeypatch.setattr(ctl, "config", lambda: {"slots": [
+        {"name": "batch4", "lane": "batch", "port": 1},
+        {"name": "batch2", "lane": "batch", "port": 2}]})
+    monkeypatch.setattr(ctl, "admission_state", lambda: calm)
+    monkeypatch.setattr(ctl, "slot_memory_gib",
+                        lambda: calls.append("stats") or
+                        ctl.parse_slot_memory(STATS))
+    monkeypatch.setattr(ctl, "slot_has_live_call", lambda name: False)
+    monkeypatch.setattr(ctl, "admin",
+                        lambda m, p, b=None: calls.append((p, b)) or {})
+    monkeypatch.setattr(ctl, "sh",
+                        lambda args, **kw: calls.append(tuple(args)))
+    monkeypatch.setattr(ctl, "wait_ready", lambda *a, **kw: True)
+    ctl.cmd_recycle()
+    assert calls == []
+    # Six analyses of one upload: the sixth waits for memory behind five
+    # idle batch slots that crept. The tick frees them at once.
+    calm["queue"] = {"depth": 1}
+    ctl.cmd_recycle()
+    assert ("docker", "restart", "-t", "20", "vbox-batch4") in calls
+    assert ("docker", "restart", "-t", "20", "vbox-batch2") in calls
