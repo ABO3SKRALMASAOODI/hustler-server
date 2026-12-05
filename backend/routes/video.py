@@ -172,6 +172,13 @@ _EDITOR_LOCK_STALE_S = int(os.getenv("STALE_AFTER_S", "120"))
 MAX_FORCED_RENDERS_PER_HOUR = int(os.getenv("MAX_FORCED_RENDERS_PER_HOUR", "4"))
 # Beacons accepted per user per hour (see client_event).
 MAX_CLIENT_EVENTS_PER_HOUR = int(os.getenv("MAX_CLIENT_EVENTS_PER_HOUR", "60"))
+# Rows the server writes itself (upload_started/upload_landed, MCP errors) are
+# one per real action, never a loop a page controls, so the browser's 60 an
+# hour must not apply to them: a customer sending 62 clips in an hour lost
+# every landing row after the 30th, and the intake paged each one as an upload
+# that "stopped without landing" (#401, 5 Dec: user 3702, asset 45568 landed
+# with no row). This is only a backstop against a runaway writer.
+MAX_SERVER_EVENTS_PER_HOUR = int(os.getenv("MAX_SERVER_EVENTS_PER_HOUR", "5000"))
 # How long one forensics insert may wait for a row lock (record_client_event).
 CLIENT_EVENT_LOCK_TIMEOUT_MS = 2000
 MESSAGES_PER_HOUR = int(os.getenv("MESSAGES_PER_HOUR", "20"))
@@ -8579,7 +8586,12 @@ def record_client_event(user_id, project_id, kind, asset_id=None, detail=None,
                              AND COALESCE(detail->>'origin', 'client') = %s
                              AND created_at > NOW() - INTERVAL '1 hour'""",
                         (int(user_id), str(origin or "client")[:40]))
-            if (cur.fetchone() or {}).get("n", 0) >= MAX_CLIENT_EVENTS_PER_HOUR:
+            cap = (MAX_CLIENT_EVENTS_PER_HOUR
+                   if str(origin or "client") == "client"
+                   else MAX_SERVER_EVENTS_PER_HOUR)
+            if (cur.fetchone() or {}).get("n", 0) >= cap:
+                print(f"[client_event] over {cap}/h for user {user_id} "
+                      f"({origin}): dropped {kind}", flush=True)
                 return False
             # An asset_id from the client is a claim, not a fact. Storing an
             # unverified one lets a forensics row point at another tenant's
