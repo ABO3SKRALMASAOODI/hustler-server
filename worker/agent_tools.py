@@ -15569,7 +15569,7 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
             scale=scale, opacity=opacity, entrance=entrance, exit=exit,
             source_start_s=source_start_s, fit=fit, allow_repeat=allow_repeat,
             motion_motif=motion_motif, source_crop=source_crop,
-            z_index=z_index), pending_note)
+            z_index=z_index, rect=rect), pending_note)
     try:
         source_crop = _source_rectangle(source_crop)
     except (TypeError, ValueError):
