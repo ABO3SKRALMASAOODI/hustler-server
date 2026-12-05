@@ -323,18 +323,74 @@ def _voiced_gaps(wav, words):
             cursor = max(cursor, min(end, round(word.t1 * rate)))
 
 
+# Whisper decodes a fixed 30 s window per call, however short the audio it is
+# given: a 0.4 s span costs a whole window. A long source with music or crowd
+# under the dialogue has thousands of short voiced spans in its gaps, and one
+# call each kept a 2.3-hour upload's index on the box CPU for hours (#555,
+# job 142365). Spans are packed into windows just under whisper's own, apart
+# by a pause, decoded once per window, and every word goes back to its span.
+RECOVERY_WINDOW_S = 28.0
+RECOVERY_PAUSE_S = 0.5
+
+
+def _packed_windows(spans, rate=16000):
+    """Group (audio, offset, start, end) spans into decode windows."""
+    pause = int(RECOVERY_PAUSE_S * rate)
+    limit = int(RECOVERY_WINDOW_S * rate)
+    batch, length = [], 0
+    for span in spans:
+        need = len(span[0]) + (pause if batch else 0)
+        if batch and length + need > limit:
+            yield batch
+            batch, length, need = [], 0, len(span[0])
+        batch.append(span)
+        length += need
+    if batch:
+        yield batch
+
+
+def _decode_window(batch, rate=16000):
+    """One whisper pass over packed spans -> [(word, offset, start, end, clip_end)]."""
+    import numpy as np
+    gap = np.zeros(int(RECOVERY_PAUSE_S * rate), dtype="float32")
+    parts, places, at = [], [], 0.0
+    for i, (audio, offset, start, end) in enumerate(batch):
+        if i:
+            parts.append(gap)
+            at += RECOVERY_PAUSE_S
+        clip = len(audio) / rate
+        places.append((at, at + clip, offset, start, end, clip))
+        parts.append(np.asarray(audio, dtype="float32"))
+        at += clip
+    source = parts[0] if len(parts) == 1 else np.concatenate(parts)
+    recovered, lang = _transcribe_whisper(source, presegmented=True)
+    half = RECOVERY_PAUSE_S / 2
+    out = []
+    for word in recovered:
+        mid = (word.t0 + word.t1) / 2
+        for p0, p1, offset, start, end, clip in places:
+            if p0 - half <= mid < p1 + half:
+                out.append((word.model_copy(update={
+                    "t0": max(0.0, word.t0 - p0), "t1": min(clip, word.t1 - p0)}),
+                    offset, start, end, clip))
+                break
+    return out, lang
+
+
 def _recover_missing_dialogue(wav_path, words, lang, warnings):
     """Decode untranscribed voiced passages, keeping primary words and diarization intact."""
     import wave
     additions = []
+    began, spans, windows = time.monotonic(), 0, 0
     try:
         with wave.open(str(wav_path), "rb") as wav:
             if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
                 return words, lang
-            for audio, offset, start, end in _voiced_gaps(wav, words):
-                recovered, recovered_lang = _transcribe_whisper(audio, presegmented=True)
-                clip_end = len(audio) / 16000
-                for word in recovered:
+            for batch in _packed_windows(_voiced_gaps(wav, words)):
+                spans += len(batch)
+                windows += 1
+                recovered, recovered_lang = _decode_window(batch)
+                for word, offset, start, end, clip_end in recovered:
                     t0 = round(offset + max(0.0, word.t0), 3)
                     t1 = round(offset + min(clip_end, word.t1), 3)
                     if t1 > t0 and start <= (t0 + t1) / 2 < end:
@@ -343,6 +399,10 @@ def _recover_missing_dialogue(wav_path, words, lang, warnings):
                     lang = recovered_lang
     except Exception as exc:
         print(f"[transcribe] missing-dialogue recovery: {type(exc).__name__}", flush=True)
+    if spans:
+        print(f"[transcribe] missing-dialogue recovery: {spans} voiced span(s) in "
+              f"{windows} window(s), {len(additions)} word(s), "
+              f"{time.monotonic() - began:.0f}s", flush=True)
     if additions:
         if warnings is not None:
             warnings.append(f"Recovered {len(additions)} words from speech in gaps in the original transcript.")
