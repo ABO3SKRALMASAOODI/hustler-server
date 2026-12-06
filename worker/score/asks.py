@@ -410,7 +410,61 @@ def _call(ctx, name, schema, system, content, max_tokens=4000, model=None):
     value = json.loads(calls[0].function.arguments)
     if not isinstance(value, dict):
         raise ValueError(f"{name}: not an object")
+    value, cut = repair_strings(value, schema_keys(schema))
+    if cut:
+        print(f"[asks] {name}: cut {cut} serialisation tail(s) the model left in its text", flush=True)
     return value, {"usd": round(usd, 6), "s": round(time.monotonic() - t0, 2), "model": model}
+
+
+# #1881 (p6375, p6582, p6587): the model sometimes ends a string value with the next key of its own
+# answer re-serialised inside it ("...from the numbers.','line':'x", "...clearer.','",
+# "...the full speech.','full_length':false}]"), and that text went to the customer under the reply.
+# The tail is cut where it starts: a closing quote, a comma, an opening quote, then nothing, blank
+# space or one of this schema's own keys. A format repair on the model's answer; it never reads
+# what the customer asked.
+def schema_keys(schema):
+    keys = set()
+
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in (node.get("properties") or {}).items():
+                keys.add(k)
+                walk(v)
+            walk(node.get("items"))
+            for v in node.values():
+                if isinstance(v, (dict, list)) and v is not node.get("properties"):
+                    walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+    walk(schema)
+    return keys
+
+
+def _tail_re(keys):
+    import re
+    names = "|".join(re.escape(k) for k in sorted(keys, key=len, reverse=True)) or "(?!)"
+    return re.compile(r"""\s*['"]\s*,\s*['"]?\s*(?:(?:\\n|\s)*|(?:""" + names + r""")\s*['"]?\s*:.*)$""", re.S)
+
+
+def repair_strings(value, keys):
+    """``value`` with each string's serialisation tail cut; (value, how many were cut)."""
+    rx = _tail_re(keys)
+    cut = [0]
+
+    def fix(v):
+        if isinstance(v, str):
+            m = rx.search(v)
+            if m and m.start() > 0:
+                cut[0] += 1
+                return v[:m.start()].rstrip()
+            return v
+        if isinstance(v, dict):
+            return {k: fix(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [fix(x) for x in v]
+        return v
+    return fix(value), cut[0]
 
 
 # ------------------------------------------------------------------ the ledger
