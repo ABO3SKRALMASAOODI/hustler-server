@@ -13721,7 +13721,7 @@ def _subsumed_by(old, new):
 
 
 def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
-                 fill="text", regions=None):
+                 fill="text", regions=None, object=None):
     """Repaint rectangle(s) out of the source pixels — several marks in ONE
     repaint pass when `regions` is used.
 
@@ -13741,6 +13741,16 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
     if regions is not None and not isinstance(regions, (list, tuple)):
         return ("REJECTED: regions must be a list of "
                 "{x, y, w, h, fill?, start?, end?} objects.")
+    located = ""
+    name = " ".join(str(object or "").split())
+    if name and not regions and None in (x, y, w, h):
+        # #2470: the named object is located on sampled frames and tracked, and
+        # those boxes are the regions (never a guess by eye).
+        found, located = _locate_for_erase(ctx, name, start, end)
+        if not found:
+            return located
+        regions = found
+        start = end = None
     edl = ctx.latest_edl()["json"]
     existing = [dict(r) for r in
                 ((edl.get("source_clean") or {}).get("regions") or [])]
@@ -13806,12 +13816,52 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
                        "time; it already contains every rectangle.")
         if face_line and isinstance(result, str) and result.startswith("EDL v"):
             result += "\n" + face_line
+        if located and isinstance(result, str) and result.startswith("EDL v"):
+            result += "\n" + located
         return result
     except ValueError as e:
         return f"REJECTED: {e}"
     except Exception as e:
         return (f"The repaint failed ({str(e)[:180]}). Nothing changed — do "
                 "NOT claim anything was removed.")
+
+
+def _locate_for_erase(ctx, name, start=None, end=None):
+    """(regions, note) for erase_region(object=...): the object's tracked boxes
+    over the window (source seconds; the whole upload when none is given)."""
+    import object_locate
+    try:
+        s = 0.0 if start is None else max(0.0, float(start))
+        e = float(ctx.duration) if end is None else min(float(ctx.duration), float(end))
+    except (TypeError, ValueError):
+        s, e = 0.0, float(ctx.duration)
+    if e <= s:
+        s, e = 0.0, float(ctx.duration)
+    try:
+        src = ctx.proxy_path()
+    except Exception:  # noqa: BLE001 - the original is the same picture
+        src = _original_local(ctx)
+    try:
+        regions, rep = object_locate.locate(src, name, s, e, ctx.workdir)
+    except Exception as exc:  # noqa: BLE001 - said, nothing written
+        return [], (f"Could not look for '{name}' on the footage ({str(exc)[:160]}). Nothing "
+                    "changed. Pass its rectangle (x, y, w, h) or look_at the frames.")
+    n = len(rep.get("times") or [])
+    if not regions:
+        how = ("the vision model did not answer" if not rep.get("looked") else
+               f"it is not visible on any of the {n} frames sampled between {s:.1f} and "
+               f"{e:.1f} s")
+        return [], (f"Looked for '{name}' to erase it: {how}. Nothing changed. Look at the "
+                    "frames (look_at) and pass its rectangle (x, y, w, h), or a narrower "
+                    "start/end where it shows.")
+    seen = sum(r.pop("seen", 0) for r in regions)
+    where = "; ".join(f"x {r['x']:.3f}-{r['x'] + r['w']:.3f}, y {r['y']:.3f}-"
+                      f"{r['y'] + r['h']:.3f} over {r['start']:g}-{r['end']:g} s"
+                      for r in regions)
+    return regions, (f"LOCATED '{name}' on {seen} of {n} frames sampled {s:.1f}-{e:.1f} s and "
+                     f"erased its tracked box{'es' if len(regions) > 1 else ''} with "
+                     f"fill='box': {where}. The measurement above reads inside the object's "
+                     "own box.")
 
 
 def _kept_seconds(edl):
@@ -34425,7 +34475,11 @@ TOOLS = {
                      "behind them; best for captions/handles) or 'box' "
                      "(repaints the whole rectangle; use for an OBJECT or a "
                      "solid graphic). start/end (SOURCE seconds) limit it to "
-                     "a window; omit both for the whole video. Reconstruction "
+                     "a window; omit both for the whole video. To remove a "
+                     "NAMED thing ('the sticker', 'the logo', 'the man in "
+                     "red') pass object='<what the user named>' instead of a "
+                     "rectangle: it is located on sampled frames, tracked, "
+                     "and its own boxes are erased. Reconstruction "
                      "is excellent for thin text and for anything on a steady "
                      "shot; a large object on a moving, detailed background "
                      "can leave a soft patch — the result is measured and "
@@ -34436,6 +34490,7 @@ TOOLS = {
                       "start": {"type": "number"},
                       "end": {"type": "number"},
                       "fill": {"type": "string", "enum": ["text", "box"]},
+                      "object": {"type": "string"},
                       "regions": {"type": "array", "items": {
                           "type": "object", "properties": {
                               "x": {"type": "number"},

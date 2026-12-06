@@ -1,0 +1,5 @@
+{
+  "wave": "quality/object-erase-1206",
+  "core_growth_bytes": 27,
+  "doc": "#2470 (p6594): erase_region object='<what the user named>' locates the named object on sampled frames and erases its tracked boxes (the property \"object\":{\"type\":\"string\"}, 27 bytes)"
+}
