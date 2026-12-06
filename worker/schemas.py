@@ -1523,6 +1523,21 @@ class StylizeItem(BaseModel):
     end: Optional[float] = None
     intensity: Optional[float] = None      # None = the kind's default (0.5)
     motion_motif: Optional[MotionMotif] = None
+    # stabilize only (#2469): "vidstab" renders from a two-pass steadied copy
+    # of the source (steady_source.py) smoothed over smoothing_s seconds on
+    # each side; None is the older in-graph deshake pass.
+    method: Optional[Literal["deshake", "vidstab"]] = None
+    smoothing_s: Optional[float] = None
+
+    @model_serializer(mode="wrap")
+    def _drop_unset_stabilize(self, handler):
+        # an entry without them dumps as it always did (no new null keys in
+        # every stored stylize item, so version diffs see no change)
+        d = handler(self)
+        for k in ("method", "smoothing_s"):
+            if d.get(k) is None:
+                d.pop(k, None)
+        return d
 
 
 # ── Custom filter chains (round 96) ─────────────────────────────────────────

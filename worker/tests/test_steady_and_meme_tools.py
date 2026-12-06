@@ -79,7 +79,7 @@ def test_stabilize_video_writes_the_pass_and_measures_less_jitter(tmp_path):
     assert [s["kind"] for s in sts] == ["stabilize"]
     import re
     b, a = (float(x) for x in re.search(
-        r"jitter ([0-9.]+) px per frame before, ([0-9.]+) px after",
+        r"camera shake ([0-9.]+) px per frame before, ([0-9.]+) px after",
         out).groups())
     assert b > 5 and a < b / 2, out
     again = steady_tools.stabilize_video(ctx, 0.8)
@@ -105,7 +105,7 @@ def test_stabilize_video_writes_the_pass_on_still_footage_too(tmp_path):
 
 def _before_px(out):
     import re
-    m = re.search(r"jitter ([0-9.]+) px per frame before", out)
+    m = re.search(r"camera shake ([0-9.]+) px per frame before", out)
     assert m, out
     return float(m.group(1))
 
@@ -146,7 +146,9 @@ def test_jitter_along_the_long_axis_counts_in_full(tmp_path):
         check=True)
     ctx = _Ctx(str(tmp_path), src, duration=4.0)
     out = steady_tools.stabilize_video(ctx, 0.5)
-    assert 42 < _before_px(out) < 54, out
+    import re
+    m = re.search(r"total frame-to-frame movement ([0-9.]+) ->", out)
+    assert m and 42 < float(m.group(1)) < 54, out
 
 
 def test_find_meme_ranks_short_clips_and_hands_over_the_insert(monkeypatch):

@@ -56,6 +56,7 @@ import plate
 import screening
 import sheets
 import stitch
+import steady_source
 import storage
 import timeline as timeline_mod
 import travel
@@ -90,6 +91,9 @@ HOLD_TONE_FADE_S = 0.05
 HOLD_DIM_EASE_S = 0.3
 _RENDER_DETAIL = ContextVar("render_detail", default=None)
 _RENDER_JOB_TYPE = ContextVar("render_job_type", default=None)
+# True while a render reads the two-pass steadied copy of its source (#2469):
+# the stabilize stylize is then already in the picture.
+_STEADY_SOURCE = ContextVar("steady_source", default=False)
 CANVAS_MAX_DIRECT_INPUTS = 8
 
 
@@ -6415,6 +6419,10 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             parts.append(f"[{vlabel}]{zp}[{out_lab}]")
             _pm_chain(zp, f"sk{si}")
         elif kind == "stabilize":
+            if styl.get("method") == "vidstab" and _STEADY_SOURCE.get():
+                # #2469: the two-pass stabilizer already steadied the source
+                # this render reads (steady_source.materialize).
+                continue
             # deshake performs temporal block matching and has no timeline
             # `enable`; schema/tool validation therefore make it whole-video
             # only instead of silently pretending a window works. `mirror`
@@ -11379,6 +11387,25 @@ def _run_render_job(worker_db, job):
             raise dbx.JobLeaseLost(
                 "job was cancelled or handed to another worker")
         _mark("download_s")
+        _STEADY_SOURCE.set(False)
+        _steady = steady_source.edl_pass(edl_row["json"]) if src_local \
+            else None
+        if _steady and steady_source.available():
+            # #2469: render from the two-pass steadied copy of the source
+            # (made once per source and smoothing, stored by content key).
+            try:
+                src_local = steady_source.materialize(
+                    src_local, (src_asset or {}).get("storage_key"),
+                    _steady["smoothing_s"], workdir,
+                    final=(variant != "preview"), storage=storage,
+                    log=lambda m: print(f"[render {job_id}] {m}",
+                                        flush=True))
+                _STEADY_SOURCE.set(True)
+            except Exception as se:  # noqa: BLE001 - deshake this render
+                print(f"[render {job_id}] two-pass stabilizer failed "
+                      f"({str(se)[:200]}); this render steadies with the "
+                      "in-graph deshake pass", flush=True)
+            _mark("steady_s")
 
         out_local = os.path.join(workdir, f"{asset_variant}_v{version}.mp4")
 
@@ -12266,6 +12293,7 @@ def _run_render_job(worker_db, job):
         artifact_uploads.close()
         timings.update(detail)
         _RENDER_DETAIL.reset(detail_token)
+        _STEADY_SOURCE.set(False)
         motion_layer.stop_collecting(motion_token)
         fxgraph.stop_collecting(fx_token)
         matte_track.RENDER_LAUNCH.reset(launch_token)

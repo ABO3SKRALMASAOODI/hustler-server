@@ -35,8 +35,12 @@ def _footage(ctx):
         return agent_tools._original_local(ctx)
 
 
-def _frames(path, start, dur, vf=None, size=PROBE_SIZE):
-    chain = (vf + "," if vf else "") + f"scale={size}:{size},format=gray"
+def _frames(path, start, dur, vf=None, size=PROBE_SIZE, pre=""):
+    """Grey probe frames of ``dur`` s from ``start``, through ``vf`` first.
+    ``pre`` (steady_source.rate_vf) brings a faster clip to the 60 fps the
+    proxy and the steadied copy have, before anything measures it."""
+    chain = pre + (vf + "," if vf else "") + \
+        f"scale={size}:{size},format=gray"
     r = subprocess.run(
         ["ffmpeg", "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-t",
          f"{dur:.3f}", "-i", path, "-vf", chain, "-an", "-f", "rawvideo",
@@ -58,17 +62,25 @@ def _subpixel(c, i, n):
 MOVING_PX = 2.0         # 1080p px: a step that moved more than this
 
 
-def jitter(frames, sx=1.0, sy=1.0):
+def jitter(frames, sx=1.0, sy=1.0, fps=None):
     """Mean global frame-to-frame shift and the share of steps that moved
     more than MOVING_PX (phase correlation, sub-pixel). The probe squashes
     the frame to a square, so a horizontal step is scaled by ``sx`` and a
     vertical one by ``sy`` (pixels of the measured frame per probe pixel,
-    each axis on its own)."""
+    each axis on its own).
+
+    ``shake_px`` is the part of each step that is SHAKE: the step minus the
+    camera's intended motion around it (the steps' mean over a fifth of a
+    second). A steady pan or a walk's glide moves every frame by about the
+    same amount and reads 0 shake; a wobble reads in full. Stabilizing
+    removes shake and keeps intended motion, so this is the number it is
+    judged by."""
     if len(frames) < 3:
         return None
     size = frames.shape[1]
     win = np.outer(np.hanning(size), np.hanning(size)).astype(np.float32)
     shifts = []
+    steps = []
     prev = np.fft.fft2((frames[0] - frames[0].mean()) * win)
     for f in frames[1:]:
         cur = np.fft.fft2((f - f.mean()) * win)
@@ -83,9 +95,22 @@ def jitter(frames, sx=1.0, sy=1.0):
         if dx > size / 2:
             dx -= size
         shifts.append(float(np.hypot(dx * sx, dy * sy)))
+        steps.append((dx * sx, dy * sy))
         prev = cur
     s = np.array(shifts)
+    st = np.array(steps)
+    k = max(3, int(round((fps or 25.0) / 5.0)) | 1)
+    if len(st) >= k:
+        ker = np.ones(k) / k
+        pad = k // 2
+        trend = np.stack([np.convolve(np.pad(st[:, i], pad, mode="edge"),
+                                      ker, mode="valid") for i in (0, 1)],
+                         axis=1)
+        shake = float(np.hypot(*(st - trend).T).mean())
+    else:
+        shake = float(s.mean())
     return {"mean_px": round(float(s.mean()), 3),
+            "shake_px": round(shake, 3),
             "moving_share": round(float((s > MOVING_PX).mean()), 3)}
 
 
@@ -128,18 +153,60 @@ def measure(path, start, dur, intensity, sx=1.0, sy=1.0):
 
 
 TRY_STRENGTHS = (0.3, 0.5, 0.8)
+VIDSTAB_STRENGTHS = (0.2, 0.5, 1.0)
+
+
+def _rate(ctx, path):
+    v = ((getattr(ctx, "index", None) or {}).get("video") or {})
+    try:
+        f = float(v.get("fps") or 0.0)
+    except (TypeError, ValueError):
+        f = 0.0
+    if f <= 0:
+        import steady_source
+        f = steady_source.frame_rate(path)
+    return f
+
+
+def _vidstab_reads(path, start, span, strengths, sx, sy, fps, pre, workdir):
+    """{strength: jitter} of the two-pass stabilizer on the window: pass one
+    once, pass two at each strength's smoothing, measured on its frames."""
+    import os
+    import tempfile
+    import steady_source
+    out = {}
+    d = tempfile.mkdtemp(prefix="steady_", dir=workdir or None)
+    try:
+        trf = os.path.join(d, "w.trf")
+        steady_source.detect(path, trf, seek=start, dur=span, timeout=300,
+                             pre=pre)
+        for inten in strengths:
+            sm = steady_source.smoothing_frames(
+                steady_source.smoothing_seconds(inten), fps)
+            j = jitter(_frames(path, start, span,
+                               steady_source.transform_vf(trf, sm),
+                               pre=pre), sx, sy, fps)
+            if j:
+                out[inten] = j
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+    return out
 
 
 def stabilize_video(ctx, strength=None):
     """WRITE: the whole-video stabilize pass, measured.
 
     The pass is always written: the customer asked for it. The camera's
-    jitter is measured on windows spread over the whole footage; on the
-    shakiest one the asked strength (0.5 by default) is measured through the
-    render's own chain, and when it does not lower the jitter the other
-    strengths are measured too and the one that steadies most is written.
+    shake is measured on windows spread over the whole footage. On the
+    shakiest one the two-pass stabilizer (steady_source: the camera path of
+    every frame, smoothed, each frame moved onto it) is measured at the
+    asked strength and at light, medium and strong smoothing, and the one
+    that leaves the least shake is written. Where this ffmpeg has no
+    libvidstab the in-graph deshake pass is measured and written instead.
     The result reports the numbers as measured."""
     import agent_tools
+    import steady_source
     if not getattr(ctx, "has_main_video", False):
         return ("This project is a canvas of pictures and clips with no main "
                 "footage; there is no camera to steady.")
@@ -153,72 +220,96 @@ def stabilize_video(ctx, strength=None):
     span = min(PROBE_S, dur or PROBE_S)
     path = _footage(ctx)
     sx, sy = _scale(ctx, path)
+    pre = steady_source.rate_vf(_rate(ctx, path))
+    fps = min(_rate(ctx, path), steady_source.MAX_FPS)
     err = None
     reads = []
     for st in probe_starts(dur, span):
         try:
-            j = jitter(_frames(path, st, span), sx, sy)
+            j = jitter(_frames(path, st, span, pre=pre), sx, sy, fps)
         except Exception as e:  # noqa: BLE001 - the other windows measure
             err = str(e)[:160]
             continue
         if j:
             reads.append((st, j))
-    start, before = max(reads, key=lambda r: r[1]["mean_px"]) if reads \
+    start, before = max(reads, key=lambda r: r[1]["shake_px"]) if reads \
         else (None, None)
     results = {}
-    best = None
-    if before:
+    method = "deshake"
+    if before and steady_source.available():
+        try:
+            results = _vidstab_reads(
+                path, start, span,
+                [first] + [x for x in VIDSTAB_STRENGTHS if x != first],
+                sx, sy, fps, pre, getattr(ctx, "workdir", None))
+            method = "vidstab" if results else "deshake"
+        except Exception as e:  # noqa: BLE001 - deshake is measured instead
+            err = "two-pass stabilizer: " + str(e)[:140]
+            results = {}
+    if before and not results:
+        method = "deshake"
         for inten in [first] + [x for x in TRY_STRENGTHS if x != first]:
             try:
                 after = jitter(_frames(path, start, span,
-                                       _stabilize_chain(inten)), sx, sy)
+                                       _stabilize_chain(inten), pre=pre),
+                               sx, sy, fps)
             except Exception as e:  # noqa: BLE001 - next strength
                 err = str(e)[:160]
                 continue
-            if not after:
-                continue
-            results[inten] = after
-            if best is None or after["mean_px"] < results[best]["mean_px"]:
-                best = inten
-            if inten == first and after["mean_px"] < before["mean_px"]:
-                break
-    # a strength that does not lower the jitter is no better than the asked
-    # one: the asked one is written
-    inten = best if best is not None and \
-        results[best]["mean_px"] < before["mean_px"] else first
-    out = _write_pass(ctx, agent_tools, inten)
+            if after:
+                results[inten] = after
+    best = min(results, key=lambda k: (results[k]["shake_px"],
+                                       k != first)) if results else None
+    # the asked strength stays when it is within 10% of the best one
+    if best is not None and first in results and \
+            results[first]["shake_px"] <= results[best]["shake_px"] * 1.1:
+        best = first
+    inten = best if best is not None else first
+    if not steady_source.available():
+        method = "deshake"
+    out = _write_pass(ctx, agent_tools, inten, method)
     if not (out.startswith("EDL v") or out.startswith("NO CHANGE")):
         return out
     if not before or inten not in results:
-        return (out + "\nThe pass is on the whole video; its jitter could "
+        return (out + "\nThe pass is on the whole video; its shake could "
                 f"not be measured here ({err or 'too few frames'}).")
-    b, a = before["mean_px"], results[inten]["mean_px"]
+    b, a = before, results[inten]
     where = (f"{span:g} s from {start:.1f} s, the shakiest of "
              f"{len(reads)} stretch{'es' if len(reads) != 1 else ''} "
              "measured across the footage" if len(reads) > 1 else
              f"{span:g} s of the footage from {start:.1f} s")
-    note = (f"\nMeasured on {where}: camera jitter {b:.2f} px per frame "
-            f"before, {a:.2f} px after (1080p scale; frames moving > "
-            f"{MOVING_PX:g} px: {before['moving_share'] * 100:.0f}% -> "
-            f"{results[inten]['moving_share'] * 100:.0f}%), strength "
-            f"{inten:g}.")
+    how = ("two-pass stabilizer (each frame's camera motion measured, the "
+           "path smoothed over "
+           f"{steady_source.smoothing_seconds(inten):g} s each side, every "
+           "frame moved onto it, zoomed in just enough to hide the edges)"
+           if method == "vidstab" else "deshake pass")
+    note = (f"\nMeasured on {where} with the {how}: camera shake "
+            f"{b['shake_px']:.2f} px per frame before, {a['shake_px']:.2f} "
+            f"px after; total frame-to-frame movement {b['mean_px']:.2f} -> "
+            f"{a['mean_px']:.2f} px (1080p scale; frames moving > "
+            f"{MOVING_PX:g} px: {b['moving_share'] * 100:.0f}% -> "
+            f"{a['moving_share'] * 100:.0f}%), strength {inten:g}.")
     if len(reads) > 1:
-        note += (" Jitter by stretch: " + ", ".join(
-            f"{st:.0f} s {j['mean_px']:.2f} px" for st, j in reads) + ".")
-    if asked is not None and inten != asked and asked in results:
-        note += (f" Strength {asked:g} measured "
-                 f"{results[asked]['mean_px']:.2f} px, so {inten:g} was "
-                 "written.")
-    if b < 0.3:
+        note += (" Shake by stretch: " + ", ".join(
+            f"{st:.0f} s {j['shake_px']:.2f} px" for st, j in reads) + ".")
+    others = [k for k in results if k != inten]
+    if others:
+        note += (" Also measured: " + ", ".join(
+            f"strength {k:g} {results[k]['shake_px']:.2f} px"
+            for k in sorted(others)) + ".")
+    if b["shake_px"] < 0.3:
         note += (" The camera holds nearly still in every stretch measured; "
                  "the pass keeps it so.")
-    elif a >= b:
-        note += (" The pass did not lower the jitter measured here: this "
-                 "movement looks like a pan, a walk, a whip or rolling "
-                 "shutter rather than handheld wobble, which deshake does "
-                 "not steady. Tell the user exactly that.")
-    return (out + note + " Deshake smooths handheld wobble; a whip pan, a "
-            "walk or rolling shutter stays.")
+    elif a["shake_px"] >= b["shake_px"]:
+        note += (" No strength lowered the shake measured here: the camera "
+                 "moves smoothly already (a pan or a glide), which the pass "
+                 "keeps. Tell the user exactly that.")
+    elif method == "vidstab":
+        note += (" Intended moves (a pan, a walk's direction) are kept and "
+                 "the shake around them removed. Every render now reads the "
+                 "steadied footage; the first render after this makes it "
+                 "once, which takes about as long as the clip plays.")
+    return out + note
 
 
 def _stabilize_chain(inten):
@@ -226,18 +317,32 @@ def _stabilize_chain(inten):
     return renderer.stabilize_filter(inten)
 
 
-def _write_pass(ctx, agent_tools, inten):
+def _write_pass(ctx, agent_tools, inten, method="deshake"):
+    import steady_source
     edl = dict(ctx.latest_edl()["json"])
     fx = dict(edl.get("effects") or {})
     sts = [dict(s) for s in fx.get("stylize") or [] if isinstance(s, dict)]
     old = next((s for s in sts if s.get("kind") == "stabilize"), None)
-    if old is None:
+    if old is None and method != "vidstab":
         return agent_tools.add_stylize(ctx, "stabilize", None, None, inten)
-    # one pass: a second deshake on the first one's output only softens
+    if old is None:
+        ids = {s.get("id") for s in sts}
+        n = 1
+        while f"st{n}" in ids:
+            n += 1
+        old = {"id": f"st{n}", "kind": "stabilize"}
+        sts.append(old)
+    # one pass: a second stabilize on the first one's output only softens
     old["intensity"] = round(inten, 3)
+    if method == "vidstab":
+        old["method"] = "vidstab"
+        old["smoothing_s"] = steady_source.smoothing_seconds(inten)
+    else:
+        old.pop("method", None)
+        old.pop("smoothing_s", None)
     fx["stylize"] = sts
     edl["effects"] = fx
-    out = ctx.write_edl(edl, f"stabilize pass strength {inten:g} "
+    out = ctx.write_edl(edl, f"stabilize pass ({method}) strength {inten:g} "
                              f"[{old.get('id')}]")
     return out
 
@@ -281,14 +386,14 @@ def find_meme(ctx, query):
 TOOL_SPECS = {
     "stabilize_video": (
         stabilize_video,
-        "Remove camera shake: a whole-video stabilize pass (deshake), "
-        "measured across the footage. The result reports the camera's "
-        "frame-to-frame jitter before and after the pass on the shakiest "
-        "stretch, so say the numbers; a strength that does not steady it "
-        "is replaced by one that does. strength 0.05-1 (default 0.5). "
-        "Smooths handheld "
-        "wobble; a whip pan, a walk or rolling shutter stays. One pass per "
-        "edit (a new call replaces it).",
+        "Remove camera shake: a whole-video two-pass stabilizer (the "
+        "camera path measured on every frame, smoothed, each frame moved "
+        "onto it), steadies handheld and walking footage while keeping "
+        "intended pans. The result reports the measured shake before and "
+        "after on the shakiest stretch, so say the numbers; the strength "
+        "that leaves the least shake is written. strength 0.05-1 (default "
+        "0.5: about 0.9 s of smoothing). One pass per edit (a new call "
+        "replaces it).",
         {"strength": {"type": "number"}}),
     "find_meme": (
         find_meme,
@@ -315,8 +420,8 @@ DISABLED = {"find_meme": _footage_off}
 
 COMPACT = {
     "stabilize_video": (
-        "Camera shake: whole-video stabilize pass; reports measured jitter "
-        "before/after. strength 0.05-1."),
+        "Camera shake: whole-video two-pass stabilizer; reports measured "
+        "shake before/after. strength 0.05-1."),
     "find_meme": (
         "Meme/reaction clips by name ('surprised pikachu', 'slow clap'), "
         "shortest first with thumbnails; then fetch_url as clip and insert "
