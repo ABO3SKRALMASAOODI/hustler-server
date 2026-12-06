@@ -37,6 +37,11 @@ MAX_PASSES = 3
 # codec overs; the pass gives up and keeps the best file it has.
 FLOOR_LIMIT_DBFS = -12.0
 MEASURE_TIMEOUT_S = 300
+# When the limiter passes cannot pull the encode under the ceiling (p6602,
+# job 142735, 5 Dec 2026: three passes all stayed at -0.9 dBTP and the
+# preview failed twice), a plain gain trim by the measured excess lowers the
+# true peak with it: the codec's overshoot scales with the level it rides on.
+TRIM_PASSES = 3
 
 _TP_RE = re.compile(r"True peak:\s*\n\s*Peak:\s*(-?[0-9.]+|-inf)\s*dBFS")
 
@@ -86,6 +91,18 @@ def _reencode(src, dst, limit_dbfs, bitrate, timeout):
     cmd = ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
            "-i", src, "-map", "0:v?", "-map", "0:a:0",
            "-c:v", "copy", "-af", limiter_chain(limit_dbfs),
+           "-c:a", "aac", "-b:a", bitrate,
+           "-movflags", "+faststart", dst]
+    subprocess.run(cmd, capture_output=True, timeout=timeout, check=True)
+
+
+def _trim(src, dst, gain_db, bitrate, timeout):
+    """Re-encode the sound at a constant gain (picture stream-copied)."""
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
+           "-i", src, "-map", "0:v?", "-map", "0:a:0",
+           "-c:v", "copy", "-af",
+           f"volume={float(gain_db):.3f}dB,"
+           "aformat=sample_fmts=fltp:channel_layouts=stereo",
            "-c:a", "aac", "-b:a", bitrate,
            "-movflags", "+faststart", dst]
     subprocess.run(cmd, capture_output=True, timeout=timeout, check=True)
@@ -154,6 +171,41 @@ def guard(path, bitrate="192k", workdir=None, ceiling=CEILING_DBTP,
                 break
     except Exception as exc:  # noqa: BLE001 — never fail the render
         report["error"] = str(exc)[:160]
+    if best_tp > ceiling and math.isfinite(best_tp):
+        # The limiter could not absorb the codec's overshoot: trim the
+        # level by the measured excess, from the best file so far.
+        trim_total = 0.0
+        try:
+            for k in range(1, TRIM_PASSES + 1):
+                gain = min(-0.1, float(target) - best_tp)
+                src = best_path or path
+                out = os.path.join(workdir, f"tp_guard_trim_{k}.mp4")
+                _trim(src, out, gain, bitrate, timeout)
+                dur = _duration(out)
+                if base_dur and dur and abs(dur - base_dur) > 0.1:
+                    os.remove(out)
+                    break
+                tp = read_peak(out)
+                if tp is None:
+                    os.remove(out)
+                    break
+                report["passes"] += 1
+                if tp < best_tp:
+                    if best_path:
+                        os.remove(best_path)
+                    best_path, best_tp = out, tp
+                    trim_total += gain
+                    report["trim_db"] = round(trim_total, 2)
+                    # The level the next master pass must stay under.
+                    report["limit_dbfs"] = round(
+                        (report["limit_dbfs"] if report["limit_dbfs"]
+                         is not None else RENDER_LIMIT_DBFS) + gain, 2)
+                else:
+                    os.remove(out)
+                if best_tp <= ceiling:
+                    break
+        except Exception as exc:  # noqa: BLE001 — never fail the render
+            report["error"] = str(exc)[:160]
     if best_path:
         shutil.move(best_path, path)
         report["tp"] = _round(best_tp)
