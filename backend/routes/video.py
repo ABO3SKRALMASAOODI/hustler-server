@@ -2669,10 +2669,14 @@ def relay_upload_part_route(project_id):
             upload_id=(request.args.get("upload_id") or "").strip())
         if not claims:
             return jsonify({"error": "This upload's handoff has expired"}), 401
-        out = relay_upload_part(user_id=claims["u"], project_id=project_id)
+        out = relay_upload_part(user_id=claims["u"], project_id=project_id,
+                                skip_stored=True)
         status = out[1] if isinstance(out, tuple) else out.status_code
         part = request.args.get("part_number") or "0"
-        if status == 200 and part.isdigit() and int(part) % \
+        resp = out[0] if isinstance(out, tuple) else out
+        already = status == 200 and bool((resp.get_json(silent=True) or {})
+                                         .get("already_stored"))
+        if status == 200 and not already and part.isdigit() and int(part) % \
                 upload_handoff.BEAT_EVERY_PARTS == 0:
             # Its sign of life for the intake, as a page's beat is.
             record_client_event(claims["u"], project_id, "upload_progress",
@@ -2690,7 +2694,7 @@ def _relay_upload_part_signed_in(user_id, project_id):
     return relay_upload_part(user_id, project_id)
 
 
-def relay_upload_part(user_id, project_id):
+def relay_upload_part(user_id, project_id, skip_stored=False):
     """One part of a multipart upload, through our servers.
 
     For a browser that cannot reach the storage host at all (no HTTP status
@@ -2723,6 +2727,18 @@ def relay_upload_part(user_id, project_id):
     if landed:
         return _relay_part_landed(user_id, project_id, part_number, landed,
                                   "before")
+    if skip_stored:
+        # P0 #401 (6 Dec 2026): a stale Background Fetch re-sending parts the
+        # page already put in storage halved a phone's upload speed. A part
+        # storage holds at this size is answered at once, its body unread,
+        # and the connection closed so the sender stops sending it.
+        held = storage.stored_part(key, upload_id, part_number)
+        if held and held["etag"] and (request.content_length is None
+                                      or held["size"] == request.content_length):
+            resp = jsonify({"ok": True, "part_number": part_number,
+                            "etag": held["etag"], "already_stored": True})
+            resp.headers["Connection"] = "close"
+            return resp
     try:
         etag = storage.relay_part(key, upload_id, part_number, request.stream,
                                   declared_bytes=request.content_length)

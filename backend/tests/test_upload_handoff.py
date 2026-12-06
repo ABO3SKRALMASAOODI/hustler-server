@@ -248,3 +248,42 @@ def test_a_phone_screen_recording_of_5_gb_can_be_handed_off(monkeypatch):
     assert out["handoff_max_bytes"] >= 5127679342 - 315080704
     monkeypatch.setenv("UPLOAD_HANDOFF_MAX_BYTES", "nonsense")
     assert upload_handoff.max_bytes() == upload_handoff.DEFAULT_MAX_BYTES
+
+
+def test_a_stale_handoff_resending_a_stored_part_is_answered_unread(routes, s3):
+    """P0 #401 (6 Dec 2026, p6619): a phone's stale Background Fetch woke and
+    re-sent parts the page had already stored over the same slow link. Such a
+    part is answered with storage's own ETag before its body is read, the
+    connection closes, nothing is written again and no false beat is made."""
+    call, events, *_ = routes
+    nbytes, ps = 100 * MIB, 8 * MIB
+    fake = s3(_S3(nbytes, ps, stored=[1, 2, 3, 4]))
+    writes = []
+    real = fake.upload_part
+    fake.upload_part = lambda **k: (writes.append(k["PartNumber"]), real(**k))[1]
+    tok = _token(nbytes, ps)
+    q = f"?key={KEY}&kind=original&upload_id=u1&part_number=4&ht={tok}"
+    status, body = call(video.relay_upload_part_route, q, data=b"x" * ps)
+    assert status == 200 and body["etag"] == '"etag4"' and body["already_stored"]
+    assert writes == [] and "upload_progress" not in events
+    # A part storage does not hold is written as before.
+    q5 = f"?key={KEY}&kind=original&upload_id=u1&part_number=5&ht={tok}"
+    status, body = call(video.relay_upload_part_route, q5, data=b"x" * ps)
+    assert status == 200 and not body.get("already_stored") and writes == [5]
+    # A stored part of another size (a different cut of the file) is rewritten.
+    status, body = call(video.relay_upload_part_route, q, data=b"x" * MIB)
+    assert status == 200 and not body.get("already_stored") and writes == [5, 4]
+
+
+def test_a_signed_in_page_relay_is_never_skipped(routes, s3, monkeypatch):
+    call, *_ = routes
+    nbytes, ps = 100 * MIB, 8 * MIB
+    s3(_S3(nbytes, ps, stored=[4]))
+    asked = []
+    monkeypatch.setattr(video.storage, "stored_part",
+                        lambda *a: asked.append(a) or None)
+    with _app().test_request_context(
+            f"/x?key={KEY}&kind=original&upload_id=u1&part_number=4",
+            method="POST", data=b"x" * ps):
+        r = video.relay_upload_part(60, 7)
+    assert asked == [] and (r[1] if isinstance(r, tuple) else r.status_code) == 200

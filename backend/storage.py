@@ -1075,6 +1075,33 @@ def relay_part(key, upload_id, part_number, stream, declared_bytes=None):
     return str(res.get("ETag") or "")
 
 
+def stored_part(key, upload_id, part_number):
+    """{part_number, etag, size} of the one part storage already holds for
+    this open multipart upload, or None (not stored, or storage cannot say).
+
+    P0 #401 (6 Dec 2026): a phone's Background Fetch registered at a hide
+    keeps its whole part list; when the page came back, judged it stalled
+    and sent the parts itself, Android later woke the stale fetch, which
+    re-sent parts storage already held over the same slow phone link, so
+    the customer's useful upload speed halved until they gave up. A relay
+    part that storage already holds is answered from here, before its body
+    is read. One ListParts call (one part); never a gate: any error reads
+    as "not stored" and the part is written as before."""
+    try:
+        n = int(part_number)
+        store = _upload_store(key, upload_id)
+        page = store_client(store).list_parts(
+            Bucket=store_bucket(store), Key=key, UploadId=upload_id,
+            MaxParts=1, PartNumberMarker=n - 1)
+        for p in page.get("Parts") or []:
+            if int(p["PartNumber"]) == n:
+                return {"part_number": n, "etag": str(p.get("ETag") or ""),
+                        "size": int(p.get("Size") or 0)}
+    except Exception:  # noqa: BLE001 — a saving, never a gate
+        return None
+    return None
+
+
 def complete_multipart(key, upload_id, parts, store=None):
     """parts: [{"part_number": int, "etag": str}] from the browser."""
     ordered = sorted(parts, key=lambda p: int(p["part_number"]))
