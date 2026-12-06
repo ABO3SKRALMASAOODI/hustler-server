@@ -281,7 +281,7 @@ def stabilize_video(ctx, strength=None):
     how = ("two-pass stabilizer (each frame's camera motion measured, the "
            "path smoothed over "
            f"{steady_source.smoothing_seconds(inten):g} s each side, every "
-           "frame moved onto it, zoomed in just enough to hide the edges)"
+           "frame moved onto it, zoomed in only as far as each stretch needs to hide the edges)"
            if method == "vidstab" else "deshake pass")
     note = (f"\nMeasured on {where} with the {how}: camera shake "
             f"{b['shake_px']:.2f} px per frame before, {a['shake_px']:.2f} "

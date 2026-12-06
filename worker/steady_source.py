@@ -9,7 +9,7 @@ shakiest stretch), and the tool could only tell the customer that walking
 Real stabilization needs the whole camera path first: ``vidstabdetect``
 measures every frame's motion, then ``vidstabtransform`` smooths that path
 over ``smoothing`` frames on each side and moves each frame onto the
-smoothed path. ``optzoom=1`` zooms in by the fixed amount needed so that no
+smoothed path, zooming in only as far as each stretch needs so that no
 moved frame shows a border. Because pass two reads a transforms file, the
 renderer cannot run it inside the program's single filter graph, whose
 picture is already cut. It renders from a steadied copy of the source
@@ -89,11 +89,14 @@ def frame_rate(path, ffprobe="ffprobe"):
 
 
 def transform_vf(trf, smoothing):
-    """Pass two: move each frame onto the smoothed path, zoom in by the fixed
-    amount that hides every border (optzoom=1), and restore the edge
-    detail that interpolation softens."""
+    """Pass two: move each frame onto the smoothed path, zoom in only as far
+    as each stretch needs to hide its borders, changing the zoom slowly
+    (optzoom=2, zoomspeed 0.2 % a frame), and restore the edge detail that
+    interpolation softens. One fixed zoom (optzoom=1) is sized for the
+    shakiest stretch and magnified the calm ones: p6589's opening read
+    1.16 -> 1.50 px of shake with it, 1.16 -> 0.92 px with this."""
     return (f"vidstabtransform=input='{trf}':smoothing={int(smoothing)}:"
-            "optzoom=1:interpol=bicubic:crop=black,"
+            "optzoom=2:zoomspeed=0.2:interpol=bicubic:crop=black,"
             "unsharp=5:5:0.6:3:3:0")
 
 
