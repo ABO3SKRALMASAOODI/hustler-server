@@ -515,3 +515,34 @@ def test_the_media_control_call_is_not_an_editor_tool():
     of them undocumented."""
     published = {t["function"]["name"] for t in mcp_exec.catalog()["tools"]}
     assert mcp_exec.MEDIA_TOOL not in published
+
+
+def test_asset_key_without_kind_watches_that_asset(monkeypatch):
+    """Ticket #2636 (project 6649): watch_video(asset_key=<stock clip>) with
+    no kind defaulted to the timeline, rendered an empty canvas program and
+    failed the preview. An asset_key alone means that asset."""
+    seen = []
+
+    def _asset(ctx, key):
+        seen.append(key)
+        raise _Reached(key)
+
+    monkeypatch.setattr(mcp_media, "_asset_object", _asset)
+    monkeypatch.setattr(
+        mcp_media, "_preview_for_watching",
+        lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("an asset_key must not render the timeline")))
+    key = "fetched/6649/stock/e3738589923ff7f31f856f02f0b3e068.mp4"
+    with pytest.raises(_Reached):
+        mcp_media.prepare(_Ctx(), {"delivery": "auto", "asset_key": key},
+                          0)
+    assert seen == [key]
+
+
+def test_no_kind_and_no_asset_key_still_watches_the_timeline(monkeypatch):
+    monkeypatch.setattr(
+        mcp_media, "_preview_for_watching",
+        lambda *a, **k: (_ for _ in ()).throw(_Reached("timeline")))
+    with pytest.raises(_Reached) as e:
+        mcp_media.prepare(_Ctx(), {"delivery": "auto"}, 0)
+    assert str(e.value) == "timeline"
