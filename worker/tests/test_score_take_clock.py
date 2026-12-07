@@ -44,7 +44,10 @@ def test_a_view_of_the_speaker_from_his_own_shot_plays_the_words_he_is_saying():
     """p6338: a view from source 102.4 s (another microphone) played over his words from 30.6 s."""
     ctx = _ctx()
     ctx.spine_talk = [True, True]
-    ctx.index = {"shots": [{"start": 0.0, "end": 168.5}]}
+    face = [[.4, .2, .6, .5]]
+    ctx.index = {"shots": [{"start": 0.0, "end": 168.5}],
+                 "visual_storyboard": {"evidence": [{"representative_t": 10.0, "faces": face},
+                                                    {"representative_t": 102.0, "faces": face}]}}
     ref = on_the_take_clock(ctx, _view(102.4, 103.2), 27, 57)
     assert abs(ref["t0"] - 10.5) < 1e-6
 
@@ -85,3 +88,19 @@ def test_a_title_too_tall_for_the_free_band_is_set_smaller_until_it_has_a_clear_
     assert got is not None and got[0] < 1
     r = bounds(members)
     assert r[3] <= .16 and r[1] >= .02 and members[0]["v"] != "t" and voices["t"]["px"] == 160
+
+
+def test_over_printed_narration_a_moment_that_prints_another_line_plays_the_line_being_said(monkeypatch):
+    """p6329: inserts printed a subtitle the narrator was not saying."""
+    from score import compiler as C
+    ctx = _ctx()
+    ctx.spine_talk = [True, True]
+    ctx.index = {"shots": [{"start": 0.0, "end": 10.0}, {"start": 10.0, "end": 200.0}],
+                 "spatial": {"samples": [{"t": 74.5, "text": [[.2, .85, .8, .9]]}, {"t": 40.0, "text": []}]}}
+    ctx._narration_printed = True
+    ref = on_the_take_clock(ctx, _view(74.4, 75.3), 27, 57)
+    assert abs(ref["t0"] - 10.5) < 1e-6                      # on the clock: the line being spoken
+    wordless = _view(40.0, 40.9)
+    assert on_the_take_clock(ctx, wordless, 27, 57) is wordless        # a moment with no line stays a cutaway
+    again = on_the_take_clock(ctx, _view(40.0, 40.9), 60, 90)
+    assert again["t0"] != 40.0                                          # used once: the second use plays the clock

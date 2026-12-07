@@ -23,3 +23,12 @@ def test_a_moving_crop_is_held_frame_by_frame():
     got = whole_lines(track, [(.33, .5, .62, .55)], .5)
     assert got[0] == track[0] or got[0][2] >= .62
     assert got[1][0] <= .33
+
+
+def test_a_subtitle_measured_between_samples_still_holds_the_crop():
+    """p6329: the index reads the frame every 1-2 s; a subtitle on screen between two samples was cut at 10.84 s."""
+    from score.source_guard import reading_lines
+    samples = [{"t": 21.5, "text": [[.06, .85, .92, .90]]}, {"t": 23.5, "text": [[.07, .34, .47, .41]]}]
+    lines = reading_lines({}, samples, 22.25, 23.34)
+    got = whole_lines([.25, -.4, .75, 1.4], lines, .316)
+    assert got is not None and got[0] <= .06 and got[2] >= .92

@@ -2138,6 +2138,35 @@ def emit_ref(ctx, b, ref, a, z, sid):
 TAKE_STUTTER_S = 1.5       # a moment of the same stretch this close to the clock reads as the take stuttering, not a cut
 
 
+def face_at(ctx, t):
+    """Does the storyboard see a face at source second t (its nearest reading, within 3 s)?"""
+    rows = [r for r in (ctx.index.get("visual_storyboard") or {}).get("evidence") or []
+            if isinstance(r.get("representative_t"), (int, float))]
+    near = min(rows, key=lambda r: abs(r["representative_t"] - t), default=None)
+    return bool(near and near.get("faces") and abs(near["representative_t"] - t) <= 3.0)
+
+
+def narration_printed(ctx):
+    if not hasattr(ctx, "_narration_printed"):
+        import source_typography
+        ctx._narration_printed = (source_typography.printed_speech_share(ctx.index) or 0) >= .5
+    return ctx._narration_printed
+
+
+def prints_line(ctx, t0, t1):
+    """Does the upload print a wide line while source seconds t0..t1 play (the index's text samples, a second round)?"""
+    from .source_guard import printed_lines, LINE_WIDE
+    for sample in (ctx.index.get("spatial") or {}).get("samples") or []:
+        if t0 - 1.0 <= float(sample.get("t", -9)) <= t1 + 1.0 and any(
+                b[2] - b[0] >= LINE_WIDE for b in printed_lines(sample)):
+            return True
+    return False
+
+
+def moment_used(ctx, t0, t1):
+    return any(min(t1, b) - max(t0, a) > .5 * (t1 - t0) for a, b in getattr(ctx, "_moments", []))
+
+
 def on_the_take_clock(ctx, ref, a, z):
     """A picture of another moment of the take (`view:N`, `main@t`) whose seconds lie in the very stretch of source
     the spine plays under it, or that shows the speaker from the shot the voice is speaking in, is that moment,
@@ -2158,10 +2187,16 @@ def on_the_take_clock(ctx, ref, a, z):
     i = ctx.spine.index(span)
     talking = i < len(ctx.spine_talk) and ctx.spine_talk[i]
     shots = [(float(q.get("start", 0)), float(q.get("end", 0))) for q in (ctx.index.get("shots") or [])]
-    speaker = talking and any(lo <= now < hi and lo <= t0 < hi for lo, hi in shots)
+    speaker = talking and any(lo <= now < hi and lo <= t0 < hi for lo, hi in shots) and face_at(ctx, now) and face_at(ctx, t0)
     inside = not (t0 + need <= span["src"][0] + 1.0 / ctx.fps or t0 >= span["src"][1] - 1.0 / ctx.fps)
-    if not speaker and (not inside or abs(now - t0) > TAKE_STUTTER_S):
+    printed = talking and narration_printed(ctx) and (prints_line(ctx, t0, t0 + need)
+                                                         or moment_used(ctx, t0, t0 + need))
+    if not speaker and not printed and (not inside or abs(now - t0) > TAKE_STUTTER_S):
+        ctx._moments = getattr(ctx, "_moments", []) + [(t0, t0 + need)]
         return ref                                  # another moment: outside this stretch, or far enough to read as one
+    # Over narration the upload prints, a moment that prints its own line shows a line the voice is not saying, and a
+    # moment shown before repeats (p6329: six inserts printed another line, three were used twice): it plays the
+    # moment being said, whose printed line is the one spoken.
     # Under the voice, a view from the same camera shot as the words being said shows the speaker: it is the
     # moment of those words. p6338's view from 102.4 s (another microphone) played over his words from 30.6 s.
     ctx.find(f"{ref.get('_view') or 'main@' + format(t0, 'g')}: a moment of the stretch playing under it, shown at {now:.2f} s on the take's clock")
@@ -2746,6 +2781,19 @@ def seen_rows(ctx, pic, t):
     return [], []
 
 
+def screen_at(ctx, it, f):
+    """Is this picture of the take a screen (dense UI) at programme frame f, by the storyboard's reading?"""
+    if it.get("pic") != "main" or not it.get("src"):
+        return False
+    lo, hi = it["f"]
+    src = it["src"]
+    t = src[0] + (src[1] - src[0]) * (f - lo) / max(hi - lo, 1)
+    rows = [r for r in (ctx.index.get("visual_storyboard") or {}).get("evidence") or []
+            if isinstance(r.get("representative_t"), (int, float))]
+    near = min(rows, key=lambda r: abs(r["representative_t"] - t), default=None)
+    return bool(near and near.get("dense_ui") and abs(near["representative_t"] - t) <= 3.0)
+
+
 def through_crop(b, c):
     return [(b[0] - c[0]) / (c[2] - c[0]), (b[1] - c[1]) / (c[3] - c[1]), (b[2] - c[0]) / (c[2] - c[0]), (b[3] - c[1]) / (c[3] - c[1])]
 
@@ -3042,6 +3090,12 @@ def final_type_clearance(ctx, l1):
                         if crop[1] < 0 or crop[3] > 1:
                             obstacles.append([0., max(0., -crop[1]/(crop[3]-crop[1])),
                                               1., min(1., (1-crop[1])/(crop[3]-crop[1]))])
+                        elif screen_at(ctx, s, f):
+                            # A screen recording's whole picture is read, its panels and status rows too, at
+                            # every frame the lockup covers: p6345's title cleared the window at frame 0 and sat
+                            # on its "Recording started" row once it had grown in.
+                            seen = through_crop([0., 0., 1., 1.], crop)
+                            obstacles.append([max(0., seen[0]), max(0., seen[1]), min(1., seen[2]), min(1., seen[3])])
                 for card in cards_at(final, f):
                     obstacles.extend(marks_of(final, card, f))
         if not ctx.index.get("first_film") and not any(rects_touch(r, q) for q in obstacles):

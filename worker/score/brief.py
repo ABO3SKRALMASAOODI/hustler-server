@@ -718,6 +718,7 @@ def film_text(work, idx, sess, per, x, scout, styles, cards, bin_items=None, spe
         evidence = str(typography.get("reason") or "") if typography.get("caption_track") == "complete" else \
             f"the frames print {round(100 * printed)}% of the spoken words as they are said"
         out.append("The upload already carries its spoken narrative in changing printed type. Preserve that reading track, without adding a second caption track or repeating its words as display titles. "
+                   "Each printed line belongs under the voice that says it: a cut to another moment of the upload shows a moment that prints no line (drone, people, equipment), and each such moment is used once. "
                    "This does not replace the edit: develop its story, footage, sound and intentional visual design around the existing type. Evidence: " + evidence)
     if typography.get("designed_layout"):
         shape = (idx.get("first_film") or {}).get("frame")

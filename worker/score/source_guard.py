@@ -298,16 +298,18 @@ def reading_move(target, ratio, count, fps, elapsed=0):
     return path
 
 
-def reading_lines(scene, samples, start, end):
-    """The printed lines a viewer reads in this piece: the storyboard's measured lines where it read words, and the
-    index samples' lines over the piece's own seconds that sit on one of those rows (a chat scrolls on; a detector's
-    box on leaves, cloud or a shirt logo is on no read row)."""
-    rows = printed_lines({"text": scene.get("text_geometry") or []})
-    out = list(rows)
+LINE_NEAR_S = 3.0    # the index reads the frame every 1-2 s: a line seen this close to the piece may be on screen in it
+
+
+def reading_lines(scene, samples, start, end, shot=None):
+    """The printed lines a viewer reads in this piece: the storyboard's measured lines where it read words, and every
+    wide line the index measured within LINE_NEAR_S of the piece. A subtitle that comes and goes between two samples,
+    or a line that animates in, is in no sample of its own seconds (p6329: "and engineer practical soluti" at 10.84 s,
+    "nking." as it animated in, the end card's last line)."""
+    out = list(printed_lines({"text": scene.get("text_geometry") or []}))
     for sample in samples:
-        if start - .75 <= sample.get("t", -9) <= end + .75:
-            out += [b for b in printed_lines(sample)
-                    if any(min(b[3], r[3]) - max(b[1], r[1]) >= .5 * min(b[3] - b[1], r[3] - r[1]) for r in rows)]
+        if start - LINE_NEAR_S <= sample.get("t", -9) <= end + LINE_NEAR_S:
+            out += [b for b in printed_lines(sample) if b[2] - b[0] >= LINE_WIDE]
     return out
 
 
@@ -419,7 +421,8 @@ def apply(l1, index, perception, *, views=None):
             focus = (index.get("first_film_reading_focus") or {}).get(scene.get("evidence_id"))
             crop = None if talking_head else reading_window(scene, ratio, subjects, region, focus)
             if crop and scene.get("visible_text"):
-                crop = whole_lines(crop, reading_lines(scene, samples, start, end), ratio) or crop
+                home = next((sh for sh in overlaps if sh["start"] <= (start + end) / 2 < sh["end"]), overlaps[0] if overlaps else None)
+                crop = whole_lines(crop, reading_lines(scene, samples, start, end, home), ratio) or crop
                 frames = item.get("f") or []
                 if scene.get("dense_ui") and len(frames) == 2 and frames[1]-frames[0] >= 8:
                     item["crop"] = reading_move(crop, ratio, frames[1]-frames[0], l1.get("fps") or 30,
@@ -505,7 +508,8 @@ def apply(l1, index, perception, *, views=None):
         item.setdefault("crop", full)
         if item.get("k") == "shot" and scene and scene.get("visible_text") and (
                 not (index.get("words") and scene.get("faces") and not scene.get("dense_ui")) or printed_narration):
-            held = whole_lines(item["crop"], reading_lines(scene, samples, start, end), ratio)
+            home = next((sh for sh in overlaps if sh["start"] <= (start + end) / 2 < sh["end"]), overlaps[0] if overlaps else None)
+            held = whole_lines(item["crop"], reading_lines(scene, samples, start, end, home), ratio)
             if held is not None:
                 item["crop"] = held
                 reason = "whole_printed_lines"
