@@ -240,3 +240,77 @@ def test_a_tilted_card_that_settles_stays_one_card(tmp_path):
     assert len(red) > 6000                                  # the card is there, about 96 px square
     half = 0.3 * 320 / 2 * (0.9986 + 0.0523) + 4            # its tilted half-extent, and the encoder's edge
     assert all(abs(x - 160) <= half and abs(y - 160) <= half for x, y in red)
+
+
+def _faded_still_edl(fit=None, scale=0.5, duration=2.0):
+    edl = default_edl(duration)
+    ov = {"id": "ov1", "asset_key": "images/big.png", "kind": "image",
+          "start": 0.0, "duration_s": duration, "scale": scale,
+          "opacity": [{"t": 0.0, "v": 0.0}, {"t": 1.0, "v": 1.0}]}
+    if fit:
+        ov["fit"] = fit
+    edl["overlays"] = [ov]
+    return validate_edl(edl, duration).model_dump()
+
+
+def _overlay_chain(graph):
+    return next(p for p in graph.split(";") if p.startswith("[2:v]"))
+
+
+def test_animated_opacity_runs_at_the_overlay_size_not_the_source_size(tmp_path):
+    """P0 #419: twelve 4K stills with a fade ran their per-pixel alpha geq
+    at 3840x2160 before the scale, ~10x the work, and a 582 s draft preview
+    took 13-45 min. The alpha depends on time only, so it runs after the
+    scale, and the fade still shows in the pixels."""
+    for fit, scale in (("cover", 0.5), (None, 0.5)):
+        edl = _faded_still_edl(fit, scale)
+        graph = renderer.build_filtergraph(
+            edl, 2.0, False, Timeline(edl["keep"]), None, [],
+            {"words": [], "sentences": [], "silences": [], "shots": []},
+            False, W=320, H=240, fps=30.0, frame_mode=None,
+            src_w=320, src_h=240, silence_idx=1,
+            overlay_inputs=[(2, edl["overlays"][0])])
+        chain = _overlay_chain(graph)
+        assert "geq=" in chain
+        assert chain.index("scale=") < chain.index("geq="), chain
+
+    # An animated scale keeps geq at a stable size, capped at the largest
+    # width the curve reaches, before the curve.
+    edl = _faded_still_edl(None, [{"t": 0.0, "v": 0.2}, {"t": 1.0, "v": 0.5}])
+    graph = renderer.build_filtergraph(
+        edl, 2.0, False, Timeline(edl["keep"]), None, [],
+        {"words": [], "sentences": [], "silences": [], "shots": []},
+        False, W=320, H=240, fps=30.0, frame_mode=None,
+        src_w=320, src_h=240, silence_idx=1,
+        overlay_inputs=[(2, edl["overlays"][0])])
+    chain = _overlay_chain(graph)
+    assert chain.index("scale=w='min(iw,160)'") < chain.index("geq=") \
+        < chain.index("eval=frame"), chain
+
+    # Pixels: a full-frame red cover fading in over blue.
+    edl = _faded_still_edl("cover")
+    graph = renderer.build_filtergraph(
+        edl, 2.0, False, Timeline(edl["keep"]), None, [],
+        {"words": [], "sentences": [], "silences": [], "shots": []},
+        False, W=320, H=240, fps=30.0, frame_mode=None,
+        src_w=320, src_h=240, silence_idx=1,
+        overlay_inputs=[(2, edl["overlays"][0])])
+    out = tmp_path / "fade.mp4"
+    subprocess.run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=blue:s=320x240:d=2:r=30",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=2",
+        "-f", "lavfi", "-i", "color=c=red:s=1920x1080:d=2:r=30",
+        "-filter_complex", graph, "-map", "[vout]", "-map", "[aout]",
+        "-t", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", str(out)], check=True, timeout=60)
+    reds = []
+    for i, at in enumerate((0.05, 0.5, 1.5)):
+        path = tmp_path / f"f{i}.png"
+        subprocess.run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-ss", str(at), "-i", str(out), "-frames:v", "1", str(path)],
+            check=True, timeout=15)
+        r, g, b = Image.open(path).convert("RGB").getpixel((160, 120))
+        reds.append(r - b)
+    assert reds[0] < 0 < reds[2] and reds[0] < reds[1] < reds[2], reds

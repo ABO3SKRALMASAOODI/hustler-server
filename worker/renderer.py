@@ -6868,21 +6868,32 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                 f"crop=w='trunc(iw*{right-left:.6f}/2)*2':"
                 f"h='trunc(ih*{bottom-top:.6f}/2)*2':"
                 f"x='trunc(iw*{left:.6f}/2)*2':y='trunc(ih*{top:.6f}/2)*2'")
+        # The animated opacity is a per-pixel geq, which costs per source
+        # pixel: run on a 4K still before its scale it took 76 s of CPU for
+        # 5 s of overlay against 9 s after it, and twelve such stills made
+        # a 582 s draft preview run 13-45 min (P0 #419). The alpha factor
+        # depends on time only, so it commutes with the scale: apply it at
+        # the overlay's final size. geq negotiates its output size from its
+        # first frame, so under an animated scale it must still run at a
+        # stable size before the scale curve; that stable size is capped at
+        # the largest width the curve reaches.
+        alpha_geq = []
         if opacity_animated:
-            # geq negotiates its output dimensions from its first frame.  Run
-            # it while the asset is still a stable size; putting it after an
-            # animated scale would freeze every later frame at the initial
-            # width and silently defeat the scale curve.
-            alpha = _anim_expr(op, "T")
-            chain.append("format=rgba")
-            chain.append(
+            alpha_geq = [
+                "format=rgba",
                 "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'"
-                f":a='alpha(X,Y)*({alpha})'")
+                f":a='alpha(X,Y)*({_anim_expr(op, 'T')})'"]
+            if scale_animated and item.get("fit") not in ("cover", "picture"):
+                cap = _even((W or 1280) * max(
+                    float(k["v"]) for k in scale_value))
+                chain.append(f"scale=w='min(iw,{cap})':h=-2")
+                chain += alpha_geq
+                alpha_geq = []
         picture_cover = item.get("fit") == "picture"
         look = (cutaway_look_chain(edl, o_start, o_dur)
                 if item.get("fit") in ("cover", "picture")
                 and item["kind"] in ("video", "image") else [])
-        if look and opacity_animated:
+        if look and "format=rgba" in chain:
             # graded before the alpha geq (the chain is rgba after it)
             chain[chain.index("format=rgba"):chain.index("format=rgba")] = \
                 ["format=yuv420p"] + look
@@ -6921,7 +6932,9 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                 ov_src = gradewin.grade_graph(parts, ov_src, f"ovt{j}_{k}",
                                               it, rect[2], rect[3])
             chain = []
-        if not opacity_animated:
+        if alpha_geq:
+            chain += alpha_geq
+        elif not opacity_animated:
             chain.append("format=rgba")
         if not opacity_animated and op is not None and float(op) < 0.999:
             chain.append(f"colorchannelmixer=aa={float(op):.3f}")
