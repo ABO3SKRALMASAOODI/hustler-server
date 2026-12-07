@@ -2494,7 +2494,7 @@ def _run_cloudflare(job):
 
     call_id = _cloudflare_call_id(job)
     lane = _cloudflare_lane_for(job)
-    timeout_s = config.cloudflare_timeout_for(job.get("type")) + 60
+    timeout_s = _call_lease_s(job) + 60
     # The box's execution lease starts when a slot takes the call, after up
     # to BOX_ADMISSION_WAIT_S in its admission queue: observe that long more.
     queue_allowance_s = (config.BOX_ADMISSION_WAIT_S + 30
@@ -3687,6 +3687,28 @@ def frames_available():
                 (config.CLOUDFLARE_EXECUTOR_ENABLED and
                  config.CLOUDFLARE_EXECUTOR_URL and
                  "frames" in config.CLOUDFLARE_SYNCHRONOUS_TYPES))
+
+
+def _call_lease_s(job):
+    """The execution lease of one call: an index's follows its source (#555)."""
+    if job.get("type") != "index":
+        return config.cloudflare_timeout_for(job.get("type"))
+    payload = job.get("payload") or {}
+    shape = dict(payload.get("execution_shape") or {})
+    asset_id, project_id = payload.get("asset_id"), job.get("project_id")
+    if asset_id is not None and project_id is not None:
+        # The shape is taken at enqueue, often before the upload's duration is
+        # known; read the asset again now. Best effort: the shape stands in.
+        reader = dbx.Db()
+        try:
+            shape.update(reader.run(dbx.project_execution_shape, project_id,
+                                    asset_id=asset_id) or {})
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            reader.reset()
+    return config.index_lease_s(shape.get("max_duration_s"),
+                                shape.get("total_bytes"))
 
 
 def _run_again_past_a_lease(job):

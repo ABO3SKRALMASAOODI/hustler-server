@@ -1,0 +1,7 @@
+[Unit]
+Description=Valmera box: recycle crept idle slots while a call needs memory
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/valmera/box/boxctl.py recycle
+Nice=5

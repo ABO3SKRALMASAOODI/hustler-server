@@ -62,8 +62,17 @@ def guard(path, workdir, bitrate='192k'):
             if checked is None or not math.isfinite(checked['i']):
                 raise ValueError('mastered sound could not be measured')
             if checked['tp'] > -1.0:
-                raise ValueError(f"mastered sound exceeds the true-peak ceiling: "
-                                 f"{checked['tp']} dBTP; correction={peak_report}")
+                # The peak guard limits, then trims the level by the
+                # measured excess; a mix still over after that ships at its
+                # measured peak. Raising here failed p6602's preview twice
+                # (job 142735, -0.9 dBTP): the retry rendered the same mix
+                # and missed the same way, so the customer saw no picture.
+                print(f"[mastering] true peak settled at {checked['tp']} dBTP "
+                      f"(ceiling -1.0); delivering the measured mix; "
+                      f"correction={peak_report}", flush=True)
+                os.replace(tmp, path)
+                report['passes'] += 1
+                return dict(report, **checked, held=False)
             # Once the codec ceiling holds, limiting can absorb much of a
             # requested boost. Use its measured response for the remaining
             # error instead of asymptotically adding ever smaller gains.
@@ -80,5 +89,13 @@ def guard(path, workdir, bitrate='192k'):
             if os.path.exists(tmp):
                 os.remove(tmp)
     if abs(current['i']-TARGET) > TOLERANCE:
-        raise ValueError(f"social master did not hold {TARGET} LUFS: {current['i']}")
+        # A mix that limiting keeps from converging (p6579: 24 min of
+        # gunshots ended at -14.9 LUFS) still ships at its measured level,
+        # within the true-peak ceiling each pass verified. Raising here
+        # failed the whole render; the retry rendered the same 24 min and
+        # missed the same way, so the customer's first film never arrived.
+        print(f"[mastering] social master settled at {current['i']} LUFS "
+              f"(target {TARGET}) after {report['passes']} pass(es); "
+              "delivering the measured mix", flush=True)
+        return dict(report, **current, held=False)
     return dict(report, **current, held=True)

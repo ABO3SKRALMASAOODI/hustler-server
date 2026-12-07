@@ -382,3 +382,59 @@ def test_a_branding_card_keeps_the_last_clear_frame_bound():
                          "first_branding_frame_id": 2, "end_kind": "branding", "reason": "app outro"})
     ev = source_screen.interpret(answer, times, 14.0, 25.0)
     assert ev["safe_end_s"] == 10.0 and "departure_s" not in ev
+
+
+
+def _short_source(monkeypatch):
+    from PIL import Image
+    from score import boards
+    monkeypatch.setattr(boards, "grab", lambda *_a, **_k: Image.new("RGB", (160, 90), "red"))
+    monkeypatch.setattr(source_screen.llm, "record", lambda *a, **k: None)
+
+
+def test_an_unreadable_screen_answer_is_asked_again_with_room(tmp_path, monkeypatch):
+    # Ticket #2347: a fallback model's answer with no JSON failed a first film outright.
+    _short_source(monkeypatch)
+    answers = iter(["The frames show a mascot on a red backdrop.",
+                    '{"reviewed_all_frames":true,"branding_screen_present":false}'])
+    caps = []
+    def ask(*_a, max_tokens=None, **_k):
+        caps.append(max_tokens)
+        return next(answers)
+    monkeypatch.setattr(source_screen.llm, "ask_vision", ask)
+    result = source_screen.build("source.mp4", .2, 25, [], "sha", str(tmp_path),
+        video_info={"duration": .2, "video_duration": .2, "fps": 25})
+    assert caps == [1100, 3300]
+    assert result["status"] == "verified"
+
+
+@pytest.mark.parametrize("answer", ["no json at all", '{"reviewed_all_frames": tru',
+                                    '{"reviewed_all_frames":true}'])
+def test_a_still_unreadable_screen_answer_cuts_from_the_whole_source(tmp_path, monkeypatch, answer):
+    _short_source(monkeypatch)
+    monkeypatch.setattr(source_screen.llm, "ask_vision", lambda *a, **k: answer)
+    with pytest.raises(source_screen.Unavailable):
+        source_screen.build("source.mp4", .2, 25, [], "sha", str(tmp_path),
+            video_info={"duration": .2, "video_duration": .2, "fps": 25})
+
+
+def test_an_index_lease_follows_the_source_length():
+    # #555: a 2.3-hour upload was ended at the flat six-hour lease twice.
+    import config
+    flat = config.cloudflare_timeout_for("index")
+    assert config.index_lease_s(41.0) == flat
+    assert config.index_lease_s(8352.725) == int(8352.725 * 4 + 1800) > flat
+    assert config.index_lease_s(0, 9_983_859_062) > flat     # duration not known yet
+    assert config.index_lease_s(10 ** 6) == config.INDEX_LEASE_MAX_S
+    assert config.index_lease_s(None, None) == flat
+
+
+def test_the_dispatcher_reads_the_index_duration_at_launch(monkeypatch):
+    import remote
+    monkeypatch.setattr(remote.dbx, "Db", lambda: type("D", (), {
+        "run": lambda self, fn, *a, **k: {"max_duration_s": 8352.725, "total_bytes": 1},
+        "reset": lambda self: None})())
+    job = {"type": "index", "project_id": 6540,
+           "payload": {"asset_id": 44693, "execution_shape": {"max_duration_s": 0.0}}}
+    assert remote._call_lease_s(job) == int(8352.725 * 4 + 1800)
+    assert remote._call_lease_s({"type": "final"}) == remote.config.cloudflare_timeout_for("final")

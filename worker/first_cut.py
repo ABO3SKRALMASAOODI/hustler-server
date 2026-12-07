@@ -2442,8 +2442,17 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
     short_silent = False
     continuous = False
     _f = _faces(ctx.index)
+    # P0 #76 (p6579, 4 Dec 2026): a 24-min speechless shooting-range upload
+    # with people in most frames skipped the montage (the face share below is
+    # for a SHORT silent clip of one person, which keeps its take and gets a
+    # camera) and fell into the short-silent branch, which kept all 24 min
+    # as "the first cut"; its approval render could not finish and the
+    # customer got no film. A long silent source is always cut to its
+    # strongest moments, whoever is in it.
+    long_silent = (not cut_speech and not whole
+                   and duration > config.FIRST_CUT_SHORT_SOURCE_S)
     montage = (not cut_speech and duration >= MONTAGE_MIN_SOURCE_S
-               and (not _f or _f["share"] < 0.35)
+               and (long_silent or not _f or _f["share"] < 0.35)
                and not _screen_like(ctx.index))
     if montage:
         # Silent footage (an event, gameplay, b-roll): the references cut
@@ -2466,12 +2475,28 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
                 windows, getattr(ctx, "first_cut_montage_boxes", None),
                 montage_cut.crop_share(ctx.index))
             windows = montage_cut.fit_length(windows, shots, duration)
+        if not windows and long_silent and curve:
+            # a long source's scouted windows all fell out: the plain motion
+            # pick still makes a highlight, never the whole long take
+            windows = montage_windows(curve, shots, duration)
         if not windows:
             # A shot-diversity quota cannot select a single continuous take.
             # Inspect the actual action and keep its continuity; the rest of
             # the chain then gives the take its title and camera.
             picked = continuous_take(ctx, steps, applied, started, spend, q1)
             continuous = True
+            if long_silent and float(picked.get("s") or 0) > \
+                    config.FIRST_CUT_SHORT_SOURCE_S:
+                # no plan could shorten it (no lane, or the plan kept it all):
+                # its opening stretch is the first film, the rest stays in
+                # the upload for the customer's own asks
+                first = (_keep(ctx) or [[0.0, duration]])[0]
+                span = [float(first[0]),
+                        min(float(first[1]), float(first[0]) + 45.0)]
+                if _ok(_run(ctx, steps, "keep_segments",
+                            {"segments": [span], "snap_to_words": False},
+                            started)):
+                    picked["s"] = round(span[1] - span[0], 3)
         if windows and _ok(_run(ctx, steps, "keep_segments",
                                 {"segments": windows, "snap_to_words": False},
                                 started)):
@@ -2481,7 +2506,7 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
             picked = {"how": "motion", "shots": len(windows),
                       "s": round(sum(b - a for a, b in windows), 2)}
             ctx.first_cut_hook = title
-    elif not cut_speech and duration >= 3.0:
+    elif not cut_speech and duration >= 3.0 and not long_silent:
         # a short silent clip keeps its whole take and gets a poster title
         # from the trial model's look (C2: a 15 s gym clip and a 17 s walk
         # in the snow got "I couldn't finish an automatic first cut")

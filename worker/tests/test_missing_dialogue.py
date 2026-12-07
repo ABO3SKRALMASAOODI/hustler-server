@@ -97,3 +97,54 @@ def test_a_word_stretched_over_dropped_speech_gives_the_hole_back_to_recovery(tm
     assert [w.w for w in words] == ["นะ", "ครับ", "ความ", "ภาพ"]
     assert words[1].t0 == 2.0 and words[1].t1 - words[1].t0 <= transcribe.WORD_MOST_S
     assert words[2].t0 == 12.0
+
+
+
+def test_many_short_gaps_decode_in_packed_windows(tmp_path, monkeypatch):
+    """#555: a long source's gaps held thousands of short voiced spans and each
+    one was a whole whisper window on the box CPU, so a 2.3-hour upload's index
+    ran for hours. Spans are packed into windows; each word lands at its span."""
+    from faster_whisper import vad
+    rate = 16000
+    path = tmp_path / "long.wav"
+    seconds = 600
+    audio = np.zeros(seconds * rate, dtype="<i2")
+    lines = [3 + 4 * k for k in range(140)]        # a 1 s line every 4 s
+    for s in lines:
+        audio[s * rate:(s + 1) * rate] = 16000
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        wav.writeframes(audio.tobytes())
+    known = [Word(w="Start", t0=0, t1=1), Word(w="End", t0=seconds - 1, t1=seconds)]
+    monkeypatch.setattr(transcribe.config, "TRANSCRIBER", "deepgram")
+    monkeypatch.setattr(transcribe, "_transcribe_deepgram", lambda _: (known, "en"))
+
+    def activity(samples, **kwargs):
+        voiced = np.flatnonzero(samples)
+        if not len(voiced):
+            return []
+        cuts = np.flatnonzero(np.diff(voiced) > 1)
+        starts = [voiced[0], *voiced[cuts + 1]]
+        ends = [*voiced[cuts], voiced[-1]]
+        return [{"start": int(a), "end": int(b) + 1} for a, b in zip(starts, ends)]
+
+    monkeypatch.setattr(vad, "get_speech_timestamps", activity)
+    calls = []
+
+    def recognize(samples, **kwargs):
+        calls.append(len(samples) / rate)
+        voiced = np.flatnonzero(samples)
+        cuts = np.flatnonzero(np.diff(voiced) > 1)
+        starts = [voiced[0], *voiced[cuts + 1]]
+        ends = [*voiced[cuts], voiced[-1]]
+        return [Word(w="line", t0=a / rate, t1=(b + 1) / rate)
+                for a, b in zip(starts, ends)], "en"
+
+    monkeypatch.setattr(transcribe, "_transcribe_whisper", recognize)
+    words, _ = transcribe.transcribe(str(path))
+    found = sorted(round(w.t0) for w in words if w.w == "line")
+    assert found == lines
+    assert all(abs((w.t1 - w.t0) - 1) < 0.01 for w in words if w.w == "line")
+    # 140 one-second spans: one call each before, a handful of windows now.
+    assert len(calls) <= 10
+    assert max(calls) <= transcribe.RECOVERY_WINDOW_S + 1

@@ -1056,7 +1056,10 @@ class Box:
             timeout_s = float(body.get("timeout_s", 3600))
         except (TypeError, ValueError):
             timeout_s = 3600.0
-        timeout_s = max(60.0, min(21660.0, timeout_s))
+        # An index's lease follows its source's length (#555, up to the
+        # dispatcher's INDEX_LEASE_MAX_S + 60); every other call keeps 6 h.
+        cap = 86460.0 if job.get("type") == "index" else 21660.0
+        timeout_s = max(60.0, min(cap, timeout_s))
         user_id = job.get("user_id")
         user_id = user_id if isinstance(user_id, int) else None
         priority = str(body.get("priority_class") or "")

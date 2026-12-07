@@ -178,3 +178,49 @@ def test_a_mastered_mix_over_the_ceiling_never_prescribes_set_master_loudness(
                    '"input_lra":"8"}')
     held = audio_qc.measure("x.mp4", duration_s=60, master="social")
     assert not any("true peak" in f for f in held["findings"])
+
+
+@needs_ffmpeg
+def test_a_limiter_that_cannot_hold_the_peak_is_followed_by_a_gain_trim(
+        tmp_path, monkeypatch):
+    # p6602 (job 142735, 5 Dec 2026): every limiter pass stayed at -0.9 dBTP,
+    # the guard gave up and mastering failed the preview twice. The guard
+    # now trims the level by the measured excess and holds the ceiling.
+    path = str(tmp_path / "stuck.mp4")
+    _make(path, "0.98*sgn(sin(2*PI*330*t))*gt(mod(t,1.5),0.7)"
+                "+0.3*sin(2*PI*90*t)")
+    before = true_peak.measure(path)
+    assert before > true_peak.CEILING_DBTP
+
+    def ineffective(src, dst, *_a):
+        shutil.copyfile(src, dst)   # a limiter pass that changes nothing
+    monkeypatch.setattr(true_peak, "_reencode", ineffective)
+
+    report = true_peak.guard(path, bitrate="128k", workdir=str(tmp_path))
+
+    assert report["held"] is True
+    assert report["trim_db"] < 0
+    assert report["limit_dbfs"] is not None
+    assert true_peak.measure(path) <= true_peak.CEILING_DBTP
+    assert not [p for p in os.listdir(tmp_path) if p.startswith("tp_guard_")]
+
+
+def test_gain_trim_follows_failed_limiter_passes(tmp_path, monkeypatch):
+    path = tmp_path / "x.mp4"
+    path.write_bytes(b"original")
+    from pathlib import Path
+    monkeypatch.setattr(true_peak, "_duration", lambda _p: 6.0)
+    monkeypatch.setattr(true_peak, "_reencode",
+                        lambda src, dst, *a: Path(dst).write_bytes(b"limited"))
+    gains = []
+    def trim(src, dst, gain, *a):
+        gains.append(gain)
+        Path(dst).write_bytes(b"trimmed")
+    monkeypatch.setattr(true_peak, "_trim", trim)
+    meter = {b"original": -0.9, b"limited": -0.9, b"trimmed": -1.52}
+    report = true_peak.guard(str(path), workdir=str(tmp_path),
+                             meter=lambda p: meter[Path(p).read_bytes()])
+    assert report["held"] is True and report["tp"] == -1.52
+    assert gains == [pytest.approx(-0.6)]
+    assert report["passes"] == true_peak.MAX_PASSES + 1
+    assert path.read_bytes() == b"trimmed"

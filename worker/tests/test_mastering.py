@@ -81,8 +81,9 @@ def test_codec_headroom_can_settle_twice_before_loudness_converges(monkeypatch, 
     assert not list(tmp_path.glob('master_guard_*'))
 
 
-def test_nonconverging_mix_is_still_bounded_and_rejected(monkeypatch, tmp_path):
-    import pytest
+def test_nonconverging_mix_is_bounded_and_delivered(monkeypatch, tmp_path):
+    # p6579 (job 142392, 4 Dec 2026): a 24 min first film missed by 0.9 LU
+    # after every pass; raising failed the render twice and re-rendered it.
     path = tmp_path / 'film.mp4'
     path.write_bytes(b'film')
     monkeypatch.setattr(mastering, 'measure', lambda _: {'i': -20., 'tp': -2.})
@@ -92,7 +93,28 @@ def test_nonconverging_mix_is_still_bounded_and_rejected(monkeypatch, tmp_path):
         encodes.append(cmd)
         Path(cmd[-1]).write_bytes(b'corrected')
     monkeypatch.setattr(mastering.subprocess, 'run', encode)
-    with pytest.raises(ValueError, match='social master did not hold'):
-        mastering.guard(str(path), str(tmp_path))
+    report = mastering.guard(str(path), str(tmp_path))
+    assert report['held'] is False
+    assert report['i'] == -20. and report['tp'] <= -1.0
+    assert report['passes'] == mastering.MAX_PASSES
+    assert path.exists()
     assert len(encodes) == mastering.MAX_PASSES == 5
+    assert not list(tmp_path.glob('master_guard_*'))
+
+
+def test_a_peak_the_guard_could_not_hold_is_delivered_not_failed(monkeypatch, tmp_path):
+    # p6602 (job 142735, 5 Dec 2026): -0.9 dBTP after the peak guard raised
+    # and failed the preview twice; the customer saw no picture.
+    path = tmp_path / 'film.mp4'
+    path.write_bytes(b'film')
+    levels = iter([{'i': -16.0, 'tp': -3.0}, {'i': -14.1, 'tp': -0.9}])
+    monkeypatch.setattr(mastering, 'measure', lambda _: next(levels))
+    monkeypatch.setattr(mastering.true_peak, 'guard', lambda *a, **k: {
+        'tp_in': -0.9, 'tp': -0.9, 'passes': 3, 'limit_dbfs': None, 'held': False})
+    monkeypatch.setattr(mastering.subprocess, 'run',
+                        lambda cmd, **kw: Path(cmd[-1]).write_bytes(b'corrected'))
+    report = mastering.guard(str(path), str(tmp_path))
+    assert report['held'] is False and report['tp'] == -0.9
+    assert report['passes'] == 1
+    assert path.read_bytes() == b'corrected'
     assert not list(tmp_path.glob('master_guard_*'))

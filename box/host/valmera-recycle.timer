@@ -1,0 +1,10 @@
+[Unit]
+Description=Valmera box idle-slot recycle check every 45 seconds
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=45s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

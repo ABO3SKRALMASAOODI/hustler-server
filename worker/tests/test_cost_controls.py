@@ -868,3 +868,37 @@ def test_continuation_adopts_and_retires_steers_under_stable_root(monkeypatch):
     assert calls[0][1][:2] == (3, 4)
     assert calls[1][1] == ([31], 4)
     assert ctx.adopted_steer_job_ids == set()
+
+
+@pytest.mark.parametrize("music,voiceover", [
+    # #2404 (preview_check job 142288, p6570, 4 Dec 2026): a song ending
+    # 0.01 s inside the first proof window [0.97, 1.77] was kept as a
+    # 0.0-0.01 s span and the standalone proof failed validation.
+    ({"id": "m-tail", "storage_key": "k", "start": 0.0, "end": 0.98}, None),
+    # The mirror case: a song starting 0.01 s before the window ends.
+    ({"id": "m-head", "storage_key": "k", "start": 1.76, "end": 9.0}, None),
+    # A bounded voiceover whose last 0.01 s falls inside the window.
+    (None, {"id": "vo1", "asset_key": "v", "start_output_s": 0.5,
+            "duration_s": 0.48}),
+])
+def test_proof_window_drops_inaudible_audio_slivers(music, voiceover):
+    """A proof window never keeps an audio sliver shorter than the schema's
+    shortest span: it is inaudible, and keeping it made the proof invalid."""
+    edl = _edl(keep=[[0.0, 20.0]],
+               music=[music] if music else [],
+               voiceover=[voiceover] if voiceover else [])
+    window = stitch.window_edl(
+        edl, Timeline(edl["keep"]), 0.97, 1.77, keep_audio=True)
+    assert window["music"] == []
+    assert window.get("voiceover") == []
+    schemas.validate_edl(window, duration=20.0)
+
+
+def test_proof_window_keeps_audible_music_edge():
+    """A clipped song with at least the schema minimum left stays, offset."""
+    edl = _edl(keep=[[0.0, 20.0]], music=[{
+        "id": "m1", "storage_key": "k", "start": 0.0, "end": 1.2}])
+    window = stitch.window_edl(
+        edl, Timeline(edl["keep"]), 0.97, 1.77, keep_audio=True)
+    assert [(m["start"], m["end"]) for m in window["music"]] == [(0.0, 0.23)]
+    schemas.validate_edl(window, duration=20.0)

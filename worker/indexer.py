@@ -358,7 +358,7 @@ def _stream_index_source(worker_db, job, asset, workdir, prepare=None):
     have both passed.
     """
     src = storage.presign_get(
-        asset["storage_key"], expires=config.cloudflare_timeout_for("index") + 3600)
+        asset["storage_key"], expires=config.index_lease_s(asset.get("duration_s"), asset.get("bytes")) + 3600)
     info = clamp_to_duration_limit(media.probe(src))
     proxy_kbps, need = _streamed_scratch_plan(
         info["duration"], info.get("has_audio", True), workdir)

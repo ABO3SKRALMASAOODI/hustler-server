@@ -2138,7 +2138,7 @@ def emit_ref(ctx, b, ref, a, z, sid):
 TAKE_STUTTER_S = 1.5       # a moment of the same stretch this close to the clock reads as the take stuttering, not a cut
 
 
-def face_at(ctx, t):
+def face_seen_at(ctx, t):
     """Does the storyboard see a face at source second t (its nearest reading, within 3 s)?"""
     rows = [r for r in (ctx.index.get("visual_storyboard") or {}).get("evidence") or []
             if isinstance(r.get("representative_t"), (int, float))]
@@ -2187,7 +2187,7 @@ def on_the_take_clock(ctx, ref, a, z):
     i = ctx.spine.index(span)
     talking = i < len(ctx.spine_talk) and ctx.spine_talk[i]
     shots = [(float(q.get("start", 0)), float(q.get("end", 0))) for q in (ctx.index.get("shots") or [])]
-    speaker = talking and any(lo <= now < hi and lo <= t0 < hi for lo, hi in shots) and face_at(ctx, now) and face_at(ctx, t0)
+    speaker = talking and any(lo <= now < hi and lo <= t0 < hi for lo, hi in shots) and face_seen_at(ctx, now) and face_seen_at(ctx, t0)
     inside = not (t0 + need <= span["src"][0] + 1.0 / ctx.fps or t0 >= span["src"][1] - 1.0 / ctx.fps)
     printed = talking and narration_printed(ctx) and (prints_line(ctx, t0, t0 + need)
                                                          or moment_used(ctx, t0, t0 + need))
@@ -3285,7 +3285,10 @@ def mend_type(ctx, l1):
             s = shot_at(final, f)
             if s:
                 over += taste._heads_near(final, s, f) + marks_of(final, s, f)
-        fault = "covers" if r is not None and any(rects_touch(r, q) for q in over) else "unreadable"
+        # The look saw the type where it was written: clearance may have moved it off the face since, and then the
+        # named fault is still that it covered something, never a call for a panel.
+        written = bounds([authored.get(it["id"], it) for it in members])
+        fault = "covers" if any(q is not None and any(rects_touch(q, o) for o in over) for q in (r, written)) else "unreadable"
         for it in members:
             measured[it["id"]] = fault
 

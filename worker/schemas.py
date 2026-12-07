@@ -411,7 +411,13 @@ def clip_anim(v, new_dur):
             else incoming.ease) if incoming is not None else None
     if ease:
         kf["ease"] = ease
-    if not kept or round(_t(kept[-1]), 3) < kf["t"]:
+    # The cut can fall within a millisecond of an authored keyframe that was
+    # kept (a proof window clipped a 1.2 s overlay at 0.8670000001 s, beside
+    # its 0.867 keyframe). Appending the cut point then repeated that time and
+    # validate_edl failed every first-film proof of the project (#2109:
+    # "overlays[2].scale: keyframe times must be strictly increasing"). The
+    # authored keyframe already ends the curve there; keep it.
+    if not (kept and (_t(kept[-1]) >= kf["t"] - 1e-9 or round(_t(kept[-1]), 3) >= kf["t"])):
         kept.append(kf)
     if len(kept) < 2:
         return kf["v"]

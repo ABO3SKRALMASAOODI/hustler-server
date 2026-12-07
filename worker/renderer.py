@@ -47,6 +47,7 @@ import gradelut
 import graphics
 import matte_track
 import media
+import media_cache
 import render_plan
 from render_plan import first_frame_at
 import screenframe
@@ -8496,9 +8497,8 @@ def _render_asset_source_impl(key, tag, idx, workdir, asset_locals=None):
     known = (asset_locals or {}).get(key)
     if known and (os.path.isfile(known) or str(known).startswith(("http://", "https://"))):
         return known
-    name = hashlib.sha256(key.encode()).hexdigest()[:32] + os.path.splitext(key)[1]
-    resident = os.path.join(config.TMP_DIR, "srccache", name)
-    if os.path.isfile(resident) and os.path.getsize(resident) > 0:
+    resident = _resident_source(key)
+    if resident:
         leased = _lease_cached_source(resident, workdir, key)
         if leased:
             os.utime(leased, None)
@@ -10062,17 +10062,17 @@ def _cached_source(storage_key):
 
     Round 84: an agent turn typically renders 2-3 times (edit → check → fix
     → check); the source download was the fixed tax on every one of them.
+    A copy the tools' media cache already holds is shared, not downloaded
+    again (``_resident_source``).
     """
     try:
-        cache_dir = os.path.join(config.TMP_DIR, "srccache")
+        cache_dir = media_cache.source_cache_dir()
         os.makedirs(cache_dir, exist_ok=True)
         _prune_source_cache(cache_dir)
-        name = hashlib.sha256(storage_key.encode()).hexdigest()[:32] + \
-            os.path.splitext(storage_key)[1]
-        local = os.path.join(cache_dir, name)
-        if os.path.exists(local) and os.path.getsize(local) > 0:
-            os.utime(local, None)      # LRU touch
-            return local
+        resident = _resident_source(storage_key)
+        if resident:
+            return resident
+        local = media_cache.source_cache_path(storage_key)
         object_size = storage.object_bytes(storage_key)
         # Unknown-size objects take the ordinary workdir path, where the
         # download remains job-owned and is removed in finally.  Large files
@@ -10091,6 +10091,43 @@ def _cached_source(storage_key):
     except Exception as e:
         print(f"[render] source cache miss-path failed ({e}) — "
               "downloading into the workdir", flush=True)
+        return None
+
+
+def _resident_source(storage_key):
+    """The source-cache copy of an object this container already holds, or
+    None — never a download.
+
+    The tools' media cache (media_cache.lease, TMP_DIR/toolcache) keeps the
+    same immutable objects under the same keys: a long film's proxy was held
+    there and here as two inodes, each downloaded (898 MB twice on a
+    59-minute film, 4 Dec 2026). Its complete copy is hardlinked in as this
+    cache's entry, so the bytes live on disk once while each cache keeps its
+    own name, LRU and caps. A copy above SOURCE_CACHE_MAX_ITEM_BYTES is not
+    taken into this cache: its tool-cache path is returned for the job to
+    lease directly. Any failure is a miss (the caller downloads as before).
+    """
+    try:
+        local = media_cache.source_cache_path(storage_key)
+        if os.path.exists(local) and os.path.getsize(local) > 0:
+            os.utime(local, None)      # LRU touch
+            return local
+        peer = media_cache.tool_cache_path(storage_key)
+        size = media_cache.complete_bytes(peer)
+        if not size:
+            return None
+        if size > config.SOURCE_CACHE_MAX_ITEM_BYTES:
+            return peer
+        cache_dir = os.path.dirname(local)
+        os.makedirs(cache_dir, exist_ok=True)
+        if not media_cache.shared_copy(peer, local):
+            return None
+        os.utime(local, None)          # LRU touch (the shared inode)
+        _prune_source_cache(cache_dir, protect=local)
+        return local
+    except Exception as e:  # noqa: BLE001 - a cache never fails a render
+        print(f"[render] resident source check failed ({e}) — "
+              "treated as a cache miss", flush=True)
         return None
 
 
