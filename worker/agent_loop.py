@@ -3265,6 +3265,18 @@ def _asks_check(ctx, draft, allow_repair=True):
         print(f"[asks] ask check v{row.get('version')}: open={ledger['checks'][-1]['open']}", flush=True)
     if not allow_repair or not (asks.open_asks(verdict) or asks.harm(verdict)):
         return None
+    # The check's framing findings are repaired by the product, not handed
+    # back as advice (p5740: "the 9:16 crop cuts off the girl's long hair"
+    # went into the reply as a question and the film shipped cropped).
+    framed = []
+    if str(row.get("version")) not in {str(v) for v in ledger.get("framing_repaired") or []}:
+        import frame_fit
+        framed = frame_fit.repair_framing(ctx, asks.harm(verdict))
+        ledger.setdefault("framing_repaired", []).append(row.get("version"))
+    if framed:
+        ledger["repairs"] = int(ledger.get("repairs") or 0) + 1
+        note = asks.repair_note(ledger, verdict, _length_reading(ctx, ledger, verdict))
+        return "\n".join(framed) + "\n" + note
     # No count of repair passes (owner, 16 Nov 2026: a cap that makes the agent give up is a bug; p5873
     # job 138856 replied "I stopped there because the one allowed repair pass has been used"). The turn
     # keeps repairing while each pass changes the film; the turn's real time and credit limits bound it

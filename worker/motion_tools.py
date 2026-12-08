@@ -996,7 +996,7 @@ def _keep_out(ctx, edl, item, rep):
         return "", None
 
 
-def keep_out_under_camera(ctx, edl, start, end):
+def keep_out_under_camera(ctx, edl, start, end, why="the camera move"):
     """Re-check the graphics on screen over program [start, end] after a
     camera move (a zoom, a zoom path) was written there: each is compared
     with the face AS FRAMED UNDER THE MOVE (keepout.face_track maps the face
@@ -1035,7 +1035,7 @@ def keep_out_under_camera(ctx, edl, start, end):
             note, _moved = _keep_out(ctx, edl, m, rep)
             items[k] = m
             changed = True
-            out.append(f"KEEP-OUT under the camera move: graphic '{m.get('id')}' "
+            out.append(f"KEEP-OUT under {why}: graphic '{m.get('id')}' "
                        f"({m['template']}) met the face as framed at {a:.2f}-{b:.2f}s."
                        + (note or " It stays as placed: check it in the preview."))
         if changed:

@@ -2250,6 +2250,19 @@ class OverlayItem(BaseModel):
     # playing. None = the legacy width-fraction PIP and is dropped from
     # signatures, so stored EDLs render byte-identically.
     fit: Optional[Literal["cover", "picture"]] = None
+    # How a cover fills its rectangle (8 Dec 2026, p5740): None scales the
+    # picture up and crops it (the b-roll cutaway); "contain" shows the WHOLE
+    # picture fitted inside the rectangle over a blurred, dimmed copy of
+    # itself, so a wide photo that replaces a portrait programme keeps its
+    # subject whole instead of losing both sides to a centre crop. Only
+    # meaningful with fit cover/picture; None keeps every stored signature.
+    fill: Optional[Literal["contain"]] = None
+    # The faces measured on the picture itself ([x0, y0, x1, y1] fractions
+    # of the whole picture, before source_crop) and its aspect (w/h), so the
+    # keep-out places titles and captions off the faces of a picture that
+    # covers the programme (keepout.face_track), not off the hidden footage.
+    faces: Optional[List[List[float]]] = None
+    picture_ar: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     opacity: Optional[AnimFloat] = None  # 0-1; None = fully opaque
     rotation: Optional[AnimFloat] = None # degrees; curves may cross 0/360
     source_start_s: Optional[float] = None   # video overlays: seek into clip

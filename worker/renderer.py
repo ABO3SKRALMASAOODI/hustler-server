@@ -2067,6 +2067,25 @@ def _cover_geometry(sw, sh, W, H, focus=None):
     return xa, ya, wa, ha, tw, th, xo, yo
 
 
+def contain_fill_graph(parts, src, chain, w, h, tag):
+    """Append the graph that shows the whole picture ``src`` (after the
+    filters in ``chain``) fitted inside a w x h rectangle over a blurred,
+    dimmed copy of itself; returns the label of the w x h result. The
+    backdrop is blurred at an eighth of the size, so a still costs little
+    per frame."""
+    w, h = int(w), int(h)
+    bw, bh = max(2, w // 16 * 2), max(2, h // 16 * 2)
+    pre = list(chain) + ["format=yuv420p", "split=2"]
+    parts.append(f"[{src}]{','.join(pre)}[{tag}a][{tag}b]")
+    parts.append(f"[{tag}a]scale={bw}:{bh}:force_original_aspect_ratio=increase,"
+                 f"crop={bw}:{bh},gblur=sigma=3,scale={w}:{h},"
+                 f"eq=brightness=-0.08:saturation=0.85,setsar=1[{tag}c]")
+    parts.append(f"[{tag}b]scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                 f"scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1[{tag}d]")
+    parts.append(f"[{tag}c][{tag}d]overlay=x=(W-w)/2:y=(H-h)/2[{tag}]")
+    return tag
+
+
 def picture_pixels(W, H, picture=None):
     """One even-pixel rectangle shared by renders, previews and spatial QA."""
     if not picture:
@@ -6983,15 +7002,24 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             chain[chain.index("format=rgba"):chain.index("format=rgba")] = \
                 ["format=yuv420p"] + look
             look = []
+        ov_src = f"{idx}:v"
         if item.get("fit") in ("cover", "picture"):
             # Cover either the canvas or its authored picture rectangle.
             # Picture-only cutaways preserve the independent headline band
             # and keep the original dialogue playing underneath.
             rect = picture_pixels(W or 1280, H or 720,
                 (edl.get("frame") or {}).get("picture") if picture_cover else None)
-            chain.append(f"scale={rect[2]}:{rect[3]}:"
-                         f"force_original_aspect_ratio=increase,"
-                         f"crop={rect[2]}:{rect[3]}")
+            if item.get("fill") == "contain":
+                # The WHOLE picture fitted inside the rectangle over a
+                # blurred, dimmed copy of itself (p5740: a wide photo that
+                # replaces a 9:16 programme kept its subject whole).
+                ov_src = contain_fill_graph(parts, f"{idx}:v", chain,
+                                            rect[2], rect[3], f"ovk{j}")
+                chain = []
+            else:
+                chain.append(f"scale={rect[2]}:{rect[3]}:"
+                             f"force_original_aspect_ratio=increase,"
+                             f"crop={rect[2]}:{rect[3]}")
         else:
             if scale_animated:
                 scale_expr = _anim_expr(scale_value, "t")
@@ -7003,14 +7031,13 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         if look:
             # the Look of the footage it replaces, at the cutaway's own size
             chain += ["format=yuv420p"] + look
-        ov_src = f"{idx}:v"
         tone = take_tone_windows(edl, o_start, o_dur) \
             if takes_tone(item) else []
         if tone:
             # The take shown as a picture takes the take's own keyed grade,
             # exactly the windows the footage under it gets (gradewin).
             import gradewin
-            parts.append(f"[{idx}:v]{','.join(chain + ['format=yuv420p'])}"
+            parts.append(f"[{ov_src}]{','.join(chain + ['format=yuv420p'])}"
                          f"[ovt{j}]")
             ov_src = f"ovt{j}"
             for k, it in enumerate(tone):
