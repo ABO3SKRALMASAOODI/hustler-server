@@ -522,8 +522,13 @@ def test_the_nudge_sends_a_real_question_to_ask_user_and_is_the_only_hold(monkey
     ctx.last_preview = None
     _run(ctx, db)
     assert "ask_user" in calls[1]["messages"][-1]["content"]
-    # ask_user's own first hold would make the same point a second time.
-    assert ctx._question_held is True
+    # Cause 10 (wave 4): the nudge has its own flag, so ask_user's first hold
+    # does not repeat it and the question path keeps its ask-check repair.
+    assert ctx._write_pushback_sent is True
+    assert not getattr(ctx, "_question_held", False)
+    ctx.agent_lanes = getattr(ctx, "agent_lanes", None) or [{}]
+    assert agent_tools._question_can_wait(ctx, "Which file?") is False
+    assert not getattr(ctx, "_question_held", False)
 
 
 def test_a_spent_budget_skips_the_nudge_and_keeps_the_editors_words(monkeypatch):

@@ -1311,6 +1311,9 @@ def without_fx(plan, item_ids):
     """Select devices for one render window, retaining prepared and bound inputs."""
     import copy
     selected = copy.copy(plan)
+    # the whole plan stays reachable: a device's seeded per-hit data follows
+    # its place among ALL the plan's hits, not the window's (accents.stage)
+    selected.full_plan = getattr(plan, "full_plan", None) or plan
     def keep(rows):
         return [row for row in rows if row.get("id") not in item_ids]
     selected.inputs = [(key, args) for key, args in plan.inputs

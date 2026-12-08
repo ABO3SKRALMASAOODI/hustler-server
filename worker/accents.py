@@ -250,11 +250,21 @@ class _Accent:
         groups = {}
         for it in items:
             groups.setdefault(_group_key(it, state), []).append(it)
+        # A render window draws only some of a group's hits (renderer.
+        # _fx_run, fxgraph.without_fx); each hit's seeded data (box tiles,
+        # hue steps, slices) follows its place in the WHOLE group, so a
+        # windowed render draws the same picture as a single pass.
+        full = getattr(ctx.plan, "full_plan", None)
+        whole = {}
+        for it in (full.by_stage.get(ctx.stage) or []) if full else ():
+            if ctx.plan._compilers.get(it.get("type")) is self:
+                whole.setdefault(_group_key(it, state), []).append(it)
         label = ctx.label
         for gkey, group in groups.items():
             mark = len(ctx.parts)
             try:
-                label = self._group(ctx, label, gkey, group, state)
+                label = self._group(ctx, label, gkey, group, state,
+                                    whole.get(gkey))
             except Exception as e:  # noqa: BLE001 — degrade the group only
                 del ctx.parts[mark:]
                 for it in group:
@@ -262,19 +272,13 @@ class _Accent:
                              f"({type(e).__name__}: {str(e)[:120]})")
         return label
 
-    def _group(self, ctx, label, gkey, group, state):
+    def _group(self, ctx, label, gkey, group, state, whole=None):
         kind = group[0]["kind"]
         n_prog = max(1, int(ctx.n_frames))
         strength = {}
         hits = []
         for it in group:
-            f0, f1 = fxprims.frame_span(it["start"], it["end"], ctx.fps)
-            inten = float(it.get("intensity", 1.0) or 0.0)
-            frames = {f: inten for f in range(f0, f1)}
-            for k, v in enumerate(decay_strengths(
-                    inten, int(it.get("decay_f") or 0)), 1):
-                frames[f1 - 1 + k] = v
-            frames = {f: v for f, v in frames.items() if 0 <= f < n_prog}
+            frames = _hit_frames(it, ctx.fps, n_prog)
             if not frames:
                 ctx.note(it, "omit", "its frames are outside this program")
                 continue
@@ -283,10 +287,20 @@ class _Accent:
             hits.append((it, min(frames), max(frames) + 1))
         if not hits:
             return label
-        hits.sort(key=lambda h: (h[1], h[2], str(h[0].get("id"))))
+        hits.sort(key=_hit_key)
         # per-hit data (hue angles, slice offsets, box tiles) keeps the
-        # group's own hit order whatever the chunking
-        order = {id(h[0]): k for k, h in enumerate(hits)}
+        # group's own hit order whatever the chunking or render window
+        ranked = hits
+        if whole:
+            ranked = []
+            for it in whole:
+                frames = _hit_frames(it, ctx.fps, n_prog)
+                if frames:
+                    ranked.append((it, min(frames), max(frames) + 1))
+            ranked.sort(key=_hit_key)
+        rank = {str(h[0].get("id")): k for k, h in enumerate(ranked)}
+        order = {id(h[0]): rank.get(str(h[0].get("id")), k)
+                 for k, h in enumerate(hits)}
         region = group[0].get("region")
         G0 = min(a for _i, a, _b in hits)
         G1 = max(b for _i, _a, b in hits)
@@ -524,6 +538,21 @@ def seeded_boxes(seed, n):
         out.append((x0, y0, min(1.0, x0 + round(w * 64) / 64),
                     min(1.0, y0 + round(h * 64) / 64)))
     return out
+
+
+def _hit_frames(it, fps, n_prog):
+    """{frame: strength} of one hit (its frames and decay) in the program."""
+    f0, f1 = fxprims.frame_span(it["start"], it["end"], fps)
+    inten = float(it.get("intensity", 1.0) or 0.0)
+    frames = {f: inten for f in range(f0, f1)}
+    for k, v in enumerate(decay_strengths(
+            inten, int(it.get("decay_f") or 0)), 1):
+        frames[f1 - 1 + k] = v
+    return {f: v for f, v in frames.items() if 0 <= f < n_prog}
+
+
+def _hit_key(h):
+    return (h[1], h[2], str(h[0].get("id")))
 
 
 def _state(plan):

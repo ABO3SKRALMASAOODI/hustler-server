@@ -435,7 +435,9 @@ def test_ask_user_records_awaiting_user_not_blocked(monkeypatch, verified):
     assert meta["ask_user"] is True
     assert meta["outcome"] == expected
     assert text == question
-    assert settled == [('check', text, False), ('settle', text, expected)]
+    # Cause 10 (wave 4): a question gets the reply path's ask-check repair
+    # while the turn has time left (it was always switched off before).
+    assert settled == [('check', text, True), ('settle', text, expected)]
     assert checkpoint == {}
 
 

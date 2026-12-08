@@ -132,14 +132,20 @@ def test_every_pack_the_loader_lists_is_valid_and_reachable():
         assert "whole_short_mono" in p["colour_world"]["never"]
 
 
-def test_main_footage_ramp_refuses_speech_unless_asked():
+def test_main_footage_ramp_over_speech_lands_and_keeps_the_voice_at_1x():
+    # Wave 4 removed the speech refusal: the picture ramps, the voice is kept
     import w2_support as S
     from tools_ext import montage_tools as MT
     ctx = S.Ctx(S.edl())
     out = MT.set_speed_ramp(ctx, 3.0, 7.0, low=0.6)
-    assert out.startswith("REJECTED") and "allow_speech" in out
+    assert out.startswith("EDL v"), out
+    assert "original sound plays at 1x" in out
+    spans = ctx.edl["speed"]
+    assert spans and all(sp["audio_mode"] == "original" for sp in spans)
+    assert min(sp["factor"] for sp in spans) < 0.98
     spec = MT.TOOL_SPECS["set_speed_ramp"][2]
     assert spec["allow_speech"] == {"type": "boolean"}
+    assert spec["audio_mode"]["enum"] == ["original", "retimed"]
 
 
 @pytest.mark.parametrize("card_id", ["typeset_behind", "recall_shape_chain"])

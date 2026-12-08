@@ -2,8 +2,8 @@
 
 With RVM removed, a short with 6 matte devices resolves every one of them
 to a substitute; the render's ``devices`` report lists all 6, the verifier
-records one blocking finding per device and the export stays blocked until
-the degradation is acknowledged — never shipped silently.
+names every one as information (Wave 4 removed the blocking gate) and the
+export stays open — never shipped silently, never held.
 
 The substitutes' pixels arrive with Wave 1 (1B owns the subject fx); this
 pins the contract layer every renderer report flows through: resolver ->
@@ -52,7 +52,7 @@ class _Ctx:
         return self._row
 
 
-def test_rvm_removed_six_matte_devices_render_on_substitutes_and_block_export(
+def test_rvm_removed_six_matte_devices_render_on_substitutes_and_are_reported(
         monkeypatch, tmp_path):
     use_cards(monkeypatch, six_matte_cards(), tmp_path)
     # RVM removed: the model is gone from the lane and the matte sidecar
@@ -76,34 +76,27 @@ def test_rvm_removed_six_matte_devices_render_on_substitutes_and_block_export(
                "duration_s": 30.0, "devices": rows}
     rec = quality_verifier.build_verification_record(
         7, 4, {}, edl, {}, preview=preview)
-    deg = [r for r in rec["unresolved_findings"]
+    # Wave 4 removed the DEGRADED gate: every substitute is still named, as
+    # information for the editor, and the short stays exportable.
+    deg = [r for r in rec["findings"]
            if r["code"] == quality_verifier.DEGRADED_FINDING]
     assert len(deg) == 6                                  # all six listed
     assert sorted(r["evidence"]["device"] for r in deg) == sorted(subs)
     for r in deg:
-        assert r["severity"] == "error" and quality_verifier.is_blocking(r)
+        assert r["severity"] == "advisory"
+        assert not quality_verifier.is_blocking(r)
         assert "rendered as a substitute" in r["message"]
-    assert rec["status"] == "repair_required"
+        assert "matte.person failed" in r["message"]
+    assert not [r for r in rec["unresolved_findings"]
+                if r["code"] == quality_verifier.DEGRADED_FINDING]
+    assert rec["status"] == "passed"
     assert rec["render_evidence"]["devices"] == rows
 
-    # The export gate the backend reads (assistant meta) is closed.
+    # The export the backend reads (assistant meta) is open.
     ctx = _Ctx(edl, 4, rec, preview)
     handoff = agent_loop._quality_handoff(ctx)
-    assert handoff["quality_status"] == "repair_required"
-    assert handoff["export_ready"] is False
-    assert any("rendered as a substitute" in f
-               for f in handoff["quality_findings"])
-
-    # Acknowledged (justify by the finding code) -> exportable, and the
-    # durable record keeps what degraded and why it was accepted.
-    ack = quality_verifier.justify_findings(
-        rec, [quality_verifier.DEGRADED_FINDING],
-        "The user accepted flat substitutes: no matte model on this lane "
-        "today, and they want the short now.")
-    assert ack["status"] == "justified" and not ack["unresolved_findings"]
-    assert len(ack["justifications"]) == 6
-    ctx = _Ctx(edl, 4, ack, preview)
-    assert agent_loop._quality_handoff(ctx)["export_ready"] is True
+    assert handoff["export_ready"] is True
+    assert handoff["quality_status"] != "repair_required"
 
 
 def test_warm_sidecars_with_rvm_present_render_full_and_pass(
@@ -143,29 +136,27 @@ def test_an_omitted_device_is_named_as_left_out():
     assert quality_verifier.device_findings({"devices": None}) == []
 
 
-def test_a_final_ships_only_the_degradations_that_were_acknowledged(
+def test_a_final_with_degraded_devices_ships_and_reports_them(
         monkeypatch, tmp_path):
-    """The export half of the gate: the final render's own devices report
-    is checked against the version's record. What the preview's
-    acknowledgement covered passes; a further degradation does not."""
+    """Wave 4 removed the final-export DEGRADED hold: a final whose devices
+    report has substitutes or omissions ships, and its record names each
+    one (rung and reason) as information, never as a blocking finding."""
     use_cards(monkeypatch, six_matte_cards(), tmp_path)
     with faultinject.inject("model_missing:matte.person"):
         rows = _report("batch", {"matte.person": "failed"})
-    rec = quality_verifier.build_verification_record(
-        7, 4, {}, default_edl(30.0), {},
-        preview={"edl_version": 4, "storage_key": "p.mp4", "devices": rows})
-    # Nothing acknowledged yet: every degraded device holds the final.
-    assert quality_verifier.unacknowledged_degradations(rec, rows) == rows
-    ack = quality_verifier.justify_findings(
-        rec, [quality_verifier.DEGRADED_FINDING],
-        "The user accepted the flat substitutes for this short today.")
-    assert quality_verifier.unacknowledged_degradations(ack, rows) == []
-    # The final degraded one device further (substitute -> omit) and drew
-    # the rest as acknowledged: only the new degradation holds it.
     final = [dict(r) for r in rows]
     final[0] = dict(final[0], rung="omit", reason="sidecar timeout")
-    held = quality_verifier.unacknowledged_degradations(
-        {"record": ack}, final)
-    assert held == [final[0]]
+    rec = quality_verifier.build_verification_record(
+        7, 4, {}, default_edl(30.0), {},
+        preview={"edl_version": 4, "storage_key": "f.mp4", "devices": final})
+    assert rec["status"] == "passed"
+    deg = [r for r in rec["findings"]
+           if r["code"] == quality_verifier.DEGRADED_FINDING]
+    assert len(deg) == 6 and not any(quality_verifier.is_blocking(r)
+                                     for r in deg)
+    omitted = [r for r in deg if r["evidence"]["rung"] == "omit"]
+    assert len(omitted) == 1 and "sidecar timeout" in omitted[0]["message"]
+    import job_completion
+    assert not hasattr(job_completion, "hold_degraded_final")
     full = [dict(r, rung="full") for r in rows]
-    assert quality_verifier.unacknowledged_degradations({}, full) == []
+    assert quality_verifier.device_findings({"devices": full}) == []
