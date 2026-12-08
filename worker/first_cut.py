@@ -4053,9 +4053,16 @@ def _render_cut(ctx, steps, picked):
     # Also covers early returns such as a finished-piece selection. Never
     # publish a landscape file with the vertical-first-film promise.
     row = ctx.latest_edl() or {}
-    frame = (row.get("json") or {}).get("frame") or {}
+    edl = row.get("json") or {}
+    frame = edl.get("frame") or {}
     ratio = frame.get("ratio", "source")
-    if ratio != "9:16" and not (ratio == "source" and _orientation(getattr(ctx, "index", {}) or {}) == "vertical"):
+    # A canvas program (a website demo, a blank-canvas film) is already
+    # framed by its canvas, chosen when its content was placed; auto_reframe
+    # cannot change it, and asking it to left every website First cut
+    # unrendered and "blocked" (P0 #76, 15 Nov - 7 Dec).
+    import schemas
+    canvas = schemas.is_canvas_program(edl)
+    if not canvas and ratio != "9:16" and not (ratio == "source" and _orientation(getattr(ctx, "index", {}) or {}) == "vertical"):
         result = agent_tools.execute(ctx, "auto_reframe", {"ratio": "9:16", "mode": "crop"})
         steps.append({"tool": "first_film_frame", "ok": not _failed(result), "note": str(result)[:160]})
         if _failed(result):

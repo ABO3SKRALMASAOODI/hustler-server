@@ -484,8 +484,15 @@ def _concierge_stage(idx_state):
 
 def _parse_act(raw):
     """Parse the concierge's {act, reply} JSON. Falls back to treating the
-    whole output as a chat reply (act=False) when it isn't valid JSON — so a
-    model that ignored the format instruction still produces a sane chat turn."""
+    whole output as a chat reply (act=False) when it isn't JSON at all — so a
+    model that ignored the format instruction still produces a sane chat turn.
+
+    A JSON object cut off by the token cap (P0 #77, 7 Dec: Haiku 5.5 spent its
+    600 tokens thinking and returned ``{"act": true, "reply": "Starting the
+    fix: I'll cut everything after``) is repaired, never posted raw: the act
+    flag it already wrote is kept, and a reply cut mid-sentence is replaced
+    by the plain acknowledgement (act) or dropped so the next provider answers
+    (chat)."""
     s = (raw or "").strip()
     if s.startswith("```"):
         s = s.strip("`").strip()
@@ -497,7 +504,21 @@ def _parse_act(raw):
             return str(obj.get("reply") or "").strip(), bool(obj.get("act"))
     except Exception:
         pass
-    return raw, False
+    if not s.startswith("{"):
+        return raw, False
+    for tail in ('"}', '}', '"', ''):
+        try:
+            obj = json.loads(s + tail)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and "act" in obj:
+            act = bool(obj.get("act"))
+            reply = str(obj.get("reply") or "").strip()
+            cut = tail.startswith('"') or not reply
+            if act:
+                return ("On it — starting that now." if cut else reply), True
+            return ("" if cut else reply), False
+    return "", False
 
 
 def _concierge_reply(stage, history, attachments, index_error=None,
@@ -895,6 +916,21 @@ def _concierge_create(create_kwargs):
     return resp
 
 
+def _concierge_claude_body(system, turns, plain=False):
+    """The concierge's Messages body. Claude Haiku 5.5 thinks by default and
+    its thinking counts against max_tokens: at 600, 9 of 27 concierge replies
+    from 28 Nov to 7 Dec used all 600 and came back cut off or empty (P0 #77).
+    A one-line acknowledgement needs no thinking: it is turned off at low
+    effort, and the cap leaves room for a model that thinks anyway."""
+    body = {"model": CONCIERGE_CLAUDE_MODEL,
+            "max_tokens": max(CONCIERGE_MAX_TOKENS, 1500),
+            "system": system, "messages": turns}
+    if not plain:
+        body["thinking"] = {"type": "disabled"}
+        body["output_config"] = {"effort": "low"}
+    return body
+
+
 def _concierge_claude(msgs, want_act):
     """The same conversation on the Messages API. Plain HTTP: the concierge
     needs one text answer, and this process holds no other Claude client."""
@@ -918,9 +954,18 @@ def _concierge_claude(msgs, want_act):
         headers={"x-api-key": provider_creds.key("ANTHROPIC_API_KEY"),
                  "anthropic-version": "2023-06-01",
                  "content-type": "application/json"},
-        json={"model": CONCIERGE_CLAUDE_MODEL, "max_tokens": 600,
-              "system": system, "messages": turns},
+        json=_concierge_claude_body(system, turns),
         timeout=(3.05, CONCIERGE_TIMEOUT_S))
+    if r.status_code == 400 and ("thinking" in r.text or "effort" in r.text):
+        # A model that refuses the thinking-off / effort fields still answers
+        # with its defaults and the full token room.
+        r = requests.post(
+            CONCIERGE_CLAUDE_URL,
+            headers={"x-api-key": provider_creds.key("ANTHROPIC_API_KEY"),
+                     "anthropic-version": "2023-06-01",
+                     "content-type": "application/json"},
+            json=_concierge_claude_body(system, turns, plain=True),
+            timeout=(3.05, CONCIERGE_TIMEOUT_S))
     if not r.ok:
         raise RuntimeError(f"claude concierge HTTP {r.status_code}: "
                            f"{r.text[:200]}")
