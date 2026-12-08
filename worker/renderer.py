@@ -8438,6 +8438,152 @@ def _sound_only_overlays_to_music(edl, fetch):
     return out, notes
 
 
+# A preview decodes every video insert at the size it will be SHOWN, not at
+# the size it was shot (P0 #419, 7 Dec 2026). p6604: 74 inserts from 107 4K
+# b-roll clips (H.264 30 fps and HEVC 60 fps, up to 3.7 GB), 570 s of a 582 s
+# programme. Each 854x480 draft opened ~159 inputs in one graph and decoded
+# every one of those 4K windows inside it: 1,000-3,057 s per preview on a
+# 4-vCPU slot, 9.4 GB peak, kernel OOM kills. Each large window is now read
+# once, on its own, into a small local file at the preview's size (two at a
+# time), and the graph reads that. Finals keep the originals. The window
+# files are cached on the slot, so the next preview of the same cut reads
+# them again without decoding a 4K frame.
+PREVIEW_WINDOW_MIN_FACTOR = 0.7       # scale below this: worth a pre-pass
+PREVIEW_WINDOW_MARGIN_S = 1.0
+PREVIEW_WINDOW_WORKERS = 2
+PREVIEW_WINDOW_CACHE_BYTES = 3 * 1024 ** 3
+_PREVIEW_WINDOW_LOCK = threading.Lock()
+
+
+def _preview_window_dims(item, info, W, H):
+    """(width, height) the window is pre-scaled to, or None to read it as is.
+    ``info`` is media.probe's: width and height are already as displayed.
+
+    The insert is cover-fitted to the canvas and may show only a crop of the
+    clip; the target keeps enough pixels for the cropped region at canvas
+    size, with headroom for a camera move."""
+    try:
+        sw, sh = int(info.get("width") or 0), int(info.get("height") or 0)
+    except (TypeError, ValueError):
+        return None
+    if sw <= 0 or sh <= 0 or W <= 0 or H <= 0:
+        return None
+    if abs(float(info.get("sar") or 1.0) - 1.0) > 0.01:
+        return None                      # anamorphic: keep the original read
+    crop = item.get("crop")
+    cw = ch = 1.0
+    if crop and len(crop) == 4:
+        try:
+            cw = max(0.05, min(1.0, float(crop[2]) - float(crop[0])))
+            ch = max(0.05, min(1.0, float(crop[3]) - float(crop[1])))
+        except (TypeError, ValueError):
+            cw = ch = 1.0
+    factor = max(W / (sw * cw), H / (sh * ch)) * 1.5
+    if factor >= PREVIEW_WINDOW_MIN_FACTOR:
+        return None
+    return (max(2, int(sw * factor) // 2 * 2), max(2, int(sh * factor) // 2 * 2))
+
+
+def _preview_window_cache_dir():
+    path = os.path.join(config.TMP_DIR, "srccache", "preview_windows")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _trim_preview_window_cache(cache_dir, keep):
+    try:
+        files = [os.path.join(cache_dir, f) for f in os.listdir(cache_dir)
+                 if f.endswith(".mkv")]
+        files.sort(key=lambda f: os.stat(f).st_mtime, reverse=True)
+        total = 0
+        for f in files:
+            total += os.stat(f).st_size
+            if total > PREVIEW_WINDOW_CACHE_BYTES and f not in keep:
+                os.remove(f)
+    except OSError:
+        pass
+
+
+def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
+    """{insert index: (local window file, item re-timed onto it)} for every
+    large video insert of a preview. An insert this cannot pre-scale keeps
+    its original read: the preview is still made, only slower."""
+    from concurrent.futures import ThreadPoolExecutor
+    plans = []
+    for n, item in enumerate(inserts or []):
+        if item.get("kind") != "video" or item.get("hold"):
+            continue
+        try:
+            local = fetch(item["asset_key"], n)
+            info = _render_probe(local)
+        except Exception as exc:  # noqa: BLE001 - the normal read reports it
+            print(f"[render] preview window {item.get('id')}: source not "
+                  f"probed ({str(exc)[:120]}); read as is", flush=True)
+            continue
+        dims = _preview_window_dims(item, info, W, H)
+        if not dims:
+            continue
+        start = max(0.0, float(item.get("source_start_s") or 0.0))
+        rate = float(item.get("rate") or 1.0)
+        begin = max(0.0, start - PREVIEW_WINDOW_MARGIN_S)
+        span = (start - begin) + float(item["duration_s"]) * rate \
+            + 2 * PREVIEW_WINDOW_MARGIN_S
+        mute = bool(item.get("mute")) or not info.get("has_audio")
+        tag = hashlib.sha1(
+            f"{item['asset_key']}|{begin:.3f}|{span:.3f}|{dims[0]}x{dims[1]}|"
+            f"{int(mute)}|v1".encode()).hexdigest()[:24]
+        plans.append((n, item, local, begin, start, span, dims, mute, tag))
+    if not plans:
+        return {}
+    cache_dir = _preview_window_cache_dir()
+
+    def build(plan):
+        n, item, local, begin, start, span, (w, h), mute, tag = plan
+        out = os.path.join(cache_dir, f"{tag}.mkv")
+        if not os.path.exists(out):
+            tmp = out + f".{uuid.uuid4().hex[:8]}.part.mkv"
+            cmd = ["ffmpeg", "-y", "-v", "error", "-threads:v", "2",
+                   "-ss", f"{begin:.3f}", "-t", f"{span:.3f}", "-i", local,
+                   "-map", "0:v:0",
+                   *([] if mute else ["-map", "0:a:0?"]),
+                   "-vf", f"scale={w}:{h}:flags=bilinear,setsar=1",
+                   "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                   "-threads:v", "2",
+                   *(["-an"] if mute else ["-c:a", "pcm_s16le"]),
+                   tmp]
+            try:
+                _render_media_run(cmd, timeout=max(120.0, span * 20),
+                                   cancelled_cb=cancelled_cb)
+                os.replace(tmp, out)
+            except Exception as exc:  # noqa: BLE001 - original read instead
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                if isinstance(exc, dbx.JobLeaseLost):
+                    raise
+                print(f"[render] preview window {item.get('id')} not "
+                      f"pre-scaled ({str(exc)[:160]}); read as is", flush=True)
+                return n, None
+        else:
+            os.utime(out, None)
+        moved = dict(item)
+        moved["source_start_s"] = round(start - begin, 3)
+        if mute:
+            moved["mute"] = True
+        return n, (out, moved)
+
+    out = {}
+    with ThreadPoolExecutor(max_workers=PREVIEW_WINDOW_WORKERS) as pool:
+        for n, got in pool.map(build, plans):
+            if got:
+                out[n] = got
+    with _PREVIEW_WINDOW_LOCK:
+        _trim_preview_window_cache(cache_dir, {p for p, _ in out.values()})
+    if out:
+        print(f"[render] preview: {len(out)} large insert window(s) read at "
+              f"the preview's size instead of the source's", flush=True)
+    return out
+
+
 def _render_asset_source(key, tag, idx, workdir, asset_locals=None):
     with _measure_render_detail("input_fetch_s"):
         return _render_asset_source_impl(key, tag, idx, workdir, asset_locals)
@@ -8979,13 +9125,20 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
         next_idx += 1
 
     insert_locals = {}           # asset key -> local file (the plate probe)
-    for item in inserts:
+    windows = {}
+    if preview and not audio_only:
+        windows = _prescale_preview_inserts(
+            inserts, lambda k, n: _fetch(k, "insert", n), W, H, cancelled_cb)
+    for n_ins, item in enumerate(inserts):
         if audio_only and (item["kind"] == "image" or item.get("mute")):
             # The pruned graph only needs the silence branch. Do not open a
             # large visual source whose pixels and sound are both unused.
             insert_inputs.append((silence_idx, item, False))
             continue
-        local = _fetch(item["asset_key"], "insert", next_idx)
+        if n_ins in windows:
+            local, item = windows[n_ins]
+        else:
+            local = _fetch(item["asset_key"], "insert", next_idx)
         insert_locals[item["asset_key"]] = local
         if item["kind"] == "image":
             local = _insert_still(
