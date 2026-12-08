@@ -2403,6 +2403,7 @@ def run_agent_job(worker_db, job):
                 "off mid-work on our side. Everything you already changed "
                 "is saved in the project state — do NOT redo it; finish "
                 "what remains of the request and reply.]")
+        attachment_note += _continuation_note(ctx, continuation_state)
         if ctx.claude_trial is not None and not continuation_state \
                 and not (job.get("payload") or {}).get("death_resume"):
             attachment_note += _trial_head_start(ctx, worker_db, session_id,
@@ -2813,6 +2814,37 @@ def _tighten_checkpoint(ctx):
             # with it: a second slice without it called the cut "vertical"
             # and listed open picture-QC items
             "trial_prep_note": str(prep.get("note") or "")[:4000]}
+
+
+def _continuation_note(ctx, continuation_state):
+    """The next slice of a request learns what THIS request already changed,
+    measured from the EDL diff ("" on a first slice or when nothing changed).
+    p6665 (#2745 family): the zooms were rebuilt in one slice (v16 -> v17);
+    the next slice rendered, saw them, and replied "I didn't change anything
+    further, because this part of your request is already done"."""
+    if not continuation_state:
+        return ""
+    try:
+        import reply_grounding
+        start = getattr(ctx, "turn_start_edl", None) or {}
+        latest = ctx.latest_edl()
+        if not start or start.get("version") == latest.get("version"):
+            return ""
+        changes = reply_grounding.edl_changes(start.get("json"),
+                                              latest.get("json"))
+        if not changes:
+            return ""
+        return ("\n[system: this continues the same request in a new slice. "
+                f"Earlier in THIS request you already changed (EDL v"
+                f"{start.get('version')} -> v{latest.get('version')}): "
+                + reply_grounding.change_list_text(changes)
+                + ". That is this request's work, done for them now: report it "
+                "in your reply as what you did, never as already done before "
+                "or as nothing changed. Finish what remains of the request.]")
+    except Exception as exc:  # noqa: BLE001 - the slice runs as before
+        print(f"[agent] continuation note skipped: {str(exc)[:160]}",
+              flush=True)
+        return ""
 
 
 def _tighten_continue_note(cont):

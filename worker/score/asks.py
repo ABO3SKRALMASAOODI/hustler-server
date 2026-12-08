@@ -444,7 +444,8 @@ def schema_keys(schema):
 def _tail_re(keys):
     import re
     names = "|".join(re.escape(k) for k in sorted(keys, key=len, reverse=True)) or "(?!)"
-    return re.compile(r"""\s*['"]\s*,\s*['"]?\s*(?:(?:\\n|\s)*|(?:""" + names + r""")\s*['"]?\s*:.*)$""", re.S)
+    # p6665: a run of empty-string tails ('...title.','','') is one tail
+    return re.compile(r"""(?:\s*['"]\s*,\s*['"]?)+\s*(?:(?:\\n|\s)*|(?:""" + names + r""")\s*['"]?\s*:.*)$""", re.S)
 
 
 def repair_strings(value, keys):
@@ -469,14 +470,22 @@ def repair_strings(value, keys):
 
 # ------------------------------------------------------------------ the ledger
 
+LEAVE_PARTS = ("cuts", "audio", "frame", "text")
+LEAVE_WORDS = {"cuts": "the cuts and the length (no trims, no removed pauses or repeats, the same ending)",
+               "audio": "the audio (levels, loudness, music and effects)",
+               "frame": "the frame (size, crop and aspect)",
+               "text": "the titles and captions"}
+
 LEDGER_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["lang", "start", "frame", "asks"],
+    "type": "object", "additionalProperties": False, "required": ["lang", "start", "frame", "leave", "asks"],
     "properties": {
         "lang": {"type": "string", "description": "ISO code of the language the customer typed in."},
         "start": {"type": "string", "enum": ["current", "upload"],
                   "description": "upload when the current film is an automatic first cut the product made by itself and the customer's words are about their uploaded video, not that cut (they ask to keep the upload's length, format or narration, or to work on a part of it the first cut left out); current otherwise, and always when the customer has built on the current film. A request that changes how the film on screen looks or sounds (a grade, a look, grain, music, captions, effects, text) and needs nothing of the upload the cut left out is current: it applies to the film they see (p6303: a grade-only ask reset a finished first cut to the bare upload and lost its titles, overlays and music). A list of polish for the film (clean or isolate the voice, denoise, sharpen, stabilise, transitions, zooms, music, remove pauses, a format such as 9:16) is current too: 'the original audio' or 'my video' in such a list is the sound and picture of the film they see (p6582: a 13-item polish brief reset a 32-shot first cut to one bare 39 s segment)."},
         "frame": {"type": "string", "enum": ["first_cut", "upload"],
                   "description": "The picture shape of the film this request delivers when start is upload. first_cut when they ask for a vertical or short-form social film (a short, a reel, a TikTok, a story) or name the first cut's shape; upload when they name their video's own shape, or want a long film of the upload (a full edit, a condensed talk, lecture or presentation, a film minutes long), where the upload's own frame keeps what is on screen (projected slides, a board, several people) whole. first_cut when start is current."},
+        "leave": {"type": "array", "items": {"type": "string", "enum": list(LEAVE_PARTS)},
+                  "description": "The parts of the film this request leaves exactly as they are (#2746, p6664: a grade-only ask was cut and loudness-normalised because a preview check suggested it). List a part when the customer said to keep it or not to touch it, or when every ask reaches only other parts. cuts: which footage plays, its order and the film's length (trims, pauses, repeats, the ending). audio: the sound, its levels and loudness, music and effects. frame: the picture's size, crop and aspect. text: titles and captions. A colour grade, a look, an enhancement or matching the camera angles leaves cuts and audio. Empty when the request asks for the film to be made or edited throughout, or reaches every part."},
         "asks": {"type": "array", "maxItems": 24, "items": {
             "type": "object", "additionalProperties": False,
             "required": ["id", "said", "want", "kind", "span", "cut", "length", "items", "how", "where", "pass", "otherwise", "devices"],
@@ -522,6 +531,8 @@ cut, for a film ask: new when they want a new cut made from the upload (a short,
 Read the whole request to its end before answering: a long brief lists many asks, and each one is its own row (p6577 and p6582: briefs of 13 items were read as 1 and 2 asks, and the turns ended with music, sound effects and zooms undone).
 
 start: the current film may be an automatic first cut the product made by itself (its origin says made_by automatic_first_cut): a short piece of the upload, often reframed. When the customer has not built on it (customer_requests_since 0) and their words are about their video rather than that cut (a part of the upload the cut left out, the transcript or story as a whole, their full narration or length, the upload's own format), start is upload. start is current when they talk about the cut they saw, or have edited it since, and when they only change how that film looks or sounds (a grade, a look, music, captions, effects, text) without needing footage, length or format the cut does not have.
+
+leave: the parts of the film (cuts, audio, frame, text) this request leaves exactly as they are: what they said to keep or not touch, and the parts no ask reaches when every ask is about other parts. A grade, a look, an enhancement or matching camera angles leaves cuts and audio (p6664: "make it look professional with color grading, matching colors for different camera angles" was answered with a trimmed repeat and a loudness change nobody asked for). Leave it empty when they ask for the film to be made or edited throughout.
 
 frame, when start is upload: the first cut was reframed by the product for a short. first_cut keeps that shape for a short or vertical film they ask for; upload keeps their video's own shape for a long film of the upload (p6307: a 10-minute condense of a 17-minute 16:9 class presentation kept the first cut's 9:16 centre crop, and the projected slides were cut off for all 611 s). A shape they name wins.
 
@@ -678,6 +689,7 @@ def settle(value, edl, usage=None):
     return {"lang": str(value.get("lang") or "en")[:8], "asks": asks, "route": route(asks),
             "start": value.get("start") if value.get("start") in ("current", "upload") else "current",
             "frame": "upload" if value.get("frame") == "upload" else "first_cut",
+            "leave": [p for p in LEAVE_PARTS if p in (value.get("leave") or [])],
             "usage": usage or {}, "checks": [], "repairs": 0}
 
 
@@ -723,8 +735,14 @@ def editor_note(ledger, done_by=None):
             "conversation (numbers, typos and references resolved): do it as written, never re-read it "
             "into something else. Do every one; an ask you can't do, say so plainly.\n")
     tail = ""
+    leave = [p for p in LEAVE_PARTS if p in (ledger.get("leave") or [])]
+    if leave:
+        tail += ("\nLEAVE AS IT IS: " + "; ".join(LEAVE_WORDS[p] for p in leave)
+                 + ". This request does not reach them: a preview check's note about them (a quiet "
+                 "mix, a repeated phrase, a black ending) is advisory here; mention it in your reply as an "
+                 "offer and leave it unchanged.")
     if done_by:
-        tail = "\n" + done_by
+        tail += "\n" + done_by
     return head + "\n".join(rows) + tail
 
 

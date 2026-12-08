@@ -521,3 +521,60 @@ def contract_lines(text, duration_target=None):
         lines.append("Order: chronological, as recorded — no reordering of "
                      "the footage.")
     return lines
+
+
+# ── What the request leaves as it is (#2746) ────────────────────────────────
+# The ask ledger's ``leave`` (score/asks.py) is a model's reading of the
+# customer's words: the parts of the film the request does not reach. A
+# measured note about such a part (the upload's quiet mix, a repeat in its
+# speech, its black ending) is reported, never a repair this request owes:
+# p6664's grade-only ask was cut and loudness-normalised by the repairs and
+# re-rendered 13 times.
+
+# our own QC labels whose one repair is a cut (render_qc / motion_critic)
+_CUT_LABELS = ("BLACK TAIL", "STALL BEFORE END CARD")
+_CUT_CODES = ("repeated_phrase", "speaker_stutter")
+
+
+def finding_part(row):
+    """The film part (cuts / audio / frame / text) one finding's repair
+    changes, or None when it is about the picture itself."""
+    if not isinstance(row, dict):
+        return None
+    code = str(row.get("code") or "")
+    dept = str(row.get("department") or "")
+    msg = str(row.get("message") or "")
+    if code in _CUT_CODES:
+        return "cuts"
+    if dept in ("audio_review", "music", "sfx") or \
+            msg.lower().startswith("audio qc:"):
+        return "audio"
+    body = msg.split(":", 1)[1] if msg.lower().startswith("picture qc") else msg
+    body = body.split("(persisted", 1)[0].strip()
+    if any(body.lstrip("): ").startswith(lbl) for lbl in _CUT_LABELS):
+        return "cuts"
+    if dept in ("captions", "captions_graphics"):
+        return "text"
+    if dept == "reframe":
+        return "frame"
+    return None
+
+
+def demote_outside(findings, leave):
+    """Findings about a part the request leaves as it is become advisory,
+    marked so the reply offers them instead of the edit changing them."""
+    leave = set(leave or ())
+    if not leave:
+        return findings
+    out = []
+    for row in findings:
+        part = finding_part(row)
+        if part in leave and row.get("severity") != "advisory":
+            row = dict(row, severity="advisory",
+                       evidence=dict(row.get("evidence") or {},
+                                     outside_request=part),
+                       repair=(f"advisory: this request leaves the {part} as "
+                               "they are; offer it in the reply, don't "
+                               "change it"))
+        out.append(row)
+    return out
