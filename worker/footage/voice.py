@@ -117,13 +117,18 @@ def pick(lines, persons, sources, most=MOST, budget_s=120.0, repair=False):
 
 
 _WHISPER = {}
+# One hearing at a time on the shared model, on one CPU thread (8 Dec, Walkman: four footage threads shared one
+# WhisperModel and ctranslate2's int8 GEMM waited forever in ruy's thread pool, BlockingCounter::Wait, 0% CPU for
+# 9 hours). A single-threaded ruy has no cross-thread barrier to lose a wake-up on.
+_HEAR = __import__("threading").Lock()
 
 
 def listener():
     """faster-whisper with word times (large-v3-turbo on the CPU; FOOTAGE_VOICE_ASR names another)."""
     if "m" not in _WHISPER:
         from faster_whisper import WhisperModel
-        _WHISPER["m"] = WhisperModel(os.environ.get("FOOTAGE_VOICE_ASR") or "large-v3-turbo", device="cpu", compute_type="int8")
+        _WHISPER["m"] = WhisperModel(os.environ.get("FOOTAGE_VOICE_ASR") or "large-v3-turbo", device="cpu", compute_type="int8",
+                                     cpu_threads=int(os.environ.get("FOOTAGE_VOICE_THREADS") or 1), num_workers=1)
     return _WHISPER["m"]
 
 
@@ -144,11 +149,12 @@ def heard_words(proxy, t0, t1, work):
     import numpy as np
     with wave.open(wav) as wf:          # samples, not a path: faster-whisper's own decoder breaks on some PyAV builds
         x = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-    segs, _ = listener().transcribe(x, language="en", word_timestamps=True, vad_filter=False, beam_size=5)
     out = []
-    for s in segs:
-        for w in s.words or []:
-            out.append(dict(w=w.word.strip(), start=round(t0 + w.start, 3), end=round(t0 + w.end, 3)))
+    with _HEAR:                         # the segments are a lazy generator: it is consumed inside the lock
+        segs, _ = listener().transcribe(x, language="en", word_timestamps=True, vad_filter=False, beam_size=5)
+        for s in segs:
+            for w in s.words or []:
+                out.append(dict(w=w.word.strip(), start=round(t0 + w.start, 3), end=round(t0 + w.end, 3)))
     return out
 
 
