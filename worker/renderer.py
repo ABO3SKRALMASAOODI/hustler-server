@@ -1720,6 +1720,16 @@ def export_size_text(report):
             f"{'fits' if report.get('fits') else 'OVER'} ({how})")
 
 
+def pad_blur_radius(W, H):
+    """The pad_blur backdrop's boxblur radius for a W x H frame: 20, the look
+    every full canvas has always had, or less on a small frame. boxblur's
+    radius applies to the chroma planes too, and on yuv420p it must stay under
+    half the CHROMA plane's short side (a quarter of the frame's): a
+    picture-in-picture inset of 60 px got radius 20 against a limit of 15 and
+    ffmpeg refused the whole preview (exit 234, ticket #2731)."""
+    return max(1, min(20, min(int(W), int(H)) // 4 - 1))
+
+
 def _normalize_video(parts, in_label, out_label, W, H, fps, mode, uid,
                      focus=None, seg_dur=None, picture=None, grade=None,
                      src_size=None, frames=None, fill=None):
@@ -1826,7 +1836,7 @@ def _normalize_video(parts, in_label, out_label, W, H, fps, mode, uid,
         parts.append(f"[{in_label}]{head}split[pbA{uid}][pbB{uid}]")
         parts.append(f"[pbA{uid}]scale={W}:{H}:"
                      f"force_original_aspect_ratio=increase,crop={W}:{H},"
-                     f"boxblur=20[pbBG{uid}]")
+                     f"boxblur={pad_blur_radius(W, H)}[pbBG{uid}]")
         parts.append(f"[pbB{uid}]scale={W}:{H}:"
                      f"force_original_aspect_ratio=decrease[pbFG{uid}]")
         parts.append(f"[pbBG{uid}][pbFG{uid}]overlay=(W-w)/2:(H-h)/2,"

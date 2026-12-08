@@ -131,7 +131,48 @@ def _command_failure(cmd, returncode, lines, oom_before, prefix=None):
     head = prefix or f"{name} failed (exit {returncode})"
     err = MediaError(f"{head}: {tail}" if tail else head)
     err.stderr_tail = tail
+    err.audio_param_change = _audio_param_change(lines)
     return err
+
+
+def _audio_param_change(lines):
+    """True when ffmpeg failed because a decoded AUDIO frame changed its
+    parameters mid-stream into something the filter graph cannot be rebuilt
+    for.
+
+    A TikTok download (p6698, 8 Dec, P0 #2792-#2794) ends with four AAC frames
+    whose channel layout reads "2 channels (LFE+LFE2)". ffmpeg rebuilds the
+    audio graph on the change, the resampler has no matrix for that layout,
+    and the whole encode exits 234 (EINVAL) after writing every frame. Every
+    audio decode of that original failed the same way: proxy, ASR, renders.
+    Read from ffmpeg's own audio-filter log lines ("[af#...]"), which are
+    printed before the encoder summary that fills the error tail.
+    """
+    for ln in lines or ():
+        ln = str(ln)
+        if ("Input channel layout" in ln and "is not supported" in ln):
+            return True
+        if ln.lstrip().startswith("[af#") and (
+                "Error reinitializing filters" in ln
+                or "Error while filtering" in ln):
+            return True
+    return False
+
+
+# Input options that keep the audio graph as it was configured when a decoded
+# frame arrives with different parameters, and drop that frame. Applied only
+# on the retry after _audio_param_change: a legitimate mid-stream change
+# (sample rate, a stereo to 5.1 switch) is still rebuilt on the first run.
+AUDIO_PARAM_CHANGE_INPUT_ARGS = ["-reinit_filter:a", "0", "-drop_changed:a", "1"]
+
+
+def _drop_changed_audio(cmd):
+    out = []
+    for i, tok in enumerate(cmd):
+        if tok == "-i" and i > 0:
+            out += AUDIO_PARAM_CHANGE_INPUT_ARGS
+        out.append(tok)
+    return out
 
 
 # FFmpeg has emitted AV_NOPTS through `-progress` as INT64_MAX, INT64_MIN and
@@ -178,6 +219,27 @@ def _progress_deadline(deadline, hard_limit, elapsed, out_s, expected_s, idle_s)
 
 def run(cmd, timeout=None, progress_cb=None, expected_out_s=None,
         cancelled_cb=None, clock_stall_s=None, hard_timeout=None):
+    """Run ffmpeg/ffprobe (see _run_once), and carry on past an audio frame
+    whose parameters changed into a layout ffmpeg cannot convert: the same
+    command runs once more with those frames dropped (_audio_param_change)."""
+    kw = dict(timeout=timeout, progress_cb=progress_cb,
+              expected_out_s=expected_out_s, cancelled_cb=cancelled_cb,
+              clock_stall_s=clock_stall_s, hard_timeout=hard_timeout)
+    try:
+        return _run_once(cmd, **kw)
+    except MediaError as e:
+        if not getattr(e, "audio_param_change", False) or not cmd \
+                or os.path.basename(str(cmd[0])) != "ffmpeg" \
+                or "-drop_changed:a" in cmd:
+            raise
+        print("[media] an audio frame changed its channel layout mid-stream "
+              "into one ffmpeg cannot convert; running again with those "
+              "frames dropped", flush=True)
+        return _run_once(_drop_changed_audio(cmd), **kw)
+
+
+def _run_once(cmd, timeout=None, progress_cb=None, expected_out_s=None,
+              cancelled_cb=None, clock_stall_s=None, hard_timeout=None):
     """Run ffmpeg/ffprobe. With progress_cb, parses -progress pipe:1 output
     and reports percent of expected_out_s.
 
@@ -1050,11 +1112,17 @@ def audio_has_signal(path):
     alone previously created 'music' assets from four silent customer clips.
     Decode only audio; do not sample just the opening (which may be silent).
     """
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", "-i", path,
+           "-map", "0:a:0", "-vn", "-sn", "-af", "volumedetect",
+           "-f", "null", "-"]
     try:
-        proc = subprocess.run(http_inputs.resilient(
-            ["ffmpeg", "-hide_banner", "-nostats", "-i", path,
-             "-map", "0:a:0", "-vn", "-sn", "-af", "volumedetect",
-             "-f", "null", "-"]), capture_output=True, text=True, timeout=180)
+        proc = subprocess.run(http_inputs.resilient(cmd), capture_output=True,
+                              text=True, errors="replace", timeout=180)
+        if proc.returncode and _audio_param_change(
+                (proc.stderr or "").splitlines()):
+            proc = subprocess.run(http_inputs.resilient(
+                _drop_changed_audio(cmd)), capture_output=True, text=True,
+                errors="replace", timeout=180)
     except subprocess.TimeoutExpired as exc:
         raise MediaError("audio presence analysis timed out") from exc
     peaks = re.findall(r"max_volume:\s*(-?[\d.]+|[-+]?inf)\s*dB", proc.stderr)
@@ -1355,6 +1423,51 @@ def probe_audio_duration(path):
         return round(float(out.strip()), 3)
     except (TypeError, ValueError):
         raise MediaError(f"Could not determine audio duration of {path}")
+
+
+SOUND_PICTURE_W, SOUND_PICTURE_H, SOUND_PICTURE_FPS = 1080, 1920, 12
+
+
+def give_sound_a_picture(src, dst, limit_s=None, cancelled_cb=None):
+    """Make a sound-only upload a video: its own sound under a picture.
+
+    A voice note or a music mix saved as .mp4 with no picture track was
+    uploaded as a project's MAIN video (p6691, 8 Dec 2026: a WhatsApp voice
+    note); every stage after the upload (proxy, filmstrip, shots, First cut,
+    preview, export) is built on a picture, so the index failed three times
+    and the customer left. The product now gives the sound a picture: the
+    sound's own moving waveform, centred on a dark 9:16 frame, for the whole
+    length of the sound, with the sound re-encoded as AAC. The editing agent
+    covers it with footage, stock or graphics like any talking video, and
+    nothing downstream needs a sound-only path. Returns the output's length.
+    """
+    w, h, fps = SOUND_PICTURE_W, SOUND_PICTURE_H, SOUND_PICTURE_FPS
+    wave_h = h // 4
+    graph = (
+        f"[0:a]aformat=channel_layouts=mono,"
+        f"showwaves=s={w}x{wave_h}:mode=cline:rate={fps}:"
+        f"colors=0xEDEDED:scale=sqrt,format=yuva420p[wave];"
+        f"color=c=0x101215:s={w}x{h}:r={fps}[bg];"
+        f"[bg][wave]overlay=0:(H-h)/2:shortest=1,format=yuv420p[v]")
+    duration = None
+    try:
+        duration = probe_audio_duration(src)
+    except MediaError:
+        pass
+    if limit_s and duration:
+        duration = min(duration, float(limit_s))
+    cmd = (["ffmpeg", "-y", "-hide_banner", "-nostdin"]
+           + input_args(src, limit_s)
+           + ["-filter_complex", graph, "-map", "[v]", "-map", "0:a:0",
+              "-c:v", "libx264", "-preset", "superfast", "-crf", "30",
+              "-g", str(fps * 4), "-pix_fmt", "yuv420p",
+              "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+              "-movflags", "+faststart", "-shortest",
+              "-progress", "pipe:1", dst])
+    run(cmd, expected_out_s=duration or None,
+        progress_cb=(lambda _frac: None) if duration else None,
+        cancelled_cb=cancelled_cb)
+    return duration
 
 
 def has_video_stream(path):
