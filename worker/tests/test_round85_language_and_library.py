@@ -92,7 +92,9 @@ def test_the_russian_reply_is_rewritten_into_the_users_language(monkeypatch):
     calls = {}
 
     def fake_create(client, model, messages, **kw):
-        calls["prompt"] = messages[-1]["content"]
+        # EDIT-CORE w4: the rewrite is a standalone translation; its system
+        # line carries the flip, the draft is the user message.
+        calls["prompt"] = messages[0]["content"]
         return _fake_resp(_EN_REPLY)
 
     monkeypatch.setattr(llm, "create_with_dialect", fake_create)

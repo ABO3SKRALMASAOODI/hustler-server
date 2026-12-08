@@ -32183,6 +32183,10 @@ _AUDIO_SAFE_DOC = (
     "snap_to_words:true first moves edges outward to word edges with a "
     "breath; snap_to_words:false keeps your exact times (a stutter cut).")
 
+# add_sfx names the web-SFX key route (#916) only while that chain is live;
+# openai_tools drops this clause under the kill switch (WEB_SFX_ENABLED=0).
+_SFX_WEB_KEY = " or one fetch_sfx returned"
+
 TOOLS = {
     "apply_edit_batch": (apply_edit_batch,
         "Apply a complete group of ordinary edits atomically, with no render wait. "
@@ -33101,8 +33105,8 @@ TOOLS = {
                 "a reason the tool becomes unavailable. "
                 "storage_key is 'sound:<id>' for an approved library "
                 "recording (list_sound_library), or an exact key from "
-                "list_assets(kind='music') for a sound the user supplied — "
-                "or the exact key returned by fetch_sfx. "
+                "list_assets(kind='music') for a sound the user supplied"
+                + _SFX_WEB_KEY + ". "
                 "`at` is an OUTPUT-timeline second (the edited program, not "
                 "source time). For a library recording `at` is the moment it "
                 "HITS — the visual frame its peak belongs on: the tool starts "
@@ -33263,7 +33267,7 @@ TOOLS = {
                   "Captions, headlines and branding stay at the full delivery resolution. "
                   "set_frame writes STILL aims: it drops a face-following path auto_reframe "
                   "measured (call auto_reframe again to re-measure one).",
-                  {"keep_source_canvas": {"type": "boolean", "description": "Keep the original display width and height in pixels. With rotation use pad_blur to fit the upright image inside the original raster."},
+                  {"keep_source_canvas": {"type": "boolean", "description": "Keep the original width and height in pixels; with rotation, pad_blur fits the upright image inside them."},
                    "rotation": {"type": "integer", "enum": [-90, 0, 90, 180]},
                    "ratio": {"type": "string",
                              "enum": ["source", "16:9", "9:16", "1:1",
@@ -34837,7 +34841,7 @@ TOOLS = {
                          "over it. Use it only when the source has no "
                          "natural tail to extend (restore_range first).",
                          {"at_output_s": {"type": "number", "description": "Where the hold starts. Defaults to the beginning."},
-                          "sample_at_output_s": {"type": "number", "description": "For a visual-only freeze, take this programme frame for the entire hold."},
+                          "sample_at_output_s": {"type": "number", "description": "For a visual-only freeze, the programme frame held."},
                           "duration_s": {"type": "number"},
                           "text": {"type": "string"},
                           "subtitle": {"type": "string"},
@@ -35897,10 +35901,13 @@ _COMPACT_CONTRACTS = {
         "screen: zero by default in a podcast short, at most 1-2 (one per 4-5 s "
         "at most elsewhere); never on captions or as a pun on the spoken word."),
     "add_sfx": (
-        "One-shot at an output second. Give sound:<id> from list_sound_library or a project key from "
-        "fetch_sfx or list_assets. at aligns a library recording's measured peak to the visible event. "
-        "Default gain is relative to the local voice. dur_s trims the tail; purpose identifies the event."),
-
+        "One-shot at an OUTPUT second: storage_key 'sound:<id>' "
+        "(list_sound_library) or a list_assets key" + _SFX_WEB_KEY + "; "
+        "gain_db unset levels it to the voice. `at` is the frame it HITS, "
+        "never pre-rolled; purpose names the on-screen event. Optional, never "
+        "a rule: zero is fine, an unmotivated sound looks childish. Podcast "
+        "short: zero by default, at most 1-2; elsewhere about one sound every "
+        "4-5 s at most."),
     "add_captions": (
         "Burned captions: mode='from_transcript', 'off', or dictated items. "
         "Short-form speech: style.motion_look editorial|clean (premium default), "
@@ -36055,6 +36062,8 @@ def openai_tools(model=None, compact=False, names=None, engine=False):
                 desc = ("Atomically stage any transaction-safe EDL tool; "
                         "copy each tool's exact shown arguments and nested "
                         "objects.")
+        if name == "add_sfx" and _tool_disabled("fetch_sfx", model):
+            desc = desc.replace(_SFX_WEB_KEY, "")
         out.append({
             "type": "function",
             "function": {

@@ -169,7 +169,10 @@ def test_core_compact_catalog_is_unchanged_and_under_the_ceiling(monkeypatch):
     core = tools_ext.core_names(agent_tools.TOOLS)
     cat = agent_tools.openai_tools("any-model", compact=True, names=core)
     size = len(json.dumps(cat, separators=(",", ":")))
-    assert size <= 82_700 < 83_000, size
+    # EDIT-CORE w4 (3 Dec 2026) raised the core ceiling for its new edit tools
+    # (W1_CORE_CEILING; itemised in tests/fixtures/w1_core_catalog.json).
+    from test_w1_seams import W1_CORE_CEILING
+    assert size <= W1_CORE_CEILING < 84_000, size
     row = next(t["function"] for t in cat
                if t["function"]["name"] == "expand_toolset")
     # The in-house agent never sees expand_toolset; its compact line keeps

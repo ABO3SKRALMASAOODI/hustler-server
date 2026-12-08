@@ -259,7 +259,8 @@ def test_the_critic_carries_the_report_and_honours_no_zooms():
     assert "never a rule" in line and "add_zoom" not in line
     quiet = taste.critique(edl, _index(), tl, user_asked="no zooms please")
     assert not any(f.startswith("jump cuts:") for f in quiet)
-    src = inspect.getsource(agent_tools.render_preview)
+    # EDIT-CORE w4 wrapped render_preview (black-cover repair); the body is _render_preview.
+    src = inspect.getsource(agent_tools._render_preview)
     assert "pop=jump_cut_report.pop_measure(ctx, edl)" in src
     import finishing_review
     assert "pop=jump_cut_report.cached_pop(ctx)" in inspect.getsource(

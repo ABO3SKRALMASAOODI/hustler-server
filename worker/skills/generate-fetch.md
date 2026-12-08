@@ -37,10 +37,17 @@ SOUND — the approved library first:
   `add_sfx(storage_key='sound:<id>', at=...)`, gain_db unset so the tool
   levels it against the voice at its hit. Use it for all ordinary sound
   design, sparingly — zero by default in a podcast short (read audio).
+<!-- web-sfx -->
+- A specific sound the library lacks (a crowd cheer, a specific door, rain,
+  an engine) is found as a real recording: `search_sfx`, then `fetch_sfx`
+  for `add_sfx`, or `add_web_sfx` in one call (read audio). A sound the
+  user uploads places with `add_sfx`.
+<!-- no-web-sfx -->
 - There is no web sound. A specific sound the library lacks (a crowd cheer,
   a specific door, rain, an engine): `list_sound_library(role='<the
   sound>')` files it for the owner to audition; place none and say so in
   one clause. A sound the user uploads places with `add_sfx`.
+<!-- /web-sfx -->
 
 MUSIC — only when the user asks for it or supplies a track (read music):
 their upload or pasted link first, a song they name next (`find_song`, then

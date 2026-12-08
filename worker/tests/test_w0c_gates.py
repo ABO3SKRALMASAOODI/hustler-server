@@ -444,14 +444,30 @@ def test_no_live_guidance_offers_a_web_sound(web_sfx_off):
     for where, text in surfaces.items():
         for name in WEB_SFX:
             assert name not in text, (where, name)
-    for name, contract in agent_tools._COMPACT_CONTRACTS.items():
-        for tool in WEB_SFX:
-            assert tool not in contract, (name, tool)
-    for name in tools_ext.core_names(agent_tools.TOOLS):
-        if name in WEB_SFX or agent_tools._tool_disabled(name):
-            continue
-        for tool in WEB_SFX:
-            assert tool not in agent_tools.TOOLS[name][1], (name, tool)
+    # Since the owner turned web sounds on (#916) the texts carry the route
+    # and drop it under the kill switch, so the served descriptions are read.
+    core = tools_ext.core_names(agent_tools.TOOLS)
+    for compact in (True, False):
+        for row in agent_tools.openai_tools("any-model", compact=compact,
+                                            names=core):
+            for tool in WEB_SFX:
+                assert tool not in row["function"]["description"], (
+                    row["function"]["name"], tool)
+
+
+def test_live_guidance_offers_a_web_sound_while_it_is_on():
+    """The live rule (#916, WEB_SFX_ENABLED=1): the guidance the kill switch
+    strips names the web-sound route when the chain is on."""
+    assert sfx_search.available()
+    audio = agent_prompt.read_skill_text("audio")
+    assert "search_sfx" in audio and "add_web_sfx" in audio
+    assert "files it for the owner" not in audio
+    fetch = agent_prompt.read_skill_text("generate-fetch")
+    assert "fetch_sfx" in fetch and "There is no web sound" not in fetch
+    assert "<!--" not in audio + fetch
+    row = agent_tools.openai_tools("any-model", compact=True,
+                                   names=["add_sfx"])[0]["function"]
+    assert "fetch_sfx" in row["description"]
 
 
 def test_the_concierge_mirror_follows_the_owner_flag():
@@ -480,7 +496,7 @@ def test_web_sfx_removal_frees_the_core_compact_catalog(web_sfx_off):
     # Later waves' automatic growth is set aside exactly (INTERFACES_W4.md
     # §8.2): a department going live joins the load_tools / expand_toolset
     # enums, a declared track skill joins read_skill's. Their absolute
-    # ceiling stays Wave 1's 82,700 (tests/test_w1_seams.py).
+    # ceiling is W1_CORE_CEILING (tests/test_w1_seams.py).
     import later_waves
     later = later_waves.growth()
     depts = ((set(tools_ext.DEPARTMENTS) | later["departments"])
@@ -510,7 +526,10 @@ def test_web_sfx_removal_frees_the_core_compact_catalog(web_sfx_off):
     w1_size = len(json.dumps(cat, separators=(",", ":")))
     assert w1_size <= 82_941 - 1_200 + w1_pinned_growth + \
         later_waves.core_growth_bytes(), w1_size
-    assert size <= 82_700, size
+    # EDIT-CORE w4 (3 Dec 2026) raised the core ceiling for its new edit tools
+    # (W1_CORE_CEILING; itemised in tests/fixtures/w1_core_catalog.json).
+    from test_w1_seams import W1_CORE_CEILING
+    assert size <= W1_CORE_CEILING, size
 
 
 # ── restraint rules are pinned word for word ────────────────────────────

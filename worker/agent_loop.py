@@ -5234,7 +5234,10 @@ def _enforce_reply_language(ctx, client, messages, tools, final, user_text,
           f"({kind}) for a {u_side} user — forcing one rewrite", flush=True)
     msgs = [
         {"role": "system", "content": (
-            "Translate the editor's reply into the customer's language (" + u_side + "). "
+            "Translate the editor's reply, drafted in " + r_side
+            + (" script" if kind == "script" else "")
+            + ", into the language of the customer's own messages ("
+            + u_side + (" script" if kind == "script" else "") + "). "
             "Preserve all claims, numbers, timings and quotations. Return only the translated reply. "
             "Customer language samples: " + json.dumps(texts[-6:], ensure_ascii=False))},
         {"role": "user", "content": final},
@@ -5254,11 +5257,19 @@ def _enforce_reply_language(ctx, client, messages, tools, final, user_text,
         print(f"[language] rewrite failed ({e}) — posting the draft as-is",
               flush=True)
         return final
-    checked = reply_language.judge(client, model, texts, redraft, original=final) if redraft else None
-    if checked and checked.get("same_language") and checked.get("faithful"):
-        honesty["language_fixed"] = True
-        return redraft
-    return final
+    if not redraft:
+        return final
+    # The judge's verdict decides when it answers. When it cannot (no client,
+    # a provider error) the rewrite still reaches the customer: a script flip
+    # is measured on the rewrite exactly as it was found on the draft.
+    if kind == "script" and _dominant_script(redraft, min_letters=10) != u_side:
+        return final
+    checked = reply_language.judge(client, model, texts, redraft,
+                                   original=final) or {}
+    if checked.get("same_language") is False or checked.get("faithful") is False:
+        return final
+    honesty["language_fixed"] = True
+    return redraft
 
 
 def _translate_question(ctx, client, question, texts, flip):

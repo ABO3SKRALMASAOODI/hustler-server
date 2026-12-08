@@ -60,6 +60,39 @@ SKILL_SECTIONS = (
 )
 
 
+def _web_sfx_live():
+    """The web-SFX chain's switch (#916): the worker's sfx_search.available();
+    a process without the worker modules (the backend's MCP read_skill)
+    reads the same environment flags."""
+    try:
+        import sfx_search
+    except ImportError:
+        return (os.getenv("SFX_SEARCH_ENABLED", "1") == "1"
+                and os.getenv("WEB_SFX_ENABLED", "1") == "1")
+    return sfx_search.available()
+
+
+def _web_sfx_branch(text):
+    """A skill teaches the web-sound route only while it is live: lines
+    between '<!-- web-sfx -->' and '<!-- no-web-sfx -->' read when it is,
+    those up to '<!-- /web-sfx -->' under the kill switch."""
+    if "<!-- web-sfx -->" not in text:
+        return text
+    live = _web_sfx_live()
+    out, keep = [], None
+    for line in text.splitlines(keepends=True):
+        mark = line.strip()
+        if mark == "<!-- web-sfx -->":
+            keep = live
+        elif mark == "<!-- no-web-sfx -->":
+            keep = not live
+        elif mark == "<!-- /web-sfx -->":
+            keep = None
+        elif keep is None or keep:
+            out.append(line)
+    return "".join(out)
+
+
 def read_skill_text(name, section=None):
     """Read a full skill or one named section; paths are never accepted."""
     name = (name or "").strip().lower().replace(".md", "")
@@ -71,6 +104,7 @@ def read_skill_text(name, section=None):
             text = f.read()
     except OSError:
         return None
+    text = _web_sfx_branch(text)
     wanted = str(section or "").strip().lower()
     if not wanted:
         return text

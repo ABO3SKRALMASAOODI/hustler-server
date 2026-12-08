@@ -91,7 +91,9 @@ def test_core_catalog_growth_is_within_1fs_share(monkeypatch):
     import later_waves
     assert W2_CORE_GROWTH_MAX <= later_waves.core_growth_bytes()
     assert stripped - 81688 <= 250 + later_waves.core_growth_bytes(), stripped
-    assert size <= seams.W1_CORE_CEILING < 83_000, size
+    # EDIT-CORE w4 (3 Dec 2026) raised the core ceiling for its new edit tools
+    # (W1_CORE_CEILING; itemised in tests/fixtures/w1_core_catalog.json).
+    assert size <= seams.W1_CORE_CEILING < 84_000, size
     look = agent_tools.TOOLS["look_at"][2]["overlay"]
     assert look["enum"] == ["none", "matte", "free_space", "beats"]
 

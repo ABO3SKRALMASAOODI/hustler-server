@@ -139,7 +139,10 @@ def test_catalog_budgets(monkeypatch):
         assert len(desc) <= 900, name
     core = tools_ext.core_names(agent_tools.TOOLS)
     cat = agent_tools.openai_tools("any-model", compact=True, names=core)
-    assert len(json.dumps(cat, separators=(",", ":"))) <= 82_700
+    # EDIT-CORE w4 (3 Dec 2026) raised the core ceiling for its new edit tools
+    # (W1_CORE_CEILING; itemised in tests/fixtures/w1_core_catalog.json).
+    from test_w1_seams import W1_CORE_CEILING
+    assert len(json.dumps(cat, separators=(",", ":"))) <= W1_CORE_CEILING
 
 
 # ── verb == batch ────────────────────────────────────────────────────────

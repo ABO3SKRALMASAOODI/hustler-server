@@ -126,7 +126,10 @@ def test_the_core_catalog_stays_under_the_ceiling(monkeypatch):
     core = tools_ext.core_names(agent_tools.TOOLS)
     size = len(json.dumps(agent_tools.openai_tools(
         "any-model", compact=True, names=core), separators=(",", ":")))
-    assert size <= 82_700 < 83_000
+    # EDIT-CORE w4 (3 Dec 2026) raised the core ceiling for its new edit tools
+    # (W1_CORE_CEILING; itemised in tests/fixtures/w1_core_catalog.json).
+    from test_w1_seams import W1_CORE_CEILING
+    assert size <= W1_CORE_CEILING < 84_000
     assert not (set(core) & W3_VERBS)
 
 

@@ -60,7 +60,9 @@ def test_the_web_sfx_share_of_the_compact_catalog_is_capped():
     assert not set(names) & set(agent_tools.TOOL_CORE)
     cat = agent_tools.openai_tools("any-model", compact=True, names=names)
     assert len(cat) == 4
-    assert len(json.dumps(cat, separators=(",", ":"))) <= 1_300
+    # EDIT-CORE w4 (3 Dec 2026): +179 B for ambience beds (role on search_sfx
+    # and add_web_sfx, add_web_sfx's end), so 1,300 B became 1,450 B.
+    assert len(json.dumps(cat, separators=(",", ":"))) <= 1_450
 
 
 def test_an_anonymous_openverse_page_never_exceeds_twenty(monkeypatch):

@@ -1,0 +1,5 @@
+{
+ "wave": "edit-core-w4-1203",
+ "doc": "EDIT-CORE w4 (3 Dec 2026): new edit tools in the core catalog (restyle_video, set_source_pitch, set_frame rotation, add_freeze_frame over the soundtrack, add_voiceover's generated narrator, erase_region's replacement wording, add_music's role, apply_edit_batch's source_pitch_semitones layer) and add_sfx's live web-sound route. Net core growth +923 B (itemised in tests/fixtures/w1_core_catalog.json); the core ceiling is W1_CORE_CEILING, 83,600 B.",
+ "core_growth_bytes": 923
+}
