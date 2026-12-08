@@ -945,7 +945,7 @@ FIRST_RESULT_NOTE = (
     "named the steps, then showcase_demo, then the site's name as a "
     "hook_title; 15-30 s. A long source asked for a short or the "
     "best moment: one 20-45 s moment with a hook line and a payoff, 9:16 on "
-    "the speaker, captioned. Music: use their uploaded/named track or the "
+    "its subject, captioned. Music: use their uploaded/named track or the "
     "library track they picked. If they asked for music without choosing a "
     "track, choose the library track that fits the film yourself, place it "
     "and name it in the reply (the customer decides whether to keep it). An "

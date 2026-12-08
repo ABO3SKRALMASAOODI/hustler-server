@@ -62,8 +62,115 @@ def _same(a, b):
 
 
 def layer_changed(before, after, layer):
-    """True when any part of the EDL that carries `layer` differs."""
-    return any(not _same(_get(before, k, s), _get(after, k, s)) for k, s in _SUBKEYS[layer])
+    """True when any part of the EDL that carries `layer` differs. A music or voiceover item
+    compares by what plays (_heard_items): a bed re-timed to a recut film's new end is the same
+    sound."""
+    def differs(k, s):
+        if s is None and k in _AUDIO_ITEM_LAYERS:
+            return bool(_audio_item_changes(k, before, after))
+        return not _same(_get(before, k, s), _get(after, k, s))
+    return any(differs(k, s) for k, s in _SUBKEYS[layer])
+
+
+# ── Sound items: what plays, not how the record is written ──────────────
+# EDIT-CORE gate 1128, p5728: a request that recut the film moved the Night Terrors bed's end from
+# 43.12 s to 42.39 s, the new end of the film. The same library-mk-334 played at the same -18.6 dB,
+# yet the diff said "changed the music tracks" and the reply told the customer the music had been
+# replaced. A sound item changes when what the listener hears changes: its source, its level, its
+# fades, its ducking, where it starts or seeks to, or an end that stops it before the film does.
+
+_AUDIO_ITEM_LAYERS = {"music": "music track", "voiceover": "voiceover"}
+# Fields that record why and how an item was chosen; the listener hears none of them.
+_AUDIO_RECORD_FIELDS = {"id", "purpose", "provenance", "reason", "note", "title", "label", "artist",
+                        "license", "attribution", "source_url", "beats", "analysis"}
+_AUDIO_SOURCE_FIELDS = ("storage_key", "asset_key")
+_AUDIO_FIELD_WORDS = (("gain_db", "level"), ("mute", "level"), ("automation", "level"),
+                      ("fade_in_s", "fades"), ("fade_out_s", "fades"),
+                      ("duck", "ducking"), ("duck_db", "ducking"), ("duck_mode", "ducking"),
+                      ("duck_others", "ducking"), ("loop", "looping"),
+                      ("start", "timing"), ("end", "timing"), ("offset_s", "timing"),
+                      ("start_output_s", "timing"), ("source_offset_s", "timing"),
+                      ("duration_s", "timing"))
+_FILM_END_SLACK_S = 0.25
+
+
+def _film_seconds(edl):
+    """The film's length on its own clock, or None when it can't be read."""
+    try:
+        import timeline
+        keep = [[float(k["start"]), float(k["end"])] if isinstance(k, dict) else [float(k[0]), float(k[1])]
+                for k in edl.get("keep") or []]
+        return float(timeline.Timeline(keep, edl.get("inserts") or [], edl.get("speed") or []).out_duration)
+    except Exception:  # noqa: BLE001 - no clock: an end is then compared as written
+        return None
+
+
+def _heard(item, film_s):
+    """The part of a sound item the listener hears. An end at or past the film's end reads as
+    "to the end of the film": the film stops it, wherever the number sits."""
+    if not isinstance(item, dict):
+        return item
+    out = {k: v for k, v in item.items() if k not in _AUDIO_RECORD_FIELDS}
+    try:
+        if film_s is not None and out.get("end") is not None \
+                and float(out["end"]) >= film_s - _FILM_END_SLACK_S:
+            out["end"] = "film end"
+    except (TypeError, ValueError):
+        pass
+    return out
+
+
+def _source_of(item):
+    if not isinstance(item, dict):
+        return None
+    return next((item.get(k) for k in _AUDIO_SOURCE_FIELDS if item.get(k)), None)
+
+
+def _audio_item_changes(key, before, after):
+    """[text] for the items of one sound layer (music or voiceover) that the listener hears
+    differently, when both versions hold the same number of them; [] when every one plays as
+    before."""
+    word = _AUDIO_ITEM_LAYERS[key]
+    b_items = (before or {}).get(key) if isinstance(before, dict) else None
+    a_items = (after or {}).get(key) if isinstance(after, dict) else None
+    b_items = b_items if isinstance(b_items, list) else ([b_items] if b_items else [])
+    a_items = a_items if isinstance(a_items, list) else ([a_items] if a_items else [])
+    if len(b_items) != len(a_items):
+        return [f"changed the {word}s"]
+    if _same(b_items, a_items):
+        return []
+    b_film, a_film = _film_seconds(before or {}), _film_seconds(after or {})
+    ids = [i.get("id") if isinstance(i, dict) else None for i in a_items]
+    by_id = {i.get("id"): i for i in b_items if isinstance(i, dict) and i.get("id")}
+    if all(ids) and len(set(ids)) == len(ids) and set(ids) == set(by_id):
+        pairs = [(by_id[i], a) for i, a in zip(ids, a_items)]
+    else:
+        pairs = list(zip(b_items, a_items))
+    replaced, changed = 0, {}
+    for b, a in pairs:
+        if _source_of(b) != _source_of(a):
+            replaced += 1
+            continue
+        hb, ha = _heard(b, b_film), _heard(a, a_film)
+        if _same(hb, ha):
+            continue
+        if not (isinstance(hb, dict) and isinstance(ha, dict)):
+            changed.setdefault("settings", None)
+            continue
+        named = False
+        for field, what in _AUDIO_FIELD_WORDS:
+            if not _same(hb.get(field), ha.get(field)):
+                changed.setdefault(what, None)
+                named = True
+        if not named:
+            changed.setdefault("settings", None)
+    out = []
+    if replaced:
+        out.append(f"replaced {_plural(replaced, word)}")
+    if changed:
+        out.append(f"changed the {word}'s {' and '.join(changed)}" if len(a_items) == 1
+                   else f"changed the {word}s' {' and '.join(changed)}")
+    return out
 
 
 def has_rendered_transitions(edl, index=None):
@@ -175,6 +282,9 @@ def edl_changes(before, after):
             add(layer, f"added {_plural(na - nb, word)}")
         elif na < nb:
             add(layer, f"removed {_plural(nb - na, word)}")
+        elif key in _AUDIO_ITEM_LAYERS:
+            for text in _audio_item_changes(key, before, after):
+                add(layer, text)
         elif not _same(before.get(key), after.get(key)):
             add(layer, f"changed the {word}s")
     if not _same(before.get("speed"), after.get("speed")):

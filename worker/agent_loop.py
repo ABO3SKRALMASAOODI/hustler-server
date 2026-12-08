@@ -2854,6 +2854,12 @@ def _next_ask_write(ctx):
     done = {r.get("id") for r in verdict.get("asks") or [] if r.get("state") == "done"}
     for ask in ledger.get("asks") or []:
         name = ask.get("write_tool")
+        if ask.get("how") == "reply":
+            # The reply meets it (proposals, a description, an answer). p5737 (gate 1128): "propose
+            # supporting visuals with source, subject, action, look and timing" carried
+            # write_tool add_overlay, and this note sent the editor to lay stock over the film
+            # instead of writing the proposals.
+            continue
         if (name in agent_tools.WRITE_TOOLS and name not in attempted and
                 ask["id"] not in done and ask["id"] not in offered):
             ledger.setdefault("dispatched_asks", []).append(ask["id"])
@@ -3224,7 +3230,10 @@ def _asks_check(ctx, draft, allow_repair=True):
     previous = getattr(ctx, "ask_verdict", None) or {}
     same_film = (previous.get("edl_version") == row.get("version")
                  and previous.get("preview_digest") == preview_digest)
-    if same_film and previous.get("draft") == (draft or "")[:200]:
+    # The whole draft, not its opening: p5737 (gate 1128) wrote its proposals after the first
+    # 200 characters, and an unchanged opening reused the verdict of a draft without them.
+    draft_digest = hashlib.sha256(str(draft or "").encode("utf-8")).hexdigest()[:16]
+    if same_film and previous.get("draft_digest") == draft_digest:
         verdict = previous
     else:
         # Same film as the last check: the asks judged on the film keep their verdict; only the asks
@@ -3246,6 +3255,7 @@ def _asks_check(ctx, draft, allow_repair=True):
         verdict["edl_version"] = row.get("version")
         verdict["preview_digest"] = preview_digest
         verdict["draft"] = (draft or "")[:200]
+        verdict["draft_digest"] = draft_digest
         if fixed and "unasked" not in verdict:
             verdict["unasked"] = previous.get("unasked") or []
         ledger.setdefault("checks", []).append({"edl_version": row.get("version"), "usage": verdict.get("usage"),

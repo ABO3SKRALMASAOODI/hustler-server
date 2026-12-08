@@ -497,7 +497,7 @@ LEDGER_SYSTEM = """You read what a customer typed to a video editor and list eac
 The upload's shape, framing and displayed content can be preserved at a different encoding resolution. Source pixel dimensions describe the input. Set a pixel-exact pass condition only when the customer's words specify that size. Keep the entire original performance when the ask preserves the whole recording, including repetitions spoken in the source. For a livelier visual rhythm on a preserved recording, use picture and sound accents over the intact source.
 
 
-Read the contract alongside the customer's words. Resolve a short answer against the last question the editor asked. Account for each earlier ask in previous. Carry unfinished work through complaints, clarifications and track selections. Reopen a completed ask if the customer disputes the result. Drop an unfinished ask when the customer withdraws or supersedes it. Include every carried or reopened ask in asks. Distinguish the requested outcome from whatever happens to be on the timeline now.
+Read the contract alongside the customer's words. Resolve a short answer against the last question the editor asked. Account for each earlier ask in previous. A follow-up to the earlier request (a complaint, a clarification, a track selection, a short answer) carries its unfinished work. A new brief that sets out in its own words the film it wants supersedes the earlier request: drop each earlier ask it does not repeat or build on, including an earlier keep (a length, a narration or a look to preserve) and an earlier ask that only prepared the work (proposals, a preview, a question), since the customer now gives the edit itself. A completed ask stays done: reopen it only when the customer disputes its result. Include every carried or reopened ask in asks. Distinguish the requested outcome from whatever happens to be on the timeline now.
 
 For creative_direction quote the specific customer phrase that describes the desired experience. Put your intended treatment in want as editorial direction. Its pass condition describes the experience of watching the film. Separate explicit customer prescriptions (particular devices, assets, timing or quantities) as concrete asks. Your own treatment choices can evolve after viewing the film.
 The customer's words supply every requested outcome and alternative. Keep the visual pass condition about the visual result. Inventory and available editing techniques inform how to produce that result. A lack of ready-made footage is not a customer condition. Use an available uploaded photograph when it supplies the requested on-screen look, and describe the result as an animated photograph if that is what was made.
@@ -562,6 +562,11 @@ def orientation_views(ctx, video, edl):
         return {}
 
 
+def _plain(text):
+    """Text compared as words: case and spacing ignored (the provenance check, never a reading)."""
+    return " ".join(str(text or "").casefold().split())
+
+
 def build(ctx, request, history=None, edl=None):
     """The ledger for this request. Raises on a fault; the caller goes on without one."""
     edl = edl if edl is not None else ctx.latest_edl()["json"]
@@ -576,7 +581,8 @@ def build(ctx, request, history=None, edl=None):
     previous = (getattr(ctx, "previous_ask_ledger", None) or {}).get("asks") or []
     requirements = (getattr(ctx, "semantic_contract", None) or {}).get("requirements") or []
     content = "\n".join([
-        "Asks and last verdict from the previous request (carry open work): " + json.dumps(previous, ensure_ascii=False),
+        "Asks and their last verdict from the previous request (account for each in previous): "
+        + json.dumps(previous, ensure_ascii=False),
         "The contract's reading of the current request: " + json.dumps(requirements, ensure_ascii=False),
         "The customer's request now: " + json.dumps(str(request)[:6000], ensure_ascii=False),
         "Earlier in this project (oldest first):\n" + ("\n".join(lines) if lines else "nothing"),
@@ -637,6 +643,8 @@ def build(ctx, request, history=None, edl=None):
     current = value.get("asks") or []
     decisions = {d["id"]: d for d in value.get("previous") or [] if isinstance(d, dict) and d.get("id")}
     positions = {a["id"]: n for n, a in enumerate(current, 1) if a.get("id")}
+    request_words = _plain(request)
+    met = set()
     for old in previous:
         old_id = old["id"]
         decision = decisions.get(old_id, {})
@@ -646,13 +654,35 @@ def build(ctx, request, history=None, edl=None):
         if position is None:
             position = next((n for n, a in enumerate(current, 1)
                              if a.get("said") == old.get("said") and a.get("want") == old.get("want")), None)
+        is_open = old.get("state") in (*OPEN_STATES, "unchecked", "open")
         if position is None:
-            if old.get("state") not in (*OPEN_STATES, "unchecked", "open") and decision.get("status") != "reopened":
+            if not is_open and decision.get("status") != "reopened":
                 continue
             current.append(dict(old, want=old.get("want") or old.get("said"),
                                 **{"pass": old.get("pass") or old.get("said")}))
             position = len(current)
+        elif (not is_open and decision.get("status") != "reopened"
+              and isinstance(current[position - 1], dict)
+              and _plain(current[position - 1].get("said")) == _plain(old.get("said"))
+              and _plain(old.get("said")) not in request_words):
+            # A completed ask copied forward as "carried" is not open work and not something this
+            # request says: its want would steer the new edit. p5737 (gate 1128): request 1's met
+            # "preserve my narration" (whole upload length) rode into "edit my fireworks footage to
+            # the song, synchronize the cuts", and the film kept every second of the upload.
+            met.add(position)
+            decisions[old_id] = {"id": old_id, "ask_id": "", "status": "done"}
+            continue
         decisions[old_id] = {"id": old_id, "ask_id": f"a{position}", "status": decision.get("status") or "carried"}
+    if met:
+        renumber, kept = {}, []
+        for n, a in enumerate(current, 1):
+            if n not in met:
+                kept.append(a)
+                renumber[f"a{n}"] = f"a{len(kept)}"
+        current = kept
+        for d in decisions.values():
+            if d.get("ask_id"):
+                d["ask_id"] = renumber.get(d["ask_id"], d["ask_id"])
     if not current:
         for req in requirements:
             if not req.get("quote") or str(req.get("id", "")).startswith("system:"):
@@ -766,8 +796,17 @@ def editor_note(ledger, done_by=None):
             + (" Project uploads: " + ", ".join(a["source_assets"]) + "." if a.get("source_assets") else "")
             + (f" If it can't be done: {a['otherwise']}" if a.get("otherwise") else "")
             for a in ledger["asks"]]
+    # The whole-upload guidance belongs to a ledger that keeps the whole upload. Stated on every
+    # ledger, it read as a standing rule: p5737 (gate 1128) "edit my fireworks footage to the song,
+    # synchronize cuts with the music" kept every second and laid cutaways over it.
+    keeps_upload = any(a.get("length") == "upload" for a in ledger["asks"])
     head = ("\n\nASK LEDGER: each thing the customer asked for and how it will be checked on the "
-            "rendered film before your reply goes out. When a whole upload is to be preserved, keep its original performance, including the speaker's own repeated words. Rhythm can come from camera, cutaways and sound while all the source plays. Read each want alongside the customer's words and the current film. Do every one; an ask you can't do, say so plainly.\n")
+            "rendered film before your reply goes out. "
+            + ("When a whole upload is to be preserved, keep its original performance, including any "
+               "words the people in it repeat. Rhythm can come from camera, cutaways and sound while "
+               "all the source plays. " if keeps_upload else "")
+            + "An ask checked by the reply is met by what your reply says. Read each want alongside "
+            "the customer's words and the current film. Do every one; an ask you can't do, say so plainly.\n")
     tail = ""
     if done_by:
         tail = "\n" + done_by
@@ -1443,9 +1482,13 @@ def look_numbers(ctx, preview):
 
 
 def reply_bound(a):
-    """An ask whose verdict reads the reply: a question, or one with an alternative ("if you can't,
-    explain why"). Every other ask is judged on the film alone, so the same film keeps its verdict."""
-    return a.get("kind") == "answer" or bool(a.get("otherwise"))
+    """An ask whose verdict reads the reply: a question, one the ledger checks by the reply (how
+    reply: "propose visuals with their source, subject, action, look and timing"), or one with an
+    alternative ("if you can't, explain why"). Every other ask is judged on the film alone, so the
+    same film keeps its verdict. EDIT-CORE gate 1128, p5737: a reply-checked proposal ask kept the
+    verdict of an earlier draft on every later draft of the same film, so no reply could meet it
+    and the repair notes kept asking for a film change it did not need."""
+    return a.get("kind") == "answer" or a.get("how") == "reply" or bool(a.get("otherwise"))
 
 
 def _check_target(ask):
@@ -1604,12 +1647,28 @@ def length_asks(ledger, verdict):
     return ids | {r["id"] for r in (verdict or {}).get("asks") or [] if r.get("full_length") is True}
 
 
+def _open_rows(ledger, verdict, film_label):
+    """The open asks for a note: a film ask with what the film shows, a reply-checked ask with what
+    the reply says (its fix is the reply's text, never a film change)."""
+    want = {a["id"]: a for a in ledger["asks"]}
+    rows = []
+    for r in open_asks(verdict):
+        a = want.get(r["id"])
+        if a is None:
+            continue
+        if a.get("how") == "reply":
+            rows.append(f"- {r['id']} ({r['state']}), answered in your reply: {a['want']}. Your reply "
+                        f"now: {r['seen']} Write it in the reply itself, from the film and your tools' "
+                        "results.")
+        else:
+            rows.append(f"- {r['id']} ({r['state']}): {a['want']}. {film_label}: {r['seen']}")
+    return rows
+
+
 def repair_note(ledger, verdict, extra=""):
     """The check's reading for the editor's next step: information, never a rollback. The editor's
     saved work stands; it decides what to change."""
-    want = {a["id"]: a for a in ledger["asks"]}
-    rows = [f"- {r['id']} ({r['state']}): {want[r['id']]['want']}. On the rendered film: {r['seen']}"
-            for r in open_asks(verdict) if r["id"] in want]
+    rows = _open_rows(ledger, verdict, "On the rendered film")
     bad = [f"- at {r['at_s']:.1f} s: {r['what']} ({r['evidence']}); suggested fix: {r['fix']}" for r in harm(verdict)]
     head = ("ASK CHECK on the rendered film: these asks are not done yet.\n" + "\n".join(rows)) if rows else \
         "ASK CHECK on the rendered film: every ask is met."
@@ -1620,7 +1679,11 @@ def repair_note(ledger, verdict, extra=""):
                  "ones that serve the request.\n" + "\n".join(bad))
     if extra:
         head += "\n" + extra
-    return (head + "\nA source-length ask keeps the speaker's performance. An edit-created repeat can be repaired at the join. Source restarts belong to the original unless the customer requested speech cleanup. Build on the parts the current film already delivers. If the exact technique is unavailable, keep the closest requested result in the film and describe what it actually shows. Do the remaining work on the current version and render: the check reads the new render "
+    if length_asks(ledger, verdict):
+        head += ("\nA source-length ask keeps the upload's own performance. An edit-created repeat can "
+                 "be repaired at the join. Source restarts belong to the original unless the customer "
+                 "requested speech cleanup.")
+    return (head + "\nBuild on the parts the current film already delivers. If the exact technique is unavailable, keep the closest requested result in the film and describe what it actually shows. Do the remaining work on the current version and render: the check reads the new render "
                    "again, and you keep going until the film does what was asked. Only an ask that no tool "
                    "can do at all goes in the reply, with the reason. When the measurements show there is "
                    "nothing of the kind the ask wants removed (0.0 s of dead air, no filler words), the film "
@@ -1630,19 +1693,23 @@ def repair_note(ledger, verdict, extra=""):
 
 def unmoved_note(ledger, verdict):
     """The follow-up when the editor answered the check without changing the
-    film: the asks still open, and that naming a miss is not doing it."""
-    want = {a["id"]: a for a in ledger["asks"]}
-    rows = [f"- {r['id']}: {want[r['id']]['want']}. On the film: {r['seen']}"
-            for r in open_asks(verdict) if r["id"] in want]
+    film: the asks still open, and that naming a miss is not doing it. A reply-checked ask is met in
+    the reply, so it is named as reply work (p5737, gate 1128: told to change the film for a list of
+    proposals, the editor answered "I can't make further edits in this session")."""
+    rows = _open_rows(ledger, verdict, "On the film")
     if not rows:
         return None
+    want = {a["id"]: a for a in ledger["asks"]}
+    film_open = any((want.get(r["id"]) or {}).get("how") != "reply" for r in open_asks(verdict))
     return ("ASK CHECK: your last step changed nothing on the film, and these asks are still open:\n"
             + "\n".join(rows) +
             "\nThe customer asked for them as written; the want above is their message already read in "
-            "its conversation, its numbers and misspellings resolved. Change the film for each one now "
-            "with your tools and render. Naming a miss in the reply does not fix it, and a question "
-            "is not an answer to an ask that has one reading. Only an ask that no tool here can do at "
-            "all stays open, with the reason in one clause.")
+            "its conversation, its numbers and misspellings resolved. "
+            + ("Change the film for each film ask now with your tools and render. Naming a miss in the "
+               "reply does not fix a film ask, and a question is not an answer to an ask that has one "
+               "reading. " if film_open else "")
+            + "Only an ask that no tool here can do at all stays open, with the real reason in one "
+            "clause; you can keep editing this request.")
 
 
 # ------------------------------------------------------------------ the reply says what the film shows
