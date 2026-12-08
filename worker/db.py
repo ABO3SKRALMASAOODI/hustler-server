@@ -34,6 +34,69 @@ import schemas
 import queue_admission
 
 # ------------------------------------------------------------------ #
+#  NUL characters never reach Postgres (ticket #2740)                  #
+# ------------------------------------------------------------------ #
+# Postgres text and jsonb cannot hold U+0000. A model reply, a caption a
+# model wrote or a tool's output can carry one, and psycopg2 then raised
+# "A string literal cannot contain NUL (0x00) characters." on the write,
+# which failed the whole agent turn (job 144248, 8 Dec: a finished Serbian
+# subtitle request lost at its last write). The character carries nothing a
+# customer can see, so every string the worker sends is written without it:
+# plain str parameters (the adapter below) and Json values (the same strip
+# applied to the object before it is serialised, keys included, since jsonb
+# also refuses the escaped form "\u0000").
+
+def _strip_nul(value):
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, dict):
+        return {_strip_nul(k): _strip_nul(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_strip_nul(v) for v in value) \
+            if not hasattr(value, "_fields") else value
+    return value
+
+
+class _NulFreeText:
+    """psycopg2 adapter for str: QuotedString without U+0000."""
+
+    def __init__(self, value):
+        if "\x00" in value:
+            value = value.replace("\x00", "")
+        if "\\u0000" in value:
+            # JSON text made with json.dumps for a jsonb column: rewrite it
+            # only when it parses and really holds a U+0000 somewhere
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                cleaned = _strip_nul(parsed)
+                if cleaned != parsed:
+                    value = json.dumps(cleaned)
+        self._quoted = psycopg2.extensions.QuotedString(value)
+
+    def prepare(self, conn):
+        self._quoted.prepare(conn)
+
+    def getquoted(self):
+        return self._quoted.getquoted()
+
+
+psycopg2.extensions.register_adapter(str, _NulFreeText)
+
+_json_dumps_original = Json.dumps
+
+
+def _json_dumps_nul_free(self, obj):
+    return _json_dumps_original(self, _strip_nul(obj))
+
+
+if not getattr(Json.dumps, "_nul_free", False):
+    _json_dumps_nul_free._nul_free = True
+    Json.dumps = _json_dumps_nul_free
+
+# ------------------------------------------------------------------ #
 #  Connections                                                         #
 # ------------------------------------------------------------------ #
 
