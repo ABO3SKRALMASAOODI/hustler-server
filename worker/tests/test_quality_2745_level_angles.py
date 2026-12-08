@@ -100,3 +100,25 @@ def test_the_hero_defaults_to_the_longest_look(tmp_path, uploads):  # noqa: F811
     # the hero (0-12 + 20-26, 18 s) is untouched; 12-20 and 26-30 levelled
     assert all(w["start"] >= 11.9 and not (w["start"] < 20 and w["end"] > 21)
                for w in wins), wins
+
+
+@needs_ffmpeg
+def test_a_black_stretch_is_never_lifted(tmp_path, uploads):  # noqa: F811
+    """p6665 replay: the black ending (luma p50 4) was levelled to grey."""
+    path = tmp_path / "fade.mp4"
+    parts = ["[0:v]trim=0:20,setpts=PTS-STARTPTS[a]",
+             "[1:v]trim=0:6,setpts=PTS-STARTPTS[b]",
+             "[a][b]concat=n=2:v=1:a=0[v]"]
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=320x180:rate=25:duration=20", "-f", "lavfi",
+                    "-i", "color=c=0x050505:s=320x180:r=25:d=6",
+                    "-filter_complex", ";".join(parts), "-map", "[v]",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)],
+                   check=True)
+    edl = schemas.validate_edl(schemas.default_edl(26.0), 26.0).model_dump()
+    ctx = Ctx(tmp_path, edl=edl, proxy=str(path))
+    ctx.duration = 26.0
+    out = ft.match_grade(ctx, to="angles", hero_t=5.0)
+    assert "near black" in out, out
+    assert not ctx.writes or not any(
+        str(w.get("id")).startswith("gwa") for w in ctx.writes[-1][0]["fx"])

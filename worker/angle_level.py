@@ -38,6 +38,7 @@ JOIN = 5.0                   # two samples closer than this share a look
 MIN_GAP = 2.5                # a look this close to the hero is left alone
 MIN_RUN_S = 2.0              # a shorter run is the neighbour's look
 MAX_LOOKS = 8
+BLACK_P90 = 12.0             # a look this dark (luma p90, Lab) is a fade
 LUT_FRAMES = 14              # samples per look fed to the LUT fit
 REFINE_W, REFINE_H = 48, 27
 HARD_JUMP = 4.0              # frame-to-frame look jump that is a cut
