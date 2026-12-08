@@ -12697,9 +12697,12 @@ def _run_render_job(worker_db, job):
                     authored = edl_row["json"]
                     if audio_qc_res is not None:
                         try:
-                            audio_qc_res["layers"] = audio_qc.layer_levels(
+                            layers = audio_qc.layer_levels(
                                 out_local, authored, out_dur, lambda key: _render_asset_source(
                                     key, "audio_check", key.encode().hex()[-24:], workdir, asset_locals))
+                            # A film without music or SFX has no stems to report.
+                            if layers:
+                                audio_qc_res["layers"] = layers
                         except Exception as exc:
                             print(f"[audio check] stem measurement unavailable: {type(exc).__name__}", flush=True)
                     has_designed_audio = bool(

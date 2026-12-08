@@ -247,7 +247,9 @@ def test_a_concrete_brief_is_permission_to_cut():
     p = agent_prompt.SYSTEM_PROMPT
     assert "A CONCRETE BRIEF IS PERMISSION TO CUT" in p
     assert "Never end by asking them to approve a clip order" in p
-    assert "REFERENCE ≠ FOOTAGE" in p
+    # Wave 4 rewrote the reference rule: a style reference is studied and
+    # applied to their footage (restyle_video), not spliced in.
+    assert "apply the style to their footage" in p
     assert "REFRAME FOR THE CONTENT" in p
     assert "Preserve required information" in p
     assert "A FAILED FETCH IS NOT A STOP" in p

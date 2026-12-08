@@ -539,6 +539,9 @@ def test_a_picked_library_track_lays_a_ducked_bed_in_the_same_version(store):
 
 def test_music_choice_by_picked_slug_and_lead_without_speech(store):
     ctx = _Ctx(ratio="9:16", speech=False)
+    # Wave 4 (cause 3): music leads only over a measured silent programme;
+    # no transcribed speech alone no longer makes it the lead.
+    ctx._music_levels = {"source": -70.0}
     # Wave 2: a whole-short B&W look needs the user's ask for black and white
     ctx.user_message = "Dance Of The Dead, black and white"
     out = agent_tools.apply_look(ctx, "mono_noir", music="hiphop-dance-of-the-dead")
@@ -755,6 +758,8 @@ def test_a_classic_look_after_a_system_clears_its_motion_captions():
 
 def test_library_music_without_speech_leads_undiminished(store):
     ctx = _Ctx(speech=False)
+    # Wave 4 (cause 3): a lead needs a measured silent programme under it.
+    ctx._music_levels = {"source": -70.0}
     ctx.user_message = "hiphop-abducted"
     out = music_library.add_library_music(ctx, "hiphop-abducted")
     assert out.startswith("EDL v1"), out
