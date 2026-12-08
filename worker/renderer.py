@@ -8774,6 +8774,20 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     # Graphics, cards and zooms that run to the programme's end cover its
     # last frame (the render runs up to a frame past tl.out_duration).
     layer_end = layers_to_render_end(edl, tl, fps)
+    # A final whose graph would open dozens of video decoders at once renders
+    # its picture window by window (render_plan.bounded_windows): job 144027
+    # (p6604, 74 clips of 4K camera originals) was OOM-killed on the 12 GiB
+    # batch lane twice. Same EDL, same frames, bounded memory.
+    if not preview and not render_fragment and not audio_only \
+            and not discard_audio and cap_burn_offset is None:
+        bounded = _bounded_main_program(
+            edl_dict, edl, tl, index, src_path, out_path, workdir, (W, H, fps),
+            progress_cb=progress_cb, want_wm=want_wm, wm_settings=wm_settings,
+            cancelled_cb=cancelled_cb, patch_locals=patch_locals,
+            cap_ass_override=cap_ass_override, suppress_outro=suppress_outro,
+            asset_locals=asset_locals)
+        if bounded is not None:
+            return bounded
     # A stitched piece suppresses the card entirely. Otherwise resolve the
     # real card duration before opening music inputs, because a looped score
     # may need additional demuxer source for its continuous carried tail.
@@ -10123,6 +10137,144 @@ def _same_preview_frame(asset, edl, src_local):
         return True
     W, H, _fps = _composition_geometry(edl, src_local, True)
     return (int(width), int(height)) == (int(W), int(H))
+
+
+def _main_video_reads(edl, tl):
+    """[(a, b)] output spans of every video decoder a main-source render
+    opens besides the main source: video inserts and video overlays."""
+    inserts = edl.get("inserts") or []
+    video = {i.get("id") for i in inserts if i.get("kind") == "video"}
+    spans = [tuple(w) for iid, w in timeline_mod.insert_windows(
+        inserts, tl).items() if iid in video]
+    for o in edl.get("overlays") or []:
+        if o.get("kind") == "video":
+            s = float(o.get("start") or 0.0)
+            spans.append((s, s + float(o.get("duration_s") or 0.0)))
+    return spans
+
+
+def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
+                          workdir, geometry, progress_cb=None, want_wm=False,
+                          wm_settings=None, cancelled_cb=None,
+                          patch_locals=None, cap_ass_override=None,
+                          suppress_outro=False, asset_locals=None):
+    """Render a final with many video reads picture-window by window, the
+    audio once over the whole program, and join them. Returns the output
+    duration, or None to render the ordinary single graph.
+
+    Every piece is the same EDL cut by stitch.window_edl (the stitched
+    previews' and changed-section proofs' windowing), rendered at final
+    quality; captions burn from the whole program's ASS shifted to the piece;
+    the audio is the identical graph pruned to sound (audio_only), so the
+    mix, the leveler and the mastering are the whole programme's."""
+    reads = _main_video_reads(edl, tl)
+    if len(reads) + 1 <= config.BOUNDED_MAIN_MAX_READS:
+        return None
+    dur = tl.out_duration
+    if motion_captions.look_of(edl) or music_tail_ext(edl, dur):
+        return None
+    W, H, fps = geometry
+    fx = edl.get("effects") or {}
+    blocked = [(a, b) for a, b, _k in stitch._item_windows(edl, tl, dur)]
+    tr = fx.get("transition") or None
+    if tr:
+        blocks = timeline_mod.program_blocks(edl)
+        zd = float(tr.get("duration_s") or 0.5) + 0.2
+        for k in transition_junctions(edl, index, n_blocks=len(blocks)):
+            if 0 <= k < len(blocks) - 1:
+                t = blocks[k]["out_end"]
+                blocked.append((t - zd, t + zd))
+    fi, fo = float(fx.get("fade_in_s") or 0.0), float(fx.get("fade_out_s") or 0.0)
+    if fi > 0:
+        blocked.append((0.0, fi + 0.3))
+    if fo > 0:
+        blocked.append((dur - fo - 0.3, dur))
+    windows = render_plan.bounded_windows(
+        dur, fps, reads, blocked, config.BOUNDED_MAIN_WINDOW_READS)
+    if not windows:
+        return None
+    print(f"[render] bounded final: {len(reads) + 1} video reads in "
+          f"{len(windows)} windows of at most "
+          f"{config.BOUNDED_MAIN_WINDOW_READS}", flush=True)
+    if cap_ass_override is not None:
+        cap = cap_ass_override or ""
+    elif edl.get("captions"):
+        motion_layer.fill_footprints(edl, W, H, fps, index=index, tl=tl)
+        cap = caplib.build_ass(edl, index, tl,
+                               os.path.join(workdir, "bounded_cap.ass"),
+                               play_res=(W, H)) or ""
+    else:
+        cap = ""
+    # A size target is the whole film's: every piece encodes under the rate
+    # the whole programme would, never the whole budget on each piece.
+    outro_total = 0.0 if suppress_outro else outro_seconds(False)
+    kbps = export_video_kbps(edl, program_render_s(tl, fps) + outro_total)
+    stage = os.path.join(workdir, "bounded_" + uuid.uuid4().hex[:12])
+    os.makedirs(stage)
+    pieces, last = [], len(windows) - 1
+    for i, (a, b) in enumerate(windows):
+        if cancelled_cb and cancelled_cb():
+            raise dbx.JobLeaseLost("Bounded final execution lease ended")
+        window = stitch.window_edl(edl, tl, a, b, fps=fps,
+                                   render_fragment=True)
+        if not window.get("keep") and window.get("inserts") \
+                and not window.get("canvas"):
+            window["canvas"] = dict(width=int(W), height=int(H),
+                                    fps=float(fps), bg_color="#000000")
+            window["frame"] = None
+            window["volume"] = []
+        wfx = dict(window.get("effects") or {})
+        if i == 0:
+            wfx["fade_in_s"] = fx.get("fade_in_s")
+        if i == last:
+            wfx["fade_out_s"] = fx.get("fade_out_s")
+        window["effects"] = wfx
+        if kbps:
+            window["export"] = {"video_kbps": int(kbps), "max_size_mb": None}
+        piece = os.path.join(stage, f"piece_{i}.mp4")
+
+        def progress(f, a=a, b=b):
+            if progress_cb:
+                progress_cb(0.9 * (a + f * (b - a)) / max(dur, 1e-6))
+        got = render_edl(window, index, src_path, piece, stage, False,
+                         progress_cb=progress, want_wm=want_wm,
+                         wm_settings=wm_settings, cancelled_cb=cancelled_cb,
+                         patch_locals=patch_locals, cap_ass_override=cap,
+                         cap_burn_offset=(a if cap else None),
+                         suppress_outro=(suppress_outro or i != last),
+                         render_fragment=True, discard_audio=True,
+                         asset_locals=asset_locals,
+                         program_edges=(i == 0, i == last))
+        want = (b - a) + (outro_total if i == last else 0.0)
+        if abs(got - want) > max(0.15, 2.0 / fps):
+            raise RenderVerificationError(
+                f"bounded final piece {i} rendered {got:.2f}s, expected "
+                f"{want:.2f}s")
+        pieces.append(piece)
+    audio = os.path.join(stage, "audio.m4a")
+    render_edl(edl_dict, index, src_path, audio, stage, False,
+               want_wm=False, cancelled_cb=cancelled_cb,
+               patch_locals=patch_locals, cap_ass_override="",
+               suppress_outro=suppress_outro, audio_only=True,
+               asset_locals=asset_locals)
+    joined = os.path.join(stage, "picture.mp4")
+    listing = os.path.join(stage, "pieces.txt")
+    with open(listing, "w", encoding="utf-8") as fh:
+        for piece in pieces:
+            fh.write(f"file '{piece}'\n")
+    media.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+               "-i", listing, "-map", "0:v:0", "-c", "copy", joined],
+              timeout=900, cancelled_cb=cancelled_cb)
+    expected = program_render_s(tl, fps) + outro_total
+    media.run(["ffmpeg", "-y", "-v", "error", "-i", joined, "-i", audio,
+               "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+               "-t", f"{expected:.3f}", "-movflags", "+faststart", out_path],
+              timeout=900, cancelled_cb=cancelled_cb)
+    shutil.rmtree(stage, ignore_errors=True)
+    _require_whole_picture(out_path, expected)
+    if progress_cb:
+        progress_cb(1.0)
+    return media.duration_of(out_path)
 
 
 def _stitch_window(edl, tl, a, b, geometry):

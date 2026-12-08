@@ -2548,6 +2548,14 @@ RENDER_SEEK_DISTANT_KEEPS = os.getenv("RENDER_SEEK_DISTANT_KEEPS", "1") != "0"
 # thread count; larger frames keep KEEP_CLUSTER_THREADS for memory.
 KEEP_CLUSTER_AUTO_THREADS_MAX_MPIX = float(os.getenv("KEEP_CLUSTER_AUTO_THREADS_MAX_MPIX", "1.0"))
 
+# A final whose graph opens more video reads than this (main source, video
+# inserts, video overlays) renders its picture in windows of at most
+# BOUNDED_MAIN_WINDOW_READS reads (renderer._bounded_main_program). Each 4K
+# read holds ~230 MB from launch (KEEP_CLUSTER_MEM_MB above): 74 reads needed
+# ~17 GB and were OOM-killed on the 12 GiB batch lane (job 144027, 7 Dec).
+BOUNDED_MAIN_MAX_READS = int(os.getenv("BOUNDED_MAIN_MAX_READS", "16"))
+BOUNDED_MAIN_WINDOW_READS = int(os.getenv("BOUNDED_MAIN_WINDOW_READS", "8"))
+
 SILENCE_NOISE_DB = "-35dB"
 SILENCE_MIN_S = 0.6
 SCENE_THRESHOLD = float(os.getenv("SCENE_THRESHOLD", "27.0"))
