@@ -800,14 +800,11 @@ class ToolContext:
         if sfx_note:
             notes.append(sfx_note)
         # Owner taste (15 Oct): black and white is a device, never a flat
-        # look. A write that makes the whole short B&W is refused unless the
-        # user's own words asked for it (mono_policy; with no user words —
-        # an MCP client, a script — it passes with a note).
-        mono_refusal, mono_note = mono_policy.check_write(
+        # look -- but the grade applies what is asked (#2607): a write that
+        # makes the whole short B&W is applied with a note naming the
+        # devices, never refused.
+        _mono_none, mono_note = mono_policy.check_write(
             self.user_message, prev["json"], normalized)
-        if mono_refusal:
-            return (f"REJECTED (EDL v{prev['version']} unchanged): "
-                    + mono_refusal.replace("REJECTED: ", "", 1))
         advisories = quality_gate.advisory_findings(
             prev["json"], normalized, self.user_message)
         if edl_signature(normalized) == edl_signature(prev["json"]):

@@ -50,23 +50,26 @@ def test_whole_mono_is_the_bw_grade_or_mono_windows_over_most_of_it():
     assert mono_policy.whole_mono(edl) is None
 
 
-def test_the_agent_cannot_turn_the_whole_short_bw_unasked():
+def test_the_grade_applies_what_is_asked_and_names_the_devices():
+    """#2607 (p6636): "black/white/gold" — set_color_grade bw was refused
+    twice with "the user did not ask for black and white". The write is
+    applied; the note names isolate_colour (keep the gold) and the devices."""
+    ctx, fake = tool_context(default_edl(20.0),
+                             user_message="a black, white and gold look")
+    out = agent_tools.set_color_grade(ctx, "bw")
+    assert out.startswith("EDL v"), out
+    assert "REJECTED" not in out
+    assert "isolate_colour" in out and len(fake.rows) == 2
     ctx, fake = tool_context(default_edl(20.0),
                              user_message="make this a premium short")
-    out = agent_tools.set_color_grade(ctx, "bw")
-    assert out.startswith("REJECTED"), out
-    assert "B&W is a device" in out and "isolate_colour" in out
-    assert len(fake.rows) == 1
-    # the user asked: it is theirs
-    ctx, fake = tool_context(default_edl(20.0),
-                             user_message="can you make it black and white")
     assert agent_tools.set_color_grade(ctx, "bw").startswith("EDL v")
-    # a mono SECTION that opens to colour is the device itself
+    # a mono SECTION that opens to colour is the device itself: no note
     ctx, fake = tool_context(default_edl(20.0),
                              user_message="make this a premium short")
     edl = default_edl(20.0)
     edl["fx"] = [_mono_window(0.0, 3.4, ramp_out_f=3)]
-    assert ctx.write_edl(edl, "mono until the turn").startswith("EDL v")
+    out = ctx.write_edl(edl, "mono until the turn")
+    assert out.startswith("EDL v") and "NOTE (look)" not in out
 
 
 def test_with_no_user_words_it_passes_with_the_devices_named():
@@ -75,7 +78,7 @@ def test_with_no_user_words_it_passes_with_the_devices_named():
     ctx, _fake = tool_context(default_edl(20.0), user_message="", mcp=True)
     out = agent_tools.set_color_grade(ctx, "bw")
     assert out.startswith("EDL v"), out
-    assert "NOTE (taste)" in out and "silhouette hold" in out
+    assert "NOTE (look)" in out and "silhouette hold" in out
 
 
 def test_the_noir_look_is_never_a_flat_bw_grade():
@@ -112,12 +115,12 @@ def test_the_other_roads_to_a_flat_bw_short_are_the_same_look():
     edl["fx"][0]["kind"] = "thermal"
     assert mono_policy.whole_mono(edl) is None
     # the verb never reaches saturation 0 (a value under 0.5 is a delta);
-    # a batch can write it directly, and the write gate judges it
+    # a batch can write it directly: applied, with the note (#2607)
     ctx, fake = tool_context(default_edl(20.0),
                              user_message="make this a premium short")
     edl = default_edl(20.0)
     edl["effects"] = dict(edl.get("effects") or {},
                           grade_custom={"saturation": 0.0})
     out = ctx.write_edl(edl, "custom grade")
-    assert out.startswith("REJECTED"), out
-    assert "B&W is a device" in out and len(fake.rows) == 1
+    assert out.startswith("EDL v"), out
+    assert "NOTE (look)" in out and len(fake.rows) == 2

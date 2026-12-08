@@ -151,21 +151,19 @@ def test_three_voices_are_distinct_and_draw_on_the_frame():
     assert img.shape == (1920, 1080, 3) and img.max() > 100
 
 
-def test_a_whole_short_bw_look_needs_the_users_ask():
-    """B&W is a device (W1 mono_policy, one predicate with creative): no
-    look is flat B&W, a write that makes the short flat B&W is refused
-    without the user's ask, and the planner's colour turn is a stretch."""
+def test_a_whole_short_bw_look_is_applied_with_the_devices_named():
+    """B&W is a device (W1 mono_policy): no look is flat B&W; a write that
+    makes the short flat B&W is applied with a note naming the devices,
+    never refused (#2607); the planner's colour turn is a stretch."""
     import creative
     import mono_policy
     assert agent_tools.LOOKS["mono_noir"].get("grade") != "bw"
     before = S.edl()
     after = dict(before, effects=dict(before.get("effects") or {},
                                       grade="bw"))
-    refused, _note = mono_policy.check_write("make it premium", before,
-                                             after)
-    assert refused and "device" in refused
-    assert mono_policy.check_write("make it black and white", before,
-                                   after) == (None, None)
+    refused, note = mono_policy.check_write("make it premium", before,
+                                            after)
+    assert refused is None and "isolate_colour" in note
     assert creative.mono_allowed("make it black and white")
     assert not creative.mono_allowed("make it moody")
     cands, edl = _plan()
