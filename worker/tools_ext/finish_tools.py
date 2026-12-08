@@ -613,6 +613,9 @@ def match_grade(ctx, hero_t=None, start=None, end=None, strength=1.0,
                 method="mkl", to=None):
     import numpy as np
     import lutlib
+    if str(to or "").strip().lower() == "angles":
+        return level_angles(ctx, hero_t=hero_t, start=start, end=end,
+                            strength=strength, method=method)
     if str(to or "").strip().lower() == "neutral" or \
             (hero_t is None and to is None):
         # #2177: matching to neutral grey is the measured white balance
@@ -628,11 +631,13 @@ def match_grade(ctx, hero_t=None, start=None, end=None, strength=1.0,
         h = _num(hero_t, "hero_t")
     except ValueError as x:
         return _rejected(str(x))
-    if s <= h < e:
-        return _rejected("hero_t is the look to match, so it must sit "
-                         "outside the section being matched")
     if method not in ("mkl", "reinhard"):
-        return _rejected("method is mkl or reinhard")
+        method = "mkl"
+    if s <= h < e:
+        # #2745: the hero inside the section means "make this section look
+        # like the hero": every angle / stretch in it is levelled to it
+        return level_angles(ctx, hero_t=h, start=s, end=e,
+                            strength=strength, method=method)
     prog = _program_s(edl)
     span = e - s
     tgt = _frames(ctx, edl, [s + span * (k + 0.5) / MATCH_FRAMES
@@ -663,6 +668,232 @@ def match_grade(ctx, hero_t=None, start=None, end=None, strength=1.0,
     return _commit(ctx, [_upsert(item)], f"matched {s:g}-{e:g}s to the "
                    f"frame at {h:g}s ({method}; mean colour gap dE "
                    f"{before:.1f} -> {after:.1f})")
+
+
+# ── level_angles (#2745) ────────────────────────────────────────────────
+# A two-camera recital (p6664/p6665) kept its brighter, greyer second angle
+# after match_grade: the index saw 3 shots in 9 minutes, so one section was
+# matched by hand with one LUT. This measures the picture itself (angle_level)
+# and levels every look in the window to the hero, section by section.
+
+def _global_grade_chain(edl):
+    """The film-wide grade the world-stage windows sit on (preset, then
+    grade_custom), as the renderer emits it; '' when none."""
+    try:
+        import renderer
+        fx = edl.get("effects") or {}
+        parts = []
+        g = fx.get("grade")
+        if g and g in renderer.GRADE_FILTERS:
+            parts.append(renderer.GRADE_FILTERS[g])
+        if fx.get("grade_custom"):
+            c = renderer.grade_custom_chain(fx["grade_custom"])
+            if c:
+                parts.append(c)
+        return ",".join(parts)
+    except Exception:  # noqa: BLE001 — measure the ungraded picture
+        return ""
+
+
+def _source_spans(tl, s, e):
+    """[(src_a, src_b)] of the main footage playing in program [s, e)."""
+    out = []
+    for (a, b), off, L in zip(tl.segs, tl.offsets, tl.seg_out_len):
+        lo, hi = max(s, off), min(e, off + L)
+        if hi - lo <= 1e-3:
+            continue
+        sa, sb = tl.out_to_src(lo + 1e-4), tl.out_to_src(hi - 1e-4)
+        if sa is not None and sb is not None and sb > sa:
+            out.append((max(a, sa - 1e-4), min(b, sb + 1e-4)))
+    return out
+
+
+def _pick(seq, n):
+    if len(seq) <= n:
+        return list(seq)
+    return [seq[int(round(i * (len(seq) - 1) / (n - 1)))] for i in range(n)]
+
+
+def level_angles(ctx, hero_t=None, start=None, end=None, strength=1.0,
+                 method="mkl"):
+    """Level every look (camera angle, lighting stretch) in [start, end) to
+    the hero's look: measured sections, one shot-match LUT per look."""
+    import numpy as np
+    import lutlib
+    import angle_level as AL
+    from timeline import Timeline
+    from tools_ext import _write
+    edl, _v = _edl(ctx)
+    if not getattr(ctx, "has_main_video", False):
+        return _rejected("levelling angles needs the main video")
+    try:
+        s, e = _window(edl, start, end)
+        h = None if hero_t is None else _num(hero_t, "hero_t")
+        st = 1.0 if strength is None else min(1.0, max(0.0, float(strength)))
+    except (TypeError, ValueError) as x:
+        return _rejected(str(x))
+    if method not in ("mkl", "reinhard"):
+        method = "mkl"
+    gone = _unavailable("grade_window")
+    if gone:
+        return gone
+    tl = Timeline(edl.get("keep") or [[0, ctx.duration]],
+                  edl.get("inserts") or [], edl.get("speed") or [])
+    spans = _source_spans(tl, s, e)
+    if not spans:
+        return ("NO CHANGE: no main footage plays in "
+                f"{s:g}-{e:g}s (only inserts); match an insert with "
+                "match_grade start/end/hero_t.")
+    lo, hi = spans[0][0], spans[-1][1]
+    step = max(AL.STEP_MIN_S, (hi - lo) / AL.SAMPLES_MAX)
+    chain = _global_grade_chain(edl)
+    proxy = ctx.proxy_path()
+    try:
+        times, frames = AL.sample(proxy, lo, hi, step, chain or None)
+    except Exception as x:  # noqa: BLE001
+        return _rejected(f"could not read the footage to measure it ({x})")
+    keep_i = [i for i, t in enumerate(times)
+              if any(a - 1e-6 <= t <= b + 1e-6 for a, b in spans)]
+    if len(keep_i) < 2:
+        return ("NO CHANGE: the window is too short to hold two looks; "
+                "use match_grade with start/end outside the hero.")
+    times = [times[i] for i in keep_i]
+    frames = [frames[i] for i in keep_i]
+    vecs = [AL.look_vector(f) for f in frames]
+    labels, _c = AL.group_looks(vecs)
+    runs = AL.runs_of(labels, times, step, vecs)
+    lab = [0] * len(times)
+    for k, i, j in runs:
+        for x in range(i, j + 1):
+            lab[x] = k
+    looks = sorted(set(lab))
+    cent = {k: np.mean([vecs[x] for x in range(len(lab)) if lab[x] == k],
+                       axis=0) for k in looks}
+    if h is not None:
+        hs = tl.out_to_src(min(max(h, 0.0), _program_s(edl) - 1e-3))
+        if hs is None:
+            hs = times[0]
+        hero = lab[int(np.argmin([abs(t - hs) for t in times]))]
+    else:
+        hero = max(looks, key=lambda k: lab.count(k))
+    hero_idx = [x for x in range(len(lab)) if lab[x] == hero]
+    ref_px = np.concatenate([frames[x].reshape(-1, 3)
+                             for x in _pick(hero_idx, AL.LUT_FRAMES)])
+    # source edges of each run, refined on the native frames
+    edges = []
+    for r in range(len(runs) - 1):
+        a = times[runs[r][2]] - 0.5 * step
+        b = times[runs[r + 1][1]] + 0.5 * step
+        t, hard = AL.refine_edge(proxy, max(lo, a), min(hi, b), chain or None)
+        edges.append((t, hard))
+    fps = _fps(ctx)
+    ramp_f = max(1, int(round(AL.SOFT_RAMP_S * fps)))
+    # fit one LUT per look that is off the hero
+    luts, lines = {}, []
+    names = {k: chr(ord("A") + n) for n, k in enumerate(
+        sorted(looks, key=lambda k: (k != hero, runs_first(runs, k))))}
+    for k in looks:
+        if k == hero:
+            continue
+        gap = AL.look_distance(cent[k], cent[hero])
+        if gap < AL.MIN_GAP:
+            lines.append(f"look {names[k]}: already within {gap:.1f} of the "
+                         "hero, left as is")
+            continue
+        idx = [x for x in range(len(lab)) if lab[x] == k]
+        src_px = np.concatenate([frames[x].reshape(-1, 3)
+                                 for x in _pick(idx, AL.LUT_FRAMES)])
+        lut = AL.level_lut(src_px, ref_px)
+        after = lutlib.apply(lut, src_px / 255.0) * 255.0
+        av = AL.look_vector(np.clip(after, 0, 255).astype(np.uint8))
+        bv = AL.look_vector(src_px.astype(np.uint8))
+        hv = AL.look_vector(ref_px.astype(np.uint8))
+        text = lutlib.cube_text(lut, title=f"level look {names[k]} to hero")
+        key = _store_lut(ctx, text, "match", {"level": names[k],
+                                              "method": "level"})
+        luts[k] = key
+        lines.append(
+            f"look {names[k]}: gap {gap:.1f} -> {AL.look_distance(av, hv):.1f}"
+            f" (luma p10/p50/p90 {bv[0]:.0f}/{bv[1]:.0f}/{bv[2]:.0f} -> "
+            f"{av[0]:.0f}/{av[1]:.0f}/{av[2]:.0f}, hero {hv[0]:.0f}/"
+            f"{hv[1]:.0f}/{hv[2]:.0f}; chroma {bv[3]:.1f} -> {av[3]:.1f}, "
+            f"hero {hv[3]:.1f})")
+    # a second pass replaces the first; earlier shot matches in the window
+    # are replaced too (they were measured on a guess of where angles play)
+    ops, replaced, kept_other = [], [], []
+    used = {str(i.get("id")) for i in edl.get("fx") or []
+            if isinstance(i, dict)}
+    for it in edl.get("fx") or []:
+        if not isinstance(it, dict) or it.get("type") != "grade_window":
+            continue
+        if not (float(it.get("start", 0)) < e and float(it.get("end", 0)) > s):
+            continue
+        iid = str(it.get("id", ""))
+        origin = ((it.get("lut") or {}).get("origin")
+                  if isinstance(it.get("lut"), dict) else None)
+        if iid.startswith("gwa") or (origin == "match"
+                                     and not iid.startswith("gwn")):
+            ops.append(_write.remove_fx(iid))
+            used.discard(iid)
+            replaced.append(iid)
+        else:
+            kept_other.append(f"{iid} ({float(it.get('start', 0)):g}-"
+                              f"{float(it.get('end', 0)):g}s)")
+    n, wins = 0, []
+    for r, (k, i, j) in enumerate(runs):
+        if k not in luts:
+            continue
+        a = lo if r == 0 else edges[r - 1][0]
+        b = hi if r == len(runs) - 1 else edges[r][0]
+        soft_in = r > 0 and not edges[r - 1][1]
+        soft_out = r < len(runs) - 1 and not edges[r][1]
+        pieces = tl.span_to_out(a, b)
+        for pi, (pa, pb) in enumerate(pieces):
+            pa, pb = max(pa, s), min(pb, e)
+            if pb - pa < 0.05:
+                continue
+            n += 1
+            gid = f"gwa{n}"
+            while gid in used:
+                n += 1
+                gid = f"gwa{n}"
+            used.add(gid)
+            item = {"id": gid, "type": "grade_window", "stage": "world",
+                    "start": round(pa, 2), "end": round(pb, 2),
+                    "lut": {"asset_key": luts[k], "strength": st,
+                            "origin": "match"},
+                    "device": "grade_shot_match"}
+            if soft_in and pi == 0:
+                item["ramp_in_f"] = ramp_f
+            if soft_out and pi == len(pieces) - 1:
+                item["ramp_out_f"] = ramp_f
+            ops.append(_upsert(item))
+            wins.append(f"{gid} {names[k]} {pa:.2f}-{pb:.2f}s")
+    hero_s = len(hero_idx) * step
+    head = (f"Measured {len(times)} samples of {s:g}-{e:g}s: {len(looks)} "
+            f"look(s), {len(runs)} section(s); hero = look {names[hero]} "
+            f"(~{hero_s:.0f}s on screen). " + "; ".join(lines))
+    if not wins and not replaced:
+        return "NO CHANGE: " + head
+    out = _commit(ctx, ops, f"levelled {len(luts)} look(s) to the hero over "
+                  f"{s:g}-{e:g}s in {len(wins)} section window(s)")
+    out += "\n" + head
+    if wins:
+        out += "\nWindows (edges on the measured camera cuts): " + \
+            ", ".join(wins[:40]) + (" ..." if len(wins) > 40 else "")
+    if replaced:
+        out += "\nReplaced earlier shot matches: " + ", ".join(replaced)
+    if kept_other:
+        out += ("\nOther grade windows still apply on top: "
+                + ", ".join(kept_other)
+                + " (remove them if they were attempts to even the angles)")
+    return out
+
+
+def runs_first(runs, k):
+    """The first sample index where look ``k`` plays (names looks A, B, ...
+    in order of appearance, the hero first)."""
+    return min([i for kk, i, _j in runs if kk == k] or [0])
 
 
 # ── neutralize_cast (#2177) ──────────────────────────────────────────────
@@ -968,10 +1199,17 @@ TOOL_SPECS = {
         "33^3. Reports the colour gap before and after. to='neutral' (no "
         "hero_t) removes a colour cast (a yellow/green tint) instead: each "
         "shot, inserts included, gets the white balance measured from its "
-        "own near-neutral pixels, with the cast before and after.",
+        "own near-neutral pixels, with the cast before and after. "
+        "to='angles' (or hero_t inside [start, end)) evens out camera "
+        "angles and off-exposure stretches: it measures the picture every "
+        "second or so, finds each look (an angle, a lighting state) and "
+        "its sections with edges on the real camera cuts, and levels every "
+        "look to the hero's (hero_t, else the look on screen longest), "
+        "with each look's luma and chroma before and after. Use it when "
+        "the shot list does not show where angles change.",
         {"hero_t": _S, "start": _S, "end": _S, "strength": _T,
          "method": {"type": "string", "enum": ["mkl", "reinhard"]},
-         "to": {"type": "string", "enum": ["hero", "neutral"]}}),
+         "to": {"type": "string", "enum": ["hero", "neutral", "angles"]}}),
     "add_finish": (
         add_finish,
         "A picture finish over [start, end): lcd/crt/led re-photography, "
