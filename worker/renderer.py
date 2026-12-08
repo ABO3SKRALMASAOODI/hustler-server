@@ -367,13 +367,21 @@ def vignette_filter(intensity, aspect=None, en=""):
         i_ = max(0.0, min(1.0, float(intensity)))
     except (TypeError, ValueError):
         i_ = 0.5
-    asp = ""
-    if aspect:
-        try:
-            asp = f":aspect={max(0.2, min(5.0, float(aspect))):.4f}"
-        except (TypeError, ValueError):
-            asp = ""
-    return f"vignette=a={0.30 + 0.55 * i_:.3f}{asp}{en}"
+    try:
+        r = float(aspect) if aspect else 1.0
+    except (TypeError, ValueError):
+        r = 1.0
+    # #1880 (p6634, p6636: a hard black oval, black corners on every 16:9
+    # frame): ffmpeg's ``aspect`` scales only the VERTICAL distance and
+    # zeroes every pixel past the half-diagonal, so W/H > 1 on a landscape
+    # frame turned the corners pure black (flat grey 1920x1080 at 0.35:
+    # mean 0.72, corners 0.00). A portrait frame takes its W/H (< 1: the
+    # falloff follows the frame); landscape and square take the circle, with
+    # the angle capped so full strength keeps the corners at 0.33 or more.
+    if r < 0.999:
+        return (f"vignette=a={0.30 + 0.55 * i_:.3f}"
+                f":aspect={max(0.2, r):.4f}{en}")
+    return f"vignette=a={0.30 + 0.33 * i_:.3f}{en}"
 
 
 def takes_tone(item):
