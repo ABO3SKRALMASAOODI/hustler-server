@@ -61,6 +61,7 @@ import reference_profile
 # will use — importing the resolver is the only way those two cannot drift.
 import renderer
 import follow
+import frame_fit
 import insets
 import picture_cards
 import sfx_search
@@ -776,6 +777,16 @@ class ToolContext:
         # repairs what it can and says so; it never refuses).
         normalized, edge_note = _repair_cut_edges(self, prev["json"], normalized)
         notes = [edge_note] if edge_note else []
+        # A crop that cuts through printed text in a face-less shot (a logo
+        # card, a title slide) slides to hold it or fits that shot whole, and
+        # the result says so (p5590: the FAITHFULL card cut to "ITHFUL").
+        protected, text_note = frame_fit.protect_printed_text(self, prev["json"], normalized)
+        if text_note:
+            try:
+                normalized = validate_edl(protected, self.duration).model_dump()
+                notes.append(text_note)
+            except EDLValidationError as exc:
+                print(f"[frame_fit] printed-text span not valid: {str(exc)[:160]}", flush=True)
         # Measurements the write carries as information; the editor's write saves (owner, 16 Nov
         # 2026: a splice over narration, a repaint or layer over a face, are the editor's decisions).
         import required_broll
@@ -15428,15 +15439,27 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
     if prog <= 0.4:
         return ("REJECTED: there is no program yet to overlay onto — place "
                 "footage first (insert_media / keep), then add the overlay.")
-    if (kind == "image" and source_crop is None and str(fit or "") == "cover"
-            and getattr(ctx, "ask_ledger", None)):
-        # A typed request (app_kv.typed_asks): a full-frame photo keeps every measured head whole
-        # instead of the centre crop (p5472, round 3: a portrait cut through the face).
+    cover = {}
+    if (kind == "image" and source_crop is None
+            and str(fit or "").strip().lower() in ("cover", "picture")
+            and (frame_fit.supplied(asset) or getattr(ctx, "ask_ledger", None))):
+        # A full-frame still keeps its subject whole: every measured head
+        # inside a slid crop (p5472, round 3: a portrait cut through the
+        # face), or the WHOLE picture over a blurred copy of itself when a
+        # crop would cut it (p5740: the customer's wide photo of Valentina
+        # lost her hair and the second child to a 9:16 centre crop). Its
+        # measured faces go with it, so titles and captions keep off them.
         try:
-            from score import asks as _asks, patch as _patch
-            source_crop = _patch.face_crop(ctx, asset_key, _asks.output_size(edl, ctx.index or {}))
+            from score import asks as _asks
+            size = _asks.output_size(edl, ctx.index or {})
+            if size and str(fit).strip().lower() == "picture":
+                _x, _y, pw, ph = renderer.picture_pixels(
+                    size[0], size[1], (edl.get("frame") or {}).get("picture"))
+                size = [pw, ph]
+            cover = frame_fit.cover_plan(ctx, asset, size)
         except Exception:  # noqa: BLE001 - the centre crop, as before
-            source_crop = None
+            cover = {}
+        source_crop = cover.get("source_crop")
     try:
         s = round(min(max(float(start), 0.0), max(0.0, prog - 0.2)), 2)
     except (TypeError, ValueError):
@@ -15523,6 +15546,10 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
             "source_start_s": off if kind == "video" else None}
     if source_crop is not None:
         item["source_crop"] = source_crop
+    if fitv in ("cover", "picture"):
+        for k in ("fill", "faces", "picture_ar"):
+            if cover.get(k):
+                item[k] = cover[k]
     if z_index is not None:
         if type(z_index) is not int or not -1000 <= z_index <= 1000:
             return "REJECTED: z_index must be an integer from -1000 to 1000."
@@ -15539,6 +15566,16 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         item["motion_motif"] = motif
     overlays.append(item)
     edl["overlays"] = overlays
+    keep_out_notes = []
+    if fitv in ("cover", "picture"):
+        # The picture now under the titles is this one: a title placed
+        # against the faces of the footage it hides moves off ITS faces.
+        try:
+            import motion_tools
+            keep_out_notes = motion_tools.keep_out_under_camera(
+                ctx, edl, s, s + dur, why=f"the picture {item['id']}")
+        except Exception:  # noqa: BLE001 - the overlay writes as before
+            keep_out_notes = []
     moving = isinstance(xv, list) or isinstance(yv, list)
     pos = ("a keyframed drift" if moving
            else f"center ({xv:g}, {yv:g})")
@@ -15564,6 +15601,10 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         notes.append("overlays render above the footage but BELOW captions, "
                      "and do not track objects in the footage")
         res += "\nNote: " + "; ".join(notes) + "."
+        if cover.get("note") and item.get("fill"):
+            res += "\n" + cover["note"]
+        if keep_out_notes:
+            res += "\n" + "\n".join(keep_out_notes)
     return res
 
 

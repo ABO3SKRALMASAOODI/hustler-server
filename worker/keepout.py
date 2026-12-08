@@ -956,6 +956,88 @@ def _cover_windows(edl):
     return out
 
 
+def picture_face_boxes(item, W, H, frame=None):
+    """The faces an opaque cover picture shows, in OUTPUT fractions: the
+    picture's own measured faces (``item['faces']``, fractions of the whole
+    picture, with its aspect ``picture_ar``) mapped through what the render
+    does to it — source_crop, then a cover crop of its rectangle or, with
+    fill 'contain', the whole picture fitted inside it. A contained picture
+    with no measured face IS the subject (the customer's photo shown whole,
+    p5740's cartoon still), so its displayed rectangle stands for the face:
+    titles and captions take the blurred bands around it, as a vertical feed
+    lays out a wide photo. [] when the picture carries neither."""
+    faces = (item or {}).get("faces") or []
+    try:
+        ar = float(item.get("picture_ar") or 0)
+    except (TypeError, ValueError):
+        ar = 0.0
+    contained = item.get("fill") == "contain"
+    if not (faces or contained) or ar <= 0 or not W or not H:
+        return []
+    import renderer   # lazy: the renderer imports the caption track
+    picture = (frame or {}).get("picture") if item.get("fit") == "picture" else None
+    rx, ry, rw, rh = renderer.picture_pixels(int(W), int(H), picture)
+    l, t, r, b = item.get("source_crop") or (0.0, 0.0, 1.0, 1.0)
+    crop_ar = ar * (r - l) / max(1e-6, b - t)
+    rect_ar = rw / float(max(1, rh))
+    if item.get("fill") == "contain":
+        vis = (l, t, r, b)
+        if crop_ar >= rect_ar:
+            dw, dh = rw, rw / crop_ar
+        else:
+            dw, dh = rh * crop_ar, rh
+        dx, dy = rx + (rw - dw) / 2.0, ry + (rh - dh) / 2.0
+    else:
+        if crop_ar >= rect_ar:       # wider than the rectangle: the sides go
+            share = rect_ar / crop_ar
+            mid = (l + r) / 2.0
+            vis = (mid - (r - l) * share / 2.0, t, mid + (r - l) * share / 2.0, b)
+        else:                        # taller: the top and bottom go
+            share = crop_ar / rect_ar
+            mid = (t + b) / 2.0
+            vis = (l, mid - (b - t) * share / 2.0, r, mid + (b - t) * share / 2.0)
+        dx, dy, dw, dh = rx, ry, rw, rh
+    out = []
+    if contained and not faces and (dw < W - 2 or dh < H - 2):
+        out.append(tuple(round(v, 4) for v in (dx / W, dy / H, (dx + dw) / W, (dy + dh) / H)))
+    for f in faces:
+        try:
+            x0, y0, x1, y1 = (float(v) for v in f[:4])
+        except (TypeError, ValueError):
+            continue
+        box = [(dx + (x0 - vis[0]) / (vis[2] - vis[0]) * dw) / W,
+               (dy + (y0 - vis[1]) / (vis[3] - vis[1]) * dh) / H,
+               (dx + (x1 - vis[0]) / (vis[2] - vis[0]) * dw) / W,
+               (dy + (y1 - vis[1]) / (vis[3] - vis[1]) * dh) / H]
+        box = [min(max(box[0], dx / W), (dx + dw) / W), min(max(box[1], dy / H), (dy + dh) / H),
+               min(max(box[2], dx / W), (dx + dw) / W), min(max(box[3], dy / H), (dy + dh) / H)]
+        if box[2] - box[0] > 1e-3 and box[3] - box[1] > 1e-3:
+            out.append(tuple(round(v, 4) for v in box))
+    return out
+
+
+def _cover_pictures(edl, W, H):
+    """[(start, end, rank, faces in output fractions)] of the opaque cover
+    overlays, with the faces each one shows (picture_face_boxes; [] when it
+    carries none); the renderer draws them in list order, so the
+    highest rank is the one on top."""
+    out = []
+    frame = edl.get("frame") if isinstance(edl.get("frame"), dict) else {}
+    for n, o in enumerate(edl.get("overlays") or []):
+        try:
+            if o.get("fit") not in ("cover", "picture") or o.get("screen"):
+                continue
+            op = o.get("opacity")
+            if isinstance(op, (int, float)) and not isinstance(op, bool) and op < 0.9:
+                continue
+            a = float(o.get("start") or 0.0)
+            out.append((a, a + float(o.get("duration_s") or 0.0),
+                        n, picture_face_boxes(o, W, H, frame)))
+        except (TypeError, ValueError, AttributeError, ZeroDivisionError):
+            continue
+    return out
+
+
 def camera_zooms(edl, index, tl):
     """The zooms as the render plays them (a zoom edge near a program cut
     moved onto it and held through it, renderer.camera_zooms), or the
@@ -1007,13 +1089,18 @@ def face_track(edl, index, W, H, start, end, measure=None):
         moments.append((t, (seg, _shot_at((index or {}).get("shots"), src)), faces or []))
     moments = _consistent(moments)
     covers = _cover_windows(edl)
+    pictures = _cover_pictures(edl, W, H)
     steps = int(min(MAX_TRACK, max(2, math.ceil(span / TRACK_STEP_S) + 1)))
     out = []
     for i in range(steps):
         t = start + span * i / (steps - 1)
         src = tl.out_to_src(t)
         if src is None or any(a <= t < b for a, b in covers):
-            out.append((t, []))
+            # A picture that covers the programme shows ITS faces (p5740:
+            # the opening title sat on the face of the supplied photo).
+            top = max((p for p in pictures if p[0] <= t < p[1]),
+                      key=lambda p: p[2], default=None)
+            out.append((t, list(top[3]) if top else []))
             continue
         seg = (_segment_of(tl, src), _shot_at((index or {}).get("shots"), src))
         near = [m for m in moments if m[1] == seg and m[2] and abs(m[0] - t) <= FILL_S]

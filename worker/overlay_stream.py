@@ -22,7 +22,7 @@ def plan(items, fps, graph_only=None):
     for item in items:
         if (item.get('kind') != 'video' or item.get('fit') != 'cover'
                 or item.get('opacity') not in (None, 1, 1.0)
-                or any(item.get(k) for k in ('entrance', 'exit', 'rotation', 'screen'))
+                or any(item.get(k) for k in ('entrance', 'exit', 'rotation', 'screen', 'fill'))
                 or (graph_only is not None and graph_only(item))):
             break
         prefix.append(item)
