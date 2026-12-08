@@ -2377,7 +2377,8 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
     # must use evidence completed since that earlier attempt too.
     typography = source_typography.refresh(ctx, worker_db)
     import talk_craft
-    burned = source_typography.captioned(ctx.index) or (_talk_source(ctx) and talk_craft.burned_captions(ctx.index))
+    burned = (source_typography.captioned(ctx.index) or (_talk_source(ctx) and talk_craft.burned_captions(ctx.index))
+              or (source_typography.printed_speech_share(ctx.index) or 0) >= 0.5)       # p6613: printed subtitles
     steps, applied = [], []
     duration = float(ctx.duration or 0)
     picked = None
@@ -4288,7 +4289,11 @@ def _render_cut(ctx, steps, picked):
     director = (picked or {}).get("how") == "director"
     video = index.get("video") or {}
     loses_width = (video.get("width") or 0) > (9 / 16) * (video.get("height") or 0)
-    readable_screen = not director and loses_width and (_text_wider_than_crop(ctx) or _screen_like(index))
+    # An upload that prints its own narration is read across its full width: a crop on the speaker cuts every
+    # printed line at both edges (p6613 round 8: "as visto que me", "bolos y de tradi").
+    import source_typography
+    narration_printed = (source_typography.printed_speech_share(index) or 0) >= 0.5
+    readable_screen = not director and loses_width and (_text_wider_than_crop(ctx) or _screen_like(index) or narration_printed)
     recovery = not ctx.versions_written and not keep_whole and not director and bool(index.get("video"))
     if recovery:
         duration = float(index["video"].get("duration") or 0)

@@ -3494,13 +3494,16 @@ def build_captions(ctx):
                                    "why": f"{len(ctx.words)} words at a measured transcript confidence of {confidence_label}: not speech a caption can be trusted with"})
             ctx.n_chunks = 0
             return
-        own = taste.upload_captions(ctx)
-        ctx.upload_caps = round(own, 2)
-        if own >= 0.5 and not asked:       # P7: say it once
-            ctx.taste_rows.append({"id": "cap", "did": "thinned", "dept": "caption",
-                                   "why": f"the upload prints its own captions on {int(own * 100)}% of its speech, so none are added"})
-            ctx.n_chunks = 0
-            return
+    # P7 in every mode: an upload that prints its own narration is not captioned twice (p6681 round 8: 69 caption
+    # words over an ad's own captions, while 61% of its spoken words were printed as they were said).
+    from . import taste
+    own = taste.upload_captions(ctx)
+    ctx.upload_caps = round(own, 2)
+    if own >= 0.5 and not asked:
+        ctx.taste_rows.append({"id": "cap", "did": "thinned", "dept": "caption",
+                               "why": f"the upload prints its own captions on {int(own * 100)}% of its speech, so none are added"})
+        ctx.n_chunks = 0
+        return
     for b in ctx.beats:
         specs = b.raw.get("type")
         if specs in (None, "", []):
