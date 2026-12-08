@@ -3930,6 +3930,13 @@ def validate_edl(data, duration=None, *, render_fragment=False):
         # 1.22 - 1.0 + 0.01 is just below 0.23. A valid proof boundary must
         # not fail because its duration rounded to the other side of that bit.
         overlay_limit = max(0.2, prog_dur - ov.start + 0.01)
+        if ov.duration_s > overlay_limit + 1e-9 and \
+                prog_dur - ov.start >= 0.2 - 1e-9:
+            # p6658: an overlay 0.02 s past a program a trim had shortened
+            # (3.05 against 3.03) refused the whole batch eleven times. It
+            # cannot show past the end: it ends with the program.
+            ov.duration_s = _r(math.floor((prog_dur - ov.start) * 100 + 1e-6)
+                               / 100.0)
         if not (0.2 <= ov.duration_s <= overlay_limit + 1e-9):
             raise EDLValidationError(
                 f"overlays[{i}].duration_s {ov.duration_s} must be 0.2s to "

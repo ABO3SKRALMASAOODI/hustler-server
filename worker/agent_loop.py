@@ -2847,6 +2847,51 @@ def _continuation_note(ctx, continuation_state):
         return ""
 
 
+def _truth_repair(ctx, client, model, draft, allow=True):
+    """#2685 (p6658, a payer): with no ask ledger, the rendered film
+    contradicted the draft (a 'cream' end card that rendered near-white, a
+    title over the collar) and reply_truth only rewrote the reply into an
+    admission; the turn ended with the misses. While time is left, the
+    contradicted claims go back to the editor as work on the film, once per
+    film state (a pass that changes nothing keeps its honest reply). None
+    otherwise. Never raises."""
+    if not allow or not draft or getattr(ctx, "ask_verdict", None) is not None:
+        return None
+    try:
+        import llm
+        import reply_truth
+        row = ctx.latest_edl()
+        preview = getattr(ctx, "last_preview", None) or {}
+        if str(preview.get("edl_version")) != str(row.get("version")):
+            return None          # no render of this version to check against
+        mark = [row.get("version"), preview.get("storage_key")
+                or preview.get("asset_id")]
+        if getattr(ctx, "truth_repair_mark", None) == mark:
+            return None
+        h_client, h_model = llm.helper_lane(ctx, client)
+        rows = reply_truth.check(ctx, h_client, h_model or model,
+                                 quality_verifier.request_text_for(ctx),
+                                 draft) or []
+    except dbx.JobLeaseLost:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the reply settles as before
+        print(f"[reply-truth] repair check skipped: {type(exc).__name__}: "
+              f"{str(exc)[:160]}", flush=True)
+        return None
+    bad = [r for r in rows if r.get("status") == "contradicted"]
+    ctx.truth_repair_mark = mark
+    if not bad:
+        return None
+    lines = "\n".join(f"- you wrote: \"{str(r.get('quote') or '')[:200]}\"; "
+                      f"the rendered film shows: {str(r.get('seen') or '')[:240]}"
+                      for r in bad[:6])
+    return ("THE RENDERED FILM DOES NOT SHOW WHAT YOUR REPLY SAYS (checked on "
+            "this version's frames):\n" + lines + "\nThese are part of the "
+            "customer's request: fix each one on the film now (the tool that "
+            "sets it, then render and look), and reply after. Only what truly "
+            "cannot be done goes in the reply, with the reason.")
+
+
 def _tighten_continue_note(cont):
     """The long-form trial request's prepared note, again on its next slice
     ("" for every other continuation)."""
@@ -7535,6 +7580,17 @@ def _run_loop(ctx, worker_db, job, session_id, user_message,
                 if body:
                     messages.append({"role": "assistant", "content": body})
                 messages.append({"role": "system", "content": ask_repair})
+                continue
+            truth_repair = _truth_repair(
+                ctx, client, model, draft,
+                allow=turn_deadline - time.monotonic() > 150)
+            if truth_repair:
+                print(f"[job {job['id']}] reply truth: the film contradicts "
+                      f"the draft on v{latest['version']}; repair pass",
+                      flush=True)
+                if body:
+                    messages.append({"role": "assistant", "content": body})
+                messages.append({"role": "system", "content": truth_repair})
                 continue
             final = _enforce_honesty(ctx, client, messages, tools, draft,
                                      start_version, honesty,

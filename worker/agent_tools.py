@@ -29670,6 +29670,30 @@ def _is_main_audio_reference(ctx, asset_key):
     return bool(asset and asset.get("kind") in {"original", "proxy"})
 
 
+def _film_music_analysis(ctx, why):
+    """The film's own music track analysed (its first music item), headed
+    with why and where it plays; '' when the film has no music."""
+    try:
+        edl = ctx.latest_edl()["json"]
+    except Exception:  # noqa: BLE001
+        return ""
+    for item in edl.get("music") or []:
+        key = (item or {}).get("asset_key") or (item or {}).get("storage_key")
+        if not key:
+            continue
+        out = _asset_audio_analysis(ctx, key)
+        if not out or out.startswith(("REJECTED", "TRANSIENT_FAILURE")):
+            continue
+        at = (item or {}).get("start")
+        off = (item or {}).get("offset_s") or 0.0
+        return (f"NOTE: {why}, so this is the film's music "
+                f"[{(item or {}).get('id') or key}], which plays from program "
+                f"{float(at or 0.0):g}s (track offset {float(off):g}s): add "
+                "start - offset to a track time to get its program time.\n"
+                + out)
+    return ""
+
+
 def get_audio_analysis(ctx, asset_key=None):
     """READ: the measured musical/energy structure of the source audio (or
     of a music asset when asset_key is passed)."""
@@ -29678,12 +29702,21 @@ def get_audio_analysis(ctx, asset_key=None):
     if asset_key:
         return _asset_audio_analysis(ctx, asset_key)
     if not ctx.has_main_video:
+        music = _film_music_analysis(ctx, "there is no main video")
+        if music:
+            return music
         return ("REJECTED: there is no main video to analyze on this "
                 "image/clip-only program. Pass asset_key to analyze an "
                 "uploaded or fetched music file instead.")
     try:
         p = _get_perception(ctx)
     except Exception as e:
+        # #1725 (p6658): a silent 2.7 s main clip under a 118 BPM music bed;
+        # the beat grid the editor wanted was the music's, never the clip's
+        music = _film_music_analysis(
+            ctx, f"the main video has no readable sound ({str(e)[:80]})")
+        if music:
+            return music
         return (f"Audio analysis unavailable for this video "
                 f"({str(e)[:160]}). Decide from the transcript, silences "
                 "and shot captions instead.")
