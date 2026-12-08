@@ -981,7 +981,8 @@ def _keep_inside_source(edl, duration):
              + ", ".join(trimmed) + "."] if trimmed else [])
 
 
-def apply_batch(before, operations, duration, allowed_keys, notes=None):
+def apply_batch(before, operations, duration, allowed_keys, notes=None,
+                empty_keep_canvas=None):
     """``notes``: an optional list the batch appends its receipts to (an
     item ended with a shortened programme)."""
     if not isinstance(operations, list) or not 1 <= len(operations) <= 64:
@@ -1048,6 +1049,20 @@ def apply_batch(before, operations, duration, allowed_keys, notes=None):
             edl[layer] = copy.deepcopy(op["value"])
             if layer == "keep":
                 edl.pop("split_keep_boundaries", None)
+                if not op["value"] and empty_keep_canvas and edl.get("inserts") \
+                        and not edl.get("canvas"):
+                    # #2606 (p6636): keep [] with inserts left means "the
+                    # inserted film is the whole program": a clip-only canvas
+                    # program of the upload's frame, never a refusal
+                    edl["canvas"] = dict(empty_keep_canvas)
+                    edl["speed"] = []
+                    cap = edl.get("captions")
+                    if isinstance(cap, dict) and cap.get("mode") == "from_transcript":
+                        edl["captions"] = None
+                    if notes is not None:
+                        notes.append("The original upload's footage is out: the inserted "
+                                     "clips play end to end as the whole film on a "
+                                     f"{empty_keep_canvas['width']}x{empty_keep_canvas['height']} canvas.")
         elif action == "upsert" and layer not in ITEM_LAYERS \
                 and isinstance(op.get("value"), list):
             edl[layer] = copy.deepcopy(op["value"])   # a list layer has no ids

@@ -3781,6 +3781,69 @@ def _within_keep(new_keep, prev_keep):
     return out
 
 
+def _upload_canvas(ctx):
+    """A canvas of the main upload's own frame (within the canvas limits),
+    for a program whose footage is all inserts (#2606)."""
+    video = (getattr(ctx, "index", None) or {}).get("video") or {}
+    try:
+        w, h = int(video.get("width") or 0), int(video.get("height") or 0)
+        fps = float(video.get("fps") or _schemas_mod.DEFAULT_CANVAS_FPS)
+    except (TypeError, ValueError):
+        w = h = 0
+        fps = _schemas_mod.DEFAULT_CANVAS_FPS
+    if w < _schemas_mod.CANVAS_MIN_PX or h < _schemas_mod.CANVAS_MIN_PX:
+        w, h = _schemas_mod.CANVAS_DIMS["16:9"]
+    k = min(1.0, _schemas_mod.CANVAS_MAX_PX / float(max(w, h)))
+    w, h = max(2, int(round(w * k / 2)) * 2), max(2, int(round(h * k / 2)) * 2)
+    fps = min(_schemas_mod.CANVAS_FPS_MAX,
+              max(_schemas_mod.CANVAS_FPS_MIN, fps))
+    return {"width": w, "height": h, "fps": round(fps, 3),
+            "bg_color": "#000000"}
+
+
+def _drop_main_footage(ctx, desc, inserts=None):
+    """#2606 (p6636): the inserted film carries the program and the customer
+    wants the original upload gone. Removing every kept second of the main
+    video makes the edit a clip-only (canvas) program: the inserts play end
+    to end on a canvas of the upload's own frame, timed layers re-anchor,
+    and the result says so. None when no insert would be left to play
+    (then there is truly nothing to show and the caller answers)."""
+    prev = ctx.latest_edl()
+    old = prev["json"]
+    old_inserts = list(old.get("inserts") or [])
+    inserts = list(old_inserts if inserts is None else inserts)
+    if not inserts:
+        return None
+    edl = copy.deepcopy(old)
+    edl["inserts"] = copy.deepcopy(inserts)
+    canvas = _upload_canvas(ctx)
+    w, h = canvas["width"], canvas["height"]
+    edl["keep"] = []
+    edl["speed"] = []
+    edl["split_keep_boundaries"] = None
+    edl["canvas"] = canvas
+    notes = []
+    cap = edl.get("captions")
+    if isinstance(cap, dict) and cap.get("mode") == "from_transcript":
+        # the transcript was the upload's speech, which no longer plays
+        edl["captions"] = None
+        notes.append("the upload's transcript captions went with its footage")
+    old_tl = Timeline(old.get("keep") or [], old_inserts,
+                      old.get("speed") or [])
+    new_tl = Timeline([], edl.get("inserts") or [], [])
+    notes += _remap_program_items(edl, old_tl, new_tl)
+    result = ctx.write_edl(edl, desc + " — the original upload's footage "
+                           "is out; the inserted clips are the whole film")
+    if result.startswith("EDL v"):
+        result += (f"\nThe program is now the {len(inserts)} inserted "
+                   f"clip(s) end to end ({new_tl.out_duration:.2f}s) on a "
+                   f"{w}x{h} canvas; none of the original upload plays. "
+                   "restore_range brings footage back.")
+        if notes:
+            result += "\n" + "\n".join(str(n) for n in notes)
+    return result
+
+
 def _write_keep(ctx, new_keep, desc, snap_to_words=None,
                 check_regression=False, place_all=False, never_grow=False,
                 repetition_repair=False, in_sentence=False):
@@ -3805,7 +3868,11 @@ def _write_keep(ctx, new_keep, desc, snap_to_words=None,
             prev_keep=None if place_all else prev_keep)
     new_keep = [x for x in new_keep if x[1] - x[0] >= 0.05]
     if not new_keep:
-        return "REJECTED: nothing would survive that keep list."
+        dropped = _drop_main_footage(ctx, desc)
+        if dropped is not None:
+            return dropped
+        return ("REJECTED: nothing would survive that keep list, and no "
+                "inserted clip would be left to play.")
     sentence_line = ""
     if words and not (repetition_repair or in_sentence) and _sentence_snap_on(ctx, snap_to_words):
         # TRIAL_QUALITY_BUILD: the Claude lanes' editor never starts or ends
@@ -4484,8 +4551,12 @@ def cut_range(ctx, start, end, snap_to_words=None):
     cur = ctx.latest_edl()["json"]["keep"]
     new = [list(x) for x in audit.subtract_spans(cur, [[s, e]])]
     if not new:
+        dropped = _drop_main_footage(ctx, f"cut source {s:g}-{e:g}s")
+        if dropped is not None:
+            return dropped
         return ("REJECTED: cutting {:.2f}-{:.2f} would remove everything "
-                "that's currently kept.".format(s, e))
+                "that's currently kept, and no inserted clip would be left "
+                "to play.".format(s, e))
     if new == [list(x) for x in cur]:
         # 163 calls on one project came back with "may not be supported".
         return (f"NO CHANGE — source {s:g}-{e:g}s is already out of the edit, "
@@ -14981,9 +15052,13 @@ def cut_output_range(ctx, start, end):
     if src_cuts:
         new_keep = [list(x) for x in audit.subtract_spans(keep, src_cuts)]
         if not new_keep:
-            return ("REJECTED: that would remove ALL the kept footage. Cut "
-                    "a smaller span, or remove the inserts individually and "
-                    "reset_edit for the footage.")
+            dropped = _drop_main_footage(
+                ctx, f"cut {round(a, 2)}-{round(b, 2)}s of the program",
+                inserts=new_inserts)
+            if dropped is not None:
+                return dropped
+            return ("REJECTED: that would remove ALL the kept footage and "
+                    "every inserted clip: nothing would be left to play.")
         # The new edges land where the viewer's clock put them, not on the
         # sound: place them audio-safely like every other keep write.
         new_keep, audio_notes, _quiet = _audio_safe_keep(
@@ -32405,7 +32480,8 @@ def apply_edit_batch(ctx, base_version, operations, operation_id):
         keys = ctx.db.run(edit_batch.project_media_keys, ctx.project_id) or set()
         batch_notes = []
         updated = edit_batch.apply_batch(row["json"], operations, ctx.duration or None, keys,
-                                         notes=batch_notes)
+                                         notes=batch_notes,
+                                         empty_keep_canvas=_upload_canvas(ctx))
     except (ValueError, TypeError) as exc:
         return f"REJECTED: no batch changes were saved: {exc}"
     result = ctx.write_edl(updated, f"applied {len(operations)} edits as one batch")
