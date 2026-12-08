@@ -612,6 +612,8 @@ def run_index_job(worker_db, job):
             stream_prepared["wav"] = stream_pool.submit(
                 clock.timed, "stream_audio_analysis_s", prepare_audio)
 
+    if streamed_source and _sound_without_picture(asset):
+        streamed_source = False
     try:
         warnings_pre = []
         if from_client_proxy:
@@ -657,9 +659,21 @@ def run_index_job(worker_db, job):
                 "vfr": False,          # adopt_client_proxy guarantees CFR
             }
         elif streamed_source:
-            src, sha, info, proxy_kbps = _stream_index_source(
-                worker_db, job, asset, workdir, prepare=prepare_stream)
-            proxy_kwargs = {"maxrate_kbps": proxy_kbps}
+            try:
+                src, sha, info, proxy_kbps = _stream_index_source(
+                    worker_db, job, asset, workdir, prepare=prepare_stream)
+            except media.MediaError as exc:
+                if not _no_picture(exc):
+                    raise
+                # Sound with no picture, too big to read whole by default:
+                # it is read whole once to give it a picture (below), and
+                # the pictured file goes through the ordinary path.
+                streamed_source = False
+                src = _picture_for_sound(worker_db, job, asset, workdir)
+                sha = media.sha256_file(src)
+                info = media.probe(src)
+            else:
+                proxy_kwargs = {"maxrate_kbps": proxy_kbps}
             _mark("stream_sha256_s")
         else:
             # 1. Pull original + hash it
@@ -672,7 +686,15 @@ def run_index_job(worker_db, job):
             _mark("sha256_s")
 
             # 2. Probe (also enforces the duration quota)
-            info = media.probe(src)
+            try:
+                info = media.probe(src)
+            except media.MediaError as exc:
+                if not _no_picture(exc):
+                    raise
+                src = _picture_for_sound(worker_db, job, asset, workdir,
+                                         local_src=src)
+                sha = media.sha256_file(src)
+                info = media.probe(src)
 
         clamp_to_duration_limit(info)
         if info.get("limit_s"):
@@ -1415,6 +1437,56 @@ AUDIO_ONLY_SKIP = "audio_only"
 def _no_picture(exc):
     """media.probe's "No video stream found in file": sound, no picture."""
     return "no video stream" in str(exc).lower()
+
+
+def _sound_without_picture(asset):
+    """An earlier attempt found this original had sound and no picture but
+    stopped before its pictured copy replaced it (meta.no_video set by the
+    proxy-only path): read it whole and give it a picture straight away."""
+    meta = asset.get("meta") or {}
+    return meta.get("no_video") is True and not meta.get("picture_from_sound")
+
+
+def _picture_for_sound(worker_db, job, asset, workdir, local_src=None):
+    """A project's MAIN upload has sound but no picture (ticket #1935: a
+    WhatsApp voice note saved as .mp4, p6691, 8 Dec 2026; the index failed
+    three times on "No video stream found in file" and the customer left).
+
+    Every stage after the upload is built on a picture, so the product gives
+    the sound one (media.give_sound_a_picture: its own waveform on a dark
+    9:16 frame, the sound unchanged in content) and the project goes on like
+    any upload: transcript, First cut, edits, export. The upload as it came
+    is kept beside it (meta.sound_only_src) and the pictured video takes the
+    original's key, so every later reader (preview, export, re-index) finds
+    a video there. Idempotent: a retry finds a video at the key and never
+    comes here; a retry that died between the copy and the upload copies
+    nothing twice.
+    """
+    key = asset["storage_key"]
+    project_id = asset.get("project_id") or job["project_id"]
+    if local_src is None or not os.path.isfile(local_src):
+        local_src = os.path.join(workdir, "sound" + os.path.splitext(key)[1])
+        storage.download_to(key, local_src)
+    kept = f"originals/{project_id}/sound_only_{os.path.basename(key)}"
+    if not storage.exists(kept):
+        storage.copy_object(key, kept)
+    out = os.path.join(workdir, "pictured.mp4")
+    print(f"[index {job['id']}] the upload has sound but no picture: giving "
+          f"it a picture (its waveform on a 9:16 frame); kept as {kept}",
+          flush=True)
+    media.give_sound_a_picture(
+        local_src, out, limit_s=float(config.MAX_DURATION_S or 0) or None,
+        cancelled_cb=lambda: _cancelled(worker_db))
+    storage.upload_file(out, key, "video/mp4")
+    worker_db.run(dbx.update_asset_bytes, asset["id"], os.path.getsize(out))
+    worker_db.run(dbx.update_asset_meta, asset["id"],
+                  {"picture_from_sound": True, "sound_only_src": kept,
+                   "no_video": False})
+    try:
+        os.remove(local_src)
+    except OSError:
+        pass
+    return out
 
 
 def run_proxy_only_job(worker_db, job, asset):

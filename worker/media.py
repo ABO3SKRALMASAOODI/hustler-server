@@ -1308,6 +1308,51 @@ def probe_audio_duration(path):
         raise MediaError(f"Could not determine audio duration of {path}")
 
 
+SOUND_PICTURE_W, SOUND_PICTURE_H, SOUND_PICTURE_FPS = 1080, 1920, 12
+
+
+def give_sound_a_picture(src, dst, limit_s=None, cancelled_cb=None):
+    """Make a sound-only upload a video: its own sound under a picture.
+
+    A voice note or a music mix saved as .mp4 with no picture track was
+    uploaded as a project's MAIN video (p6691, 8 Dec 2026: a WhatsApp voice
+    note); every stage after the upload (proxy, filmstrip, shots, First cut,
+    preview, export) is built on a picture, so the index failed three times
+    and the customer left. The product now gives the sound a picture: the
+    sound's own moving waveform, centred on a dark 9:16 frame, for the whole
+    length of the sound, with the sound re-encoded as AAC. The editing agent
+    covers it with footage, stock or graphics like any talking video, and
+    nothing downstream needs a sound-only path. Returns the output's length.
+    """
+    w, h, fps = SOUND_PICTURE_W, SOUND_PICTURE_H, SOUND_PICTURE_FPS
+    wave_h = h // 4
+    graph = (
+        f"[0:a]aformat=channel_layouts=mono,"
+        f"showwaves=s={w}x{wave_h}:mode=cline:rate={fps}:"
+        f"colors=0xEDEDED:scale=sqrt,format=yuva420p[wave];"
+        f"color=c=0x101215:s={w}x{h}:r={fps}[bg];"
+        f"[bg][wave]overlay=0:(H-h)/2:shortest=1,format=yuv420p[v]")
+    duration = None
+    try:
+        duration = probe_audio_duration(src)
+    except MediaError:
+        pass
+    if limit_s and duration:
+        duration = min(duration, float(limit_s))
+    cmd = (["ffmpeg", "-y", "-hide_banner", "-nostdin"]
+           + input_args(src, limit_s)
+           + ["-filter_complex", graph, "-map", "[v]", "-map", "0:a:0",
+              "-c:v", "libx264", "-preset", "superfast", "-crf", "30",
+              "-g", str(fps * 4), "-pix_fmt", "yuv420p",
+              "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+              "-movflags", "+faststart", "-shortest",
+              "-progress", "pipe:1", dst])
+    run(cmd, expected_out_s=duration or None,
+        progress_cb=(lambda _frac: None) if duration else None,
+        cancelled_cb=cancelled_cb)
+    return duration
+
+
 def has_video_stream(path):
     """True if the file carries at least one real picture stream.
 

@@ -2970,6 +2970,14 @@ def publish_first_film_comparison(conn, project_id, asset_id, version):
         return bool(cur.fetchone())
 
 
+def update_asset_bytes(conn, asset_id, nbytes):
+    """The object at the asset's key was replaced (a sound-only upload given
+    a picture): record its real size, which streaming and capacity read."""
+    with conn.cursor() as cur:
+        cur.execute("UPDATE assets SET bytes = %s WHERE id = %s",
+                    (int(nbytes), asset_id))
+
+
 def update_asset_meta(conn, asset_id, patch):
     """Shallow-merge patch into assets.meta."""
     with conn.cursor() as cur:
