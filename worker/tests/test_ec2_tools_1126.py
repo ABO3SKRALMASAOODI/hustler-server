@@ -306,7 +306,8 @@ def test_a_grade_only_ask_on_the_first_cut_runs_on_that_cut():
     from score import asks
     # the ledger model is told a look/sound-only ask is about the film they see
     assert "p6303" in asks.LEDGER_SCHEMA["properties"]["start"]["description"]
-    assert "only change how that film looks or sounds" in asks.LEDGER_SYSTEM
+    # Wave 4 widened the rule to pace and frame ("looks, sounds or moves").
+    assert "only change how that film looks, sounds or moves" in asks.LEDGER_SYSTEM
     first = {"keep": [[3.0, 8.0]], "frame": {"mode": "crop", "ratio": "9:16"},
              "texts": [{"id": "t1"}], "music": [{"id": "m1"}]}
     writes = []

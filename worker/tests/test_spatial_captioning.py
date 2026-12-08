@@ -541,14 +541,16 @@ def test_auto_reframe_builds_mixed_track_before_global_detail_fit(
         {"t": 3.5, "faces": []},
         {"t": 4.5, "faces": []},
         {"t": 5.0, "faces": []},
+        # Wave 4 keeps printed text whole: text wider than the 9:16 window
+        # now fits the shot, so this close-up's lower third sits inside it.
         {"t": 5.5, "faces": [[0.45, 0.08, 0.65, 0.42]],
          "text": [[0.42, 0.62, 0.69, 0.85]], "dense_ui": False},
         {"t": 6.0, "faces": [[0.45, 0.08, 0.65, 0.42]],
-         "text": [[0.38, 0.57, 0.54, 0.64],
+         "text": [[0.42, 0.57, 0.58, 0.64],
                   [0.42, 0.71, 0.62, 0.85],
-                  [0.26, 0.91, 0.59, 1.0]], "dense_ui": False},
+                  [0.40, 0.91, 0.68, 1.0]], "dense_ui": False},
         {"t": 6.5, "faces": [[0.45, 0.08, 0.65, 0.42]],
-         "text": [[0.36, 0.49, 0.59, 0.61],
+         "text": [[0.42, 0.49, 0.65, 0.61],
                   [0.42, 0.62, 0.62, 0.85]], "dense_ui": False},
     ]}
 

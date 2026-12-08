@@ -116,7 +116,12 @@ def still_input(path, duration, fps):
             header = src.read(12)
     except (OSError, TypeError):
         header = b""
-    ordinary_still = header.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n"))
+    if header:
+        ordinary_still = header.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n"))
+    else:
+        # Not readable yet (a path the render stages later): its name is
+        # the only evidence, and a JPEG or PNG name is an ordinary still.
+        ordinary_still = str(path).lower().endswith((".jpg", ".jpeg", ".png"))
     loop = ["-loop", "1"] if ordinary_still else ["-stream_loop", "-1"]
     return [*loop, "-t", f"{duration:.3f}", "-r", f"{fps:.3f}", "-i", path]
 

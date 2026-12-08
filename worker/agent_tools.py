@@ -236,6 +236,11 @@ def _feature_gated(ctx, name, args):
 
 
 class ToolContext:
+    # Class defaults: a context built without __init__ (a copy, a fork, a
+    # test double) still reads an unrotated source instead of crashing.
+    _source_rotation = 0
+    _original_index = None
+
     def __init__(self, worker_db, job, project, index, workdir):
         self.db = worker_db
         self.job = job
@@ -694,6 +699,8 @@ class ToolContext:
                 if cache is not None else None
         turn = ((row or {}).get("json") or {}).get("source_rotation") or 0
         if turn != self._source_rotation:
+            if self._original_index is None:
+                self._original_index = getattr(self, "index", None) or {}
             self.index = media.oriented_index(self._original_index, turn)
             self._spatial = None
             self._source_layout = self._source_layout_failed = None
@@ -11286,11 +11293,14 @@ def _auto_reframe(ctx, ratio="9:16", mode="auto", follow=True):
             fit = False
         if fit:
             return set_frame(ctx, ratio, "pad_blur")
-        if mode in ("auto", "crop") and any(row.get("text") for row in
-                (index.get("spatial") or {}).get("samples") or []):
+        printed = any(row.get("text") for row in
+                      (index.get("spatial") or {}).get("samples") or [])
+        if mode in ("auto", "crop") and printed:
             tracked = _reframe_with_track(ctx, ratio, (.5, .5), preserve_unmeasured=True)
             if tracked:
                 return tracked
+        if not printed:
+            mode = "crop"  # local face/saliency tracking below, never a first-film strip
     # A call composited over a broadcast frame (source_layout.py) is framed
     # from its measured layout, not from a face and the detail around it:
     # that read the Diamandis call as a wide shot and fitted it (Oct 2026).

@@ -434,7 +434,9 @@ def test_a_following_stack_panel_counts_as_a_follow_everywhere():
     assert notes and "slowed" in notes[0]
     moving = follow.moving_windows(card["panels"][0]["follow"][0])
     assert len(moving) == 1 and moving[0][1] - moving[0][0] >= follow.MOVE_MIN_S - 1e-3
-    # a re-cut stitched preview re-renders a following panel's blocks
+    # a re-cut stitched preview re-renders a following panel's blocks.
+    # Wave 4 keys tracked footage by its keep segment (stitch.timeline_atoms)
+    # instead of re-rendering the whole film: only the re-cut block re-encodes.
     import stitch
     from timeline import Timeline
     short = dict(card, end=5.0)
@@ -442,8 +444,11 @@ def test_a_following_stack_panel_counts_as_a_follow_everywhere():
     new = T._edl([short], keep=((0.5, 2.37), (3.13, 6.0), (6.9, 8.0)))
     tl0 = Timeline(prev["keep"], [], [])
     tl1 = Timeline(new["keep"], [], [])
-    windows, _runs, why = stitch.plan_timeline(prev, new, tl0, tl1, tl1.out_duration)
-    assert windows is None and "face-following" in why
+    windows, runs, why = stitch.plan_timeline(prev, new, tl0, tl1, tl1.out_duration)
+    assert why is None and windows
+    recut = tl1.offsets[-1]                    # the block whose source changed
+    assert all(b <= recut + 1e-6 for _a, b, _d in runs)
+    assert any(a <= recut and b >= tl1.out_duration - 1e-6 for a, b in windows)
 
 
 # ── the corner a face forces in ──────────────────────────────────────────

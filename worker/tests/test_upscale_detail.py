@@ -62,7 +62,9 @@ def test_the_ask_numbers_carry_the_upscaled_export():
     index = {"video": {"width": 1080, "height": 1080}}
     got = asks.measured(edl, [], 10.0, {"width": 608, "height": 1080},
                         index)
-    assert got["render_size"] == [608, 1080]
+    # Wave 4: render_size names the delivery; the preview keeps its own key.
+    assert got["preview_raster_before_export"] == [608, 1080]
+    assert got["render_size"] == [1440, 2560]
     assert got["export"]["resolution"] == "2k"
     assert got["export"]["size"] == [1440, 2560]
     assert "detail" in got["export"]["upscale"]

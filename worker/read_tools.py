@@ -59,7 +59,7 @@ FAST_READ_TOOLS = frozenset({
 FAST_READ_INDEX_KEYS = {
     "get_words": ("video", "words", "speakers"),
     "get_transcript": ("video", "sentences", "speakers"),
-    "get_kept_transcript": ("video", "words", "perception"),
+    "get_kept_transcript": ("video", "words", "perception", "language"),
     "search_transcript": ("video", "sentences"),
     "get_shots": ("video", "shots", "moments"),
     "get_edl": ("video",),
