@@ -796,6 +796,12 @@ def level_angles(ctx, hero_t=None, start=None, end=None, strength=1.0,
         if k == hero:
             continue
         gap = AL.look_distance(cent[k], cent[hero])
+        if float(cent[k][2]) < AL.BLACK_P90:
+            # p6665 replay: the black ending (luma p50 4) was "levelled" to
+            # grey L 24; a fade or black frames is the film's own punctuation
+            lines.append(f"look {names[k]}: near black (a fade or black "
+                         "frames), left as is")
+            continue
         if gap < AL.MIN_GAP:
             lines.append(f"look {names[k]}: already within {gap:.1f} of the "
                          "hero, left as is")
