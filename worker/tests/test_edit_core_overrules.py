@@ -156,7 +156,12 @@ def test_an_unmet_ask_keeps_the_editors_edit(monkeypatch):
     import edit_scope
     from score import asks
     monkeypatch.setattr(edit_scope, "disclose", lambda ctx, text: text)
-    monkeypatch.setattr(asks, "true_reply", lambda ctx, ledger, verdict, text: text)
+    seen = []
+
+    def true_reply(ctx, ledger, verdict, text, **kw):
+        seen.append(verdict)
+        return text + " The rest is not done yet."
+    monkeypatch.setattr(asks, "true_reply", true_reply)
     db = NS(run=lambda *a, **k: pytest.fail("rolled back"))
     edl = {"keep": [[0.0, 10.0]], "texts": [{"id": "t1", "text": "NEW"}]}
     ctx = _Settle(edl=edl, db=db, turn_start_edl={"version": 8, "json": {"keep": [[0.0, 10.0]]}},
@@ -166,7 +171,11 @@ def test_an_unmet_ask_keeps_the_editors_edit(monkeypatch):
                   last_preview={}, ask_check_required=True, versions_written=[9])
     final, outcome = agent_loop._asks_settle(ctx, "I added the title.", "fulfilled")
     assert ctx.latest_edl()["json"] is edl and ctx.versions_written == [9]
-    assert outcome == "partial" and "Not yet." in final
+    # Wave 4: the reply writer names the unmet ask from the check's verdict;
+    # the checker's own private line is no longer pasted under the reply.
+    assert outcome == "partial" and "not done yet" in final
+    assert seen and seen[0]["asks"][0]["state"] == "not_done"
+    assert "Not yet." not in final
 
 
 def test_a_missing_ledger_keeps_the_edit_and_says_what_the_film_keeps(monkeypatch):

@@ -78,12 +78,16 @@ def ctx(monkeypatch):
 
 # ── the ramp ─────────────────────────────────────────────────────────────
 
-def test_a_ramp_over_speech_is_refused_it_would_slow_the_voice(ctx):
+def test_a_ramp_over_speech_lands_and_keeps_the_voice_at_1x(ctx):
+    # Wave 4 removed the refusal: the picture ramps, the sound stays at 1x
     from tools_ext import depth_tools
     out = depth_tools.add_time_effect(ctx, "ramp", start=1.0, end=3.0,
                                       factor=0.4)
-    assert out.startswith("REJECTED") and "voice" in out
-    assert not ctx._edl.get("speed")
+    assert out.startswith("EDL ") and "sound plays at 1x" in out, out
+    sp = ctx._edl["speed"]
+    assert sp and all(s["audio_mode"] == "original" for s in sp)
+    assert min(s["factor"] for s in sp) < 0.98
+    ctx._edl.pop("speed")
     ok = depth_tools.add_time_effect(ctx, "ramp", start=1.0, end=3.0,
                                      factor=0.4, allow_speech=True)
     assert ok.startswith("EDL "), ok
@@ -143,9 +147,12 @@ def test_two_ramps_never_collide_on_ids(ctx):
 
 def test_a_payoff_hold_starts_as_the_word_ends_and_never_over_speech(ctx):
     from tools_ext import depth_tools
-    # 'growth' is followed by more words: a hold there freezes the lips
+    # 'growth' is followed by more words: Wave 4 removed the refusal, the
+    # hold lands in the next real pause instead of freezing the lips
     out = depth_tools.add_depth_effect(ctx, "parallax", word="growth")
-    assert out.startswith("REJECTED") and "lips" in out, out
+    assert out.startswith("EDL "), out
+    it = ctx._edl["fx"].pop()
+    assert it["start"] >= 5.4 - 1e-6 and it["end"] <= 9.0 + 1e-6, it
     # 'decades.' ends the thought; a 3.5 s pause follows
     out = depth_tools.add_depth_effect(ctx, "parallax", word="decades")
     assert out.startswith("EDL "), out
@@ -159,9 +166,13 @@ def test_a_payoff_hold_starts_as_the_word_ends_and_never_over_speech(ctx):
 
 
 def test_an_explicit_hold_over_words_needs_allow_speech(ctx):
+    # Wave 4 removed the refusal: without allow_speech the hold moves to the
+    # next pause (never over the words); with it, it lands where asked
     from tools_ext import depth_tools
     out = depth_tools.add_depth_effect(ctx, "ken_burns", start=1.0, end=3.0)
-    assert out.startswith("REJECTED")
+    assert out.startswith("EDL "), out
+    it = ctx._edl["fx"].pop()
+    assert it["start"] >= 5.4 - 1e-6 and it["end"] <= 9.0 + 1e-6, it
     out = depth_tools.add_depth_effect(ctx, "ken_burns", start=1.0, end=3.0,
                                        allow_speech=True)
     assert out.startswith("EDL "), out

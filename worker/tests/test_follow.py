@@ -371,12 +371,21 @@ def test_a_proof_fragment_draws_the_same_follow(grid, tmp_path):
         assert abs(a - b) <= 1.0
 
 
-def test_stitching_refuses_a_recut_follow():
+def test_stitching_never_copies_a_follow_across_a_recut_block():
+    # Wave 4 keys follow atoms by their keep block instead of refusing every
+    # re-cut: a changed block re-renders, an unchanged block is still copied.
     a = _frame_edl(MOVE)
     b = _frame_edl(MOVE, keep=((1.0, 3.0), (3.5, 6.0)))
     tl_a, tl_b = Timeline(a["keep"], [], []), Timeline(b["keep"], [], [])
     windows, _runs, why = stitch.plan_timeline(a, b, tl_a, tl_b, tl_b.out_duration)
-    assert windows is None and "face-following" in why
+    assert windows is None and why
+    c = _frame_edl(MOVE, keep=((1.0, 3.0), (4.0, 6.0)))
+    tl_c = Timeline(c["keep"], [], [])
+    windows, runs, why = stitch.plan_timeline(b, c, tl_b, tl_c, tl_c.out_duration)
+    assert why is None and runs
+    # only the untouched first block (program 0-2 s) is copied
+    assert all(r[1] <= 2.0 + 1e-6 and r[2] == 0.0 for r in runs), runs
+    assert windows and windows[-1][1] >= tl_c.out_duration - 1e-6, windows
 
 
 # ── the mirrors ───────────────────────────────────────────────────────────

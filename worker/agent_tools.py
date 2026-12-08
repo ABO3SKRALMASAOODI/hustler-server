@@ -27666,6 +27666,8 @@ def _question_can_wait(ctx, question):
     if (not getattr(ctx, "agent_lanes", None)
             or getattr(ctx, "versions_written", None)
             or getattr(ctx, "_question_held", False)
+            # the edit-without-write nudge already made this point
+            or getattr(ctx, "_write_pushback_sent", False)
             or music_gate.offered_slugs(question)):
         return False
     # A question only the customer can answer goes to them the first time.

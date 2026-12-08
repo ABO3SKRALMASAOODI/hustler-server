@@ -8867,6 +8867,18 @@ def _fx_run(cmd, fx_box, rebuild, cancelled_cb, cache_fragment=False, **run_kw):
     def eligible(exc):
         return not ((cancelled_cb and cancelled_cb()) or "timed out" in str(exc)
                     or "cancelled" in str(exc))
+    # A program matte (Wave 1, 1A) is fx plumbing too: when its chain is what
+    # ffmpeg rejects, the words behind the subject are drawn in front and the
+    # render goes on. One nothing asked for emits nothing, so a failure with
+    # it is the legacy graph's own and is raised as before.
+    def pm_on():
+        pm = getattr(plan, "pm", None) if plan is not None else None
+        return pm is not None and bool(pm.active and pm.wants)
+    def flat(selected):
+        from copy import copy
+        selected = copy(selected)
+        selected.pm = None
+        return selected
     if not bounded:
         try:
             key = None
@@ -8913,6 +8925,16 @@ def _fx_run(cmd, fx_box, rebuild, cancelled_cb, cache_fragment=False, **run_kw):
                         return result
                     finally:
                         fx_box[0] = plan
+                if pm_on():
+                    print("[render] program matte failed "
+                          f"({str(exc).splitlines()[-1][:160] if str(exc) else exc!r})"
+                          " — drawing the behind items in front", flush=True)
+                    fx_box[0] = flat(plan)
+                    try:
+                        return run(rebuild())
+                    except media.MediaError:
+                        fx_box[0] = plan
+                        raise
                 raise
             print(f"[render] retrying {len(picture)} picture devices in bounded windows: {str(exc)[:120]}", flush=True)
 
@@ -8935,11 +8957,13 @@ def _fx_run(cmd, fx_box, rebuild, cancelled_cb, cache_fragment=False, **run_kw):
 
     with tempfile.TemporaryDirectory(prefix="fx_windows_", dir=plan.workdir) as folder:
         pieces = []
-        def encode(a, b, active):
+        def encode(a, b, active, in_front=False):
             if cancelled_cb and cancelled_cb():
                 raise dbx.JobLeaseLost("FX window render cancelled")
             path = os.path.join(folder, f"part_{len(pieces)}.mp4")
             fx_box[0] = fxgraph.without_fx(plan, ids - {it["id"] for it in active})
+            if in_front:
+                fx_box[0] = flat(fx_box[0])
             args = low_memory(rebuild())
             # A picture fragment must have no AAC priming delay: concat uses
             # the earliest stream clock even when the final map drops its audio.
@@ -8989,6 +9013,13 @@ def _fx_run(cmd, fx_box, rebuild, cancelled_cb, cache_fragment=False, **run_kw):
                     continue
                 plan.note(item, "omit", f"{a/fps:.2f}-{b/fps:.2f}s rendered without it: {error}")
                 return
+            if pm_on():
+                try:
+                    encode(a, b, active, in_front=True)
+                    return
+                except media.MediaError as exc:
+                    if not eligible(exc):
+                        raise
             raise media.MediaError(f"could not encode FX window {a/fps:g}-{b/fps:g}s: {error}")
 
         try:

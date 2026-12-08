@@ -4067,6 +4067,12 @@ def _edit_without_write_pushback(ctx, messages, already_pushed):
     editor's own words."""
     if already_pushed or not _edit_changed_nothing(ctx) or ctx.over_budget():
         return False
+    # This is the "do it before you ask" repair, tracked on its own flag:
+    # ask_user's first hold (agent_tools._question_can_wait) does not repeat
+    # it, and a question asked after it still gets the ask check's repair
+    # while time remains (EDIT-CORE wave 4, cause 10: sharing ask_user's
+    # _question_held switched that repair off).
+    ctx._write_pushback_sent = True
     messages.append({"role": "system", "content": _edit_without_write_note(ctx)})
     return True
 
