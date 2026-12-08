@@ -800,3 +800,35 @@ def test_phrase_queries_share_the_planned_subject_budget(monkeypatch):
     result, _ = plan.plan([line], [])
     searches = result["subjects"][0]["searches"]
     assert [q["q"] for q in searches] == ["q"*120, "Clip 0", "Clip 1", "Clip 2", "Clip 3"]
+
+
+def test_a_footage_call_rides_out_a_dropped_network_through_the_local_proxy(monkeypatch):
+    # 7 Dec: one ENOTFOUND 503 behind the local proxy stopped a whole footage pass.
+    from score import call
+    from footage import ask
+    tries, waits = [], []
+
+    class R:
+        text, usd = "{}", 0.0
+
+    def stream(model, *a, **k):
+        tries.append(model)
+        if len(tries) < 3:
+            raise RuntimeError("OpenAI HTTP 503: Claude backend failed: Can't reach the API server (ENOTFOUND)")
+        return R()
+    monkeypatch.setenv("CODEX_PROXY_LOCAL", "1")
+    monkeypatch.setattr(call, "stream", stream)
+    monkeypatch.setattr(ask.time, "sleep", waits.append)
+    assert ask._ask("s", "c", "footage_plan") == ("{}", 0.0)
+    assert len(tries) == 3 and waits == [3.0, 6.0]
+
+    def refused(model, *a, **k):
+        tries.append(model)
+        raise call.Refused("out of credit")
+    tries.clear()
+    monkeypatch.setattr(call, "stream", refused)
+    try:
+        ask._ask("s", "c", "footage_plan")
+        raise AssertionError("a refusal is returned at once")
+    except call.Refused:
+        assert len(tries) == 1
