@@ -336,8 +336,10 @@ def test_match_grade_bakes_a_cube_that_closes_the_gap(tmp_path, uploads,
     item = ctx.writes[-1][0]["fx"][0]
     assert item["lut"]["origin"] == "match" and item["lut"]["match_t"] == 25
     assert item["device"] == "grade_shot_match"
-    assert "outside the section" in ft.match_grade(ctx, hero_t=5, start=0,
-                                                   end=9.9)
+    # #2745: the hero inside the section levels that section to it (the
+    # old "must sit outside the section" refusal is gone)
+    assert "outside the section" not in ft.match_grade(ctx, hero_t=5,
+                                                       start=0, end=9.9)
 
 
 # ── auto hue on real frames (proxy decoding) ─────────────────────────────

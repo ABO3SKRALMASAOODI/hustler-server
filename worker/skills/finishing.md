@@ -64,6 +64,13 @@ LUTS AND MATCHING:
   section to the hero (mkl by default, reinhard for a gentler move) and
   reports the colour gap before and after. It learns from what both shots
   share; neon and colours more saturated than that keep their own.
+- Several camera angles, or a stretch that is darker / greyer than the
+  rest ("match the angles", "colour consistency"): `match_grade(to="angles",
+  hero_t=<a second of the hero angle>)` over the whole film (or a window).
+  It measures the picture itself (the shot list often misses angle
+  changes), finds each look and its sections, and levels every look to the
+  hero, with each look's luma and chroma before and after. One call does
+  the whole film; then render once and check the angles side by side.
 
 FINISHES (`add_finish`):
 - lcd / crt / led: a UI capture or a quote card re-photographed off a
