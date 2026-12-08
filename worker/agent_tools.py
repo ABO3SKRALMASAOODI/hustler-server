@@ -26479,7 +26479,8 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
                 baseline_keys=_baseline_keys(ctx),
                 semantic_contract=getattr(ctx, "semantic_contract", None),
                 start_edl=(getattr(ctx, "turn_start_edl", None)
-                           or {}).get("json"))
+                           or {}).get("json"),
+                leave=(getattr(ctx, "ask_ledger", None) or {}).get("leave"))
             if not hasattr(ctx, "verification_records"):
                 ctx.verification_records = {}
             ctx.verification_records[version] = verification
@@ -26511,11 +26512,21 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
                            "no longer block delivery or export; do not spend "
                            "another pass on them unless the customer asked "
                            "for exactly that.")
+            outside = [row["message"] for row in
+                       verification.get("advisories") or []
+                       if (row.get("evidence") or {}).get("outside_request")]
+            if outside:
+                note += (" OUTSIDE THIS REQUEST (#2746: the customer's ask "
+                         "leaves these parts as they are; keep them "
+                         "unchanged and offer them in your reply): "
+                         + "; ".join(m[:220] for m in outside[:4]) + ".")
             craft_notes = [row["message"] for row in
                            verification.get("advisories") or []
                            if row.get("code") != "taste_advisory"
                            and not (row.get("evidence") or {}).get(
-                               "recurring_after_repair")]
+                               "recurring_after_repair")
+                           and not (row.get("evidence") or {}).get(
+                               "outside_request")]
             if craft_notes:
                 note += (" VERIFICATION ADVISORIES ("
                          + quality_verifier.ADVISORY_LABEL + "; they do not "
