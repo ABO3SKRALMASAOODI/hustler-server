@@ -193,3 +193,39 @@ def bounded_windows(duration, fps, reads, blocked, max_reads):
         windows.append((start, cut))
         start = cut
     return windows if len(windows) > 1 else None
+
+
+def fold_subframe_clips(inserts, fps):
+    """A canvas window's clips with every piece at least one frame long.
+
+    bounded_windows cuts on clip edges snapped to the frame grid, and clip
+    edges are rarely on the grid, so a window can open or close on a sliver
+    of the neighbouring clip (0.007 s of a 4K phone clip in p6604's window 7,
+    job 144133, 8 Dec 2026). A sliver under one frame decodes to no picture:
+    its source pass had nothing to encode (ffv1 "Could not open encoder
+    before EOF", exit 234) and the final failed three times. It also counted
+    as a ninth clip, sending the window down the slow clip-by-clip path.
+
+    The sliver's time goes to its neighbour in the same window: the first
+    clip's to the next clip's head, any other to the previous clip's tail.
+    The window keeps its length; at most one frame shows the neighbour."""
+    frame = 1.0 / float(fps)
+    out = [copy.deepcopy(x) for x in inserts or []]
+    i = 0
+    while len(out) > 1 and i < len(out):
+        d = float(out[i].get("duration_s") or 0.0)
+        if d >= frame - 1e-6:
+            i += 1
+            continue
+        out.pop(i)
+        if i == 0:
+            nxt = out[0]
+            ss = float(nxt.get("source_start_s") or 0.0)
+            shift = d * float(nxt.get("rate") or 1.0)
+            if not nxt.get("hold") and ss >= shift:
+                nxt["source_start_s"] = round(ss - shift, 6)
+            nxt["duration_s"] = round(float(nxt["duration_s"]) + d, 6)
+        else:
+            prev = out[i - 1]
+            prev["duration_s"] = round(float(prev["duration_s"]) + d, 6)
+    return out

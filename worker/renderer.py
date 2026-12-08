@@ -10376,6 +10376,9 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
                                     fps=float(fps), bg_color="#000000")
             window["frame"] = None
             window["volume"] = []
+        if not window.get("keep") and window.get("inserts"):
+            window["inserts"] = render_plan.fold_subframe_clips(
+                window["inserts"], fps)
         wfx = dict(window.get("effects") or {})
         if i == 0:
             wfx["fade_in_s"] = fx.get("fade_in_s")
