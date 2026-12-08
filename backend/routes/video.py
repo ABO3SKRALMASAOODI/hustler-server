@@ -490,7 +490,60 @@ def _parse_act(raw):
             return str(obj.get("reply") or "").strip(), bool(obj.get("act"))
     except Exception:
         pass
+    salvaged = _salvage_act(s)
+    if salvaged is not None:
+        return salvaged
     return raw, False
+
+
+def _salvage_act(s):
+    """(reply, act) from an {act, reply} object the token ceiling cut off
+    (p6660 #2687: '{"act": true, "reply": "Starting the fix: I'll cut
+    everything after' was posted raw). The reply string is decoded up to
+    where it stops and ends on its last whole sentence; None when the text
+    is not that object."""
+    if not s.startswith("{"):
+        return None
+    dec = json.JSONDecoder()
+    act = None
+    reply = None
+    i = 1
+    while i < len(s):
+        try:
+            key, j = json.decoder.scanstring(s, s.index('"', i) + 1)
+        except (ValueError, json.JSONDecodeError):
+            break
+        k = s.find(":", j)
+        if k < 0:
+            break
+        rest = s[k + 1:].lstrip()
+        off = len(s) - len(rest)
+        if key == "reply" and rest.startswith('"'):
+            try:
+                reply, end = json.decoder.scanstring(s, off + 1)
+                i = end
+                continue
+            except json.JSONDecodeError:
+                tail = rest[1:]
+                try:
+                    reply = json.loads('"' + tail.rstrip("\\") + '"')
+                except Exception:  # noqa: BLE001
+                    reply = tail
+                break
+        try:
+            val, end = dec.raw_decode(s, off)
+        except json.JSONDecodeError:
+            break
+        if key == "act":
+            act = bool(val)
+        i = end
+    if reply is None:
+        return None
+    reply = reply.strip()
+    cut = max(reply.rfind(". "), reply.rfind("! "), reply.rfind("? "))
+    if not reply.endswith((".", "!", "?", "…")):
+        reply = reply[:cut + 1].strip() if cut > 0 else reply.rstrip(" ,;:") + "…"
+    return reply, bool(act)
 
 
 def _concierge_reply(stage, history, attachments, index_error=None,
@@ -906,18 +959,27 @@ def _concierge_claude(msgs, want_act):
         turns.pop(0)
     if not turns:
         turns = [{"role": "user", "content": "(no message)"}]
-    r = requests.post(
-        CONCIERGE_CLAUDE_URL,
-        headers={"x-api-key": provider_creds.key("ANTHROPIC_API_KEY"),
-                 "anthropic-version": "2023-06-01",
-                 "content-type": "application/json"},
-        json={"model": CONCIERGE_CLAUDE_MODEL, "max_tokens": 600,
-              "system": system, "messages": turns},
-        timeout=(3.05, CONCIERGE_TIMEOUT_S))
-    if not r.ok:
-        raise RuntimeError(f"claude concierge HTTP {r.status_code}: "
-                           f"{r.text[:200]}")
-    body = r.json()
+    # p6660 (#2687): a hard 600-token ceiling cut the {act, reply} answer
+    # mid-string and the raw JSON reached the customer. The configured
+    # ceiling applies, and an answer the ceiling cut is asked once more with
+    # twice the room.
+    limit = CONCIERGE_MAX_TOKENS
+    for _attempt in range(2):
+        r = requests.post(
+            CONCIERGE_CLAUDE_URL,
+            headers={"x-api-key": provider_creds.key("ANTHROPIC_API_KEY"),
+                     "anthropic-version": "2023-06-01",
+                     "content-type": "application/json"},
+            json={"model": CONCIERGE_CLAUDE_MODEL, "max_tokens": limit,
+                  "system": system, "messages": turns},
+            timeout=(3.05, CONCIERGE_TIMEOUT_S))
+        if not r.ok:
+            raise RuntimeError(f"claude concierge HTTP {r.status_code}: "
+                               f"{r.text[:200]}")
+        body = r.json()
+        if body.get("stop_reason") != "max_tokens":
+            break
+        limit *= 2
     raw = "".join(block.get("text", "") for block in body.get("content") or []
                   if block.get("type") == "text").strip()
     usage = body.get("usage") or {}
