@@ -14197,8 +14197,14 @@ def insert_media(ctx, asset_key, at_output_s, duration_s=None,
         # Lossless by default. When the program is already black-padded,
         # inherit that — silently picking pad_blur here is how a "zero blur
         # / solid black" brief got blurred sidebars on every vertical clip.
-        frame = ((ctx.latest_edl()["json"] or {}).get("frame") or {})
-        if str(frame.get("mode") or "") == "pad":
+        edl_now = ctx.latest_edl()["json"] or {}
+        frame = (edl_now.get("frame") or {})
+        if _cover_keeps_picture(ctx, asset, edl_now):
+            # #2097 (p6562): a clip whose shape is close to the frame's
+            # fills it. Padding it left thin bars that read as a smaller,
+            # different picture; cover keeps nearly all of it.
+            fitv = "crop"
+        elif str(frame.get("mode") or "") == "pad":
             fitv = "pad"
         else:
             fitv = "pad_blur"
@@ -16022,6 +16028,24 @@ def _asset_aspect(ctx, asset):
         return (aw / ah) if aw > 0 and ah > 0 else None
     except (TypeError, ValueError):
         return None
+
+
+COVER_KEEP_MIN = 0.85     # share of the clip's picture a fill must keep
+
+
+def _cover_keeps_picture(ctx, asset, edl):
+    """True when filling the frame with this clip keeps at least
+    COVER_KEEP_MIN of its picture (their shapes are close), measured from the
+    clip's own dimensions; unknown dimensions keep the whole-picture fit."""
+    try:
+        a = _ensure_asset_dims(ctx, asset) if asset.get("kind") == "video_clip" \
+            else _asset_aspect(ctx, asset)
+        o = _output_aspect(ctx, edl)
+    except Exception:  # noqa: BLE001 - unmeasured: the whole-picture fit
+        return False
+    if not a or not o:
+        return False
+    return min(a, o) / max(a, o) >= COVER_KEEP_MIN
 
 
 def _output_aspect(ctx, edl):

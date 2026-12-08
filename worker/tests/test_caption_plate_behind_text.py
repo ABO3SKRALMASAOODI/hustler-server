@@ -235,3 +235,42 @@ def test_shadow_off_its_glyphs_is_still_caught(tmp_path):
                                fontsdir=captions.FONTS_DIR, ffmpeg=FFMPEG,
                                times=[3.12])
     assert "tool:captions:shadow-offset" in {d["cause_key"] for d in defects}
+
+
+# Project 6651, EDL v14 (ticket #2635, 7 Dec 2026): seven one-word captions
+# in Anton xl x2.6 with the zoom_blur entrance on a 480x854 preview. The
+# burned picture was fine, but the QC's 1 fps source has a 1/1 time base,
+# so setpts stored whole seconds: 0.475 s drew the 0 s entrance frame
+# (165% scale), a false text-cut that filed a P0 and sent the agent round
+# add_captions four times.
+STYLE_6651 = {
+    "font": "Anton", "size": "xl", "color": "#FFFFFF", "anchor_y": 0.68,
+    "position": "middle", "tracking": 0.02, "animation": "zoom_blur",
+    "uppercase": True, "size_scale": 2.6, "motion_look": "stack",
+    "highlight_color": "#DC2626"}
+
+
+@pytest.mark.skipif(not FFMPEG, reason="needs ffmpeg with libass")
+def test_2635_review_times_are_not_floored_to_whole_seconds(tmp_path):
+    W, H = 480, 854
+    tl = Timeline([[0.0, 30.0]], [], None)
+    items = [{"start": 0.0, "end": 0.95, "text": "STREET",
+              "style": STYLE_6651},
+             {"start": 1.9, "end": 3.2, "text": "HIGHWAY",
+              "style": STYLE_6651}]
+    events = captions.events_from_items(items, tl, play_res=(W, H))
+    path = tmp_path / "c.ass"
+    captions.write_ass(events, str(path), STYLE_6651, play_res=(W, H))
+    assert caption_qc.check(str(path), W, H, str(tmp_path / "q"),
+                            fontsdir=captions.FONTS_DIR, ffmpeg=FFMPEG,
+                            duration=3.2) == []
+    # A sub-second time draws that instant: 0.1 s into the entrance the
+    # word is still scaled up, at 0.5 s it has settled (fewer pixels).
+    _, _, evs = caption_qc.parse(str(path))
+    g = tmp_path / "g.ass"
+    header, styles, _ = caption_qc.parse(str(path))
+    caption_qc._write(str(g), header, styles, evs, glyph_only=True)
+    frames = caption_qc.render(str(g), W, H, [0.1, 0.5],
+                               captions.FONTS_DIR, FFMPEG)
+    early, settled = (int(caption_qc.drawn(f).sum()) for f in frames)
+    assert early > settled * 1.3, (early, settled)

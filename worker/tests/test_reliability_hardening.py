@@ -523,6 +523,106 @@ def test_tool_context_proxy_path_uses_the_cache(cache_env, monkeypatch):
     assert cache_env.downloads == ["proxies/1/a.mp4"]
 
 
+# One copy per container (4 Dec 2026 replay: an 898 MB proxy sat in the
+# renderer's srccache and here as two inodes, each downloaded).
+
+def _render_copy(key, size):
+    path = media_cache.source_cache_path(key)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as handle:
+        handle.write(b"r" * size)
+    return path
+
+
+def test_lease_links_the_render_caches_copy_instead_of_downloading(
+        cache_env, monkeypatch):
+    monkeypatch.setattr(media_cache.storage, "object_bytes", lambda _k: (
+        pytest.fail("a resident copy must not cost a size request")))
+    render = _render_copy("proxies/1/a.mp4", 400)
+
+    got = media_cache.lease("proxies/1/a.mp4", str(cache_env.root / "fc"),
+                            "proxy.mp4")
+
+    entry = media_cache.tool_cache_path("proxies/1/a.mp4")
+    assert cache_env.downloads == []
+    assert got == str(cache_env.root / "fc" / "proxy.mp4")
+    assert os.stat(got).st_ino == os.stat(entry).st_ino \
+        == os.stat(render).st_ino
+    # The tool cache's own name keeps the bytes once the renderer's is gone.
+    os.remove(render)
+    again = media_cache.lease("proxies/1/a.mp4", str(cache_env.root / "fc2"),
+                              "proxy.mp4")
+    assert cache_env.downloads == [] and os.path.samefile(again, got)
+
+
+def test_resident_serves_the_render_caches_copy(cache_env):
+    render = _render_copy("audio/1/s.wav", 300)
+
+    got = media_cache.resident("audio/1/s.wav", str(cache_env.root / "w"),
+                               "source.wav")
+
+    assert got and os.path.samefile(got, render)
+    assert cache_env.downloads == []
+    assert media_cache.resident("audio/1/none.wav",
+                                str(cache_env.root / "w"), "x.wav") is None
+
+
+def test_render_copy_above_this_caches_caps_is_leased_not_taken_in(
+        cache_env):
+    render = _render_copy("huge.mp4", 700)          # item cap here is 600
+
+    got = media_cache.lease("huge.mp4", str(cache_env.root / "s"), "h.mp4")
+
+    assert got and os.path.samefile(got, render)
+    assert cache_env.downloads == []
+    assert not os.path.exists(media_cache.tool_cache_path("huge.mp4"))
+
+
+def test_upper_case_key_finds_the_render_copy_under_its_own_name(cache_env):
+    render = _render_copy("originals/1/CLIP.MOV", 200)
+    assert render.endswith(".MOV")
+
+    got = media_cache.lease("originals/1/CLIP.MOV", str(cache_env.root / "s"),
+                            "clip.mov")
+
+    assert got and os.path.samefile(got, render)
+    assert media_cache.tool_cache_path("originals/1/CLIP.MOV").endswith(".mov")
+    assert cache_env.downloads == []
+
+
+def test_a_render_copy_that_cannot_be_linked_falls_back_to_the_download(
+        cache_env, monkeypatch):
+    render = _render_copy("proxies/1/a.mp4", 400)
+    real_link = os.link
+
+    def link(src, dst, *a, **k):
+        if src == render:
+            raise OSError(18, "Invalid cross-device link")
+        return real_link(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "link", link)
+
+    got = media_cache.lease("proxies/1/a.mp4", str(cache_env.root / "s"),
+                            "proxy.mp4")
+
+    assert cache_env.downloads == ["proxies/1/a.mp4"]
+    assert got and not os.path.samefile(got, render)
+
+
+def test_evicting_a_name_the_render_cache_shares_frees_no_scratch(
+        cache_env, monkeypatch):
+    # 'a' entered this cache from the renderer's copy, so evicting this
+    # name leaves its bytes on disk: the floor must not count them as freed.
+    _render_copy("proxies/1/a.mp4", 400)
+    media_cache.lease("proxies/1/a.mp4", str(cache_env.root / "s"), "a.mp4")
+    monkeypatch.setattr(media_cache.storage, "free_workdir_bytes",
+                        lambda _p=None: 450)
+
+    assert media_cache.lease("proxies/1/b.mp4", str(cache_env.root / "t"),
+                             "b.mp4") is None
+    assert cache_env.downloads == []
+
+
 # ── 2. child shorts and source sound ───────────────────────────────────
 
 def test_review_audio_hears_the_proxy_when_no_sidecar_exists(

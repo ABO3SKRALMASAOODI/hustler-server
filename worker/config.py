@@ -2056,6 +2056,25 @@ def cloudflare_timeout_for(job_type):
         floor = child + 60 + CLOUDFLARE_MCP_CHILD_MARGIN_S if child else 0
         return max(CLOUDFLARE_EXECUTOR_TIMEOUTS.get("mcp_tool", 0), floor)
     return _cloudflare_lease_s(job_type)
+# An index's work scales with the source: the box transcribes on CPU, and a
+# 2.3-hour upload (8,353 s, 10 GB) needed more than the flat six-hour lease
+# twice on 3 Dec 2026, so each attempt was ended at the lease and started
+# again from zero (ticket #555). The lease follows the source's length,
+# never below the flat one; with no duration yet, the bytes stand in at 8 Mbps.
+INDEX_LEASE_S_PER_SOURCE_S = float(os.getenv("INDEX_LEASE_S_PER_SOURCE_S", "4"))
+INDEX_LEASE_MAX_S = int(os.getenv("INDEX_LEASE_MAX_S", "86400"))
+
+
+def index_lease_s(duration_s=0.0, total_bytes=0):
+    base = cloudflare_timeout_for("index")
+    try:
+        source_s = float(duration_s or 0) or float(total_bytes or 0) / 1_000_000
+    except (TypeError, ValueError):
+        source_s = 0.0
+    scaled = source_s * INDEX_LEASE_S_PER_SOURCE_S + 1800
+    return int(min(max(base, INDEX_LEASE_MAX_S), max(base, scaled)))
+
+
 # Port the executor's HTTP server binds (Cloud Run injects $PORT, default 8080).
 EXECUTOR_PORT = int(os.getenv("PORT", "8080"))
 # How many index artifacts (proxy, wav, thumbnails, contact sheets) are PUT to
@@ -2531,6 +2550,14 @@ RENDER_SEEK_DISTANT_KEEPS = os.getenv("RENDER_SEEK_DISTANT_KEEPS", "1") != "0"
 # Cluster reads of a frame this small (megapixels) use ffmpeg's own decoder
 # thread count; larger frames keep KEEP_CLUSTER_THREADS for memory.
 KEEP_CLUSTER_AUTO_THREADS_MAX_MPIX = float(os.getenv("KEEP_CLUSTER_AUTO_THREADS_MAX_MPIX", "1.0"))
+
+# A final whose graph opens more video reads than this (main source, video
+# inserts, video overlays) renders its picture in windows of at most
+# BOUNDED_MAIN_WINDOW_READS reads (renderer._bounded_main_program). Each 4K
+# read holds ~230 MB from launch (KEEP_CLUSTER_MEM_MB above): 74 reads needed
+# ~17 GB and were OOM-killed on the 12 GiB batch lane (job 144027, 7 Dec).
+BOUNDED_MAIN_MAX_READS = int(os.getenv("BOUNDED_MAIN_MAX_READS", "16"))
+BOUNDED_MAIN_WINDOW_READS = int(os.getenv("BOUNDED_MAIN_WINDOW_READS", "8"))
 
 SILENCE_NOISE_DB = "-35dB"
 SILENCE_MIN_S = 0.6

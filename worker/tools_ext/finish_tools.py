@@ -422,22 +422,79 @@ def import_lut(ctx, asset_key=None, url=None, start=None, end=None,
 # ── match_grade ─────────────────────────────────────────────────────────
 
 def _frames(ctx, edl, times):
+    """RGB arrays of the PROGRAM picture at ``times``: the main footage where
+    it plays, and (#2097) a spliced insert's own frames where it plays. Before,
+    every time inside an insert was skipped (out_to_src is None there), so a
+    matched insert section answered "could not read frames" every time."""
     import numpy as np
     from PIL import Image
     import media
     from timeline import Timeline
+    inserts = edl.get("inserts") or []
     tl = Timeline(edl.get("keep") or [[0, ctx.duration]],
-                  edl.get("inserts") or [], edl.get("speed") or [])
+                  inserts, edl.get("speed") or [])
     out = []
     proxy = ctx.proxy_path()
+    windows = None
     for i, t in enumerate(times):
         src = tl.out_to_src(t)
         if src is None:
+            if windows is None:
+                windows = _insert_spans(inserts, tl)
+            got = _insert_frame(ctx, windows, t, i)
+            if got is not None:
+                out.append(got)
             continue
         dst = os.path.join(ctx.workdir, f"match_{i}_{t:.2f}.jpg")
         media.frame_at(proxy, src, dst)
         out.append(np.asarray(Image.open(dst).convert("RGB")))
     return out
+
+
+def _insert_spans(inserts, tl):
+    """[(program start, end, insert item)] of the spliced inserts."""
+    from timeline import _ins_sort_key
+    ordered = sorted(inserts or [], key=_ins_sort_key)
+    return [(a, a + d, it) for it, (a, d) in zip(ordered, tl.insert_positions())]
+
+
+def _insert_at(edl, t):
+    """The spliced insert playing at program second ``t`` and its span, or None."""
+    from timeline import Timeline
+    inserts = edl.get("inserts") or []
+    if not inserts:
+        return None
+    tl = Timeline(edl.get("keep") or [], inserts, edl.get("speed") or [])
+    for a, b, it in _insert_spans(inserts, tl):
+        if a - 1e-6 <= t < b + 1e-6:
+            return a, b, it
+    return None
+
+
+def _insert_frame(ctx, windows, t, i):
+    """The insert's own frame at program second ``t`` (RGB array), or None."""
+    import numpy as np
+    from PIL import Image
+    import agent_tools
+    for a, b, it in windows:
+        if not (a - 1e-6 <= t <= b + 1e-6):
+            continue
+        get = it.get if isinstance(it, dict) else (lambda k, d=None: getattr(it, k, d))
+        key = get("asset_key")
+        asset, err = agent_tools._resolve_media_asset(
+            ctx, key, ("video_clip", "image_ref", "original"))
+        if err or not asset:
+            return None
+        local_t = 0.0
+        if get("kind") != "image":
+            local_t = float(get("source_start_s") or 0.0) + \
+                max(0.0, t - a) * float(get("rate") or 1.0)
+        pairs, _e = agent_tools._asset_frames(ctx, asset, [round(local_t, 3)],
+                                              width=640, tag=f"match_ins{i}")
+        if not pairs:
+            return None
+        return np.asarray(Image.open(pairs[0][1]).convert("RGB"))
+    return None
 
 
 def match_grade(ctx, hero_t, start=None, end=None, strength=1.0,

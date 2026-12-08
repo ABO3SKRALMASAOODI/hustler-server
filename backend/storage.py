@@ -950,6 +950,61 @@ def find_open_upload(stem):
         prefix, lambda u: str(u.get("Key") or "").startswith(prefix), fast=True)
 
 
+def fuller_twin(key, upload_id, nbytes, part_size=None, max_candidates=8):
+    """(key, upload id) of another open upload of the SAME bytes in the same
+    project folder that already holds more of them, or None.
+
+    P0 #883 (3 Dec 2026): user 3624's 4.10 GB film had 231 parts (3.88 GB) in
+    storage under the key of a pick the browser could not identify; a later
+    tab started the same file again under its content key and stopped at 6
+    parts, and that newer record was the only one the Studio remembered, so
+    a return would have sent 4 GB again with 3.88 GB already up. Storage's own
+    part ETags are the MD5 of each part's bytes: an upload whose parts match
+    this one's wherever both hold a part (part 1 at least), at the same part
+    size, is these bytes. Best effort: any storage error is no twin."""
+    try:
+        n = int(nbytes)
+        size = multipart_part_size(n, part_size)
+        n_parts = (n + size - 1) // size
+        store = _upload_store(key, upload_id)
+
+        def fitting(k, u):
+            got = {}
+            for p in list_parts(k, u, store=store):
+                num = int(p["part_number"])
+                if 1 <= num <= n_parts and \
+                        int(p.get("size") or 0) == expected_part_bytes(n, size, num):
+                    got[num] = _etag(p.get("etag"))
+            return got
+
+        mine = fitting(key, upload_id)
+        if 1 not in mine:
+            return None
+        folder, _, name = key.rpartition("/")
+        prefix, ext = folder + "/", os.path.splitext(name)[1].lower()
+        res = store_client(store).list_multipart_uploads(
+            Bucket=store_bucket(store), Prefix=prefix)
+        others = [u for u in res.get("Uploads") or []
+                  if str(u.get("Key") or "").startswith(prefix)
+                  and "/" not in str(u["Key"])[len(prefix):]
+                  and os.path.splitext(str(u["Key"]))[1].lower() == ext
+                  and (u["Key"], u.get("UploadId")) != (key, upload_id)]
+        others.sort(key=lambda u: str(u.get("Initiated") or ""), reverse=True)
+        best, best_n = None, len(mine)
+        for u in others[:max_candidates]:
+            try:
+                theirs = fitting(u["Key"], u["UploadId"])
+            except Exception:  # noqa: BLE001 — gone or unreadable: not a twin
+                continue
+            if 1 not in theirs or len(theirs) <= best_n:
+                continue
+            if all(theirs[i] == mine[i] for i in set(mine) & set(theirs)):
+                best, best_n = (u["Key"], u["UploadId"]), len(theirs)
+        return best
+    except Exception:  # noqa: BLE001 — a saving, never a gate
+        return None
+
+
 def _newest_open_upload(prefix, wanted, fast=False):
     for name in _upload_order():
         try:
@@ -1018,6 +1073,33 @@ def relay_part(key, upload_id, part_number, stream, declared_bytes=None):
             Bucket=store_bucket(store), Key=key, UploadId=upload_id,
             PartNumber=int(part_number), Body=body)
     return str(res.get("ETag") or "")
+
+
+def stored_part(key, upload_id, part_number):
+    """{part_number, etag, size} of the one part storage already holds for
+    this open multipart upload, or None (not stored, or storage cannot say).
+
+    P0 #401 (6 Dec 2026): a phone's Background Fetch registered at a hide
+    keeps its whole part list; when the page came back, judged it stalled
+    and sent the parts itself, Android later woke the stale fetch, which
+    re-sent parts storage already held over the same slow phone link, so
+    the customer's useful upload speed halved until they gave up. A relay
+    part that storage already holds is answered from here, before its body
+    is read. One ListParts call (one part); never a gate: any error reads
+    as "not stored" and the part is written as before."""
+    try:
+        n = int(part_number)
+        store = _upload_store(key, upload_id)
+        page = store_client(store).list_parts(
+            Bucket=store_bucket(store), Key=key, UploadId=upload_id,
+            MaxParts=1, PartNumberMarker=n - 1)
+        for p in page.get("Parts") or []:
+            if int(p["PartNumber"]) == n:
+                return {"part_number": n, "etag": str(p.get("ETag") or ""),
+                        "size": int(p.get("Size") or 0)}
+    except Exception:  # noqa: BLE001 — a saving, never a gate
+        return None
+    return None
 
 
 def complete_multipart(key, upload_id, parts, store=None):

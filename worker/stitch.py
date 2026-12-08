@@ -928,7 +928,14 @@ def window_edl(edl, tl, w0, w1, keep_audio=False, fps=None,
             shifted["exit"] = None
         for prop in ("x", "y", "scale", "rotation", "opacity"):
             if prop in shifted:
-                shifted[prop] = clip_anim(shifted[prop], clipped_dur)
+                if left_trim > 0.001:
+                    # Keyframes are local to the overlay's own start: a left
+                    # clip moves their clock too, or the piece replays the
+                    # curve from its first keyframe at the wrong moment.
+                    shifted[prop] = _slice_local_anim(
+                        shifted[prop], left_trim, left_trim + clipped_dur)
+                else:
+                    shifted[prop] = clip_anim(shifted[prop], clipped_dur)
         # A tracked screen has its own time-indexed camera geometry. The
         # changed-section planner normally contains it whole; if the hard
         # budget ever clips one, omitting the partial proof is safer than
@@ -1012,6 +1019,14 @@ def window_edl(edl, tl, w0, w1, keep_audio=False, fps=None,
             if b <= w0 + 0.001 or a >= w1 - 0.001:
                 continue
             clipped_a, clipped_b = max(a, w0), min(b, w1)
+            # A song ending (or starting) a few hundredths inside the window
+            # leaves an inaudible sliver below the schema's shortest span;
+            # keeping it made the whole proof invalid (#2404, preview_check
+            # job 142288: "music[0] span 0.0-0.01 is shorter than 0.05s").
+            # Measured as validate_edl measures it, on centiseconds.
+            if round(round(clipped_b - w0, 3), 2) \
+                    - round(round(clipped_a - w0, 3), 2) < MIN_SPAN_S - 1e-9:
+                continue
             shifted = dict(item, start=round(clipped_a - w0, 3),
                            end=round(clipped_b - w0, 3))
             if clipped_a > a:
@@ -1023,10 +1038,26 @@ def window_edl(edl, tl, w0, w1, keep_audio=False, fps=None,
             music.append(shifted)
         e["music"] = music
         sfx = []
+        from schemas import program_duration
+        piece_program = program_duration({
+            "keep": [[round(float(s), 2), round(float(t), 2)]
+                     for s, t in e.get("keep") or []],
+            "speed": e.get("speed") or [],
+            "inserts": e.get("inserts") or []})
         for item in e.get("sfx") or []:
             at = float(item.get("at") or 0.0)
             if w0 - 0.001 <= at < w1 - 0.001:
-                sfx.append(dict(item, at=round(at - w0, 3)))
+                local = round(at - w0, 3)
+                # Times canonicalize to centiseconds. A sound a few ms inside
+                # the window (1.326 in a 1.3314 s piece) rounds ONTO the
+                # piece's end, where it would play for under 5 ms, and
+                # validate_edl failed the whole proof on it (#2148, job
+                # 141250: "sfx[0].at 1.33 is past the end of the program
+                # (1.33s)"). Leave that sliver out of the proof piece,
+                # measured as validate_edl measures the piece.
+                if round(local, 2) > piece_program - 0.001:
+                    continue
+                sfx.append(dict(item, at=local))
                 continue
             # A library recording starts early so its peak HITS on time: one
             # whose hit falls in the window keeps its hit, skipping the
@@ -1067,6 +1098,9 @@ def window_edl(edl, tl, w0, w1, keep_audio=False, fps=None,
                 local_start = max(start, w0)
                 shifted["duration_s"] = round(min(
                     float(shifted["duration_s"]), w1 - local_start), 3)
+                # The same inaudible sliver for a bounded voiceover (#2404).
+                if round(shifted["duration_s"], 2) < MIN_SPAN_S - 1e-9:
+                    continue
             voiceovers.append(shifted)
         e["voiceover"] = voiceovers
     else:

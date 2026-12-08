@@ -172,6 +172,13 @@ _EDITOR_LOCK_STALE_S = int(os.getenv("STALE_AFTER_S", "120"))
 MAX_FORCED_RENDERS_PER_HOUR = int(os.getenv("MAX_FORCED_RENDERS_PER_HOUR", "4"))
 # Beacons accepted per user per hour (see client_event).
 MAX_CLIENT_EVENTS_PER_HOUR = int(os.getenv("MAX_CLIENT_EVENTS_PER_HOUR", "60"))
+# Rows the server writes itself (upload_started/upload_landed, MCP errors) are
+# one per real action, never a loop a page controls, so the browser's 60 an
+# hour must not apply to them: a customer sending 62 clips in an hour lost
+# every landing row after the 30th, and the intake paged each one as an upload
+# that "stopped without landing" (#401, 5 Dec: user 3702, asset 45568 landed
+# with no row). This is only a backstop against a runaway writer.
+MAX_SERVER_EVENTS_PER_HOUR = int(os.getenv("MAX_SERVER_EVENTS_PER_HOUR", "5000"))
 # How long one forensics insert may wait for a row lock (record_client_event).
 CLIENT_EVENT_LOCK_TIMEOUT_MS = 2000
 MESSAGES_PER_HOUR = int(os.getenv("MESSAGES_PER_HOUR", "20"))
@@ -477,8 +484,15 @@ def _concierge_stage(idx_state):
 
 def _parse_act(raw):
     """Parse the concierge's {act, reply} JSON. Falls back to treating the
-    whole output as a chat reply (act=False) when it isn't valid JSON — so a
-    model that ignored the format instruction still produces a sane chat turn."""
+    whole output as a chat reply (act=False) when it isn't JSON at all — so a
+    model that ignored the format instruction still produces a sane chat turn.
+
+    A JSON object cut off by the token cap (P0 #77, 7 Dec: Haiku 5.5 spent its
+    600 tokens thinking and returned ``{"act": true, "reply": "Starting the
+    fix: I'll cut everything after``) is repaired, never posted raw: the act
+    flag it already wrote is kept, and a reply cut mid-sentence is replaced
+    by the plain acknowledgement (act) or dropped so the next provider answers
+    (chat)."""
     s = (raw or "").strip()
     if s.startswith("```"):
         s = s.strip("`").strip()
@@ -490,7 +504,21 @@ def _parse_act(raw):
             return str(obj.get("reply") or "").strip(), bool(obj.get("act"))
     except Exception:
         pass
-    return raw, False
+    if not s.startswith("{"):
+        return raw, False
+    for tail in ('"}', '}', '"', ''):
+        try:
+            obj = json.loads(s + tail)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and "act" in obj:
+            act = bool(obj.get("act"))
+            reply = str(obj.get("reply") or "").strip()
+            cut = tail.startswith('"') or not reply
+            if act:
+                return ("On it — starting that now." if cut else reply), True
+            return ("" if cut else reply), False
+    return "", False
 
 
 def _concierge_reply(stage, history, attachments, index_error=None,
@@ -888,6 +916,21 @@ def _concierge_create(create_kwargs):
     return resp
 
 
+def _concierge_claude_body(system, turns, plain=False):
+    """The concierge's Messages body. Claude Haiku 5.5 thinks by default and
+    its thinking counts against max_tokens: at 600, 9 of 27 concierge replies
+    from 28 Nov to 7 Dec used all 600 and came back cut off or empty (P0 #77).
+    A one-line acknowledgement needs no thinking: it is turned off at low
+    effort, and the cap leaves room for a model that thinks anyway."""
+    body = {"model": CONCIERGE_CLAUDE_MODEL,
+            "max_tokens": max(CONCIERGE_MAX_TOKENS, 1500),
+            "system": system, "messages": turns}
+    if not plain:
+        body["thinking"] = {"type": "disabled"}
+        body["output_config"] = {"effort": "low"}
+    return body
+
+
 def _concierge_claude(msgs, want_act):
     """The same conversation on the Messages API. Plain HTTP: the concierge
     needs one text answer, and this process holds no other Claude client."""
@@ -911,9 +954,18 @@ def _concierge_claude(msgs, want_act):
         headers={"x-api-key": provider_creds.key("ANTHROPIC_API_KEY"),
                  "anthropic-version": "2023-06-01",
                  "content-type": "application/json"},
-        json={"model": CONCIERGE_CLAUDE_MODEL, "max_tokens": 600,
-              "system": system, "messages": turns},
+        json=_concierge_claude_body(system, turns),
         timeout=(3.05, CONCIERGE_TIMEOUT_S))
+    if r.status_code == 400 and ("thinking" in r.text or "effort" in r.text):
+        # A model that refuses the thinking-off / effort fields still answers
+        # with its defaults and the full token room.
+        r = requests.post(
+            CONCIERGE_CLAUDE_URL,
+            headers={"x-api-key": provider_creds.key("ANTHROPIC_API_KEY"),
+                     "anthropic-version": "2023-06-01",
+                     "content-type": "application/json"},
+            json=_concierge_claude_body(system, turns, plain=True),
+            timeout=(3.05, CONCIERGE_TIMEOUT_S))
     if not r.ok:
         raise RuntimeError(f"claude concierge HTTP {r.status_code}: "
                            f"{r.text[:200]}")
@@ -2417,6 +2469,10 @@ def _transfer_of_content(project_id, kind, ext, nbytes, content_type,
     stem = storage.content_key_stem(project_id, kind, content_id, nbytes)
     found = storage.find_open_upload(stem)
     if found:
+        # A start is never a running transfer: another open upload of these
+        # bytes in this project that holds more of them is the one to carry
+        # on (#883, user 3624: 231 parts under a key the browser forgot).
+        found = storage.fuller_twin(found[0], found[1], int(nbytes)) or found
         try:
             return storage.resume_multipart(found[0], found[1], int(nbytes),
                                             content_type)
@@ -2580,6 +2636,24 @@ def resume_upload(user_id, project_id):
                 out = storage.resume_multipart(
                     key, upload_id, int(nbytes), content_type,
                     part_size=data.get("part_size"))
+                # Only a Studio carrying an upload ON (adopt), never a URL
+                # refresh under a running transfer: another open upload of
+                # the same bytes here that holds more of them takes over
+                # (#883, user 3624: 231 parts under a forgotten key).
+                if data.get("adopt") and pending is None and \
+                        kind != "proxy" and out.get("upload_id"):
+                    twin = storage.fuller_twin(key, upload_id, int(nbytes),
+                                               data.get("part_size"))
+                    if twin and _upload_key_for_project(twin[0], kind,
+                                                        project_id):
+                        try:
+                            took = storage.resume_multipart(
+                                twin[0], twin[1], int(nbytes), content_type,
+                                part_size=data.get("part_size"))
+                            took["adopted_from"] = key
+                            out = took
+                        except Exception:  # noqa: BLE001 — keep our own
+                            pass
             except storage.UploadGone:
                 if pending is None:
                     raise
@@ -2598,7 +2672,9 @@ def resume_upload(user_id, project_id):
         "assembled": bool(out.get("assembled")),
         "parts_done": len(out.get("completed_parts") or []),
         "n_parts": len(out.get("part_urls") or []),
-        "bytes_done": out.get("bytes_done")}, origin="server")
+        "bytes_done": out.get("bytes_done"),
+        **({"adopted_from": out["adopted_from"]}
+           if out.get("adopted_from") else {})}, origin="server")
     return jsonify(out)
 
 
@@ -2638,10 +2714,14 @@ def relay_upload_part_route(project_id):
             upload_id=(request.args.get("upload_id") or "").strip())
         if not claims:
             return jsonify({"error": "This upload's handoff has expired"}), 401
-        out = relay_upload_part(user_id=claims["u"], project_id=project_id)
+        out = relay_upload_part(user_id=claims["u"], project_id=project_id,
+                                skip_stored=True)
         status = out[1] if isinstance(out, tuple) else out.status_code
         part = request.args.get("part_number") or "0"
-        if status == 200 and part.isdigit() and int(part) % \
+        resp = out[0] if isinstance(out, tuple) else out
+        already = status == 200 and bool((resp.get_json(silent=True) or {})
+                                         .get("already_stored"))
+        if status == 200 and not already and part.isdigit() and int(part) % \
                 upload_handoff.BEAT_EVERY_PARTS == 0:
             # Its sign of life for the intake, as a page's beat is.
             record_client_event(claims["u"], project_id, "upload_progress",
@@ -2659,7 +2739,7 @@ def _relay_upload_part_signed_in(user_id, project_id):
     return relay_upload_part(user_id, project_id)
 
 
-def relay_upload_part(user_id, project_id):
+def relay_upload_part(user_id, project_id, skip_stored=False):
     """One part of a multipart upload, through our servers.
 
     For a browser that cannot reach the storage host at all (no HTTP status
@@ -2692,6 +2772,18 @@ def relay_upload_part(user_id, project_id):
     if landed:
         return _relay_part_landed(user_id, project_id, part_number, landed,
                                   "before")
+    if skip_stored:
+        # P0 #401 (6 Dec 2026): a stale Background Fetch re-sending parts the
+        # page already put in storage halved a phone's upload speed. A part
+        # storage holds at this size is answered at once, its body unread,
+        # and the connection closed so the sender stops sending it.
+        held = storage.stored_part(key, upload_id, part_number)
+        if held and held["etag"] and (request.content_length is None
+                                      or held["size"] == request.content_length):
+            resp = jsonify({"ok": True, "part_number": part_number,
+                            "etag": held["etag"], "already_stored": True})
+            resp.headers["Connection"] = "close"
+            return resp
     try:
         etag = storage.relay_part(key, upload_id, part_number, request.stream,
                                   declared_bytes=request.content_length)
@@ -8507,7 +8599,12 @@ def record_client_event(user_id, project_id, kind, asset_id=None, detail=None,
                              AND COALESCE(detail->>'origin', 'client') = %s
                              AND created_at > NOW() - INTERVAL '1 hour'""",
                         (int(user_id), str(origin or "client")[:40]))
-            if (cur.fetchone() or {}).get("n", 0) >= MAX_CLIENT_EVENTS_PER_HOUR:
+            cap = (MAX_CLIENT_EVENTS_PER_HOUR
+                   if str(origin or "client") == "client"
+                   else MAX_SERVER_EVENTS_PER_HOUR)
+            if (cur.fetchone() or {}).get("n", 0) >= cap:
+                print(f"[client_event] over {cap}/h for user {user_id} "
+                      f"({origin}): dropped {kind}", flush=True)
                 return False
             # An asset_id from the client is a claim, not a fact. Storing an
             # unverified one lets a forensics row point at another tenant's

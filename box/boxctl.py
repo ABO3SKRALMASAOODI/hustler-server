@@ -9,6 +9,9 @@
                          the current release (boot, config changes)
     boxctl.py clean      disk hygiene and recycling of idle slots whose
                          memory crept up (systemd timer, every 15 min)
+    boxctl.py recycle    recycle crept idle slots at once while memory is
+                         near the reserve or a call waits (systemd timer,
+                         every 45 s; does nothing otherwise)
     boxctl.py status     one JSON line: release, slots, disk
 
 Pull-based: the box reads the public repository over HTTPS and needs no
@@ -953,17 +956,34 @@ def parse_slot_memory(text):
     return mem
 
 
-def recycle_candidates(state, mem, cfg):
-    """Idle, admitted slots worth a restart, fattest first."""
-    memory = (state or {}).get("memory") or {}
-    threshold = float(cfg.get("idle_recycle_gib", IDLE_RECYCLE_GIB))
+def memory_pressed(state):
+    """True while memory is near the reserve or a call waits for room.
+
+    5 Dec 2026 (#555): six analyses of one upload were sent together; five
+    ran, and each left its idle batch slot holding ~3.8 GiB. The sixth
+    waited for memory with five slots free until the 15-minute ``clean``
+    recycled them (19:55 -> 20:01 UTC), so an analysis of 111 s of video
+    took 10.5 minutes. ``recycle`` reacts to this within a minute."""
+    state = state or {}
+    memory = state.get("memory") or {}
     try:
         if float(memory["available_gib"]) < \
                 float(memory["reserve_gib"]) + 1.5:
-            threshold = float(cfg.get("idle_recycle_tight_gib",
-                                      IDLE_RECYCLE_TIGHT_GIB))
+            return True
     except (KeyError, TypeError, ValueError):
         pass
+    try:
+        return int((state.get("queue") or {}).get("depth") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def recycle_candidates(state, mem, cfg):
+    """Idle, admitted slots worth a restart, fattest first."""
+    threshold = float(cfg.get("idle_recycle_gib", IDLE_RECYCLE_GIB))
+    if memory_pressed(state):
+        threshold = float(cfg.get("idle_recycle_tight_gib",
+                                  IDLE_RECYCLE_TIGHT_GIB))
     out = []
     for s in (state or {}).get("slot_detail") or []:
         name = s.get("name")
@@ -979,10 +999,12 @@ def recycle_candidates(state, mem, cfg):
     return [name for _, name in out[:limit]]
 
 
-def recycle_idle_slots():
+def recycle_idle_slots(only_when_pressed=False):
     cfg = config()
     state = admission_state()
     if state is None or state.get("draining"):
+        return []
+    if only_when_pressed and not memory_pressed(state):
         return []
     names = recycle_candidates(state, slot_memory_gib(), cfg)
     plan = {s["name"]: s for s in cfg.get("slots", [])}
@@ -1097,6 +1119,14 @@ def cmd_clean():
         log(f"idle recycle: {type(exc).__name__}: {str(exc)[:200]}")
 
 
+def cmd_recycle():
+    """Free crept idle-slot memory now when a call needs it (#555)."""
+    try:
+        recycle_idle_slots(only_when_pressed=True)
+    except Exception as exc:  # noqa: BLE001 - the next tick tries again
+        log(f"idle recycle: {type(exc).__name__}: {str(exc)[:200]}")
+
+
 def cmd_status():
     rel = release()
     slots = []
@@ -1112,7 +1142,7 @@ def cmd_status():
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else "status"
     fn = {"update": cmd_update, "apply": cmd_apply, "clean": cmd_clean,
-          "status": cmd_status}.get(cmd)
+          "recycle": cmd_recycle, "status": cmd_status}.get(cmd)
     if fn is None:
         print(__doc__)
         return 2

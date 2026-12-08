@@ -46,6 +46,7 @@ import gradelut
 import graphics
 import matte_track
 import media
+import media_cache
 import render_plan
 import screenframe
 import motion_captions
@@ -6952,21 +6953,32 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                 f"crop=w='trunc(iw*{right-left:.6f}/2)*2':"
                 f"h='trunc(ih*{bottom-top:.6f}/2)*2':"
                 f"x='trunc(iw*{left:.6f}/2)*2':y='trunc(ih*{top:.6f}/2)*2'")
+        # The animated opacity is a per-pixel geq, which costs per source
+        # pixel: run on a 4K still before its scale it took 76 s of CPU for
+        # 5 s of overlay against 9 s after it, and twelve such stills made
+        # a 582 s draft preview run 13-45 min (P0 #419). The alpha factor
+        # depends on time only, so it commutes with the scale: apply it at
+        # the overlay's final size. geq negotiates its output size from its
+        # first frame, so under an animated scale it must still run at a
+        # stable size before the scale curve; that stable size is capped at
+        # the largest width the curve reaches.
+        alpha_geq = []
         if opacity_animated:
-            # geq negotiates its output dimensions from its first frame.  Run
-            # it while the asset is still a stable size; putting it after an
-            # animated scale would freeze every later frame at the initial
-            # width and silently defeat the scale curve.
-            alpha = _anim_expr(op, "T")
-            chain.append("format=rgba")
-            chain.append(
+            alpha_geq = [
+                "format=rgba",
                 "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'"
-                f":a='alpha(X,Y)*({alpha})'")
+                f":a='alpha(X,Y)*({_anim_expr(op, 'T')})'"]
+            if scale_animated and item.get("fit") not in ("cover", "picture"):
+                cap = _even((W or 1280) * max(
+                    float(k["v"]) for k in scale_value))
+                chain.append(f"scale=w='min(iw,{cap})':h=-2")
+                chain += alpha_geq
+                alpha_geq = []
         picture_cover = item.get("fit") == "picture"
         look = (cutaway_look_chain(edl, o_start, o_dur)
                 if item.get("fit") in ("cover", "picture")
                 and item["kind"] in ("video", "image") else [])
-        if look and opacity_animated:
+        if look and "format=rgba" in chain:
             # graded before the alpha geq (the chain is rgba after it)
             chain[chain.index("format=rgba"):chain.index("format=rgba")] = \
                 ["format=yuv420p"] + look
@@ -7005,7 +7017,9 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                 ov_src = gradewin.grade_graph(parts, ov_src, f"ovt{j}_{k}",
                                               it, rect[2], rect[3])
             chain = []
-        if not opacity_animated:
+        if alpha_geq:
+            chain += alpha_geq
+        elif not opacity_animated:
             chain.append("format=rgba")
         if not opacity_animated and op is not None and float(op) < 0.999:
             chain.append(f"colorchannelmixer=aa={float(op):.3f}")
@@ -8519,6 +8533,152 @@ def _sound_only_overlays_to_music(edl, fetch):
     return out, notes
 
 
+# A preview decodes every video insert at the size it will be SHOWN, not at
+# the size it was shot (P0 #419, 7 Dec 2026). p6604: 74 inserts from 107 4K
+# b-roll clips (H.264 30 fps and HEVC 60 fps, up to 3.7 GB), 570 s of a 582 s
+# programme. Each 854x480 draft opened ~159 inputs in one graph and decoded
+# every one of those 4K windows inside it: 1,000-3,057 s per preview on a
+# 4-vCPU slot, 9.4 GB peak, kernel OOM kills. Each large window is now read
+# once, on its own, into a small local file at the preview's size (two at a
+# time), and the graph reads that. Finals keep the originals. The window
+# files are cached on the slot, so the next preview of the same cut reads
+# them again without decoding a 4K frame.
+PREVIEW_WINDOW_MIN_FACTOR = 0.7       # scale below this: worth a pre-pass
+PREVIEW_WINDOW_MARGIN_S = 1.0
+PREVIEW_WINDOW_WORKERS = 2
+PREVIEW_WINDOW_CACHE_BYTES = 3 * 1024 ** 3
+_PREVIEW_WINDOW_LOCK = threading.Lock()
+
+
+def _preview_window_dims(item, info, W, H):
+    """(width, height) the window is pre-scaled to, or None to read it as is.
+    ``info`` is media.probe's: width and height are already as displayed.
+
+    The insert is cover-fitted to the canvas and may show only a crop of the
+    clip; the target keeps enough pixels for the cropped region at canvas
+    size, with headroom for a camera move."""
+    try:
+        sw, sh = int(info.get("width") or 0), int(info.get("height") or 0)
+    except (TypeError, ValueError):
+        return None
+    if sw <= 0 or sh <= 0 or W <= 0 or H <= 0:
+        return None
+    if abs(float(info.get("sar") or 1.0) - 1.0) > 0.01:
+        return None                      # anamorphic: keep the original read
+    crop = item.get("crop")
+    cw = ch = 1.0
+    if crop and len(crop) == 4:
+        try:
+            cw = max(0.05, min(1.0, float(crop[2]) - float(crop[0])))
+            ch = max(0.05, min(1.0, float(crop[3]) - float(crop[1])))
+        except (TypeError, ValueError):
+            cw = ch = 1.0
+    factor = max(W / (sw * cw), H / (sh * ch)) * 1.5
+    if factor >= PREVIEW_WINDOW_MIN_FACTOR:
+        return None
+    return (max(2, int(sw * factor) // 2 * 2), max(2, int(sh * factor) // 2 * 2))
+
+
+def _preview_window_cache_dir():
+    path = os.path.join(config.TMP_DIR, "srccache", "preview_windows")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _trim_preview_window_cache(cache_dir, keep):
+    try:
+        files = [os.path.join(cache_dir, f) for f in os.listdir(cache_dir)
+                 if f.endswith(".mkv")]
+        files.sort(key=lambda f: os.stat(f).st_mtime, reverse=True)
+        total = 0
+        for f in files:
+            total += os.stat(f).st_size
+            if total > PREVIEW_WINDOW_CACHE_BYTES and f not in keep:
+                os.remove(f)
+    except OSError:
+        pass
+
+
+def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
+    """{insert index: (local window file, item re-timed onto it)} for every
+    large video insert of a preview. An insert this cannot pre-scale keeps
+    its original read: the preview is still made, only slower."""
+    from concurrent.futures import ThreadPoolExecutor
+    plans = []
+    for n, item in enumerate(inserts or []):
+        if item.get("kind") != "video" or item.get("hold"):
+            continue
+        try:
+            local = fetch(item["asset_key"], n)
+            info = _render_probe(local)
+        except Exception as exc:  # noqa: BLE001 - the normal read reports it
+            print(f"[render] preview window {item.get('id')}: source not "
+                  f"probed ({str(exc)[:120]}); read as is", flush=True)
+            continue
+        dims = _preview_window_dims(item, info, W, H)
+        if not dims:
+            continue
+        start = max(0.0, float(item.get("source_start_s") or 0.0))
+        rate = float(item.get("rate") or 1.0)
+        begin = max(0.0, start - PREVIEW_WINDOW_MARGIN_S)
+        span = (start - begin) + float(item["duration_s"]) * rate \
+            + 2 * PREVIEW_WINDOW_MARGIN_S
+        mute = bool(item.get("mute")) or not info.get("has_audio")
+        tag = hashlib.sha1(
+            f"{item['asset_key']}|{begin:.3f}|{span:.3f}|{dims[0]}x{dims[1]}|"
+            f"{int(mute)}|v1".encode()).hexdigest()[:24]
+        plans.append((n, item, local, begin, start, span, dims, mute, tag))
+    if not plans:
+        return {}
+    cache_dir = _preview_window_cache_dir()
+
+    def build(plan):
+        n, item, local, begin, start, span, (w, h), mute, tag = plan
+        out = os.path.join(cache_dir, f"{tag}.mkv")
+        if not os.path.exists(out):
+            tmp = out + f".{uuid.uuid4().hex[:8]}.part.mkv"
+            cmd = ["ffmpeg", "-y", "-v", "error", "-threads:v", "2",
+                   "-ss", f"{begin:.3f}", "-t", f"{span:.3f}", "-i", local,
+                   "-map", "0:v:0",
+                   *([] if mute else ["-map", "0:a:0?"]),
+                   "-vf", f"scale={w}:{h}:flags=bilinear,setsar=1",
+                   "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18",
+                   "-threads:v", "2",
+                   *(["-an"] if mute else ["-c:a", "pcm_s16le"]),
+                   tmp]
+            try:
+                _render_media_run(cmd, timeout=max(120.0, span * 20),
+                                   cancelled_cb=cancelled_cb)
+                os.replace(tmp, out)
+            except Exception as exc:  # noqa: BLE001 - original read instead
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                if isinstance(exc, dbx.JobLeaseLost):
+                    raise
+                print(f"[render] preview window {item.get('id')} not "
+                      f"pre-scaled ({str(exc)[:160]}); read as is", flush=True)
+                return n, None
+        else:
+            os.utime(out, None)
+        moved = dict(item)
+        moved["source_start_s"] = round(start - begin, 3)
+        if mute:
+            moved["mute"] = True
+        return n, (out, moved)
+
+    out = {}
+    with ThreadPoolExecutor(max_workers=PREVIEW_WINDOW_WORKERS) as pool:
+        for n, got in pool.map(build, plans):
+            if got:
+                out[n] = got
+    with _PREVIEW_WINDOW_LOCK:
+        _trim_preview_window_cache(cache_dir, {p for p, _ in out.values()})
+    if out:
+        print(f"[render] preview: {len(out)} large insert window(s) read at "
+              f"the preview's size instead of the source's", flush=True)
+    return out
+
+
 def _render_asset_source(key, tag, idx, workdir, asset_locals=None):
     with _measure_render_detail("input_fetch_s"):
         return _render_asset_source_impl(key, tag, idx, workdir, asset_locals)
@@ -8534,9 +8694,8 @@ def _render_asset_source_impl(key, tag, idx, workdir, asset_locals=None):
     known = (asset_locals or {}).get(key)
     if known and os.path.exists(known):
         return known
-    name = hashlib.sha256(key.encode()).hexdigest()[:32] + os.path.splitext(key)[1]
-    resident = os.path.join(config.TMP_DIR, "srccache", name)
-    if os.path.isfile(resident) and os.path.getsize(resident) > 0:
+    resident = _resident_source(key)
+    if resident:
         leased = _lease_cached_source(resident, workdir, key)
         if leased:
             os.utime(leased, None)
@@ -9025,6 +9184,20 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     # Graphics, cards and zooms that run to the programme's end cover its
     # last frame (the render runs up to a frame past tl.out_duration).
     layer_end = layers_to_render_end(edl, tl, fps)
+    # A final whose graph would open dozens of video decoders at once renders
+    # its picture window by window (render_plan.bounded_windows): job 144027
+    # (p6604, 74 clips of 4K camera originals) was OOM-killed on the 12 GiB
+    # batch lane twice. Same EDL, same frames, bounded memory.
+    if not preview and not render_fragment and not audio_only \
+            and not discard_audio and cap_burn_offset is None:
+        bounded = _bounded_main_program(
+            edl_dict, edl, tl, index, src_path, out_path, workdir, (W, H, fps),
+            progress_cb=progress_cb, want_wm=want_wm, wm_settings=wm_settings,
+            cancelled_cb=cancelled_cb, patch_locals=patch_locals,
+            cap_ass_override=cap_ass_override, suppress_outro=suppress_outro,
+            asset_locals=asset_locals)
+        if bounded is not None:
+            return bounded
     # A stitched piece suppresses the card entirely. Otherwise resolve the
     # real card duration before opening music inputs, because a looped score
     # may need additional demuxer source for its continuous carried tail.
@@ -9237,13 +9410,20 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
         next_idx += 1
 
     insert_locals = {}           # asset key -> local file (the plate probe)
-    for item in inserts:
+    windows = {}
+    if preview and not audio_only:
+        windows = _prescale_preview_inserts(
+            inserts, lambda k, n: _fetch(k, "insert", n), W, H, cancelled_cb)
+    for n_ins, item in enumerate(inserts):
         if audio_only and (item["kind"] == "image" or item.get("mute")):
             # The pruned graph only needs the silence branch. Do not open a
             # large visual source whose pixels and sound are both unused.
             insert_inputs.append((silence_idx, item, False))
             continue
-        local = _fetch(item["asset_key"], "insert", next_idx)
+        if n_ins in windows:
+            local, item = windows[n_ins]
+        else:
+            local = _fetch(item["asset_key"], "insert", next_idx)
         insert_locals[item["asset_key"]] = local
         if item["kind"] == "image":
             local = _insert_still(
@@ -10195,17 +10375,17 @@ def _cached_source(storage_key):
 
     Round 84: an agent turn typically renders 2-3 times (edit → check → fix
     → check); the source download was the fixed tax on every one of them.
+    A copy the tools' media cache already holds is shared, not downloaded
+    again (``_resident_source``).
     """
     try:
-        cache_dir = os.path.join(config.TMP_DIR, "srccache")
+        cache_dir = media_cache.source_cache_dir()
         os.makedirs(cache_dir, exist_ok=True)
         _prune_source_cache(cache_dir)
-        name = hashlib.sha256(storage_key.encode()).hexdigest()[:32] + \
-            os.path.splitext(storage_key)[1]
-        local = os.path.join(cache_dir, name)
-        if os.path.exists(local) and os.path.getsize(local) > 0:
-            os.utime(local, None)      # LRU touch
-            return local
+        resident = _resident_source(storage_key)
+        if resident:
+            return resident
+        local = media_cache.source_cache_path(storage_key)
         object_size = storage.object_bytes(storage_key)
         # Unknown-size objects take the ordinary workdir path, where the
         # download remains job-owned and is removed in finally.  Large files
@@ -10224,6 +10404,43 @@ def _cached_source(storage_key):
     except Exception as e:
         print(f"[render] source cache miss-path failed ({e}) — "
               "downloading into the workdir", flush=True)
+        return None
+
+
+def _resident_source(storage_key):
+    """The source-cache copy of an object this container already holds, or
+    None — never a download.
+
+    The tools' media cache (media_cache.lease, TMP_DIR/toolcache) keeps the
+    same immutable objects under the same keys: a long film's proxy was held
+    there and here as two inodes, each downloaded (898 MB twice on a
+    59-minute film, 4 Dec 2026). Its complete copy is hardlinked in as this
+    cache's entry, so the bytes live on disk once while each cache keeps its
+    own name, LRU and caps. A copy above SOURCE_CACHE_MAX_ITEM_BYTES is not
+    taken into this cache: its tool-cache path is returned for the job to
+    lease directly. Any failure is a miss (the caller downloads as before).
+    """
+    try:
+        local = media_cache.source_cache_path(storage_key)
+        if os.path.exists(local) and os.path.getsize(local) > 0:
+            os.utime(local, None)      # LRU touch
+            return local
+        peer = media_cache.tool_cache_path(storage_key)
+        size = media_cache.complete_bytes(peer)
+        if not size:
+            return None
+        if size > config.SOURCE_CACHE_MAX_ITEM_BYTES:
+            return peer
+        cache_dir = os.path.dirname(local)
+        os.makedirs(cache_dir, exist_ok=True)
+        if not media_cache.shared_copy(peer, local):
+            return None
+        os.utime(local, None)          # LRU touch (the shared inode)
+        _prune_source_cache(cache_dir, protect=local)
+        return local
+    except Exception as e:  # noqa: BLE001 - a cache never fails a render
+        print(f"[render] resident source check failed ({e}) — "
+              "treated as a cache miss", flush=True)
         return None
 
 
@@ -10350,6 +10567,147 @@ def _same_preview_frame(asset, edl, src_local):
         return True
     W, H, _fps = _composition_geometry(edl, src_local, True)
     return (int(width), int(height)) == (int(W), int(H))
+
+
+def _main_video_reads(edl, tl):
+    """[(a, b)] output spans of every video decoder a main-source render
+    opens besides the main source: video inserts and video overlays."""
+    inserts = edl.get("inserts") or []
+    video = {i.get("id") for i in inserts if i.get("kind") == "video"}
+    spans = [tuple(w) for iid, w in timeline_mod.insert_windows(
+        inserts, tl).items() if iid in video]
+    for o in edl.get("overlays") or []:
+        if o.get("kind") == "video":
+            s = float(o.get("start") or 0.0)
+            spans.append((s, s + float(o.get("duration_s") or 0.0)))
+    return spans
+
+
+def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
+                          workdir, geometry, progress_cb=None, want_wm=False,
+                          wm_settings=None, cancelled_cb=None,
+                          patch_locals=None, cap_ass_override=None,
+                          suppress_outro=False, asset_locals=None):
+    """Render a final with many video reads picture-window by window, the
+    audio once over the whole program, and join them. Returns the output
+    duration, or None to render the ordinary single graph.
+
+    Every piece is the same EDL cut by stitch.window_edl (the stitched
+    previews' and changed-section proofs' windowing), rendered at final
+    quality; captions burn from the whole program's ASS shifted to the piece;
+    the audio is the identical graph pruned to sound (audio_only), so the
+    mix, the leveler and the mastering are the whole programme's."""
+    reads = _main_video_reads(edl, tl)
+    if len(reads) + 1 <= config.BOUNDED_MAIN_MAX_READS:
+        return None
+    dur = tl.out_duration
+    if motion_captions.look_of(edl) or music_tail_ext(edl, dur):
+        return None
+    W, H, fps = geometry
+    fx = edl.get("effects") or {}
+    blocked = [(a, b) for a, b, _k in stitch._item_windows(edl, tl, dur)]
+    tr = fx.get("transition") or None
+    if tr:
+        blocks = timeline_mod.program_blocks(edl)
+        zd = float(tr.get("duration_s") or 0.5) + 0.2
+        for k in transition_junctions(edl, index, n_blocks=len(blocks)):
+            if 0 <= k < len(blocks) - 1:
+                t = blocks[k]["out_end"]
+                blocked.append((t - zd, t + zd))
+    fi, fo = float(fx.get("fade_in_s") or 0.0), float(fx.get("fade_out_s") or 0.0)
+    if fi > 0:
+        blocked.append((0.0, fi + 0.3))
+    if fo > 0:
+        blocked.append((dur - fo - 0.3, dur))
+    windows = render_plan.bounded_windows(
+        dur, fps, reads, blocked, config.BOUNDED_MAIN_WINDOW_READS)
+    if not windows:
+        return None
+    print(f"[render] bounded final: {len(reads) + 1} video reads in "
+          f"{len(windows)} windows of at most "
+          f"{config.BOUNDED_MAIN_WINDOW_READS}", flush=True)
+    if cap_ass_override is not None:
+        cap = cap_ass_override or ""
+    elif edl.get("captions"):
+        motion_layer.fill_footprints(edl, W, H, fps, index=index, tl=tl)
+        cap = caplib.build_ass(edl, index, tl,
+                               os.path.join(workdir, "bounded_cap.ass"),
+                               play_res=(W, H)) or ""
+    else:
+        cap = ""
+    # A size target is the whole film's: every piece encodes under the rate
+    # the whole programme would, never the whole budget on each piece.
+    outro_total = 0.0 if suppress_outro else outro_seconds(False)
+    kbps = export_video_kbps(edl, program_render_s(tl, fps) + outro_total)
+    stage = os.path.join(workdir, "bounded_" + uuid.uuid4().hex[:12])
+    os.makedirs(stage)
+    pieces, last = [], len(windows) - 1
+    for i, (a, b) in enumerate(windows):
+        if cancelled_cb and cancelled_cb():
+            raise dbx.JobLeaseLost("Bounded final execution lease ended")
+        window = stitch.window_edl(edl, tl, a, b, fps=fps,
+                                   render_fragment=True)
+        if not window.get("keep") and window.get("inserts") \
+                and not window.get("canvas"):
+            window["canvas"] = dict(width=int(W), height=int(H),
+                                    fps=float(fps), bg_color="#000000")
+            window["frame"] = None
+            window["volume"] = []
+        if not window.get("keep") and window.get("inserts"):
+            window["inserts"] = render_plan.fold_subframe_clips(
+                window["inserts"], fps)
+        wfx = dict(window.get("effects") or {})
+        if i == 0:
+            wfx["fade_in_s"] = fx.get("fade_in_s")
+        if i == last:
+            wfx["fade_out_s"] = fx.get("fade_out_s")
+        window["effects"] = wfx
+        if kbps:
+            window["export"] = {"video_kbps": int(kbps), "max_size_mb": None}
+        piece = os.path.join(stage, f"piece_{i}.mp4")
+
+        def progress(f, a=a, b=b):
+            if progress_cb:
+                progress_cb(0.9 * (a + f * (b - a)) / max(dur, 1e-6))
+        got = render_edl(window, index, src_path, piece, stage, False,
+                         progress_cb=progress, want_wm=want_wm,
+                         wm_settings=wm_settings, cancelled_cb=cancelled_cb,
+                         patch_locals=patch_locals, cap_ass_override=cap,
+                         cap_burn_offset=(a if cap else None),
+                         suppress_outro=(suppress_outro or i != last),
+                         render_fragment=True, discard_audio=True,
+                         asset_locals=asset_locals,
+                         program_edges=(i == 0, i == last))
+        want = (b - a) + (outro_total if i == last else 0.0)
+        if abs(got - want) > max(0.15, 2.0 / fps):
+            raise RenderVerificationError(
+                f"bounded final piece {i} rendered {got:.2f}s, expected "
+                f"{want:.2f}s")
+        pieces.append(piece)
+    audio = os.path.join(stage, "audio.m4a")
+    render_edl(edl_dict, index, src_path, audio, stage, False,
+               want_wm=False, cancelled_cb=cancelled_cb,
+               patch_locals=patch_locals, cap_ass_override="",
+               suppress_outro=suppress_outro, audio_only=True,
+               asset_locals=asset_locals)
+    joined = os.path.join(stage, "picture.mp4")
+    listing = os.path.join(stage, "pieces.txt")
+    with open(listing, "w", encoding="utf-8") as fh:
+        for piece in pieces:
+            fh.write(f"file '{piece}'\n")
+    media.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+               "-i", listing, "-map", "0:v:0", "-c", "copy", joined],
+              timeout=900, cancelled_cb=cancelled_cb)
+    expected = program_render_s(tl, fps) + outro_total
+    media.run(["ffmpeg", "-y", "-v", "error", "-i", joined, "-i", audio,
+               "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+               "-t", f"{expected:.3f}", "-movflags", "+faststart", out_path],
+              timeout=900, cancelled_cb=cancelled_cb)
+    shutil.rmtree(stage, ignore_errors=True)
+    _require_whole_picture(out_path, expected)
+    if progress_cb:
+        progress_cb(1.0)
+    return media.duration_of(out_path)
 
 
 def _stitch_window(edl, tl, a, b, geometry):

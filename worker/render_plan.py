@@ -167,3 +167,82 @@ def picture_signature(edl):
 
 def can_reuse_picture(previous, current):
     return picture_signature(previous) == picture_signature(current)
+
+
+def bounded_windows(duration, fps, reads, blocked, max_reads):
+    """Output windows [(a, b)] that each open at most ``max_reads`` video
+    reads, or None when the program needs no split or cannot be split.
+
+    A main-source program with dozens of video inserts opened every decoder
+    in one ffmpeg: each 4K read holds ~230 MB of frames from launch, so a
+    74-clip film needed ~17 GB and the kernel killed the final on the 12 GiB
+    batch lane twice (job 144027, p6604, 7 Dec 2026). Rendering the picture
+    window by window bounds the decoders by what one window shows.
+
+    reads: [(a, b)] output spans of the video reads (inserts, video
+    overlays). blocked: [(a, b)] spans no cut may fall strictly inside
+    (graphics, fx, transitions, fades). Cuts land on reads' edges, snapped to
+    the frame grid, so no clip is split and every piece is whole frames.
+    """
+    fps = float(fps)
+    eps = 0.5 / fps
+
+    def snap(t):
+        return round(round(float(t) * fps) / fps, 6)
+
+    def inside(t, spans):
+        return any(a + eps < t < b - eps for a, b in spans)
+
+    end = snap(duration)
+    cands = sorted({snap(t) for a, b in reads for t in (a, b)
+                    if eps < snap(t) < end - eps})
+    cands = [t for t in cands if not inside(t, blocked)
+             and not inside(t, reads)] + [end]
+
+    def count(a, b):
+        return sum(1 for ra, rb in reads if ra < b - eps and rb > a + eps)
+
+    windows, start = [], 0.0
+    while start < end - eps:
+        ahead = [t for t in cands if t > start + eps]
+        fit = [t for t in ahead if count(start, t) <= max_reads]
+        cut = fit[-1] if fit else ahead[0]
+        windows.append((start, cut))
+        start = cut
+    return windows if len(windows) > 1 else None
+
+
+def fold_subframe_clips(inserts, fps):
+    """A canvas window's clips with every piece at least one frame long.
+
+    bounded_windows cuts on clip edges snapped to the frame grid, and clip
+    edges are rarely on the grid, so a window can open or close on a sliver
+    of the neighbouring clip (0.007 s of a 4K phone clip in p6604's window 7,
+    job 144133, 8 Dec 2026). A sliver under one frame decodes to no picture:
+    its source pass had nothing to encode (ffv1 "Could not open encoder
+    before EOF", exit 234) and the final failed three times. It also counted
+    as a ninth clip, sending the window down the slow clip-by-clip path.
+
+    The sliver's time goes to its neighbour in the same window: the first
+    clip's to the next clip's head, any other to the previous clip's tail.
+    The window keeps its length; at most one frame shows the neighbour."""
+    frame = 1.0 / float(fps)
+    out = [copy.deepcopy(x) for x in inserts or []]
+    i = 0
+    while len(out) > 1 and i < len(out):
+        d = float(out[i].get("duration_s") or 0.0)
+        if d >= frame - 1e-6:
+            i += 1
+            continue
+        out.pop(i)
+        if i == 0:
+            nxt = out[0]
+            ss = float(nxt.get("source_start_s") or 0.0)
+            shift = d * float(nxt.get("rate") or 1.0)
+            if not nxt.get("hold") and ss >= shift:
+                nxt["source_start_s"] = round(ss - shift, 6)
+            nxt["duration_s"] = round(float(nxt["duration_s"]) + d, 6)
+        else:
+            prev = out[i - 1]
+            prev["duration_s"] = round(float(prev["duration_s"]) + d, 6)
+    return out

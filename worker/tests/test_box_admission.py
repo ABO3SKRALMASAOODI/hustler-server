@@ -465,3 +465,23 @@ def test_add_box_registers_smoke_only_then_promotes_and_demotes(
         tool.with_box(today, "h1", "https://x.sslip.io", "smoke")
     with pytest.raises(SystemExit):               # one host, one id
         tool.with_box(smoke, "h3", "https://1-2-3-4.sslip.io", "smoke")
+
+
+@pytest.mark.parametrize("jtype,asked,granted", [
+    ("index", 35268.0, 35268.0),      # a 2.3-hour source's lease (#555)
+    ("index", 999999.0, 86460.0),
+    ("final", 35268.0, 21660.0)])
+def test_an_index_lease_may_follow_its_source_past_six_hours(adm, monkeypatch,
+                                                              jtype, asked, granted):
+    box = _box(adm, slots=[{"name": "b1", "lane": "batch", "port": 9201, "cpus": 4}])
+    seen = {}
+
+    def run_on_slot(slot, call_id, job, timeout_s):
+        seen["timeout_s"] = timeout_s
+        return 200, {"result": {"ok": True}, "job_completed": True}
+    monkeypatch.setattr(box, "_run_on_slot", run_on_slot)
+    code, _body = box.execute("batch", f"bx-{jtype}-p1-a", {
+        "job": {"id": 1, "type": jtype, "project_id": 1, "total_claims": 1,
+                "dispatcher_source": "v1"},
+        "launch_id": "launch-aaaa", "timeout_s": asked})
+    assert code == 200 and seen["timeout_s"] == granted
