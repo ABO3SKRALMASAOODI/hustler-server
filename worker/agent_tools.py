@@ -25657,6 +25657,23 @@ def _split_preexisting(ctx, row, lines, prefix):
 
 def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
                    report=False):
+    # EDIT-CORE gate W4 (p5590): black source picture the cut keeps (the
+    # upload's own black tail under the last spoken line) is held on its last
+    # lit frame, or cut when nothing is heard there, before any render reads
+    # the version; the result says what was repaired.
+    repaired = ""
+    if quality in ("draft", "approval") and (not report or complete or quality == "approval"):
+        import black_cover
+        repaired = black_cover.repair(ctx)
+    result = _render_preview(ctx, complete=complete, _wait_timeout_s=_wait_timeout_s,
+                             quality=quality, report=report)
+    if repaired and isinstance(result, str):
+        return repaired + result
+    return result
+
+
+def _render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
+                    report=False):
     if quality not in ("draft", "approval"):
         return "REJECTED: quality must be draft or approval."
     if not report or complete or quality == "approval":
