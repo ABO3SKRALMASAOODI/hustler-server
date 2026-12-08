@@ -24,12 +24,17 @@ def test_overlay_centisecond_boundary_survives_float_drift(duration, start, leng
     assert result.overlays[0].duration_s == length
 
 
-def test_overlay_real_overrun_still_raises():
+def test_overlay_real_overrun_ends_with_the_program():
+    # p6658: an overrun refused a whole batch 11 times; it is repaired now
     edl = {"keep": [[0, 1.22]], "overlays": [{
         "id": "edge", "asset_key": "originals/proof.mp4", "kind": "video",
         "start": 1, "duration_s": 0.24, "x": 0.5, "y": 0.5, "scale": 1,
     }]}
-    with pytest.raises(schemas.EDLValidationError, match="duration_s"):
+    out = schemas.validate_edl(edl, 1.22).model_dump()
+    assert out["overlays"][0]["duration_s"] == 0.22
+    # an overlay starting too close to the end still has no room to play
+    edl["overlays"][0]["start"] = 1.15
+    with pytest.raises(schemas.EDLValidationError):
         schemas.validate_edl(edl, 1.22)
 
 
