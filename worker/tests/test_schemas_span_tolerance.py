@@ -24,13 +24,33 @@ def test_overlay_centisecond_boundary_survives_float_drift(duration, start, leng
     assert result.overlays[0].duration_s == length
 
 
-def test_overlay_real_overrun_still_raises():
+def test_overlay_overrun_is_held_to_the_program_end():
+    # #2666: an overlay a sliver past the end was refused three times in a
+    # row and the request never landed. It is now held to the end instead.
     edl = {"keep": [[0, 1.22]], "overlays": [{
         "id": "edge", "asset_key": "originals/proof.mp4", "kind": "video",
         "start": 1, "duration_s": 0.24, "x": 0.5, "y": 0.5, "scale": 1,
     }]}
-    with pytest.raises(schemas.EDLValidationError, match="duration_s"):
-        schemas.validate_edl(edl, 1.22)
+    assert schemas.validate_edl(edl, 1.22).overlays[0].duration_s == 0.22
+
+
+def test_overlay_past_end_trims_its_keyframes():
+    edl = {"keep": [[0, 3.0]], "overlays": [{
+        "id": "o", "asset_key": "originals/proof.mp4", "kind": "image",
+        "start": 0, "duration_s": 3.02,
+        "scale": [{"t": 0, "v": 0.4}, {"t": 3.02, "v": 0.8}],
+    }]}
+    ov = schemas.validate_edl(edl, 3.0).overlays[0]
+    assert ov.duration_s == 3.0
+    assert max(k.t for k in ov.scale) <= 3.0
+
+
+def test_overlay_shorter_than_floor_is_held_for_the_floor():
+    edl = {"keep": [[0, 5.0]], "overlays": [{
+        "id": "o", "asset_key": "originals/proof.mp4", "kind": "image",
+        "start": 1, "duration_s": 0.05,
+    }]}
+    assert schemas.validate_edl(edl, 5.0).overlays[0].duration_s == 0.2
 
 
 def test_preview_check_has_room_for_many_windows():
