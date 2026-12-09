@@ -665,3 +665,35 @@ def test_a_verified_action_one_frame_short_of_the_next_picture_never_leaves_an_e
     for f in range(30, 91):
         assert _bases(l1, f), f                                    # a picture on every frame
     assert any(it["k"] == "card" and it["f"] == [30, 61] for it in l1["items"])
+
+
+def test_a_moving_head_fills_the_portrait_frame_and_the_crop_follows_it(tmp_path, quiet_engines, monkeypatch):
+    """Coherence round 4: a speaker who leans across his webcam frame was shown as a 16:9 window on dark for 19 s.
+    He fills the portrait frame; the compositor's seats follow his tracked head and keep the source's marks out."""
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    monkeypatch.setattr(film, "take_marks", lambda take, sup: [[.78, .86, .98, .98]])
+    samples = [[round(i * .1, 2), .25 + .3 * i / 70, .13, .47 + .3 * i / 70, .75] for i in range(71)]
+    head = dict(box=[.25, .13, .47, .75], eyes=[[.32, .4], [.40, .4]], samples=samples)
+    cuts = [dict(t0=0, t1=7, faces=[dict(box=head["box"], eyes=head["eyes"], score=1.)],
+                 spans=[dict(t0=0, t1=7, who="speaker", box=head, track=0)])]
+    pack = _sup(tmp_path, cuts)
+    script = dict(segments=[dict(say="speaker", pictures=[]) for _ in range(2)])
+    scene, beats = film.build(script, pack, "archive-reel", dict(coverage_final=True))
+    assert not any(it.get("source_frame") for it in scene["items"])
+    takes = [it for it in scene["items"] if it["k"] == "shot" and str(it.get("pic")).startswith(("main", "own:"))]
+    assert sum(it["f"][1] - it["f"][0] for it in takes) >= .9 * beats["dur_f"]
+    layout = scene["speaker_layout"]
+    assert all(m["marks"] == [[.78, .86, .98, .98]] and m["track"] for m in layout.values())
+
+
+def test_a_head_wider_than_the_portrait_crop_keeps_its_fitted_panel_only_there(tmp_path, quiet_engines, monkeypatch):
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    monkeypatch.setattr(film, "take_marks", lambda take, sup: [])
+    assert .30 * (1 + 2 * film.HEAD_MARGIN) > (1080 / 1920) / (1920 / 1080)
+    face = dict(box=[.35, .10, .65, .80], eyes=[[.45, .4], [.55, .4]], score=1.)
+    pack = _sup(tmp_path, [dict(t0=0, t1=7, faces=[face])])
+    script = dict(segments=[dict(say="speaker", pictures=[]) for _ in range(2)])
+    scene, _ = film.build(script, pack, "archive-reel", dict(coverage_final=True))
+    assert any(it.get("source_frame") for it in scene["items"])

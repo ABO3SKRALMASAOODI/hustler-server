@@ -90,6 +90,7 @@ TAKE_UP = 3.0            # the take may be pushed to the taste ceiling (TASTE 4.
 PUNCH_STEP = 1.3         # the punch-in is at least this much tighter than the medium, inside the take's own pixels
 TAKE_EASE = (0.12, 0.20)  # a motivated move on the take: 12-20% in or out
 TAKE_DRIFT = 0.01        # between moves the take keeps a slow push
+HEAD_MARGIN = 0.14       # a head is whole with this much of its own size each side (scene.motion.FACE_MARGIN)
 BREATH_F = 27            # the programme holds 0.9 s after the last word (the clip keeps 1 s): the end card joins after it
 BED = dict(lift=0, gamma=1.0, gain=0.34, sat=0.6, contrast=1, temp=0, tint=0)
 DIM = dict(lift=0, gamma=1.0, gain=0.46, sat=0.8, contrast=1, temp=0, tint=0)
@@ -686,6 +687,86 @@ def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None):
     return out
 
 
+MARK_ZONE = (0.22, 0.75)  # a source's own marks sit in its top or bottom band (a corner bug, a sponsor, a lower third)
+
+
+def take_marks(take, sup, n=16):
+    """Boxes [x0, y0, x1, y1] (picture fractions) of the source's own marks on the speaker's take: text lines that
+    hold their place through the whole take in its top or bottom band (a show's corner bug, a sponsor's 'presented by',
+    a burned-in lower third), measured by signal (footage.overlay's stroke-structure lines, seated across frames read
+    over the take, and placement_check's still marks). Nothing reads what they say. The compositor keeps the portrait
+    crop clear of them (scene.text_layout.clear_of_marks). Cached by the take's bytes; [] when it cannot be read."""
+    path = (take or {}).get("path")
+    if not path or not os.path.isfile(path):
+        return []
+    work = (sup or {}).get("work") or os.path.dirname(path)
+    try:
+        from placement_check import file_digest
+        cache = os.path.join(work, f"take-marks-{file_digest(path)[:16]}.json")
+        if os.path.isfile(cache):
+            with open(cache) as f:
+                return json.load(f)
+    except OSError:
+        cache = None
+    try:
+        from placement_check import _overlay, still_marks, STILL_SD
+        import cv2
+        import numpy as np
+        overlay = _overlay()
+        frames = overlay.frames(path, n=n)
+        if len(frames) < 4:
+            return []
+        lines = [overlay.lines(f)[1] for f in frames]
+        zone = lambda b: b[1] >= MARK_ZONE[1] or b[3] <= MARK_ZONE[0]
+        found = []
+        for i, boxes in enumerate(lines):
+            for b in boxes:
+                if not zone(b):
+                    continue
+                held = sum(1 for other in lines if any(overlay._iou(b, o) >= .5 for o in other))
+                if held >= max(3, .5 * len(lines)):
+                    found.append([float(v) for v in b])
+        g = np.stack([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32) for f in frames])
+        sd = g.std(0)
+        edges = np.stack([cv2.Canny(f, 80, 160) > 0 for f in g.astype(np.uint8)]).mean(0) > .5
+        found += [b for b in still_marks(sd < STILL_SD, edges, sd) if zone(b)]
+    except Exception:  # noqa: BLE001 - a take nobody could measure is framed on the face alone
+        return []
+    marks = []
+    for b in sorted(found):
+        b = [max(0., b[0] - .01), max(0., b[1] - .01), min(1., b[2] + .01), min(1., b[3] + .01)]
+        hit = next((m for m in marks if b[0] <= m[2] and m[0] <= b[2] and b[1] <= m[3] and m[1] <= b[3]), None)
+        if hit:
+            hit[:] = [min(hit[0], b[0]), min(hit[1], b[1]), max(hit[2], b[2]), max(hit[3], b[3])]
+        else:
+            marks.append(b)
+    marks = [[round(v, 4) for v in m] for m in marks]
+    if cache:
+        try:
+            with open(cache + ".part", "w") as f:
+                json.dump(marks, f)
+            os.replace(cache + ".part", cache)
+        except OSError:
+            pass
+    return marks
+
+
+def view_faces(view, pieces, meta, frame):
+    """The speaker's face on a source portrait (a frame of the take at view["t"]): the tracked head of the take piece
+    whose framing that portrait stands in for, at that moment, else that piece's face. face_meta rows, or []."""
+    piece = next((pc for pc in pieces if pc["f"][0] <= frame < pc["f"][1]), pieces[0] if pieces else None)
+    info = meta.get(piece["key"]) if piece else None
+    if not info or not info.get("faces"):
+        return []
+    track, t = info.get("track") or [], view.get("t")
+    if track and isinstance(t, (int, float)):
+        row = min(track, key=lambda r: abs(float(r[0]) - float(t)))
+        if abs(float(row[0]) - float(t)) <= 0.5:
+            x0, y0, x1, y1 = row[1:5]
+            return [[x0, y0, x1 - x0, y1 - y0]]
+    return [list(f) for f in info["faces"]]
+
+
 def medium_face_h(faces, ph, up=TAKE_UP):
     """The medium framing's face share for a take whose faces (face_meta rows) sit in a picture ph pixels tall: the
     references' medium (TAKE_FACE_H), widened when the take's pixels would leave the punch-in less than PUNCH_STEP
@@ -875,7 +956,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             t = (at - LEAD_F) / FPS
             for cut, shot in enumerate(tshots):
                 if shot["t0"] <= t < shot["t1"]:
-                    gesture_boxes.setdefault(cut, []).append(step["box"])
+                    gesture_boxes.setdefault(cut, []).append((at, step["box"]))
                     break
 
     # Bind source pictures to the very same spread word clock used by captions.
@@ -1239,8 +1320,10 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             else:
                 tail_frame = None
         layout_edges.extend(f for lo,hi,_ in speaker_views for f in (lo,hi))
+        # A measured gesture is framed whole around its own moment (a second either side), not for the whole camera shot.
+        gesture_edges = [g for boxes in gesture_boxes.values() for at, _ in boxes for g in (at - FPS, at + FPS)]
         edges = sorted({a, b, *(f for f in layout_edges if a < f < b), *[c for c in tcuts + joins + list(panel) if a+3 <= c <= b-3],
-                        *(f for span in stacks for f in span[:2] if a < f < b)})
+                        *(f for span in stacks for f in span[:2] if a < f < b), *(f for f in gesture_edges if a+3 <= f <= b-3)})
         for fa, fb in zip(edges, edges[1:]):
             k = sum(1 for c in tcuts if c <= (fa+fb)/2)
             t0, t1 = max(fa-LEAD_F,0)/FPS, min(max(fb-LEAD_F,1)/FPS,float(take["dur"]))
@@ -1313,21 +1396,19 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             stack = next((span for span in stacks if span[0] <= fa < span[1]), None)
             active_panel = stack or (panel if panel and panel[0] <= fa < panel[1] else None)
             info = meta[pieces[k]["key"]]
-            # A landscape single already in close-up cannot fit shoulders and gestures in
-            # the portrait cover. Keep the camera's own composition in a fitted live panel.
             cover = min(1., (W/H) / (info["pw"]/info["ph"]))
-            from scene.continuity import tracked_head_span
-            head = None if any(lo < fb and fa < hi for lo,hi in depth_spans) else tracked_head_span(info.get("track", []), t0, t1)
-            gestures = gesture_boxes.get(pieces[k]["cut"], [])
+            gestures = [box for at, box in gesture_boxes.get(pieces[k]["cut"], [])
+                        if min(fb, at + FPS) - max(fa, at - FPS) >= FPS // 2]
+            # The speaker fills the portrait frame: a head that moves is followed by the crop (the compositor's
+            # speaker seats follow the tracked head), never shown as a 16:9 window on dark (coherence round 4: 19 s of
+            # one letterboxed framing). The camera's own composition is kept in a fitted panel only where the portrait
+            # crop cannot hold it: a head wider than the crop itself, or a measured gesture at its own moment.
             if (cover < .65 and not active_panel and not any(not r.get("episode_excerpt") for r in reading.get("inserts", [])) and pieces[k]["who"] == "speaker" and
-                    (any(face[2] > .82*cover for face in info["faces"]) or (gestures and info["faces"]) or (head and head[1]-head[0] > cover))):
+                    (any(face[2]*(1+2*HEAD_MARGIN) > cover for face in info["faces"]) or (gestures and info["faces"]))):
                 from scene.motion import fit_panel
                 face = max(info["faces"], key=lambda f:f[2]*f[3])
                 width = min(1., max(cover, 2*face[2]))
                 centre = face[0]+face[2]/2
-                if head:
-                    width = max(width, head[1]-head[0])
-                    centre = sum(head)/2
                 left = max(0., min(1.-width, centre-width/2))
                 full = [min([left] + [g[0] for g in gestures]), 0.,
                         max([left+width] + [g[2] for g in gestures]), 1.]
@@ -1937,8 +2018,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                 en = (section_at(it["f"][0]) or {}).get("energy") or "brisk"
                 if en in ("strobe", "hold"):
                     groups.setdefault((en, it.get("pic") in take_keys), set()).add(it["id"])
-                    if any(a_ <= it["f"][0] < b_ for a_, b_ in mono_spans):
-                        it["look"] = "mono_silver"           # the section's black and white, before its framings are cut
+                    if any(a_ <= it["f"][0] < b_ for a_, b_ in mono_spans) and it.get("pic") not in take_keys:
+                        it["look"] = "mono_silver"           # the section's black and white (found pictures; the speaker stays in colour)
         for en, is_take in sorted(groups):
             ids = groups[(en, is_take)]
             try:
@@ -1974,6 +2055,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             rec = next((r for rows in list(pics.values()) + list(footage.values()) for r in rows if r["path"] == path), {})
             meta[key] = dict(faces=F.face_meta(rec))
     l1["speaker_layout"] = {pc["key"]: meta[pc["key"]] for pc in pieces if meta[pc["key"]]["faces"]}
+    marks = take_marks(take, sup)
+    for key in l1["speaker_layout"]:
+        l1["speaker_layout"][key] = dict(l1["speaker_layout"][key], marks=marks)
+    # A source portrait of the speaker (a frame of the take) is his face too: the captions keep off it and its crop
+    # keeps the source's marks out (round 4: the close-up still carried the caption across his mouth).
+    for lo, hi, view in speaker_views:
+        faces = view_faces(view, pieces, meta, lo)
+        if faces and any(it.get("pic") == view["key"] for it in l1["items"]):
+            l1["speaker_layout"][view["key"]] = dict(pw=int(view["w"]), ph=int(view["h"]), faces=faces,
+                                                     max_up=float(d.get("take_up", TAKE_UP)), marks=marks)
     # A name super on the interview follows both the audible turn and the visible
     # camera asset. The palette resolves actual picture spans after its other cuts.
     turns = script.get("speaking_turns") or d.get("claims") or []
