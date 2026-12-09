@@ -233,6 +233,37 @@ def script(ctx, ideas_out):
                 direction=f"{reg['name']}: {reg.get('look', '')} {s.get('brief') or ''}".strip(), idea=idea, spend=spend)
 
 
+def second_hearing(ctx, src):
+    """The window heard again by a different local recogniser (second_hearing.py): its timed words, [] when it
+    cannot be heard (the captions are then settled on the other witnesses)."""
+    from placement_check import file_digest
+    out = os.path.join(ctx.supply, f"hearing2-{file_digest(src)[:16]}.json")
+    if not os.path.isfile(out):
+        try:
+            chain.sh(ctx, [chain.PY, os.path.join(HERE, "second_hearing.py"), src, out], label=f"wf-hear2-{ctx.run_id}",
+                     heavy=True, timeout=1800)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            ctx.log(f"second hearing unavailable ({str(exc)[:200]}); captions settled on the other witnesses")
+            return []
+    with open(out) as f:
+        return json.load(f).get("words") or []
+
+
+def caption_truth(ctx, script, src, words, source_words):
+    """(words, report): the caption words settled (wf1_caption_truth) against a second hearing of the window, the
+    delivered film's captions on a remake (args delivered_captions) and the episode captions."""
+    import wf1_caption_truth
+    second = second_hearing(ctx, src)
+    delivered = list((ctx.args or {}).get("delivered_captions") or [])
+    new, report = wf1_caption_truth.settle(words, second, delivered, source_words, float(script["window"][0]), _llm(),
+                                           ctx.supply)
+    for change in report.get("changes") or []:
+        ctx.log(f"caption truth {change['kind']}: {change['was']!r} -> {change['now']!r}")
+    with open(os.path.join(ctx.supply, "caption_truth.json"), "w") as f:
+        json.dump(report, f, ensure_ascii=False, indent=1)
+    return new, report
+
+
 def supply(ctx, script):
     who = str((ctx.args or {}).get("identity") or (ctx.args or {}).get("source_title") or "")[:400].replace("\n", " ")
     import wf1_coverage, wf1_alignment
@@ -271,6 +302,9 @@ def supply(ctx, script):
     if not sents:
         raise RuntimeError("nothing was heard in the window")
     words = wf1_alignment.caption_words(idx, heard_run, float(script["window"][0]), script["close_line"])
+    # The window is heard a second time and the captions settled against it and the delivered film's own captions
+    # (coherence round 5: one hearing, cached or fresh, printed "optimization," for "organization" and raw text).
+    words, truth = caption_truth(ctx, script, src, words, heard_run)
     dur = float(idx["video"]["duration"])
     # The segment script and the word clock must describe the same restored speech.
     line_text = [" ".join(w["w"] for w in words if w["seg"] == i) for i in range(len(sents))]
@@ -323,7 +357,7 @@ def supply(ctx, script):
     else:
         primary_direction = wf1_context.direct(coverage, os.path.join(sup_dir, 'referent-research'), _llm())
     windows = coverage['windows']
-    pack = dict(sid=ctx.sid, words=wj, narration=src, ffmpeg=PX.FF, sounds={}, pictures={}, credits=[],
+    pack = dict(sid=ctx.sid, words=wj, narration=src, ffmpeg=PX.FF, sounds={}, pictures={}, credits=[], caption_truth=truth,
                 footage=[], title=script.get("title"), coverage=coverage,
                 referent_research=primary_direction["references"], research_spend=primary_direction["spend"])
     import wf1_documents
