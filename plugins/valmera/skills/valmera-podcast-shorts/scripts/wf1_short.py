@@ -312,6 +312,8 @@ def supply(ctx, script):
     # the voice runs the whole take: the breath the clip keeps after its last word is heard, not cut at the word
     json.dump(dict(voice="the take", duration=round(dur, 3) if words else dur, words=words), open(wj, "w"), ensure_ascii=False)
     spend = [dict(stage="supply",what="heard clip alignment",**idx["alignment"]["spend"])]
+    if isinstance(truth.get("spend"), dict):
+        spend.append(dict(truth["spend"], stage="supply", what="caption truth"))
     style = wf1_film.STYLES[script["style"]["id"]]
     # who speaks in each of the show's camera shots, by signal: the take frames the speaker, and the stretches the
     # show's camera holds a listener are pictures the director plans like any other

@@ -64,15 +64,59 @@ def test_raw_stretches_are_cased_and_punctuated_without_changing_a_letter():
     assert {c["kind"] for c in rep} == {"form"}
 
 
-def test_a_fix_with_the_second_hearings_words_takes_its_times():
+def test_a_fixed_word_keeps_its_own_time_wherever_the_second_hearing_put_it():
+    """Review, round 5 (#3): the second hearing's times were taken unbounded ("organization" at 2.8 s between words
+    at 1.6 and 1.9). A fix of the same count keeps the old times; a count change stays inside its span, in order."""
     words = _words("we have customers they give us feedback")
-    second = [dict(w="we", t0=0.0, t1=.28), dict(w="have", t0=.3, t1=.58), dict(w="customers.", t0=.6, t1=1.0),
-              dict(w="They", t0=1.1, t1=1.2), dict(w="give", t0=1.2, t1=1.4), dict(w="us", t0=1.4, t1=1.5),
-              dict(w="feedback.", t0=1.5, t1=2.0)]
+    second = [dict(w=w, t0=1.2 + i * .3, t1=1.45 + i * .3) for i, w in enumerate("we have customers. They give us feedback.".split())]
     words[3]["w"] = "day"
     qs = truth.merge(truth.disagreements(words, second))
     new, _ = truth.apply(words, qs, dict(fixes=[dict(q=0, text="They")]), second)
-    assert new[3]["w"] == "They" and (new[3]["start"], new[3]["end"]) == (1.1, 1.2)
+    assert new[3]["w"] == "They" and (new[3]["start"], new[3]["end"]) == (words[3]["start"], words[3]["end"])
+    new, _ = truth.apply(words, [dict(first=3, last=3)], dict(fixes=[dict(q=0, text="they, you know,")]), second)
+    assert [w["w"] for w in new][3:6] == ["they,", "you", "know,"]
+    assert words[3]["start"] <= new[3]["start"] and new[5]["end"] <= words[4]["start"] + 1e-6
+    assert all(a["start"] <= b["start"] for a, b in zip(new, new[1:]))
+
+
+def test_an_empty_second_hearing_asks_nothing_and_moves_no_word(tmp_path):
+    """Review, round 5 (#1): a second hearing that timed out made every word a question, and an answer of another
+    count spread every word over the film ("it." moved 1.5 s). An empty hearing is no witness; any count change keeps
+    every word that stays where it was."""
+    assert truth.disagreements(GHODSI_30, []) == []
+    llm = FakeLLM(dict(fixes=[], form=[]))
+    new, rep = truth.settle(GHODSI_30, [], [], [], 0.0, llm, str(tmp_path))
+    assert rep["questions"] == 0 and llm.calls[0]["questions"] == [] and new == GHODSI_30
+    words = _words("So it's somewhat easy up until it. And here we go")
+    new, _ = truth.apply(words, [dict(first=0, last=len(words) - 1)], dict(fixes=[dict(q=0, text="So, uh, it's somewhat easy up until it. And here we go")]))
+    kept = {w["w"]: (w["start"], w["end"]) for w in new}
+    assert kept["it."] == (words[6]["start"], words[6]["end"]) and kept["go"] == (words[-1]["start"], words[-1]["end"])
+    assert all(a["start"] <= b["start"] for a, b in zip(new, new[1:]))
+    gap = [dict(w=w, t0=t, t1=t + .2) for w, t in (("So", 0.0), ("go", 3.0))]
+    assert all(q["last"] - q["first"] < 3 or q.get("again_all") != [""] for q in truth.disagreements(words, gap))
+
+
+def test_a_form_across_a_fixed_word_keeps_the_fix():
+    """Review, round 5 (#2): a form on words 0-5 that started before a fix on word 3 won, and "optimization," stayed.
+    Fixes are made first; the form is laid on the fixed words by their letters."""
+    words = _words("hands it to engineering organization. optimization, engineering builds")
+    qs = [dict(first=5, last=5)]
+    answer = dict(fixes=[dict(q=0, text="organization,")],
+                  form=[dict(first=0, last=7, text="Hands it to engineering organization. optimization, Engineering builds")])
+    new, rep = truth.apply(words, qs, answer)
+    assert [w["w"] for w in new] == "Hands it to engineering organization. organization, Engineering builds".split()
+    assert [c["kind"] for c in rep] == ["fix", "form"]
+
+
+def test_a_model_answer_that_is_not_an_object_changes_nothing(tmp_path):
+    """Review, round 5 (#4): json_block can return a list; apply raised outside the try and stopped the supply."""
+    class Listy(FakeLLM):
+        @staticmethod
+        def json_block(text):
+            return ["fixes"]
+    new, rep = truth.settle(GHODSI_30, AGAIN_30, DELIVERED_30, [], 0.0, Listy({}), str(tmp_path))
+    assert new == GHODSI_30 and rep["changes"] == []
+    assert truth.apply(GHODSI_30, [], ["x"])[0] == GHODSI_30
 
 
 def test_an_unreachable_model_leaves_the_words_as_heard(tmp_path):

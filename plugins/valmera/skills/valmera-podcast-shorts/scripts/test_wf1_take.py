@@ -818,3 +818,51 @@ def test_the_take_is_framed_on_one_frames_head_not_the_box_round_everywhere_it_w
     face = scene["speaker_layout"]["main"]["faces"][0]
     assert abs(face[2] - .21) < .011 and abs((face[0] + face[2] / 2) - .53) < .02
     assert film.tracked_face([[0, 0, .4, .5, .2]], []) == [[0, 0, .4, .5, .2]]
+
+
+def test_a_dip_never_moves_the_slice_into_another_camera_shot(tmp_path):
+    """Review, round 5 (#6): with no clean stretch of full length the slice took the longest clean stretch anywhere in
+    the file, footage nobody had checked. It stays inside the camera shots the slice already shows."""
+    import shutil
+    import subprocess
+    import brand
+    ffmpeg = brand.FF if os.path.isfile(brand.FF) else shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("no ffmpeg")
+    clip = tmp_path / "two-shots.mp4"
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x8a8a8a:s=320x180:r=30:d=2",
+                    "-f", "lavfi", "-i", "color=c=0xe0e0e0:s=320x180:r=30:d=4", "-filter_complex",
+                    "[0:v]drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='between(t,1.0,1.3)'[a];[a][1:v]concat=n=2:v=1[v]",
+                    "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip)], check=True, timeout=60)
+    rec = film.clean_slice(dict(path=str(clip), src=[0.5, 1.8]), ffmpeg)
+    a, b = rec["src"]
+    assert rec.get("dip_moved") and b <= 2.0 + 1e-6 and (b <= 1.0 or a >= 1.3)     # the grey shot, never the bright one
+
+
+def test_the_quiet_stretch_needs_his_face_and_stays_in_the_shot():
+    """Review, round 5 (#5): frames with no face found (a slide, a wide without him) kept the last face box and read as
+    a still mouth, so the quiet stretch landed on something else. Only frames where his face is found are measured, a
+    stretch needs his face in most frames, and the move stays inside the slice's own shot."""
+    talking = [(round(i / 15, 3), 6.0) for i in range(1, 15)]
+    slide = [(round(i / 15, 3), None) for i in range(15, 30)]                         # a cutaway: no face
+    assert film.quiet_window(talking + slide, 0.4, 0.2) is None
+    listening = [(round(i / 15, 3), 0.5) for i in range(30, 45)]
+    rows = talking + slide + listening
+    assert film.quiet_window(rows, 0.4, 0.2) >= 1.9                                    # a quiet stretch, his face in most frames
+    assert film.quiet_window(rows, 0.4, 0.2, within=(0.0, 1.9)) is None                # but not past the shot's cut
+
+
+def test_mouth_motion_measures_nothing_where_no_face_is_found(tmp_path):
+    import shutil
+    import subprocess
+    import brand
+    ffmpeg = brand.FF if os.path.isfile(brand.FF) else shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("no ffmpeg")
+    clip = tmp_path / "slide.mp4"
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=2", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", str(clip)], check=True, timeout=60)
+    rows = film.mouth_motion(str(clip), ffmpeg, faces=[[.4, .3, .2, .4]])
+    assert rows and all(e is None for _, e in rows)
+    rec = dict(path=str(clip), src=[0.2, 0.8], name_super="Robin Dunbar", faces=[])
+    assert film.quiet_slice(rec, ffmpeg) is rec

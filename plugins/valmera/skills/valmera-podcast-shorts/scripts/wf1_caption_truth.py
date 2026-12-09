@@ -23,7 +23,7 @@ import hashlib
 import json
 import os
 
-CONTRACT = 2
+CONTRACT = 3
 CONTEXT_S = 2.5          # episode captions read either side of a question
 
 
@@ -40,6 +40,8 @@ def _ops(a, b):
 def disagreements(words, second):
     """Spans of the caption words where the second hearing heard something else: [{first, last, heard, again,
     again_ids, t}]. An insertion in the second hearing is asked on the caption words either side of it."""
+    if not second:
+        return []                          # nothing heard the second time is no witness (a hearing that failed or timed out)
     a = [norm(w["w"]) for w in words]
     b = [norm(w["w"]) for w in second]
     out = []
@@ -54,6 +56,8 @@ def disagreements(words, second):
         again = [w for w in second[j1:j2]]
         if again and (float(again[0]["t0"]) > t1 + 1.5 or float(again[-1]["t1"]) < t0 - 1.5):
             continue                       # an alignment across far-apart times is not the same passage
+        if not again and i2 - i1 > 2:
+            continue                       # a stretch the second recogniser heard nothing of is its gap, not a witness
         out.append(dict(first=i1, last=i2 - 1, t=[round(t0, 2), round(t1, 2)],
                         heard=" ".join(w["w"] for w in words[i1:i2]),
                         again=" ".join(w["w"] for w in again), again_ids=[j1, j2]))
@@ -181,57 +185,136 @@ def ask(words, questions, offset, source_words, llm, model=None):
                          episode_captions=episode))
     evidence = dict(caption_words=[dict(id=i, w=w["w"]) for i, w in enumerate(words)], questions=near)
     text, use = llm.ask(SYSTEM, json.dumps(evidence, ensure_ascii=False), model=model, effort="low", max_tokens=4000)
-    return llm.json_block(text) or {}, use
+    answer = llm.json_block(text)
+    return (answer if isinstance(answer, dict) else {}), use
+
+
+def _spread(lo, hi, n):
+    """n even slots over [lo, hi] (a word is never shorter than 0.02 s)."""
+    step = max((hi - lo) / max(n, 1), 0.02)
+    return [(lo + k * step, lo + (k + 1) * step) for k in range(n)]
+
+
+def retime(old, toks, before=None, after=None):
+    """Timed words for tokens that replace the timed words `old`: every token that is one of the old words (same
+    letters, in order) keeps that word's own time and sentence; the others share the time between their timed
+    neighbours inside the span (a word with no room of its own splits its neighbour's). Never outside the span,
+    never out of order (review, round 5: a count change spread words over the whole film)."""
+    if not toks:
+        return []
+    if len(toks) == len(old):
+        return [dict(w=t, start=w["start"], end=w["end"], seg=w.get("seg")) for t, w in zip(toks, old)]
+    out = [None] * len(toks)
+    for tag, i1, i2, j1, j2 in _ops([norm(w["w"]) for w in old], [norm(t) for t in toks]):
+        if tag == "equal":
+            for k in range(i2 - i1):
+                w = old[i1 + k]
+                out[j1 + k] = dict(w=toks[j1 + k], start=w["start"], end=w["end"], seg=w.get("seg"))
+        elif j2 > j1 and i2 > i1:                    # replaced words share the replaced words' time
+            lo, hi = float(old[i1]["start"]), float(old[i2 - 1]["end"])
+            for k, (a, b) in enumerate(_spread(lo, hi, j2 - j1)):
+                out[j1 + k] = dict(w=toks[j1 + k], start=round(a, 3), end=round(b, 3), seg=old[i1].get("seg"))
+    for k in range(len(toks)):                        # inserted words: the room between their timed neighbours
+        if out[k] is not None:
+            continue
+        j = k
+        while j < len(toks) and out[j] is None:
+            j += 1
+        prev = out[k - 1] if k else before
+        nxt = out[j] if j < len(toks) else after
+        lo = float(prev["end"]) if prev else float(old[0]["start"])
+        hi = float(nxt["start"]) if nxt else float(old[-1]["end"])
+        seg = (prev or nxt or old[0]).get("seg")
+        if hi - lo < 0.04 * (j - k) and prev is not None and k:
+            lo = (float(prev["start"]) + float(prev["end"])) / 2           # no room: the neighbour shares its own
+            out[k - 1] = dict(out[k - 1], end=round(lo, 3))
+            hi = max(hi, float(prev["end"]))
+        for q, (a, b) in zip(range(k, j), _spread(lo, max(hi, lo + 0.02 * (j - k)), j - k)):
+            out[q] = dict(w=toks[q], start=round(a, 3), end=round(b, 3), seg=seg)
+    for w in out:
+        w["end"] = round(max(float(w["end"]), float(w["start"]) + .02), 3)
+    return out
+
+
+def _form(words, a, b, toks):
+    """The words a..b printed as the form answer's tokens where they are the same letters: token by token, or a run
+    joined or split with the same letters (10 -12 -> 10-12); words the answer does not match keep their print."""
+    span = words[a:b + 1]
+    out = []
+    for tag, i1, i2, j1, j2 in _ops([norm(w["w"]) for w in span], [norm(t) for t in toks]):
+        if tag == "equal":
+            out.extend(dict(span[i1 + k], w=toks[j1 + k]) for k in range(i2 - i1))
+        elif tag == "replace" and norm("".join(w["w"] for w in span[i1:i2])) == norm("".join(toks[j1:j2])):
+            lo, hi = float(span[i1]["start"]), float(span[i2 - 1]["end"])
+            out.extend(dict(w=t, start=round(x, 3), end=round(y, 3), seg=span[i1].get("seg"))
+                       for t, (x, y) in zip(toks[j1:j2], _spread(lo, hi, j2 - j1)))
+        else:
+            out.extend(dict(w) for w in span[i1:i2])
+    return out
 
 
 def apply(words, questions, answer, second=()):
-    """New caption words from the answer, and a report of each change. Pure: no model, no files."""
-    edits = []
+    """New caption words from the answer, and a report of each change. Pure: no model, no files. Word fixes are made
+    first; the form answers (case and punctuation) are then laid on the fixed words, matched by their letters, so a
+    form that spans a fixed word never undoes the fix (review, round 5)."""
+    if not isinstance(answer, dict):
+        answer = {}
+    fixes = []
     for fix in answer.get("fixes") or []:
         if not isinstance(fix, dict) or type(fix.get("q")) is not int or not 0 <= fix["q"] < len(questions):
             continue
         if not isinstance(fix.get("text"), str):
             continue
         q = questions[fix["q"]]
-        edits.append(("fix", q["first"], q["last"], fix["text"].split(), q))
+        fixes.append((q["first"], q["last"], fix["text"].split(), q))
+    fixes.sort(key=lambda e: e[0])
+    out, report, i = [], [], 0
+    where = {}                                        # old id -> new id of a word no fix changed
+    for a, b, toks, q in fixes:
+        if a < i or not (0 <= a <= b < len(words)):
+            continue
+        for k in range(i, a):
+            where[k] = len(out)
+            out.append(dict(words[k]))
+        old = words[a:b + 1]
+        out.extend(retime(old, toks, before=out[-1] if out else None, after=words[b + 1] if b + 1 < len(words) else None))
+        report.append(dict(kind="fix", ids=[a, b], was=" ".join(w["w"] for w in old), now=" ".join(toks),
+                           evidence={k: q.get(k) for k in ("again_all", "delivered_all") if q.get(k)}))
+        i = b + 1
+    for k in range(i, len(words)):
+        where[k] = len(out)
+        out.append(dict(words[k]))
+    forms = []
     for form in answer.get("form") or []:
         if not isinstance(form, dict) or not all(type(form.get(k)) is int for k in ("first", "last")):
             continue
         a, b, text = form["first"], form["last"], form.get("text")
         if not (0 <= a <= b < len(words)) or not isinstance(text, str) or not text.split():
             continue
-        if norm("".join(w["w"] for w in words[a:b + 1])) != norm(text):
-            continue                      # a form answer keeps the same letters; other words are a fix's to change
-        edits.append(("form", a, b, text.split(), None))
-    edits.sort(key=lambda e: (e[1], e[0] != "fix"))
-    out, report, i = [], [], 0
-    for kind, a, b, toks, q in edits:
-        if a < i:
-            continue                      # overlaps an edit already made (a fix wins over a form on the same words)
-        out.extend(dict(w) for w in words[i:a])
-        old = words[a:b + 1]
-        t0, t1, seg = float(old[0]["start"]), float(old[-1]["end"]), old[0]["seg"]
-        timed = None
-        if kind == "fix" and q and q.get("again_ids"):
-            j1, j2 = q["again_ids"]
-            again = list(second[j1:j2])
-            if again and [norm(w["w"]) for w in again] == [norm(t) for t in toks]:
-                timed = [(float(w["t0"]), float(w["t1"])) for w in again]
-        if timed is None and len(toks) == len(old):
-            timed = [(float(w["start"]), float(w["end"])) for w in old]
-        if timed is None:
-            n = max(len(toks), 1)
-            step = (t1 - t0) / n
-            timed = [(t0 + k * step, t0 + (k + 1) * step) for k in range(len(toks))]
-        for k, (tok, (s, e)) in enumerate(zip(toks, timed)):
-            # each word keeps the sentence it is spoken in: its own when the count holds, else the one under its time
-            own = old[k] if len(toks) == len(old) else min(old, key=lambda w: abs((float(w["start"]) + float(w["end"])) / 2 - (s + e) / 2))
-            out.append(dict(w=tok, start=round(s, 3), end=round(max(e, s + .02), 3), seg=own.get("seg", seg)))
-        report.append(dict(kind=kind, ids=[a, b], was=" ".join(w["w"] for w in old), now=" ".join(toks),
-                           **({"evidence": {k: q.get(k) for k in ("again_all", "delivered_all") if q.get(k)}} if q else {})))
-        i = b + 1
-    out.extend(dict(w) for w in words[i:])
-    return out, report
+        # the form's span on the fixed words: from the first to the last of its words that are still there
+        kept = [where[k] for k in range(a, b + 1) if k in where]
+        if not kept:
+            continue
+        lo = min(kept)
+        hi = max(kept)
+        if b + 1 < len(words) and (b + 1) in where:
+            hi = max(hi, where[b + 1] - 1)
+        if a - 1 >= 0 and (a - 1) in where:
+            lo = min(lo, where[a - 1] + 1)
+        forms.append((lo, hi, text.split()))
+    final, j = [], 0
+    for lo, hi, toks in sorted(forms):
+        if lo < j:
+            continue
+        final.extend(out[j:lo])
+        shaped = _form(out, lo, hi, toks)
+        was, now = " ".join(w["w"] for w in out[lo:hi + 1]), " ".join(w["w"] for w in shaped)
+        if was != now:
+            report.append(dict(kind="form", ids=[lo, hi], was=was, now=now))
+        final.extend(shaped)
+        j = hi + 1
+    final.extend(out[j:])
+    return final, report
 
 
 def settle(words, second, delivered, source_words, offset, llm, cache_dir, model=None):
@@ -245,6 +328,7 @@ def settle(words, second, delivered, source_words, offset, llm, cache_dir, model
     if os.path.isfile(path):
         with open(path) as f:
             answer = json.load(f).get("answer")
+        answer = answer if isinstance(answer, dict) else {}
     if answer is None:
         try:
             answer, spend = ask(words, questions, offset, source_words, llm, model=model)
