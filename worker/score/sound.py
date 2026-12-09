@@ -923,6 +923,8 @@ def tier_of(e, part, ladder=None):
     ladder), never what anyone called it."""
     if part in ("hook", "payoff", "close"):
         return "hero"
+    if e.get("story_beat"):
+        return "accent"                          # a story's setback, turn or payoff landing (plan_sounds' beat pass)
     k = e["kind"]
     if k in ("counter", "burst"):
         return "tick"
@@ -1174,6 +1176,27 @@ def plan_sounds(events, ctx):
             if near and min(near, key=lambda b: abs(int(b["f"]) - e["f"])).get("energy") == "hold":
                 e["soft"] = True
     turn_t = turn["f"] / fps if turn is not None else None
+    # The story's own beats that the workflow names on its plan (scene sound_beats: the setback, the turn, the payoff,
+    # a model's reading of the script): the landing nearest each, inside the turn's reach, sounds as an accent of the
+    # film after the heroes and before the sections fill, so a story's turning points are never left dry while its
+    # amount is spent elsewhere (coherence round 4: the Walkman's setback and turn carried no sound at all).
+    beat_events = []
+    if screen:
+        heroes_at = [x for x in (hook, turn, close) if x is not None]
+        for b in ctx.get("beats") or []:
+            if not isinstance(b, dict) or b.get("role") not in STORY_BEAT_ROLES or not isinstance(b.get("f"), (int, float)):
+                continue
+            bf = int(b["f"])
+            if any(abs(x["f"] - bf) <= SCR.TURN_REACH_S * fps for x in heroes_at + beat_events):
+                continue                                   # a hero (or an earlier beat) already sounds this moment
+            near = [e for e in lands if abs(e["f"] - bf) <= SCR.TURN_REACH_S * fps
+                    and not any(e is x for x in heroes_at + beat_events)
+                    and (close_t is None or e["f"] / fps <= close_t)]
+            if near:
+                e = min(near, key=lambda e: (abs(e["f"] - bf), KIND_RANK.get(e["kind"], 9)))
+                e["story_beat"] = b["role"]
+                beat_events.append(e)
+        report["story_beats"] = [dict(f=e["f"], role=e["story_beat"], kind=e["kind"]) for e in beat_events]
     cands = sorted(cands, key=lambda e: e["f"])
     ladder = tiers_for([e for e in cands if not any(e is x for x in (hook, turn, close))])
     open_s = opening_end(dur_s)
@@ -1198,7 +1221,7 @@ def plan_sounds(events, ctx):
     in_lay = {}
     quota = {"on": True}
     pool = {}
-    structural = [e for e in (hook, turn, close) if e is not None]
+    structural = [e for e in (hook, turn, close) if e is not None] + beat_events
     for e in cands:
         if not any(e is x for x in structural):
             pool.setdefault(bin_of(e["f"] / fps), []).append(e)
@@ -1482,6 +1505,10 @@ def plan_sounds(events, ctx):
             attempt(e, "plain")                  # the Director wrote that landing: this event is one more moment of the film
             continue
         attempt(e, part)
+    quota["on"] = False                          # the story's beats land whatever their section's share
+    for e in beat_events:
+        attempt(e, "plain")
+    quota["on"] = True
     # Then the sections: always the part of the film furthest under its share, and inside it the stretch furthest under
     # its own, is given its next best event, until every part holds its share or has nothing left that can sound.
     while True:
@@ -2238,6 +2265,10 @@ def _asked(asks):
     return False
 
 
+# The story beats a workflow names (scene sound_beats) whose landing sounds as an accent (plan_sounds, screen placement)
+STORY_BEAT_ROLES = ("setback", "low", "turn", "payoff")
+
+
 # Auditioned neutral masters from the workflow reference set. Each file is a single
 # gesture. The director reads the actual moment and selects its shape.
 STORY_SOUNDS = {"air": "mx_whoosh_1462", "rise": "mx_riser_1492", "sub": "mx_impact_2299",
@@ -2443,9 +2474,16 @@ def design(l1, work=None, index=None, perc=None, asks=None, src=None, supply=Non
             return VOICE_LUFS
         lv = 20 * math.log10(float(np.sqrt((seg ** 2).mean())) + 1e-9) + 3.0 - 0.691 + shift
         return max(min(lv + NO_VOICE_LIFT, VOICE_LUFS + 6), VOICE_LUFS - 10)
+    directed = None
     if "story_cues" in l1 and l1.get("picture_bound_sound"):
+        # The Director's bound accents (at most two) are the film's own gestures. They were the whole design of a
+        # workflow film (22 Nov), so a film whose Director gave none (its model unavailable, a signal score, a cue no
+        # picture survived) went out with no sound at all (coherence round 4: the Walkman and Ghodsi 01, 0 of 38
+        # allowed). They now take their place first, and the film's own picture events (new pictures landing, cards,
+        # figures, the story's turn and payoff) are sounded around them by the same placement every film uses.
         cues, bindings = composed_accents(l1)
-        return story_accents(cues, [], voice, fps, bindings)
+        directed = story_accents(cues, [], voice, fps, bindings)
+        existing = list(existing) + list(directed[0])
     events = l1_events(l1, _kshots(perc, index))
     screen = SCR.on(supply)
     if screen:                               # how each picture arrives: its travel, speed, slam, a photograph, a page
@@ -2456,18 +2494,29 @@ def design(l1, work=None, index=None, perc=None, asks=None, src=None, supply=Non
     # the song's last hit goes)
     close_s, _by = close_time([e["f"] / fps for e in l1_events(l1)], [(a, b) for a, b in (words or []) if a < D / fps], D / fps, bed)
     ctx = {"fps": fps, "dur_f": D, "existing": existing, "speech": speech, "voice": voice, "voice_shift_db": shift,
-           "words": words or [], "bed": bed, "ref_at": ref_at, "np10": (supply or {}).get("np10"), "own_tiers": bool(own_tiers),
+           "words": words or [], "bed": bed, "ref_at": ref_at, "np10": (supply or {}).get("np10"),
+           "own_tiers": bool(own_tiers) or directed is not None,
            "turn_f": int(round(float(turn_s) * fps)) if turn_s is not None else None, "close_s": close_s,
            "delivery_tail_s": float((supply or {}).get("delivery_tail_s", 0.0)),
            "tick_10s": (supply or {}).get("tick_10s"), "screen": screen, "beats": l1.get("sound_beats") if screen else None,
            "seed": film_seed(l1.get("sid"), l1.get("seed"), D, [e.get("src") for e in (l1.get("spine") or [])][:64],
                              sorted(str((a or {}).get("path")) for a in (l1.get("assets") or {}).values())[:64])}
-    if "story_cues" in l1:
+    if "story_cues" in l1 and directed is None:
         return story_accents(l1["story_cues"], events + list(l1.get("story_landings") or []), voice, fps)
     sounds, report = plan_sounds(events, ctx)
     if screen:                               # the ceilings: no 2-8 kHz spike, never louder than LEVEL_TOP over the voice
         sounds = SCR.restrain(sounds, voice, AR, shift, library(), report, fps=fps, sample=_full_band, srate=SR)
         report.setdefault("screen", {})["placement"] = "screen"
+    if directed is not None:
+        drep = directed[1]
+        report["placement"] = "director+picture"
+        report["directed"] = dict(placed=drep.get("placed") or [], sounds=len(directed[0]))
+        # the Director's accents stay the film's placed moments (the music swells into them, a check reads their
+        # picture partner), beside the hero and accent landings this pass placed
+        report["placed"] = sorted(list(drep.get("placed") or []) + list(report.get("placed") or []), key=lambda p: float(p.get("t", 0.0)))
+        report["gestures"] = len(sounds)
+        if "picture_bindings" in drep:
+            report["picture_bindings"] = drep["picture_bindings"]
     if (index or {}).get("first_film"):
         import first_film_sound
         sounds, proof = first_film_sound.level(sounds, voice, fps, shift, speaks=bool(speaks))

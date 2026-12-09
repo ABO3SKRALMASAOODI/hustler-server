@@ -371,6 +371,8 @@ def carries(plan, wants_drop, arc=False):
         c += 2.0
     c += 1.5 * int(plan.get("intro_bars") or 0) + 0.75 * int(plan.get("low_bars") or 0)
     c += 6.0 * float(plan.get("voiced_under_voice") or 0.0)
+    if plan.get("lift_at") is not None and plan.get("lift_is") != "entrance":
+        c += 1.0                                         # the story's turn lands on no entrance of this song
     m = plan.get("arc") or {}
     if arc and m:
         c += 1.5 * int(m.get("repeats") or 0) + 1.0 * int(m.get("peak_before_turn") or 0)
@@ -638,6 +640,10 @@ def score(l1, work, film=None, out=None, kind="stories", song=None, vocals=None,
     payoff_s = authored.get("payoff") if payoff_s is None else payoff_s
     marks_in = {"turn_s": turn_s, "payoff_s": payoff_s, **authored}
     turn_drop = bool(turn_drop)
+    if authored.get("turn") is not None and authored.get("payoff") is not None:
+        # a narrated story names its turn: the song enters on it (score.music: the scene's sections, thinning under the
+        # setback), and a payoff left no phrase after it still drops on the turn, never a flat bed
+        turn_drop = True
     mood, arc, tone = "", None, None
     if call is not None:
         got = story_marks(lines, dur, call, brief=brief)
