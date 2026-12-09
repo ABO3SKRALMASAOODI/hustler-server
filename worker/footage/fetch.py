@@ -202,19 +202,42 @@ WAYBACK = "https://web.archive.org/web/2/"      # the Wayback Machine's newest c
 
 
 def _descendants(pid):
+    """Every process pid started, without depending on pgrep (the worker image has none): /proc on Linux, else pgrep,
+    else none found (the process itself is still killed)."""
+    import glob
+    kids = {}
+    if os.path.isdir("/proc/self"):
+        for stat in glob.glob("/proc/[0-9]*/stat"):
+            try:
+                with open(stat) as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+                kids.setdefault(int(fields[1]), []).append(int(stat.split("/")[2]))
+            except (OSError, ValueError, IndexError):
+                continue
     out, todo = [], [pid]
     while todo:
-        kids = subprocess.run(["pgrep", "-P", str(todo.pop())], capture_output=True, text=True).stdout.split()
-        for k in kids:
-            out.append(int(k))
-            todo.append(int(k))
+        p = todo.pop()
+        if kids or os.path.isdir("/proc/self"):
+            found = kids.get(p, [])
+        else:
+            try:
+                found = [int(k) for k in subprocess.run(["pgrep", "-P", str(p)], capture_output=True, text=True,
+                                                         timeout=10).stdout.split()]
+            except (OSError, subprocess.SubprocessError, ValueError):
+                found = []
+        out += found
+        todo += found
     return out
 
 
 def kill_tree(pid):
     """The process and everything it started (gathered first, so none is re-parented before it is killed)."""
     import signal
-    for p in [pid] + _descendants(pid):
+    try:
+        tree = [pid] + _descendants(pid)
+    except Exception:  # noqa: BLE001 never raise from a cleanup: the process itself is still killed
+        tree = [pid]
+    for p in tree:
         try:
             os.kill(p, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):

@@ -173,30 +173,43 @@ def speaker_seats(scene, metadata):
     return seats
 
 
+EASE_C = 0.012       # how far the crop's centre may travel in one frame while it clears a mark (picture fraction)
+EASE_W = 0.006       # and how much its width may change
+
+
+def _padded(head):
+    """The head with keep_whole's hair above and chin below (FACE_MARGIN): a crop edge drawn in to clear a mark never
+    slices the top of the head or the chin. Sideways the detector's box stands, so a bug beside the head can still be
+    cleared."""
+    from .motion import FACE_MARGIN
+    x, y, r, b = head
+    fh = b - y
+    return (x, max(y - fh * (FACE_MARGIN + 0.18), 0.0), r, min(b + fh * FACE_MARGIN, 1.0))
+
+
 def clear_shot_of_marks(cam, crops, heads, marks):
-    """The source's marks cleared once per shot, not frame by frame (round 5 review: choosing per frame between a
-    sideways move and a tighter crop jumped the crop 0.13 of the source width and zoomed 11% inside one frame as the
-    head drifted). The frame that needs the largest change decides it: that change (a shift and a width) is applied to
-    every frame's following crop, each frame keeping the head whole."""
-    cleared = [clear_of_marks(cam, c, hd, marks) for c, hd in zip(crops, heads)]
-    def change(c, k):
-        return abs(k[0] - c[0]) + abs(k[1] - c[1]) + abs((k[2] - k[0]) - (c[2] - c[0]))
-    worst = max(range(len(crops)), key=lambda i: change(crops[i], cleared[i]), default=None)
-    if worst is None or change(crops[worst], cleared[worst]) < 1e-6:
-        return crops
-    c, k = crops[worst], cleared[worst]
-    dcx, dcy = (k[0] + k[2] - c[0] - c[2]) / 2, (k[1] + k[3] - c[1] - c[3]) / 2
-    scale = (k[2] - k[0]) / max(c[2] - c[0], 1e-6)
-    out = []
-    for c, (x, y, r, bottom) in zip(crops, heads):
-        w = (c[2] - c[0]) * scale
-        rect = cam.rect((c[0] + c[2]) / 2 + dcx, (c[1] + c[3]) / 2 + dcy, w)
-        hx, hy = (x + r) / 2, (y + bottom) / 2
-        if not (rect[0] < hx < rect[2] and rect[1] < hy < rect[3]):
-            rect = cam.rect(hx, hy, w)
-        if not (rect[0] <= x and r <= rect[2] and rect[1] <= y and bottom <= rect[3]):
-            rect = cam.keep_whole(rect, [(x, y, r - x, bottom - y)])     # only a cut head moves it back
-        out.append(rect)
+    """The source's marks cleared frame by frame, and the camera eased between those framings (round 5 review: a
+    choice made per frame between a sideways move and a tighter crop jumped 0.13 wide and zoomed 11% inside one frame;
+    one change for the whole shot let marks back into other frames). Each frame's target keeps the head whole and the
+    marks out; the crop travels toward it at most EASE_C / EASE_W a frame, and jumps to it only when easing would cut
+    the head."""
+    targets = [clear_of_marks(cam, c, _padded(hd), marks) for c, hd in zip(crops, heads)]
+    out, prev = [], None
+    for t, hd in zip(targets, heads):
+        if prev is None:
+            cur = t
+        else:
+            def toward(a, b, lim):
+                return a + max(-lim, min(lim, b - a))
+            cx = toward((prev[0] + prev[2]) / 2, (t[0] + t[2]) / 2, EASE_C)
+            cy = toward((prev[1] + prev[3]) / 2, (t[1] + t[3]) / 2, EASE_C)
+            w = toward(prev[2] - prev[0], t[2] - t[0], EASE_W)
+            cur = cam.rect(cx, cy, w)
+            x, y, r, b = hd
+            if not (cur[0] <= x and r <= cur[2] and cur[1] <= y and b <= cur[3]):
+                cur = t                                 # the head first
+        out.append(cur)
+        prev = cur
     return out
 
 

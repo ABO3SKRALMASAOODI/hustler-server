@@ -374,7 +374,7 @@ def start_of_sentence(words, i, back=14):
     """The index of the first word of the sentence word i is in (the word after the last sentence end before it), at
     most `back` words back; i itself when no sentence end is heard in that stretch."""
     for k in range(i - 1, max(-1, i - back - 1), -1):
-        if str(words[k]["w"]).rstrip().endswith((".", "?", "!")):
+        if _ends(words[k], (".", "?", "!")):
             return k + 1
     return i
 
@@ -498,20 +498,24 @@ def find_voices(lines, subjects, sources, anchors, out_dir, W, H, stream_of=None
             else:
                 verdict, fu = story_fit(say_of.get(g["after"]), say_of.get(g["after"] + 1), g["person"],
                                         " ".join(w["w"] for w in words[i:j]), before, frames)
-                outage = bool(verdict.get("unjudged"))
+                outage = bool(verdict.get("unjudged")) and not fu     # no answer at all; a paid but unreadable one is not an outage
             usd += fu
             if verdict.get("continues") and verdict.get("starts_mid_thought"):
                 # repaired, not refused: the passage runs back to its sentence's start, inside the length band
                 a = start_of_sentence(words, i)
-                top = REPAIR_MAX_S if repair else MAX_S
-                if a < i and words[j - 1]["end"] - words[a]["start"] <= top:
+                if repair:
+                    own_b = own_line(say_of.get(g["after"]), " ".join(w["w"] for w in words[a:j]))
+                    band = OWN_MAX_S if own_b >= OWN_SHARE else REPAIR_MAX_S
+                else:
+                    band = MAX_S
+                if a < i and words[j - 1]["end"] - words[a]["start"] + PAD_IN + PAD_OUT <= band:
                     i = a
                     t0, t1 = edges(words, i, j)
                     verdict = dict(verdict, starts_mid_thought=False, repaired="ran back to its sentence's start")
                     log(f"voices: {s['key']} ran back to its sentence's start, now {t0:.1f}-{t1:.1f}s")
             cands.append(dict(g=g, s=s, words=words, i=i, j=j, share=share, t0=t0, t1=t1, fixed=fixed, fit=verdict))
-            if len({c["g"]["after"] for c in cands if fit_rank(c["fit"])[0] == 2}) >= most:
-                break                                          # enough passages that continue the chain: no more hearing
+            if repair and len({c["g"]["after"] for c in cands if fit_rank(c["fit"])[0] == 2}) >= most:
+                break        # enough passages that continue the chain (repair keeps every one past the face step): no more hearing
         cands.sort(key=lambda c: fit_rank(c["fit"]), reverse=True)
         for c in cands:
             g, s, words, i, j, share, t0, t1, fixed, verdict = (c[k] for k in ("g", "s", "words", "i", "j", "share", "t0", "t1", "fixed", "fit"))

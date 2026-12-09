@@ -2514,7 +2514,7 @@ def design(l1, work=None, index=None, perc=None, asks=None, src=None, supply=Non
         report.setdefault("screen", {})["placement"] = "screen"
     if directed is not None:
         drep = directed[1]
-        report["placement"] = "director+picture"
+        report["placement"] = "director only" if report.get("placement") == "director only" else "director+picture"
         report["directed"] = dict(placed=drep.get("placed") or [], sounds=len(directed[0]))
         # the Director's accents stay the film's placed moments (the music swells into them, a check reads their
         # picture partner), beside the hero and accent landings this pass placed
