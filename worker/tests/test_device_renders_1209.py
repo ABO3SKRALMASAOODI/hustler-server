@@ -275,3 +275,12 @@ def test_grid_tiles_never_outnumber_its_pictures_and_it_stands_full_within_a_sec
     tiles = [i for i in got["items"] if str(i["id"]).startswith("gr.t")]
     assert len(tiles) == 2 and {t["pic"] for t in tiles} == {"p0", "p1"}   # a 2x3 asked with two pictures: two tiles
     assert max(t["f"][0] for t in tiles) - 40 <= FPS                          # all landed within a second
+
+
+def test_many_sampled_frames_are_read_in_parts(tmp_path):
+    import numpy as np
+    from scene.palette import verify as V
+    frames = [np.full((96, 54, 3), (i * 2) % 250, np.uint8) for i in range(150)]
+    film = _film(str(tmp_path / "long.mp4"), frames)
+    got = V.sample_frames(film, list(range(0, 150, 1)), w=54, h=96)
+    assert len(got) == 150 and abs(float(got[100].mean()) - 200) < 6

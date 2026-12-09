@@ -33,6 +33,7 @@ CONTRAST_MIN = 1.5      # a word's ink against its ground, WCAG ratio, under whi
 BLUE_SKIN = 0.25        # share of a face's skin in cyan-blue hues (150-290 degrees) that reads as a broken grade
 GREY_SKIN = 0.035       # a face's mean chroma under which it is grey
 SAMPLE_W, SAMPLE_H = 540, 960
+SELECT_CHUNK = 24       # frames picked in one decode
 NEG_FAMILY = ("neg", "neg_hold", "neg_world", "neg_split", "flip", "tear", "invert")
 # surfaces that recolour every face by design: the face's hue is theirs, not a fault
 FRAME_SURFACES = ("mono", "gate", "crt", "thermal", "threshold", "halftone", "xray", "blueprint", "night_vision",
@@ -53,15 +54,17 @@ def small_frames(film):
 def sample_frames(film, idx, w=SAMPLE_W, h=SAMPLE_H):
     """{frame index: (h, w, 3) uint8} for the frames asked, decoded in one pass."""
     idx = sorted({int(i) for i in idx if i >= 0})
-    if not idx:
-        return {}
-    sel = "+".join(f"eq(n\\,{i})" for i in idx)
-    p = subprocess.run([ff(), "-nostdin", "-v", "error", "-i", film, "-an", "-vf", f"select={sel},scale={w}:{h}:flags=area",
-                        "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], capture_output=True, check=True)
-    a = np.frombuffer(p.stdout, np.uint8)
-    n = a.size // (w * h * 3)
-    got = a[:n * w * h * 3].reshape(n, h, w, 3)
-    return {i: got[k] for k, i in enumerate(idx[:n])}
+    out = {}
+    for c in range(0, len(idx), SELECT_CHUNK):        # ffmpeg's expression parser takes a few dozen terms at a time
+        part = idx[c:c + SELECT_CHUNK]
+        sel = "+".join(f"eq(n\\,{i})" for i in part)
+        p = subprocess.run([ff(), "-nostdin", "-v", "error", "-i", film, "-an", "-vf", f"select={sel},scale={w}:{h}:flags=area",
+                            "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"], capture_output=True, check=True)
+        a = np.frombuffer(p.stdout, np.uint8)
+        n = a.size // (w * h * 3)
+        got = a[:n * w * h * 3].reshape(n, h, w, 3)
+        out.update({i: got[k] for k, i in enumerate(part[:n])})
+    return out
 
 
 # ----------------------------------------------------------------- faces and skin
