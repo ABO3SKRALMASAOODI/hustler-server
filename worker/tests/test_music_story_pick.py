@@ -240,3 +240,22 @@ def test_exhaustion_plays_an_arrangeable_reserved_cue_after_all_fresh_sources(li
                              call=lambda *a: {"order": [1], "why": "strings"}, fetch=fetch)
     assert choice["cid"] == "cue-0" and attempts[-1] == "cue-0"
     assert set(attempts[:-1]) == {"cue-1", "cue-2", "cue-3", "cue-4", "ok-pass", "far-pass"}
+
+
+def test_the_story_reads_only_the_tracks_the_references_signal_admits(lib, monkeypatch):
+    # twelve tracks: the model used to rank the whole palette by the lines and could pick a groove the references never
+    # use under a talk ("Groovy Hip-Hop" on a business podcast); now it ranks among the signal's best half-or-ten
+    rows = [_described(f"cue-{i:02d}", f"A cinematic cue {i}.", "opens 14 dB under its peak; builds 0:30-0:58 (+12 dB).", bpm=92.0 + i) for i in range(12)]
+    rows.append(_described("groove-x", "A funk hip-hop groove.", "opens near full level; no build.", bpm=60.0))
+    _palette(lib, monkeypatch, rows)
+    seen = []
+
+    def model(system, user, schema):
+        seen.append(user)
+        return {"order": [1], "why": "x"}
+    pool = MC.set_tracks()
+    keep = {t["cid"] for t in MF.admitted_by_signal(_film(), pool)}
+    assert len(keep) < len(pool) and keep <= {t["cid"] for t in pool}
+    MF.choose(_film(), _marks(), "/nonexistent", call=model)
+    asked = [ln for ln in seen[0].split("Candidates:")[1].splitlines() if ln[:1].isdigit()]
+    assert len(asked) == len(keep)

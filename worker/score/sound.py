@@ -2303,7 +2303,46 @@ def story_partners(l1):
                 continue
             matches.append(dict(event, **request))
         partners.append(min(matches, key=lambda e: abs(e["f"]-anchor)) if matches else None)
-    return partners
+    return _rebind_unmatched(l1, partners)
+
+
+STORY_MOMENTS = ("hook", "turn", "payoff", "figure")
+
+
+def _rebind_unmatched(l1, partners):
+    """A cue whose own partner did not land (its device marked nothing, its picture is not on that frame) is a story
+    moment the Director read, not a moment to leave silent. It takes the nearest real landing within a second: a
+    device landing the compositor verified, or a new picture arriving; failing that, a hook, turn, payoff or figure
+    lands on its own spoken word (the story's change). A tick still needs type landing. Each landing sounds once."""
+    cues = list(l1.get("story_cues") or [])
+    if all(p is not None for p in partners):
+        return partners
+    fps = float(l1["fps"])
+    reach = round(1.0 * fps)
+    events = [dict(e, kind="display" if e.get("kind") == "type" else "device") for e in l1.get("composed_events") or []
+              if e.get("items") and e.get("strength", 0.) >= DEVICE_MIN and e.get("kind") not in DEVICE_QUIET
+              and isinstance(e.get("f"), int)]
+    shots = sorted((i for i in l1.get("items") or [] if i.get("k") == "shot"), key=lambda i: i["f"][0])
+    for prev, nxt in zip(shots, shots[1:]):
+        if nxt["f"][0] > 0 and nxt.get("pic") != prev.get("pic"):
+            events.append(dict(f=int(nxt["f"][0]), kind="picture", id=nxt.get("id"), items=[nxt["id"]] if nxt.get("id") else [],
+                               what="a new picture arrives", strength=0.6))
+    taken = {p["f"] for p in partners if p}
+    out = list(partners)
+    for i, cue in enumerate(cues):
+        if out[i] is not None:
+            continue
+        tick = cue.get("sound") == "tick"
+        near = [e for e in events if abs(e["f"] - cue["f"]) <= reach and e["f"] not in taken and (e["kind"] == "display" or not tick)]
+        if near:
+            got = min(near, key=lambda e: (abs(e["f"] - cue["f"]), e["f"]))
+            out[i] = dict(got, rebound=True, **({"beat": cue["beat"]} if "beat" in cue else {}))
+        elif cue.get("role") in STORY_MOMENTS and not tick:
+            out[i] = dict(f=int(cue["f"]), kind="device", what="story moment", strength=0.5, items=[], rebound=True,
+                          **({"beat": cue["beat"]} if "beat" in cue else {}))
+        if out[i] is not None:
+            taken.add(out[i]["f"])
+    return out
 
 
 def composed_accents(l1):
@@ -2372,8 +2411,10 @@ def story_accents(cues, events, voice, fps, bindings=None):
         placed.append(dict(t=round(f / fps, 3), part=cue["role"], kind=partner["kind"], why=why,
                            **({"picture_event": partner} if bindings is not None else {}),
                            layers=[[sid, db, 1]], voice_db=round(ref, 1), peak_db=round(peak+db, 1)))
+    n_tick = sum(1 for s in sounds if s.get("tier") == "tick")
+    # the cues are the Director's own placement: its allowance is what it placed (a tick it laid is a tick it allows)
     return sounds, dict(placed=placed, body=[], ticks=[], gestures=len(sounds), sounds=len(sounds),
-                        allow=2, allow_ticks=0, dropped=[], placement="director",
+                        allow=max(2, len(sounds) - n_tick), allow_ticks=n_tick, dropped=[], placement="director",
                         **({"picture_bindings": bindings} if bindings is not None else {}))
 
 

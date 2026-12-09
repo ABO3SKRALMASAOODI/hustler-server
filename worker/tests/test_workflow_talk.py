@@ -506,3 +506,35 @@ def test_podcast_duck_follows_a_quiet_syllable_inside_one_detected_span():
     margin = 10 * np.log10(np.mean(voice[syllable]**2) / np.mean(bed[syllable]**2))
     assert margin >= 5.
     assert np.array_equal(bed[-sr:], original[-sr:])
+
+
+def _shots(*starts):
+    return [dict(k="shot", id=f"s{i}", pic=f"p{i}", f=[a, b]) for i, (a, b) in enumerate(zip(starts, starts[1:] + (300,)))]
+
+
+def test_a_cue_whose_device_marked_nothing_lands_on_the_nearest_real_picture_change():
+    # the Director's turn named a device that drew no mark (a burst), so its strict partner is None: the turn was silent
+    cue = dict(f=100, beat=2, role="turn", sound="air", why="the turn", partner=dict(device="burst"))
+    l1 = dict(fps=30, dur_f=300, items=_shots(0, 90, 200), story_cues=[cue], composed_events=[])
+    got = sound.story_partners(l1)[0]
+    assert got and got["f"] == 90 and got["kind"] == "picture" and got["rebound"]
+
+
+def test_a_hook_or_turn_with_no_change_near_it_lands_on_its_own_word_but_a_tick_never_does():
+    far = dict(fps=30, dur_f=300, items=_shots(0, 250), composed_events=[])
+    turn = dict(f=100, role="turn", sound="sub", why="x", partner=dict(device="burst"))
+    tick = dict(f=150, role="figure", sound="tick", why="x", partner=dict(text="400"))
+    got = sound.story_partners(dict(far, story_cues=[turn, tick]))
+    assert got[0]["f"] == 100 and got[0]["what"] == "story moment" and got[1] is None
+
+
+def test_a_tick_the_director_laid_is_a_tick_its_report_allows(monkeypatch):
+    ids = sound.STORY_SOUNDS
+    monkeypatch.setattr(sound, "library", lambda: {s: dict(file=s + ".flac", hit_lufs=-14.0) for s in ids.values()})
+    monkeypatch.setattr(sound, "_full_band", lambda sid: 0.28 * np.sin(np.arange(sound.SR // 2) * 2 * np.pi * 1000 / sound.SR))
+    voice = 0.1 * np.sin(np.arange(6 * sound.AR) * 2 * np.pi * 1000 / sound.AR)
+    cue = dict(f=97, role="figure", sound="tick", why="name")
+    partner = dict(f=97, kind="display", what="name lands", strength=0.9, items=["a"])
+    placed, report = sound.story_accents([cue], [], voice, 30, [partner])
+    assert [s["tier"] for s in placed] == ["tick"]
+    assert report["allow_ticks"] == 1          # the old report said 0 and the taste check failed the film

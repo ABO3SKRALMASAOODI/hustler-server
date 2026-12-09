@@ -82,8 +82,9 @@ def test_resolved_take_retains_actual_eased_motion():
                               band=dict(motivated_frames=[60, 140, 205]))
     assert len({tuple(c) for c in items[0]["crop"]}) > 1
     assert report["eased"] > 0
-    # 4-7% eases are movement inside one framing, not cuts: the hold is the whole take (19 Nov rating)
-    assert report["hold_max"] == 7.8 and report["holds"] == [[0, 234]]
+    # 4-7% eases are movement inside one framing, not cuts (19 Nov rating); a take that holds one framing past the
+    # band's `never` steps to a framing of its own (9 Dec, Raj Shamani 20: one angle for 25 s)
+    assert report["hold_max"] < 7.8 and report["framings_per10"] > 1.28
 
 
 def test_full_hd_recovered_source_supports_the_directed_moves_without_more_upscale():

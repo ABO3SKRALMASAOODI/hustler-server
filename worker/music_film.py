@@ -86,9 +86,10 @@ STORY_SYSTEM = (
     "tracks measure 0.4 or more, cinematic cues mostly under 0.2). Read the stakes and the speaker's delivery together to set the "
     "tonal range. A wry delivery can carry a serious hypothetical. Keep both the consequence and the speaker's "
     "distance from it audible. Reserve the cue's change or its quietest space for the payoff. Honour the brief. "
-    "An inspiring cue can be intimate as well as epic. A light, funny or mischievous story gets the lightest, "
-    "most playful option (a light pulse, plucked "
-    "or bright piano, a restrained beat with a wink), never an earnest, heroic or tear-jerking build; a raw, intimate "
+    "An inspiring cue can be intimate as well as epic. A light, funny or mischievous story gets the lightest "
+    "of the inspiring options (a light pulse, plucked "
+    "or bright piano, a restrained beat with a wink), never a groove, funk, hip-hop or shuffle that makes a business talk "
+    "feel like a party, and never an earnest, heroic or tear-jerking build; a raw, intimate "
     "or reflective one stays gentle (sparse piano or strings, little or no beat); a triumphant one may swell. Then "
     "the weight, the person and the arc: a track whose own arc can sit under the setup, rise under the turn and lift "
     "into the payoff. Tempo and where its drop sits come after fit: an engine cuts the chosen track to the film and "
@@ -107,6 +108,27 @@ def described(pool):
     """True when the pool is a described palette: its rows carry a model's account of each track and its measured arc."""
     rows = list(pool or [])
     return bool(rows) and sum(1 for t in rows if t.get("about") and t.get("arc")) >= max(1, len(rows) // 2)
+
+
+STORY_SIGNAL_MIN = 10
+
+
+def admitted_by_signal(film, pool, used=()):
+    """The tracks of a described palette the references' signal admits for this film: the best of the pool by the
+    measured fit to the kind's references (music_choose.shortlist: the references' sound, tempo, mode, length, no sung
+    voice under the narrator), at least ten or the better half. The model reads the story among them, so a groove the
+    references never use under a talk (a hip-hop beat, a funk shuffle) is not what it ranks. A pool the signal cannot
+    score stands whole."""
+    import music_choose
+    free = [t for t in pool if t["cid"] not in set(used or ())]
+    if len(free) <= STORY_SIGNAL_MIN:
+        return pool
+    try:
+        sig, _prof = music_choose.shortlist(film, n=max(STORY_SIGNAL_MIN, (len(free) + 1) // 2), pool=free)
+    except Exception:  # noqa: BLE001 - the whole palette stands
+        return pool
+    keep = {o["cid"] for o in sig}
+    return [t for t in pool if t["cid"] in keep or t["cid"] in set(used or ())] if keep else pool
 
 
 def _story_film_text(film):
@@ -487,7 +509,7 @@ def _choose_from(film, marks, cache, pool, pool_name, used=(), call=None, n=AUDI
         if refit:
             story, why = pool, "This story's licensed choice, refitted to the revised cut."
         else:
-            story, why = story_rank(film, pool, call, used=used)
+            story, why = story_rank(film, admitted_by_signal(film, pool, used), call, used=used)
         if story:
             opts = [{"cid": t["cid"], "track": t, "section": {}} for t in story]
     if opts:

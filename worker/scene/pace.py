@@ -213,7 +213,7 @@ def _face_on_screen(crop, face, eyes=None):
     return ((face[0] + face[2] / 2 - crop[0]) / w, (ey - crop[1]) / h, face[3] / h)
 
 
-def _eased_take(sh, cam, M, faces, stress, a, b, lo, hi, fps, rng, log, motivated=None, ease=(0.043, 0.070), drift=0.0):
+def _eased_take(sh, cam, M, faces, stress, a, b, lo, hi, fps, rng, log, motivated=None, ease=(0.043, 0.070), drift=0.0, never=0):
     """A take, re-framed the way the references re-frame one: no cut. On the stress peaks the camera eases a step
     in (by default 4 to 7%, the talking-head references' eased moves on a take; a caller holding the judge's size
     passes `ease`), up to three in a row or as far as the pixels go, then eases back out further than one step;
@@ -229,19 +229,45 @@ def _eased_take(sh, cam, M, faces, stress, a, b, lo, hi, fps, rng, log, motivate
     tos, cur, run_in = [], w, 0
     seen = start                                  # the framing a viewer last saw as a picture of its own
     points = splits(a, b, stress, lo, hi) if motivated is None else sorted({int(f) for f in motivated if a <= f < b-6})
+    if never:
+        # the motivated frames may leave a long stretch with no camera move at all: a move is added where one is missing
+        edges, extra = [a] + points + [b], []
+        for x, y in zip(edges, edges[1:]):
+            if y - x > never:
+                extra += splits(x, y, stress, min(lo, never // 2), never)
+        points = sorted(set(points) | set(extra))
+    last_framing = a
     for f in points:
         size = float(ease[0]) + (float(ease[1]) - float(ease[0])) * rng.random()
         go_in = run_in < 3 and cur / (1 + size) >= cam.w_min * 1.01 and (run_in == 0 or rng.random() < 0.7)
-        if go_in:
-            cur, run_in = cur / (1 + size), run_in + 1
-            kind = "out"
-        else:
-            back = max(run_in, 1) * 0.05 + size
-            cur, run_in = min(cur * (1 + back), cam.w_max), 0
-            kind = "io"
-        fr = max(int(round((14 if kind == "out" else 18) * fps / 30.0 * (0.8 + 0.4 * rng.random()))), 6)
-        tgt = cam.keep_whole(cam.rect(cx, cy, cur), faces)
-        cur = tgt[2] - tgt[0]
+        # Small eased moves add up to a new picture only after two or three of them; a stretch that has shown the viewer
+        # one framing for as long as the band's `never` (counted before the next move could land) takes this move as a
+        # step to a framing that is a picture of its own (`distinct`), still eased, never a cut: a talking head holding
+        # one angle for 25 s (Raj Shamani 20, 9 Dec) was a run of 4-7% moves that never added up.
+        step = f - last_framing + lo >= never > 0
+        fr = None
+        if step:
+            # in a step tighter, else out a step wider (a head already as tight as it can stay whole has room only
+            # outward), whichever the whole-head and upscale limits let stand as a picture of its own
+            for kind, w_to in (("out", cur / 1.15), ("io", min(cur * 1.15, cam.w_max)), ("io", cam.w_max)):
+                if kind == "out" and w_to < cam.w_min * 1.01:
+                    continue
+                cand = cam.keep_whole(cam.rect(cx, cy, w_to), faces)
+                if distinct(cand, seen):
+                    cur, run_in = cand[2] - cand[0], (run_in + 1 if kind == "out" else 0)
+                    tgt, fr = cand, max(int(round((14 if kind == "out" else 18) * fps / 30.0 * (0.8 + 0.4 * rng.random()))), 6)
+                    break
+        if fr is None:
+            if go_in:
+                cur, run_in = cur / (1 + size), run_in + 1
+                kind = "out"
+            else:
+                back = max(run_in, 1) * 0.05 + size
+                cur, run_in = min(cur * (1 + back), cam.w_max), 0
+                kind = "io"
+            fr = max(int(round((14 if kind == "out" else 18) * fps / 30.0 * (0.8 + 0.4 * rng.random()))), 6)
+            tgt = cam.keep_whole(cam.rect(cx, cy, cur), faces)
+            cur = tgt[2] - tgt[0]
         previous = tos[-1]["crop"] if tos else start
         if [motion.r5(v) for v in tgt] == [motion.r5(v) for v in previous]:
             # The source resolution or whole-head constraint can leave no
@@ -254,7 +280,7 @@ def _eased_take(sh, cam, M, faces, stress, a, b, lo, hi, fps, rng, log, motivate
         log["eased"] += 1
         if distinct(tgt, seen):                   # the moves since the last framing add up to a new one
             log.setdefault("framings", []).append(f)
-            seen = tgt
+            seen, last_framing = tgt, f
     it = {"id": sh["id"], "k": "shot", "f": [a, b], "pic": sh["pic"], "src": list(sh["src"])}
     it.update(sh.get("keep") or {})
     it["_cam"], it["_kw"], it["_crop"], it["_faces"], it["_name"] = cam, dict(to=tos, drift=dict(rate=0.012 if motivated is None else float(drift), dir=1)), list(start), faces, "take"
@@ -323,7 +349,8 @@ def drive(shots, stress, fps=30.0, frame=(1080, 1920), family="story", seed=0, b
         M = menu(cam, sh, W)
         if B.get("ease_takes") and sh.get("src") and is_take(sh):
             items.append(_eased_take(sh, cam, M, faces, stress, a, b, lo, hi, fps, rng, log, B.get("motivated_frames"),
-                                     ease=B.get("take_ease") or (0.043, 0.070), drift=float(B.get("take_drift") or 0.0)))
+                                     ease=B.get("take_ease") or (0.043, 0.070), drift=float(B.get("take_drift") or 0.0),
+                                     never=int(round(float(B.get("never") or 0) * fps))))
             prev = None
             continue
         pts = splits(a, b, stress, lo, hi) if len(M) >= 2 else []
