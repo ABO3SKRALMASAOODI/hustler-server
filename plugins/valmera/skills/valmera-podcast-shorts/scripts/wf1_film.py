@@ -1367,6 +1367,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                 if rec.get("provider") == "primary-document":
                     from wf1_documents import uncropped_image
                     row[4] = uncropped_image(row[4])
+    for row in ins:
+        rec = row[4]
+        if row[2] == "clip" and rec.get("name_super") and rec.get("attribution") and not rec.get("text_cleared"):
+            # Our label names him, so the source's own burned-in lower third goes (round 4, Ghodsi 30: "Jackie Brosamer
+            # / Block" stood under our "JACKIE BROSAMER, BLOCK"). Its seated text is measured and the clip is cut clear
+            # of it; a clip that cannot shed it keeps it, as before.
+            from placement_check import clear_seated_text
+            cleared, how = clear_seated_text(rec, sup.get("ffmpeg") or "ffmpeg", sup.get("work") or os.path.dirname(rec["path"]))
+            if how == "cleared":
+                row[4] = dict(cleared, attribution=None, source_label_cleared=rec["attribution"])
     for row in ins:                                      # a clip the check cut clear of another editor's text is a new file
         if row[4]["path"] not in keys:
             keys[row[4]["path"]] = (P.video if row[2] == "clip" else P.image)(asset_id("v" if row[2]=="clip" else "p",row[4]), row[4])

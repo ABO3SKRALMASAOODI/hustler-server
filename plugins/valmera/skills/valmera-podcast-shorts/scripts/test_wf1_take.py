@@ -771,3 +771,30 @@ def test_a_named_third_party_is_shown_where_his_mouth_is_still():
     assert film.quiet_window(flat, 0.4, 0.2) is None
     assert film.quiet_window(talk, 0.4, 0.2, avoid=[1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8]) is None or \
         film.quiet_window(talk, 0.4, 0.2, avoid=[1.2]) >= 1.25
+
+
+def test_our_label_replaces_the_sources_burned_in_lower_third(tmp_path, quiet_engines, monkeypatch):
+    """Round 4, Ghodsi 30: the source's "Jackie Brosamer / Block" lower third stood under our own super. A clip we
+    name ourselves is cut clear of its seated label and fills the phone; the name is our label."""
+    import placement_check
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    monkeypatch.setattr(film, "take_marks", lambda take, sup: [])
+    seen = []
+
+    def clear(rec, ffmpeg, work):
+        seen.append(rec["path"])
+        return dict(rec, path=rec["path"] + ".cleared.mp4", h=860, text_cleared=dict(from_path=rec["path"])), "cleared"
+    monkeypatch.setattr(placement_check, "clear_seated_text", clear)
+    pack = _sup(tmp_path, cuts_two_shot())
+    words = pack["words"]["words"]
+    script = dict(title="Customers", segments=[dict(say=" ".join(w["w"] for w in words if w["seg"] == s), pictures=[]) for s in (0, 1)])
+    rec = dict(path=str(tmp_path / "jackie.mp4"), w=1920, h=1080, src=[0.0, 1.4], faces=[], name_super="Jackie Brosamer, Block",
+               attribution="Jackie Brosamer, Block", verified_motion=False, source=dict(url="https://example.org/v"), window=0)
+    pack["archived_placement_plan"] = dict(run_id="copy", rows=[[30, 72, "clip", "Block", rec]],
+                                           report=dict(contract=placement_check.CONTRACT, spend=[]))
+    scene, beats = film.build(script, pack, "footage-cut", dict(coverage_final=True))
+    assert seen == [rec["path"]]
+    placed = [p for p in beats["pictures"] if p["kind"] == "clip"]
+    assert placed and placed[0]["path"].endswith(".cleared.mp4") and placed[0]["mode"] == "bleed"
+    assert {it["t"] for it in scene["items"] if it["k"] == "word" and it.get("name_picture")} == {"JACKIE BROSAMER, BLOCK"}
