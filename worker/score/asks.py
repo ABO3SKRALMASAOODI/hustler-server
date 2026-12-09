@@ -1312,6 +1312,90 @@ def frame_pages(ctx, preview, limit=3):
     return out
 
 
+# ── The picture, measured (p6694 q1209 replay, #2278) ───────────────────
+# "make it a little brighter and the colors a bit more vibrant" was checked
+# on the grade's parameters ("exposure 1.0, no change") and a few tiles: the
+# check said "still dim", the editor lifted, it said "windows blown", and
+# every pass cost a full 9-minute render (4+ passes, 45 min). The check now
+# gets the rendered picture measured before this request and now.
+
+def _sheet_tiles(ctx, preview, tag, limit=4, grid=4):
+    """[(time_s, HxWx3 uint8)] tiles of a render's screening sheets."""
+    import numpy as np
+    import storage
+    from PIL import Image
+    out = []
+    folder = os.path.join(getattr(ctx, "workdir", None) or "/tmp", "asks_measure")
+    os.makedirs(folder, exist_ok=True)
+    pages = [p for p in (preview or {}).get("screening_pages") or []
+             if isinstance(p, dict) and p.get("key")][:limit]
+    for n, p in enumerate(pages):
+        local = os.path.join(folder, f"{tag}_{n}.jpg")
+        try:
+            storage.download_to(p["key"], local)
+            img = np.asarray(Image.open(local).convert("RGB"))
+        except Exception as exc:  # noqa: BLE001 - an unread sheet narrows the measure
+            print(f"[asks] measure: sheet not read ({type(exc).__name__})", flush=True)
+            continue
+        h, w = img.shape[0] // grid, img.shape[1] // grid
+        frames = p.get("frames") or []
+        for i in range(grid * grid):
+            if i >= len(frames):
+                break
+            r, c = divmod(i, grid)
+            tile = img[r * h:(r + 1) * h, c * w:(c + 1) * w]
+            # leave the label band at the tile's bottom out of the measure
+            out.append((float(frames[i].get("time_s") or 0), tile[: int(h * 0.85)]))
+    return out
+
+
+def picture_stats(tiles):
+    """Film-level picture numbers from rendered tiles (8-bit RGB)."""
+    import numpy as np
+    if not tiles:
+        return None
+    px = np.concatenate([t.reshape(-1, 3) for _s, t in tiles]).astype(float)
+    y = 0.2126 * px[:, 0] + 0.7152 * px[:, 1] + 0.0722 * px[:, 2]
+    colour = px.max(axis=1) - px.min(axis=1)
+    p10, p50, p90 = np.percentile(y, [10, 50, 90])
+    return {"luma_p10_p50_p90": [round(float(p10), 1), round(float(p50), 1), round(float(p90), 1)],
+            "clipped_highlights_share": round(float((y >= 250).mean()), 4),
+            "crushed_blacks_share": round(float((y <= 4).mean()), 4),
+            "colourfulness_mean": round(float(colour.mean()), 1),
+            "tiles": len(tiles),
+            "tile_median_luma": [round(float(np.median(0.2126 * t[..., 0] + 0.7152 * t[..., 1]
+                                                         + 0.0722 * t[..., 2])), 1) for _s, t in tiles]}
+
+
+def picture_change(ctx, preview):
+    """The rendered picture before this request (the turn's starting
+    version, its own stored render) and now, measured on the screening
+    sheets; None when either render is missing."""
+    start = (getattr(ctx, "turn_start_edl", None) or {}).get("version")
+    if start is None or not preview:
+        return None
+    try:
+        if int(start) == int(preview.get("edl_version") or -1):
+            return None
+    except (TypeError, ValueError):
+        return None
+    before = stored_preview(ctx, start)
+    if not before:
+        return None
+    b = picture_stats(_sheet_tiles(ctx, before, "before"))
+    a = picture_stats(_sheet_tiles(ctx, preview, "now"))
+    if not (a and b):
+        return None
+    out = {"before_this_request": {k: v for k, v in b.items() if k != "tile_median_luma"},
+           "now": {k: v for k, v in a.items() if k != "tile_median_luma"}}
+    tb, ta = b["tile_median_luma"], a["tile_median_luma"]
+    if len(tb) == len(ta) and ta:
+        d = [round(x - y, 1) for x, y in zip(ta, tb)]
+        out["tile_median_luma_change"] = {"min": min(d), "max": max(d),
+                                          "median": sorted(d)[len(d) // 2]}
+    return out
+
+
 def preview_fingerprint(preview):
     """A version can render again after a mask or other dependency finishes.
     A verdict certifies those exact render bytes/reports, not just the EDL."""
@@ -1387,6 +1471,20 @@ def reply_bound(a):
     return a.get("kind") == "answer" or bool(a.get("otherwise"))
 
 
+def _picture_line(ctx, preview):
+    try:
+        change = picture_change(ctx, preview)
+    except Exception as exc:  # noqa: BLE001 - unmeasured: the frames and numbers stand
+        print(f"[asks] picture not measured: {type(exc).__name__}: {str(exc)[:120]}", flush=True)
+        return ""
+    if not change:
+        return ""
+    return ("The rendered picture, MEASURED on the render's own frames (8-bit luma 0-255; "
+            "before this request -> now). A brightness, exposure, contrast or colour ask is "
+            "checked on these measured numbers first, the grade settings second:\n"
+            + json.dumps(change, ensure_ascii=False))
+
+
 def check(ctx, ledger, reply_text, edl, preview=None, changes="", fixed=None):
     """Every ask, checked on what was rendered. Returns {asks: [{id, state, seen, line}], usage}.
     fixed: {ask id: row} already judged on this same film; those rows are kept as they are and only
@@ -1412,6 +1510,7 @@ def check(ctx, ledger, reply_text, edl, preview=None, changes="", fixed=None):
                 "The film's items now (id, what it is, where):\n" + digest(edl, asset_names(ctx, edl))[0][:7000],
                 "What the viewer hears, on the film's clock:\n" + (spoken(ctx, edl) or "no speech"),
                 pauses(ctx, edl),
+                _picture_line(ctx, preview),
                 "The editor's reply:\n" + json.dumps(str(reply_text or "")[:3000], ensure_ascii=False),
                 "No rendered frames: judge from the numbers and the reply." if not preview else ""])
             pages = frame_pages(ctx, preview) if preview else []
