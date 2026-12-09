@@ -863,6 +863,16 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
     for index in order:
         if empty(index) and near_of.get(index):
             reserve(index, least_shown(near_of[index]), any_photo=True)
+    for index in order:
+        # a doubted shot already on screen may still give a phrase an unseen window of its take before a card
+        if empty(index) and doubted_ranks[index]:
+            reserve(index, sorted(doubted_ranks[index], reverse=True))
+    def run_on_taken(rec, need_s):
+        """True when running this clip on would replay seconds another phrase already holds (round-5 review: a hold
+        ran a take on to [0, 4] while the next phrase played [2, 4] of it)."""
+        origin, offset = sp.origin.get(rec["path"], (rec["path"], 0))
+        a, b = float(rec["src"][1]) + offset + 0.02, float(rec["src"][0]) + need_s + offset
+        return any(x < b and a < y for x, y in intervals.get(origin, []))
     out, plants = [], {}
     sp.shortfall, sp.fill_by_line, sp.fill_over = {}, {}, {}
     sp.plan = dict(phrases=[])
@@ -895,14 +905,16 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
                 selected = [photo]
         if not selected and not card and out and out[-1][1] == lo and out[-1][2] in ("photo", "clip") \
                 and hi - lo <= HOLD_GAP_S * FPS and hi - out[-1][0] <= HOLD_MAX_S * FPS and seg.get("job") != "list" \
-                and (out[-1][2] == "photo" or clip_runs_on(out[-1][4], (hi - out[-1][0]) / FPS)):
+                and (out[-1][2] == "photo" or (clip_runs_on(out[-1][4], (hi - out[-1][0]) / FPS)
+                                                and not run_on_taken(out[-1][4], (hi - out[-1][0]) / FPS))):
             # Nothing at all for this phrase: the picture on screen holds a little longer (its move or its footage runs
             # on at its own speed into the take's free seconds) rather than the sentence being printed on a card
             # (round 5, 9 Dec).
             previous = out[-1][4]
             if out[-1][2] == "clip":
-                s0 = float(previous["src"][0])
+                s0, s1 = (float(v) for v in previous["src"])
                 previous["src"] = [s0, round(s0 + (hi - out[-1][0]) / FPS, 3)]
+                sp.take_clip(previous, s1, previous["src"][1], lo)       # the run-on seconds are played: never again
             out[-1][1] = hi
             previous.setdefault("phrase_spans",[
                 dict(word_i=previous.get("word_i",0),f=[out[-1][0],lo])]).append(dict(word_i=wi,f=[lo,hi]))
