@@ -85,3 +85,12 @@ def test_a_stretch_where_his_face_is_the_moment_stays_on_him_and_is_not_asked_ag
 def test_the_reading_never_decides_from_word_lists():
     src = open(os.path.join(os.path.dirname(__file__), "wf1_phrase_pictures.py")).read()
     assert "import re\n" not in src and "re.search" not in src and "re.findall" not in src
+
+
+def test_the_stretch_before_the_payoffs_close_up_holds_only_what_the_close_up_leaves():
+    # Raj Shamani 13 remake: 4.7 s with no picture before the payoff's 4 s close-up measured 7.8 s on the film
+    w = [dict(w=str(i), start=float(i), end=i + 0.9) for i in range(20)]
+    last = phrase.holds(w, [(0, 12)])                  # pictures to 12.9 s; the close-up is the last 4 s (15.9-19.9)
+    assert last and last[0]["first"] == 13 and last[0]["seconds"] == 3.0
+    assert phrase.holds(w, [(0, 13)]) == []            # 2 s before the close-up stands
+    assert phrase.holds(w, [(0, 3), (11, 19)])[0]["seconds"] == 7.1              # a middle stretch keeps the full bar

@@ -77,7 +77,9 @@ def covered(plan, windows, n):
 def holds(words, spans, hold_s=HOLD_S, payoff_s=PAYOFF_FACE_S):
     """The stretches of the clip with no planned picture longer than hold_s seconds, measured on the words' own clock:
     [{first, last, t0, t1, seconds}] (inclusive word ids). The payoff's designed close-up (its last payoff_s seconds)
-    is not a hold."""
+    is not a hold, but it runs on from the stretch before it: that last stretch may hold only hold_s - payoff_s, so
+    the two together stay within hold_s on the delivered film (Raj Shamani 13 remake: a 4.7 s stretch before the
+    payoff's close-up measured 7.8 s)."""
     if not words:
         return []
     end = float(words[-1]["end"]) - payoff_s
@@ -85,7 +87,8 @@ def holds(words, spans, hold_s=HOLD_S, payoff_s=PAYOFF_FACE_S):
     edges = [(float(words[a]["start"]), float(words[b]["end"])) for a, b in spans]
     for a, b in edges + [(end, end)]:
         stop = min(a, end)
-        if stop - at > hold_s:
+        limit = hold_s - payoff_s if stop >= end else hold_s
+        if stop - at > max(limit, 1.0):
             ids = [k for k, w in enumerate(words) if float(w["end"]) > at and float(w["start"]) < stop]
             if ids:
                 out.append(dict(first=ids[0], last=ids[-1], t0=round(at, 2), t1=round(stop, 2), seconds=round(stop - at, 2)))
