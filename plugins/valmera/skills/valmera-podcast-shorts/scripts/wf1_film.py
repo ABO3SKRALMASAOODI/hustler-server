@@ -591,7 +591,36 @@ def clip_luma(path, ffmpeg="ffmpeg", fps=DIP_FPS):
     n = len(raw) // (64 * 36)
     rows = [(round(i / fps, 3), sum(raw[i * 2304:(i + 1) * 2304]) / 2304.0) for i in range(n)]
     _LUMA[path] = rows
+    _CUTS[path] = [round(i / fps, 3) for i, d in _frame_changes(raw, n) if d]
     return rows
+
+
+CUT_ABS, CUT_REL = 28.0, 4.0   # a frame-to-frame grey change over this, and over this many times the clip's median, is a cut
+_CUTS = {}
+
+
+def _frame_changes(raw, n, size=64 * 36):
+    """[(frame, is_cut)] for frames 1..n-1 of a 64x36 grey decode: the mean grey change from the frame before, a cut
+    where it stands far above the clip's own median change (a source edit; a fade is gradual and stays under)."""
+    diffs = []
+    for i in range(1, n):
+        a, b = raw[(i - 1) * size:i * size], raw[i * size:(i + 1) * size]
+        diffs.append(sum(abs(x - y) for x, y in zip(a, b)) / size)
+    if not diffs:
+        return []
+    med = sorted(diffs)[len(diffs) // 2]
+    return [(i + 1, d > CUT_ABS and d > CUT_REL * max(med, 1.0)) for i, d in enumerate(diffs)]
+
+
+def clip_shot(path, t0, t1, ffmpeg="ffmpeg", fps=DIP_FPS):
+    """[lo, hi] of the clip: from the source cut before t0 to the source cut after t1 (the camera shots the slice
+    already shows; measured). The whole clip when it holds no cut or cannot be read."""
+    rows = clip_luma(path, ffmpeg, fps)
+    end = rows[-1][0] + 1.0 / fps if rows else float("inf")
+    cuts = _CUTS.get(path) or []
+    lo = max([c for c in cuts if c <= t0 + 1e-6] or [0.0])
+    hi = min([c for c in cuts if c >= t1 - 1e-6] or [end])
+    return lo, hi
 
 
 def clean_slice(rec, ffmpeg="ffmpeg"):
@@ -615,16 +644,19 @@ def clean_slice(rec, ffmpeg="ffmpeg"):
     step = 1.0 / DIP_FPS
     if not any(t0 - step / 2 <= t <= t1 + step / 2 for t in dark):
         return quiet_slice(rec, ffmpeg, dark) if rec.get("name_super") else rec
-    end = rows[-1][0] + step
+    # only the camera shots the slice already shows: the rest of the file is footage nobody checked (review, round 5)
+    lo, end = clip_shot(path, t0, t1, ffmpeg)
+    end = min(end, rows[-1][0] + step)
     length = t1 - t0
     clean = lambda a, b: not any(a - step / 2 <= t <= b + step / 2 for t in dark)
-    starts = [round(i * step, 3) for i in range(int(max(end - length, 0) / step) + 1)]
+    starts = [round(lo + i * step, 3) for i in range(int(max(end - lo - length, 0) / step) + 1)]
     fits = [a for a in starts if a + length <= end + 1e-6 and clean(a, a + length)]
     if fits:
         a = min(fits, key=lambda a: abs(a - t0))
         new = [round(a, 4), round(a + length, 4)]
     else:
-        edges = [0.0] + [t for t in dark] + [end]
+        inside = [t for t in dark if lo <= t < end]
+        edges = [lo] + inside + [end]
         runs = [(edges[i] + (step if i else 0.0), edges[i + 1] - step) for i in range(len(edges) - 1)]
         a, b = max(runs, key=lambda r: r[1] - r[0])
         if b - a < step:
@@ -665,41 +697,50 @@ def mouth_motion(path, ffmpeg="ffmpeg", faces=(), fps=MOUTH_FPS):
     out, prev = [], None
     for i, f in enumerate(frames):
         hits = det.detectMultiScale(f, 1.1, 5, minSize=(24, 24))
-        if len(hits):
-            box = tuple(int(v) for v in max(hits, key=lambda r: r[2] * r[3]))
-        if box is None:
+        if not len(hits):
+            # no face found in this frame: nothing is measured here (a slide, a wide shot without him); a box kept from
+            # an earlier frame would read whatever stands there as a still mouth (review, round 5)
+            if i:
+                out.append((round(i / fps, 3), None))
             prev = None
             continue
-        x, y, fw, fh = box
+        x, y, fw, fh = (int(v) for v in max(hits, key=lambda r: r[2] * r[3]))
         crop = f[max(y, 0):y + fh, max(x, 0):x + fw]
-        if crop.size == 0:
-            prev = None
-            continue
-        face = cv2.GaussianBlur(cv2.resize(crop, (64, 64)).astype(np.float32), (3, 3), 0)
-        if prev is not None:
-            out.append((round(i / fps, 3), float(np.abs(face - prev)[42:62, 18:46].mean())))
+        face = cv2.GaussianBlur(cv2.resize(crop, (64, 64)).astype(np.float32), (3, 3), 0) if crop.size else None
+        if i:
+            out.append((round(i / fps, 3), float(np.abs(face - prev)[42:62, 18:46].mean())
+                        if face is not None and prev is not None else None))
         prev = face
     return out
 
 
-def quiet_window(motion, length, current, avoid=(), step=1.0 / MOUTH_FPS, quieter=QUIETER):
+FACE_SHARE = 0.7              # a stretch is judged only when his face was found in this share of its frames
+
+
+def quiet_window(motion, length, current, avoid=(), step=1.0 / MOUTH_FPS, quieter=QUIETER, within=None, face_share=FACE_SHARE):
     """The start of the stretch of `length` seconds where the subject's mouth moves least, if it moves at most
-    `quieter` of the current slice's (starting at `current`) and holds none of the `avoid` times; else None."""
+    `quieter` of the current slice's (starting at `current`), holds none of the `avoid` times, lies inside `within`
+    ([lo, hi], the slice's own camera shot) and shows his face in at least `face_share` of its frames (motion rows
+    with energy None are frames where no face was found); else None."""
     if not motion:
         return None
     times = [t for t, _ in motion]
-    end = times[-1] + step
+    lo, hi = within if within else (0.0, times[-1] + step)
+    hi = min(hi, times[-1] + step)
     eps = step / 2
 
     def score(a):
-        e = [m for t, m in motion if a - eps <= t < a + length - eps]
-        return sum(e) / len(e) if e else None
+        rows = [m for t, m in motion if a - eps <= t < a + length - eps]
+        seen = [m for m in rows if m is not None]
+        if not rows or len(seen) < face_share * len(rows):
+            return None
+        return sum(seen) / len(seen)
     now = score(current)
     if not now:
         return None
     best = None
-    for a in [0.0] + times:
-        if a + length > end + 1e-6:
+    for a in [lo] + [t for t in times if t >= lo]:
+        if a + length > hi + 1e-6:
             break
         sc = score(a)
         if sc is None or any(a - eps <= t <= a + length + eps for t in avoid):
@@ -719,7 +760,9 @@ def quiet_slice(rec, ffmpeg="ffmpeg", avoid=()):
         return rec
     t0, t1 = float(src[0]), float(src[1])
     motion = mouth_motion(path, ffmpeg, F.face_meta(rec))
-    a = quiet_window(motion, t1 - t0, t0, avoid)
+    # the move stays inside the camera shot the checked slice shows (a cut in the clip leads to unchecked footage)
+    mid = (t0 + t1) / 2
+    a = quiet_window(motion, t1 - t0, t0, avoid, within=clip_shot(path, mid, mid, ffmpeg))
     if a is None or abs(a - t0) < 1e-3:
         return rec
     return dict(rec, src=[round(a, 4), round(a + t1 - t0, 4)], quiet_moved=dict(was=[t0, t1]))
