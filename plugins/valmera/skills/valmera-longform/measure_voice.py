@@ -48,7 +48,8 @@ def judged_equivalents(details, expected, cache, judge=None):
             text="".join(c.get('text','') for it in r.get('output') or [] if it.get('type')=='message'
                          for c in it.get('content') or [] if c.get('type')=='output_text')
         else:text=judge(JUDGE_SYSTEM,"\n".join(items))
-        same={int(i) for i in json.loads(text[text.index('{'):text.rindex('}')+1])['same'] if 0<=int(i)<len(details)}
+        import spoken
+        same={int(i) for i in spoken.json_answer(text)['same'] if 0<=int(i)<len(details)}
     except Exception:
         return set()
     memo.write_text(json.dumps(dict(key=key,same=sorted(same))))

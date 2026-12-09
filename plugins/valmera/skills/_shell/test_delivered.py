@@ -590,3 +590,36 @@ def test_driver_cli_reads_autocorrected_dashes_as_flags(tmp_path):
     import pytest
     with pytest.raises(SystemExit):
         DL.driver_cli(["\u2014bogus"], "story.py", str(tmp_path / "out"))
+
+
+TWO_OBJECTS = ('{"verdicts": [{"id": "c1", "same": false, "of": null, "why": "new angle"}]}\n'
+               '{"note": "second value after the first"}')
+
+
+def test_judge_reads_a_reply_that_holds_more_than_one_json_value():
+    """9 Dec Marketing crash: 'Extra data' from the first-brace-to-last-brace slice (a second object after the first)."""
+    out, _ = DL.judge([dict(id="c1", title="t")], [dict(title="d")], ask=lambda s, c: (TWO_OBJECTS, None))
+    assert out == [dict(id="c1", same=False, of=None, why="new angle")]
+
+
+def test_judge_asks_again_when_the_answer_is_unusable_then_succeeds():
+    replies = ["I could not decide.", '{"verdicts": []}',
+               '{"verdicts": [{"id": "c1", "same": true, "of": "d", "why": "same"}]} trailing {"x": 1}']
+    asked = []
+
+    def ask(system, content):
+        asked.append(1)
+        return replies[len(asked) - 1], None
+    out, _ = DL.judge([dict(id="c1", title="t")], [dict(title="d")], ask=ask)
+    assert len(asked) == 3 and out[0]["same"] is True and out[0]["of"] == "d"
+
+
+def test_judge_gives_up_only_after_its_bounded_asks():
+    asked = []
+
+    def ask(system, content):
+        asked.append(1)
+        return "no json here", None
+    with pytest.raises(RuntimeError):
+        DL.judge([dict(id="c1", title="t")], [dict(title="d")], ask=ask)
+    assert len(asked) == DL.JUDGE_TRIES

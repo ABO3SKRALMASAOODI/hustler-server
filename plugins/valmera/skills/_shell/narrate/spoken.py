@@ -105,6 +105,19 @@ def merge(heard, spoken):
     return " ".join(out), dict(tokens=len(h), spoken_by_model=took, left_written=kept, model_changes_rejected=rejected)
 
 
+def json_answer(text):
+    """The model's JSON answer by the shell's shared reader (complete JSON values, not a first-to-last-brace slice)."""
+    import importlib.util
+    name = "valmera_shell_llm"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "llm.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules[name] = mod
+    return sys.modules[name].json_block(text)
+
+
 def _call(system, user, model, max_tokens=24000, timeout=600):
     parts = [{"type": "input_text", "text": user}] if isinstance(user, str) else user
     body = {"model": model, "instructions": system, "input": [{"role": "user", "content": parts}],
@@ -165,9 +178,8 @@ def spoken_form(heard, script, names=(), model=None):
         pin, pout = PRICE.get(model, PRICE["gpt-5.5"])
         usd += openai_cache.cost(model, u)
         try:
-            s = text[text.index("{"):text.rindex("}") + 1]
-            out.append(str(json.loads(s)["spoken"]))
-        except (ValueError, KeyError):
+            out.append(str(json_answer(text)["spoken"]))
+        except (ValueError, KeyError, TypeError):
             return dict(ok=False, why="the model's answer had no spoken text", usd=round(usd, 4))
     text, g = merge(heard, " ".join(out))
     return dict(ok=True, text=text, guard=g, model=model, usd=round(usd, 4), seconds=round(time.time() - t0, 1),
