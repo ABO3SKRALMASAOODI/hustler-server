@@ -143,3 +143,34 @@ def test_a_black_floor_shared_by_many_quantiles_stays_black():
     dark = np.array([[0, 0, 0], [1, 1, 1], [2, 2, 2]], float) / 255.0
     after = lutlib.apply(lut, dark) * 255.0
     assert np.all(after <= dark * 255.0 + 3.0), after
+
+
+def test_ramps_on_a_short_section_fit_inside_it(tmp_path, uploads, monkeypatch):  # noqa: F811
+    """p6694 (real recital, 9 Dec): a 1.6 s section between two long
+    dissolves got 48 + 48 ramp frames; the schema refused the whole commit
+    and no angle was levelled."""
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg")
+    src = tmp_path / "short.mp4"
+    lift = "eq=brightness=0.13:saturation=0.45:contrast=0.8"
+    parts = ["[0:v]trim=0:13,setpts=PTS-STARTPTS[a]",
+             f"[0:v]trim=13:24,setpts=PTS-STARTPTS,{lift}[b]",
+             "[0:v]trim=0:12,setpts=PTS-STARTPTS[c]",
+             "[a][b]xfade=transition=fade:duration=1:offset=12[ab]",
+             "[ab][c]xfade=transition=fade:duration=1:offset=14[v]"]
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=320x180:rate=25:duration=24",
+                    "-filter_complex", ";".join(parts), "-map", "[v]",
+                    "-c:v", "libx264", "-g", "50", "-pix_fmt", "yuv420p",
+                    str(src)], check=True)
+    # every dissolve measured as the longest ramp the schema allows
+    monkeypatch.setattr(AL, "refine_transition",
+                        lambda p, a, b, c=None, timeout=120:
+                        (0.5 * (a + b), False, (a - 1.0, b + 1.0)))
+    edl = schemas.validate_edl(schemas.default_edl(26.0), 26.0).model_dump()
+    ctx = Ctx(tmp_path, edl=edl, proxy=str(src))
+    out = ft.match_grade(ctx, hero_t=4.0, to="angles")
+    assert out.startswith("EDL"), out
+    for w in ctx.writes[-1][0]["fx"]:
+        n = round((w["end"] - w["start"]) * ft._fps(ctx))
+        assert (w.get("ramp_in_f") or 0) + (w.get("ramp_out_f") or 0) < n, w
