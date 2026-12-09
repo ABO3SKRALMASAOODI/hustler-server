@@ -654,18 +654,22 @@ def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None):
                 continue
             box = sp.get("box")
             faces = [dict(box=box["box"], eyes=box["eyes"], samples=box.get("samples", []), score=1.0)] if box and sp.get("who") != "quiet" else None
-            segs.append(dict(f=[fa, fb], faces=faces, who=sp.get("who") or "speaker", cut=k, punch=False))
+            # person: the talker (wf1_speaker's identity, speaker spans only); shown: whose face the framing shows
+            segs.append(dict(f=[fa, fb], faces=faces, who=sp.get("who") or "speaker", cut=k, punch=False,
+                             person=sp.get("person") if sp.get("who", "speaker") == "speaker" else None, shown=sp.get("shown")))
     for i, sg in enumerate(segs):                     # a quiet stretch (or a reading with no face) keeps its neighbour's framing
         if sg["faces"] is None:
             same = [x for x in segs[:i][::-1] if x["cut"] == sg["cut"] and x["faces"]] or \
                    [x for x in segs[i + 1:] if x["cut"] == sg["cut"] and x["faces"]]
             sg["faces"] = same[0]["faces"] if same else list(cuts[sg["cut"]].get("faces") or [])
+            sg["shown"] = same[0].get("shown") if same else sg.get("shown")
     out = []
     for sg in segs:
         if out and out[-1]["cut"] == sg["cut"] and out[-1]["faces"] == sg["faces"]:
             out[-1]["f"][1] = sg["f"][1]
             if out[-1]["who"] != "speaker":
                 out[-1]["who"] = sg["who"]
+                out[-1]["person"] = sg.get("person")
         else:
             out.append(dict(sg, f=list(sg["f"])))
     for p in sorted(int(x) for x in punch or ()):
@@ -1391,6 +1395,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         punches.append(story_turn_f)
     pieces = take_pieces(tshots, float(take["dur"]), punch=punches,
                          until=f_voice_end)
+    # the opening and the payoff on the person who says them, by face (wf1_identity): the show's camera on a listener
+    # there is reframed on the talker in a wide shot, or the cut to his own framing is retimed onto the line
+    import wf1_identity
+    identity = d.get("speaker_identity") or {}
+    talker_lines = [dict(what="opening", f=[0, LEAD_F + int(wf1_identity.SLIP_MAX_S * FPS)],
+                         person=wf1_identity.talker_at(identity, script, LEAD_F, FPS, LEAD_F))]
+    if punches:
+        talker_lines.append(dict(what="payoff", f=[turn_f, f_voice_end],
+                                 person=wf1_identity.talker_at(identity, script, turn_f + 1, FPS, LEAD_F)))
+    pieces, talker_rows = wf1_identity.on_the_talker(pieces, tshots, talker_lines, fps=FPS, lead=LEAD_F)
     for k, pc in enumerate(pieces):
         key = P.video("main" if k == 0 else f"own:cut{k}", dict(path=take["path"], w=take["w"], h=take["h"], fps=take.get("fps") or FPS, seconds=take["dur"]))
         fm = F.face_meta(dict(faces=pc["faces"] or take.get("faces") or []))
@@ -1525,7 +1539,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                                      for a,b,row in jcuts]
     coverage_report['speaker_moves']=resolved_moves
     coverage_report['stress_moves']=signal_moves
-    coverage_report['take_pieces']=[dict(f=pc["f"], who=pc["who"], punch=pc["punch"], cut=pc["cut"]) for pc in pieces]
+    coverage_report['take_pieces']=[dict(f=pc["f"], who=pc["who"], punch=pc["punch"], cut=pc["cut"], person=pc.get("person"),
+                                         **{k: pc[k] for k in ("slip", "repaired") if pc.get(k)}) for pc in pieces]
     coverage_report['speaker_on_camera']=take.get("on_camera")
     # The Director's devices that stand on the speaker (a lamp relights his take, the world goes negative round him, a
     # spotlight finds his face) need him on screen over their span: the take holds there and the cutaways step round it
@@ -1826,6 +1841,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         for fa, fb in zip(edges, edges[1:]):
             k = sum(1 for c in tcuts if c <= (fa+fb)/2)
             t0, t1 = max(fa-LEAD_F,0)/FPS, min(max(fb-LEAD_F,1)/FPS,float(take["dur"]))
+            if pieces[k].get("slip"):                    # a framing retimed onto its line plays the talker's own frames
+                t0, t1 = t0 + pieces[k]["slip"], min(t1 + pieces[k]["slip"], float(take["dur"]))
             if argument and word_frame(argument["first"]) <= fa < argument_end:
                 from scene.motion import fit_panel
                 caveat = fa >= word_frame(argument["close"])
@@ -3364,18 +3381,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     l1["speaker_layout"] = {pc["key"]: meta[pc["key"]] for pc in pieces if meta[pc["key"]]["faces"]}
     # A name super on the interview follows both the audible turn and the visible
     # camera asset. The palette resolves actual picture spans after its other cuts.
+    # Its name is the face's (wf1_identity): a turn the script labelled from the words alone is corrected from the
+    # face that talks, and a turn whose voice is off camera has its super moved to where its owner talks.
     turns = script.get("speaking_turns") or d.get("claims") or []
-    credits = []
-    for turn in turns:
-        if not (turn.get("speaker") and all(type(turn.get(k)) in (int,float) for k in ("start","end"))):
-            continue
-        first, last = [round((turn[k]-script.get("source_start",0))*FPS)+LEAD_F for k in ("start","end")]
-        for pc in pieces:
-            a, b = max(first, pc["f"][0]), min(last, pc["f"][1])
-            if a < b and pc["who"] == "speaker":
-                credits.append(dict(f=[a,b], pic=pc["key"], name_super=turn["speaker"],
-                                    source_evidence=dict(url=script.get("source_url"), time_s=turn["start"])))
+    credits, super_rows = wf1_identity.place_supers(turns, pieces, identity, fps=FPS, lead=LEAD_F,
+                                                    source_start=script.get("source_start", 0), url=script.get("source_url"))
     l1["interview_credits"] = credits
+    coverage_report["speaker_identity"] = dict(
+        people={k: {f: v for f, v in r.items() if f in ("name", "how", "why", "talk_s", "seen_s", "similarity")}
+                for k, r in (identity.get("people") or {}).items()},
+        cast=identity.get("cast"), fault=identity.get("fault") or identity.get("why"), supers=super_rows, talker=talker_rows)
     title_layout = seat_display(l1, meta, P.R)
     caps = [i for i in l1["items"] if i["k"] == "word" and i.get("role") == "cap"]
     if caps:

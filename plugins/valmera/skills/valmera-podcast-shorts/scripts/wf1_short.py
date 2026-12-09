@@ -1484,6 +1484,25 @@ def rechoose_style(script, beats, spent):
     return dict(was=style, now=SPEAKER_STYLE, pictures=n)
 
 
+def speaker_identity(ctx, script, pack):
+    """(who is who on screen, spend): each face of the take named from the episode's cast by signal, else by one small
+    reading of the conversation (wf1_identity). The film's name supers, its opening and its payoff follow it; a reading
+    that fails leaves the turns' own labels, marked unverified in the record."""
+    import wf1_identity
+    args = ctx.args or {}
+    take = pack.get("take") or {}
+    about = str(args.get("identity") or "") or f"Title: {args.get('source_title') or ''}\nChannel: {args.get('channel') or ''}"
+    try:
+        got = wf1_identity.read(take.get("cuts") or [], (pack.get("coverage") or {}).get("words") or [],
+                                wf1_identity.local_turns(script), about=about, participants=wf1_identity.participants_of(script),
+                                take_src=take.get("path"), source=ctx.source, words_path=args.get("words"),
+                                run_dir=os.path.dirname(args["words"]) if args.get("words") else None, work=ctx.supply,
+                                ff=pack.get("ffmpeg") or PX.FF, llm=_llm())
+    except Exception as e:  # noqa: BLE001 - the film keeps the turns' labels; the record says why
+        return dict(contract=None, people={}, turns=[], fault=repr(e)[:300]), []
+    return got, got.pop("spend", [])
+
+
 def compose(ctx, script, pack, d, reviewed_clauses=()):
     import wf1_coverage
     import wf1_experiment
@@ -1537,6 +1556,8 @@ def compose(ctx, script, pack, d, reviewed_clauses=()):
         reading_spend.extend(setup_spend)
     if thought:
         knobs["thought_experiment"] = thought
+    knobs["speaker_identity"], usage = speaker_identity(ctx, script, pack)
+    reading_spend.extend(usage)
     overrides = dict((ctx.args or {}).get("direction") or {})
     selected = overrides.pop("publisher_reading", None)
     knobs["publisher_reading"] = selected if isinstance(selected, dict) else publisher
@@ -2562,7 +2583,8 @@ def check(ctx, rd, sc):
         **({"publication_argument":b["coverage"]["publication_argument"]} if (b.get("coverage") or {}).get("publication_argument") else {}),
         quoted_source=(b.get("coverage") or {}).get("quoted_source",[]),
         authored_source=(b.get("coverage") or {}).get("authored_source",[]),
-        speaker_panels=(b.get("coverage") or {}).get("speaker_panels",[]))
+        speaker_panels=(b.get("coverage") or {}).get("speaker_panels",[]),
+        speaker_identity=(b.get("coverage") or {}).get("speaker_identity"))
     # Measured on the delivered programme's pixels: how often the picture changes and the longest hold (a record that
     # shows where a film runs on the speaker alone; never a gate).
     film = rd.get("film")
