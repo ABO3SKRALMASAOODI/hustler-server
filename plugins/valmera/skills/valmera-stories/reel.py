@@ -894,10 +894,15 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
             if photo:
                 selected = [photo]
         if not selected and not card and out and out[-1][1] == lo and out[-1][2] in ("photo", "clip") \
-                and hi - lo <= HOLD_GAP_S * FPS and hi - out[-1][0] <= HOLD_MAX_S * FPS and seg.get("job") != "list":
+                and hi - lo <= HOLD_GAP_S * FPS and hi - out[-1][0] <= HOLD_MAX_S * FPS and seg.get("job") != "list" \
+                and (out[-1][2] == "photo" or clip_runs_on(out[-1][4], (hi - out[-1][0]) / FPS)):
             # Nothing at all for this phrase: the picture on screen holds a little longer (its move or its footage runs
-            # on) rather than the sentence being printed on a card (round 5, 9 Dec).
+            # on at its own speed into the take's free seconds) rather than the sentence being printed on a card
+            # (round 5, 9 Dec).
             previous = out[-1][4]
+            if out[-1][2] == "clip":
+                s0 = float(previous["src"][0])
+                previous["src"] = [s0, round(s0 + (hi - out[-1][0]) / FPS, 3)]
             out[-1][1] = hi
             previous.setdefault("phrase_spans",[
                 dict(word_i=previous.get("word_i",0),f=[out[-1][0],lo])]).append(dict(word_i=wi,f=[lo,hi]))
@@ -952,6 +957,18 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
                     plants.setdefault(plant, ((grade,path,ti),treatment))
         sp.plan["phrases"].append(dict(line=line,word_i=wi,f=[lo,hi],pictures=len(selected),brief=brief))
     return out
+
+
+def clip_runs_on(rec, need_s):
+    """True when a placed clip's take has the seconds to run on for need_s at its own speed (round 5 review: a held
+    1.5 s slice stretched over 5 s plays at 0.3x)."""
+    src = rec.get("src")
+    if not src:
+        return False
+    end = float((rec.get("take") or [None, src[1]])[1])
+    if rec.get("seconds"):
+        end = min(end, float(rec["seconds"]))
+    return float(src[0]) + need_s <= end + 0.05
 
 
 def fit_grades(verdicts):
@@ -2499,7 +2516,10 @@ def close_on_moving(timeline, min_f=CLOSE_MIN_F):
     if kind == "clip" and first.get("src"):
         n_s = (b - a) / FPS
         s0 = float(first["src"][0])
+        end = float(first["seconds"]) if first.get("seconds") else None
         lo, hi = (first.get("take") or [s0, max(float(first["src"][1]), s0 + n_s)])[:2]
+        if end is not None:
+            hi = min(float(hi), end)                   # never past the clip's own end
         start = s0 if s0 + n_s <= float(hi) else max(float(lo), float(hi) - n_s)
         rec["src"] = [round(start, 3), round(min(float(hi), start + n_s), 3)]
     out = [list(r) for r in timeline[:k]] + keep + [[a, b, kind, name, rec]]

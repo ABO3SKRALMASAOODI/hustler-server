@@ -74,3 +74,10 @@ def test_a_photograph_is_reused_at_most_twice_and_the_least_seen_first():
     shown = [r for r in rows if r[2] == "photo"]
     assert len(shown) <= reel.PHOTO_SHOWN_MAX
     assert all(r[1] - r[0] <= max(reel.HOLD_MAX_S * reel.FPS, 30) for r in shown)
+
+
+def test_a_held_clip_runs_on_at_its_own_speed_or_is_not_held():
+    room = dict(src=[10.0, 11.5], take=[9.0, 20.0], seconds=30.0)
+    tight = dict(src=[10.0, 11.5], take=[9.0, 12.0], seconds=30.0)
+    assert reel.clip_runs_on(room, 5.0) and not reel.clip_runs_on(tight, 5.0)
+    assert not reel.clip_runs_on(dict(src=[10.0, 11.5], take=[9.0, 40.0], seconds=12.0), 5.0)   # never past the file's end
