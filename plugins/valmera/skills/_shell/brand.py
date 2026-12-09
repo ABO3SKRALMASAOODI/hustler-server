@@ -48,6 +48,15 @@ def _current(w):
         return False
 
 
+def put_worker_on_path():
+    """The scene engine imports (scene.plan, scene.compile) need the worker on sys.path. A first pass gets it from
+    the render step; a short resumed at the check stage never ran that step, so every launch route calls this."""
+    w = worker_dir()
+    if w not in sys.path:
+        sys.path.insert(0, w)
+    return w
+
+
 def worker_dir():
     """The worker these films are made with: one that holds this week's engines (the scene engine, the footage
     engine, the film's music). In order: VALMERA_WORKER (the factory sets its own); the checkout beside this plugin
