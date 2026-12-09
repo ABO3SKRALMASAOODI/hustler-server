@@ -1184,11 +1184,10 @@ def studio_screen(l1, *, marks, ui, typed, export, lib, later=None, upload=None,
         k = P.image(f"dv_ui{j:02d}", os.path.join(ui["dir"], shots[j]), int(iw), int(ih))
         keys.append(k)
         P.card(f"ui{j:02d}", [a, b], k, box, z=2, x=0.5, y=ys[a - f0:b - f0], s=ss[a - f0:b - f0])
-    # while the sentence lands, the screen above the composer steps back (a dark veil, the product's screen untouched
-    # under it): the eye goes to the typed line, not to the chat above it (17 Nov: a first cut's reply filled the frame)
-    v0, v1 = f_t + 4, f_send + 6
-    P.block("focus", [v0, v1], [0.0, 0.0, 1.0, 0.655], "#050608", z=4,
-            op=[r4(0.72 * min(1.0, (f - v0 + 1) / 8.0, (v1 - f) / 6.0)) for f in range(v0, v1)])
+    # The Studio reads at its own contrast the whole time: nothing is laid over the screen. The push in on the
+    # composer (to 1.15, above) is what takes the eye to the typed line. (9 Dec: a dark veil at 72% over the screen above
+    # the composer, laid for the whole typing span, left the recorded UI faded and its text grey: the viewer could not
+    # read what the product was doing.)
     k = P.image("dv_uis", os.path.join(ui["dir"], ui["sent"]), int(iw), int(ih))
     y_all, s_all = ys + [ys[-1]] * PUSH_F, ss + [ss[-1]] * PUSH_F
     f_sent_end = marks["board"][0] if board and marks.get("board") else f_p + PUSH_F

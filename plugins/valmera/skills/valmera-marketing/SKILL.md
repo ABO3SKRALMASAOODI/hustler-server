@@ -89,7 +89,10 @@ electronic, pop; no cinematic cue). A **showcase still bakes
 no library bed** (`proof.check`): its sound is the speaker's own, the export's, and the Studio's keys, Send and push.
 Its song is the platform's catalog hit, chosen at delivery from what the judge plays under marketing talk
 (`platform_music.json`, the whole film at a quarter of the voice; the brief is `proof.SHOWCASE_DIRECTION`). The
-tutorial keeps the shell's music step.
+tutorial keeps the shell's music step. Since 10 Dec a showcase's baked track is chosen on the podcast story path
+(`music_film`: the signal's shortlist, a model reading the speaker's own lines, the audition): `proof.showcase_lines` hands
+his words on the film's clock in `l1_audio.json` (`lines`), and the brief asks for driven, inspiring music for editors,
+never a funk or groove loop (9 Dec: all five showcases read no line and got a funk loop).
 
 ### The editing devices (`devices.py`, since 17 Nov 2026)
 

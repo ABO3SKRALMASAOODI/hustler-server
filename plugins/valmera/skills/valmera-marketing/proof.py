@@ -1549,12 +1549,40 @@ def siblings(ctx, idea, rec, tag, stt, keep):
 
 
 # The music step's brief for a showcase (chain.music_version hands it to the chooser, a model when one is available).
-# The references under a speaker and a product screen (marketing-rebuild/SPEC.md section 4): a steady beat low under the
-# voice and forward where nobody speaks; the 16 Nov showcase got an epic orchestral cue under a podcast ("Turkish series").
+# The chooser is the podcast story path's (music_film: the signal's shortlist, the model's reading of the speaker's own
+# lines, the audition); the brief says who watches and what the film must make them feel. 9 Dec: the old line asked for
+# "a steady modern beat (hip-hop or electronic)" with no line of the speaker to read, and all five films got a funk loop.
 SHOWCASE_DIRECTION = ("showcase: a podcast speaker's own words carry the film (Valmera's edit of his clip): the raw clip and the edit side "
                       "by side, then the Valmera Studio on a phone being typed into, the edit full frame on his voice, then the website. "
-                      "The music sits like the references' under a speaker and a product screen: a steady modern beat (hip-hop or "
-                      "electronic) low under his voice, filling the screen's stretch and the website; never an epic, orchestral or drama cue.")
+                      "It is made for video editors watching a tool do their work: the music is driven and inspiring, with momentum "
+                      "that builds through the typing and lifts as the finished edit takes the frame, low under his voice and forward "
+                      "where nobody speaks. It must feel like progress and craft, never a funk or groove loop, never a jokey beat.")
+
+
+def showcase_lines(words, hook, win, marks, fps=None, lead_f=None):
+    """The showcase's spoken lines on the film's own clock, [[second, text]]: the export's words (export_words) where
+    showcase_supply's voice plays them, the split from hook[0] + lead on frame lead_f, the export stretch from win[0]
+    on the export's first frame. The music step reads them (music_film.lines_of) as it reads a narrated film's lines."""
+    fps = float(fps or F.FPS)
+    lead_f = int(marks.get("lead_f", F.LEAD_F) if lead_f is None else lead_f)
+    lead = lead_f / fps
+    pieces = [(float(hook[0]) + lead, (marks["split"][1] - lead_f) / fps, lead),
+              (float(win[0]), (marks["export_voice"][1] - marks["export_voice"][0]) / fps, marks["export"][0] / fps)]
+    timed = sorted((t0 + float(t) - a, str(w)) for a, n, t0 in pieces for t, w in words if a <= float(t) < a + n)
+    out, cur, at, last = [], [], None, None
+    for t, w in timed:
+        if cur and (t - last > 0.7 or len(cur) >= 16):
+            out.append([round(at, 2), " ".join(cur)])
+            cur, at = [], None
+        at = t if at is None else at
+        cur.append(w)
+        last = t
+        if w[-1:] in ".?!":
+            out.append([round(at, 2), " ".join(cur)])
+            cur, at = [], None
+    if cur:
+        out.append([round(at, 2), " ".join(cur)])
+    return out
 
 
 def showcase_script(idea, card, rec, rc, chk, stt, tag, spend):
@@ -3722,7 +3750,10 @@ def showcase_score(ctx, script, pack):
     out = os.path.join(ctx.supply, "l1.json")
     jsave(out, l1)
     l1_audio = os.path.join(ctx.supply, "l1_audio.json")
-    jsave(l1_audio, F.audio_scene(l1, pack))
+    # the music is chosen from what he says, like every other film's: his words on the film's clock (no caption carries
+    # them in this plan, the export plays its own)
+    jsave(l1_audio, dict(F.audio_scene(l1, pack), lines=showcase_lines(export_words(rec, ex, edl), prod["hook"], prod["window"],
+                                                                       beats["marks"])))
     jsave(os.path.join(ctx.supply, "beats.json"), beats)
     taste = dict(ok=True, problems=[], min_text_px=min(d["min_text_px"] for d in beats["devices"] if d.get("min_text_px")), sounds=len(l1["sound"]))
     devices = dict(device="studio", format="showcase", laid=beats["devices"], faults=[], typed_line="studio")
