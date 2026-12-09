@@ -1052,6 +1052,52 @@ def screen_keyframes(targets, prog, hook_end):
     return keys
 
 
+def _source_spans(keep, a, b):
+    """The source seconds the plain cut ``keep`` plays over program seconds [a, b]."""
+    out, at = [], 0.0
+    for piece in keep or []:
+        s0, s1 = float(piece[0]), float(piece[1])
+        p0, p1 = at, at + (s1 - s0)
+        lo, hi = max(a, p0), min(b, p1)
+        if hi >= lo:
+            out.append((s0 + lo - p0, s0 + hi - p0))
+        at = p1
+    return out
+
+
+def whole_line_keys(keys, keep, samples):
+    """The camera's keyframes with every hold wide enough that each printed line on screen while it is held, or while
+    the camera moves into or out of it, stays whole (p6622 round 8: windows at 1.7-2.2x over x 0.14-0.74 and 0.55-1.0
+    cut every line of a Word page that runs 0.24-0.76). A grown window keeps the frame's shape, so its zoom drops; a
+    window as wide as the source is the whole width. Rects are source fractions, strength = 1 / width - 1."""
+    from score.source_guard import reading_lines, whole_lines
+    out = []
+    for k, key in enumerate(keys):
+        rect, strength = key.get("rect"), float(key.get("strength") or 0.0)
+        if not rect or strength <= 0:
+            out.append(key)
+            continue
+        a = float(keys[k - 1]["t"]) if k else float(key["t"])
+        b = float(keys[k + 1]["t"]) if k + 1 < len(keys) else float(key["t"])
+        lines = [line for s0, s1 in _source_spans(keep, a, b) for line in reading_lines({}, samples, s0, s1)]
+        grown, rect = None, list(rect)
+        for _ in range(4):                 # a taller window can reach a wider line
+            wider = whole_lines(rect, lines)
+            if wider is None:
+                break
+            grown = rect = wider
+        if grown is None:
+            out.append(key)
+            continue
+        width = min(1.0, rect[2] - rect[0])
+        height = min(1.0, rect[3] - rect[1])
+        x0 = min(max(rect[0], 0.0), 1.0 - width)
+        y0 = min(max(rect[1], 0.0), 1.0 - height)
+        out.append(dict(key, rect=[round(x0, 4), round(y0, 4), round(x0 + width, 4), round(y0 + height, 4)],
+                        strength=round(max(0.0, 1.0 / width - 1.0), 3)))
+    return out
+
+
 def _remaining(deadline, maximum):
     if deadline is None:
         return maximum
@@ -1239,6 +1285,7 @@ def screen_follow(ctx, steps, started, run, spend, hook_end):
         keys = camera_keys(boxes)
     if len(keys) < 3:
         return None
+    keys = whole_line_keys(keys, keep, ((ctx.index or {}).get("spatial") or {}).get("samples") or [])
     # The scout sees source pixels; add_zoom_path frames output pixels.
     # In portrait fit layouts those are different coordinate systems. A
     # source target near the bottom otherwise pins the zoom to the bottom
