@@ -34,6 +34,8 @@ BLUE_SKIN = 0.25        # share of a face's skin in cyan-blue hues (150-290 degr
 GREY_SKIN = 0.035       # a face's mean chroma under which it is grey
 SAMPLE_W, SAMPLE_H = 540, 960
 SELECT_CHUNK = 24       # frames picked in one decode
+SETTLE_F = 8            # a word is read this many frames after it lands (past its entrance)
+DARK_INK, LIGHT_INK = "#0B0A09", "#F6F1E7"
 NEG_FAMILY = ("neg", "neg_hold", "neg_world", "neg_split", "flip", "tear", "invert")
 # surfaces that recolour every face by design: the face's hue is theirs, not a fault
 FRAME_SURFACES = ("mono", "gate", "crt", "thermal", "threshold", "halftone", "xray", "blueprint", "night_vision",
@@ -164,9 +166,10 @@ def rgb_of(hexc):
         return [1.0, 1.0, 1.0]
 
 
-def word_contrast(img, box, ink):
+def word_contrast(img, box, ink, ground_too=False):
     """WCAG ratio of a word's ink against the ground under its drawn box (frame fractions), or None when the box is off
-    the frame. The ground is what in the box is not the ink: the plate, the stroke, the picture."""
+    the frame. The ground is what in the box is not the ink: the plate, the stroke, the picture. ``ground_too``: (ratio,
+    the ground's relative luminance)."""
     H_, W_ = img.shape[:2]
     x0, y0, x1, y1 = int(max(box[0] * W_, 0)), int(max(box[1] * H_, 0)), int(min(box[2] * W_, W_)), int(min(box[3] * H_, H_))
     if x1 - x0 < 4 or y1 - y0 < 4:
@@ -181,7 +184,8 @@ def word_contrast(img, box, ink):
     else:
         Lb = float(np.median(ground))
     hi, lo = max(Li, Lb), min(Li, Lb)
-    return round((hi + 0.05) / (lo + 0.05), 3)
+    r = round((hi + 0.05) / (lo + 0.05), 3)
+    return (r, Lb) if ground_too else r
 
 
 def visible(it, f):
@@ -294,6 +298,17 @@ def verify(film, l1, log):
         k = b - a
         for f in {a + int(0.15 * k), a + k // 2, max(b - 1 - int(0.1 * k), a)} | ({min(b + 3, n - 1)} if b + 3 < n else set()):
             want.setdefault(f, set()).add(r["id"])
+    settled = {}                        # a device's own word, read once it has landed (its entrance blurs, grows, fades in)
+    for it in words:
+        o = owner(it["id"], asks)
+        if o is None:
+            continue
+        lo, hi = int(it["f"][0]), int(it["f"][1])
+        on = max(lo, int(it.get("on", lo)))
+        f = min(max(on + SETTLE_F, (on + hi) // 2), hi - 1)
+        if 0 <= f < n:
+            settled[it["id"]] = f
+            want.setdefault(f, set()).add(o)
     imgs = sample_frames(film, list(want))
     out, failures = [], []
     for r in rows:
@@ -311,7 +326,8 @@ def verify(film, l1, log):
             fails.append(dict(check="frozen", frames=[fz[0], fz[0] + fz[1]],
                               detail=f"the picture stands still {fz[1] / fps:.1f} s from frame {fz[0]}",
                               repair={"set": {"f": [a, fz[0] + int(round(0.5 * fps))]}}))
-        samples = sorted(f for f, ids in want.items() if r["id"] in ids and a <= f < b and f in imgs)
+        own_f = {f for w, f in settled.items() if owner(w, asks) == r["id"]}
+        samples = sorted(f for f, ids in want.items() if r["id"] in ids and (a <= f < b or f in own_f) and f in imgs)
         # skin
         recolours = dev in NEG_FAMILY or surface in FRAME_SURFACES or (dev == "finish" and surface != "bloom")
         skins = []
@@ -352,15 +368,21 @@ def verify(film, l1, log):
                 if not box:
                     continue
                 boxes.append((it, box))
-                c = word_contrast(imgs[f], box, it.get("ink"))
-                if c is None:
-                    continue
                 mine = owner(it["id"], asks) == r["id"]
+                if mine and settled.get(it["id"], f) != f:
+                    continue                    # its own words are read where they have landed, never mid-entrance
+                got = word_contrast(imgs[f], box, it.get("ink"), ground_too=True)
+                if got is None:
+                    continue
+                c, ground = got
                 con.append(dict(f=f, word=str(it["t"])[:40], role=it.get("role"), ratio=c, own=mine))
                 if c < CONTRAST_MIN and (mine or relights(dev, surface)):
+                    # its own words take the ink that reads on that ground (corrected parameters); a highlight takes the
+                    # underline; a caption a relighting device left unreadable takes that device's next
+                    fix = {"style": "under"} if dev == "highlight" else ({"ink": DARK_INK if ground > 0.25 else LIGHT_INK} if mine else None)
                     fails.append(dict(check="contrast", frames=[f, f + 1], word=str(it["t"])[:40],
                                       detail=f"'{str(it['t'])[:30]}' reads {c:.2f}:1 against its ground at frame {f}",
-                                      repair=_next_or_set(dev, r, {"style": "under"} if dev == "highlight" else None)))
+                                      repair=_next_or_set(dev, r, fix)))
             for i, (p, pb) in enumerate(boxes):
                 po = owner(p["id"], asks)
                 if po == r["id"] and (overlap(pb, MARK) > 0.0 or pb[0] < -0.005 or pb[2] > 1.005 or pb[1] < -0.005 or pb[3] > 1.005):
@@ -374,7 +396,7 @@ def verify(film, l1, log):
                     if overlap(pb, qb) > 0.25:
                         fails.append(dict(check="overlap", frames=[f, f + 1], word=f"{str(p['t'])[:20]} / {str(q['t'])[:20]}",
                                           detail=f"'{str(p['t'])[:20]}' and '{str(q['t'])[:20]}' share pixels at frame {f}",
-                                          repair=_next_or_set(dev, r, None)))
+                                          repair=_next_or_set(dev, r, {"seat": [0.5, 0.30 if (pb[1] + pb[3]) / 2 > 0.45 else 0.62]})))
         if con:
             m["contrast"] = con
         # bars

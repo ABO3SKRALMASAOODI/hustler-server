@@ -284,3 +284,27 @@ def test_many_sampled_frames_are_read_in_parts(tmp_path):
     film = _film(str(tmp_path / "long.mp4"), frames)
     got = V.sample_frames(film, list(range(0, 150, 1)), w=54, h=96)
     assert len(got) == 150 and abs(float(got[100].mean()) - 200) < 6
+
+
+@pytest.mark.skipif(not HB, reason="uharfbuzz is not installed")
+def test_a_devices_own_word_is_read_once_landed_and_mended_by_its_ink(tmp_path):
+    import numpy as np
+    from scene.palette import verify as V
+    frames = []
+    for i in range(60):
+        f = np.full((480, 270, 3), 235, np.uint8)            # a bright picture under a light word: unreadable once landed
+        frames.append(f)
+    for i in range(60):
+        frames[i] = frames[i] + np.uint8(i % 2)              # the picture moves a little: nothing is frozen
+    film = _film(str(tmp_path / "v.mp4"), frames)
+    l1 = scene(dur=60)
+    l1["frame"] = [270, 480]
+    l1["items"].append({"id": "dr2.w", "k": "word", "f": [10, 60], "t": "RAJ", "v": "cap", "x": 0.3, "y": 0.5,
+                        "ink": "#F6F1E7", "role": "graphic", "on": 10, "z": 8})
+    got = V.verify(film, l1, [{"id": "dr2", "dev": "verb", "done": True, "landed": "verb", "f": [10, 12]}])
+    con = [c for d in got["devices"] for c in d.get("contrast") or [] if c["own"]]
+    assert con and all(c["f"] >= 10 + V.SETTLE_F for c in con)           # never read on its entrance frames
+    rep = next(r for r in got["repairs"] if r["id"] == "dr2")
+    assert rep["repair"] == {"set": {"ink": V.DARK_INK}}                    # mended, not kept as it was
+    asks, applied = V.apply_repairs([{"dev": "verb", "id": "dr2", "at": 10, "args": {"t": "RAJ"}}], got["repairs"])
+    assert asks[0]["args"]["ink"] == V.DARK_INK and not applied[0].get("kept")
