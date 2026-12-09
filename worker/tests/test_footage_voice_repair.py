@@ -285,3 +285,28 @@ def test_a_passage_about_another_machine_gives_way_to_the_next_that_continues_th
 def test_a_passage_starting_mid_thought_ranks_below_one_that_starts_a_thought():
     assert voice.fit_rank(dict(continues=True, starts_mid_thought=False, grade=3)) > \
         voice.fit_rank(dict(unjudged=True)) > voice.fit_rank(dict(continues=True, starts_mid_thought=True, grade=5))
+
+
+def test_a_fitting_passage_that_starts_mid_sentence_runs_back_to_its_start(monkeypatch, tmp_path):
+    words = _words("We wanted music everywhere. You can carry this music with you all day long.")
+    subjects, sources = _voice_world(monkeypatch, tmp_path, words, dict(verdict="seen", matched=3, frames=3))
+    monkeypatch.setattr(voice, "pick", lambda *a, **k: ([dict(src=0, piece_t0=10.0, after=5, person="Steve Jobs",
+                                                              said="carry this music with you all day long.")], 0.0))
+    monkeypatch.setattr(voice, "face_shows", lambda *a: 3)
+    monkeypatch.setattr(voice, "story_fit", lambda *a, **k: (dict(continues=True, starts_mid_thought=True, grade=4), 0.0))
+    out, _ = voice.find_voices([dict(i=5, say="a")], subjects, sources, {}, str(tmp_path), 1080, 1920, log=lambda m: None)
+    assert len(out) == 1 and out[0]["said"].startswith("You can carry") and out[0]["fit"]["repaired"]
+
+
+def test_after_one_unanswered_fit_call_the_other_candidates_are_not_asked(monkeypatch, tmp_path):
+    words = _words("We wanted music everywhere. You can carry this music with you all day long.")
+    subjects, sources = _voice_world(monkeypatch, tmp_path, words, dict(verdict="seen", matched=3, frames=3))
+    picks = [dict(src=0, piece_t0=10.0, after=k, person="Steve Jobs", said="You can carry this music with you all day long.")
+             for k in range(4)]
+    monkeypatch.setattr(voice, "pick", lambda *a, **k: (picks, 0.0))
+    monkeypatch.setattr(voice, "face_shows", lambda *a: 3)
+    asked = []
+    monkeypatch.setattr(voice, "story_fit", lambda *a, **k: (asked.append(1) or ({"unjudged": True}, 0.0)))
+    out, _ = voice.find_voices([dict(i=k, say="a") for k in range(4)], subjects, sources, {}, str(tmp_path), 1080, 1920,
+                               log=lambda m: None)
+    assert len(asked) == 1 and len(out) == voice.MOST

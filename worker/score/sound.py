@@ -2503,7 +2503,12 @@ def design(l1, work=None, index=None, perc=None, asks=None, src=None, supply=Non
                              sorted(str((a or {}).get("path")) for a in (l1.get("assets") or {}).values())[:64])}
     if "story_cues" in l1 and directed is None:
         return story_accents(l1["story_cues"], events + list(l1.get("story_landings") or []), voice, fps)
-    sounds, report = plan_sounds(events, ctx)
+    try:
+        sounds, report = plan_sounds(events, ctx)
+    except Exception as e:  # noqa: BLE001 the Director's accents are the film's own gestures: they stay (round-5 review)
+        if directed is None:
+            raise
+        sounds, report = list(ctx["existing"]), {"placement": "director only", "error": repr(e)[:240], "placed": []}
     if screen:                               # the ceilings: no 2-8 kHz spike, never louder than LEVEL_TOP over the voice
         sounds = SCR.restrain(sounds, voice, AR, shift, library(), report, fps=fps, sample=_full_band, srate=SR)
         report.setdefault("screen", {})["placement"] = "screen"

@@ -105,7 +105,10 @@ def clear_of_marks(cam, crop, head, marks, pad=0.006):
         if w2 >= w - 1e-6:
             break                                       # nothing tighter is possible: the mark stays (never the head)
         h2 = cam.h_of(w2)
-        l, top, right, bot = cam.rect((hx0 + hx1) / 2, top + h2 / 2 if below else bot - h2 / 2, w2)
+        tight = cam.rect((hx0 + hx1) / 2, top + h2 / 2 if below else bot - h2 / 2, w2)
+        if not (tight[0] <= hx0 and hx1 <= tight[2] and tight[1] <= hy0 and hy1 <= tight[3]):
+            break                                       # tighter would cut the head: the mark stays, never the head
+        l, top, right, bot = tight
     return [l, top, right, bot]
 
 
@@ -134,7 +137,7 @@ def speaker_seats(scene, metadata):
         times = [row[0] for row in track]
         fx, fy, fw, fh = max(meta["faces"], key=lambda r:r[2]*r[3])[:4]
         marks = [list(map(float, m[:4])) for m in meta.get("marks") or [] if len(m) >= 4]
-        crops = []
+        crops, heads = [], []
         for f in range(lo, hi):
             if track:
                 a, b = shot.get("src", [lo/scene["fps"], hi/scene["fps"]])
@@ -154,9 +157,11 @@ def speaker_seats(scene, metadata):
                 if not (l<cx<right and top<cy<bot):
                     l,top,right,bot = cam.rect(cx,cy,right-l)
                 l,top,right,bot = cam.keep_whole([l,top,right,bot],[(x,y,r-x,bottom-y)])
-                if marks:
-                    l,top,right,bot = clear_of_marks(cam, [l,top,right,bot], (x,y,r,bottom), marks)
             crops.append([l,top,right,bot])
+            heads.append((x,y,r,bottom))
+        if marks and not framed:
+            crops = clear_shot_of_marks(cam, crops, heads, marks)
+        for f, (l,top,right,bot), (x,y,r,bottom) in zip(range(lo, hi), crops, heads):
             face = [(x-l)/(right-l),(y-top)/(bot-top),(r-l)/(right-l),(bottom-top)/(bot-top)]
             if panel or framed:
                 scale = A(shot.get("s",1),f,lo)
@@ -166,6 +171,33 @@ def speaker_seats(scene, metadata):
         if not framed:
             shot["crop"] = crops
     return seats
+
+
+def clear_shot_of_marks(cam, crops, heads, marks):
+    """The source's marks cleared once per shot, not frame by frame (round 5 review: choosing per frame between a
+    sideways move and a tighter crop jumped the crop 0.13 of the source width and zoomed 11% inside one frame as the
+    head drifted). The frame that needs the largest change decides it: that change (a shift and a width) is applied to
+    every frame's following crop, each frame keeping the head whole."""
+    cleared = [clear_of_marks(cam, c, hd, marks) for c, hd in zip(crops, heads)]
+    def change(c, k):
+        return abs(k[0] - c[0]) + abs(k[1] - c[1]) + abs((k[2] - k[0]) - (c[2] - c[0]))
+    worst = max(range(len(crops)), key=lambda i: change(crops[i], cleared[i]), default=None)
+    if worst is None or change(crops[worst], cleared[worst]) < 1e-6:
+        return crops
+    c, k = crops[worst], cleared[worst]
+    dcx, dcy = (k[0] + k[2] - c[0] - c[2]) / 2, (k[1] + k[3] - c[1] - c[3]) / 2
+    scale = (k[2] - k[0]) / max(c[2] - c[0], 1e-6)
+    out = []
+    for c, (x, y, r, bottom) in zip(crops, heads):
+        w = (c[2] - c[0]) * scale
+        rect = cam.rect((c[0] + c[2]) / 2 + dcx, (c[1] + c[3]) / 2 + dcy, w)
+        hx, hy = (x + r) / 2, (y + bottom) / 2
+        if not (rect[0] < hx < rect[2] and rect[1] < hy < rect[3]):
+            rect = cam.rect(hx, hy, w)
+        if not (rect[0] <= x and r <= rect[2] and rect[1] <= y and bottom <= rect[3]):
+            rect = cam.keep_whole(rect, [(x, y, r - x, bottom - y)])     # only a cut head moves it back
+        out.append(rect)
+    return out
 
 
 def share_display_copy(items):

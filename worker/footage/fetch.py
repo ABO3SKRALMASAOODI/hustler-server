@@ -201,20 +201,40 @@ def pace():
 WAYBACK = "https://web.archive.org/web/2/"      # the Wayback Machine's newest capture of a page; yt-dlp reads its archived YouTube videos
 
 
-def run_bounded(cmd, timeout_s, env=None):
-    """subprocess.run for yt-dlp with a real wall-time limit: yt-dlp hands section downloads to an ffmpeg child, and
-    killing yt-dlp alone left that child running on its own (a stalled googlevideo ffmpeg ran 27 h, Dec 2026). The call
-    runs in its own process group, and the whole group is killed at the limit. Raises subprocess.TimeoutExpired."""
+def _descendants(pid):
+    out, todo = [], [pid]
+    while todo:
+        kids = subprocess.run(["pgrep", "-P", str(todo.pop())], capture_output=True, text=True).stdout.split()
+        for k in kids:
+            out.append(int(k))
+            todo.append(int(k))
+    return out
+
+
+def kill_tree(pid):
+    """The process and everything it started (gathered first, so none is re-parented before it is killed)."""
     import signal
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
-    try:
-        out, err = p.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
+    for p in [pid] + _descendants(pid):
         try:
-            os.killpg(p.pid, signal.SIGKILL)
+            os.kill(p, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-        p.communicate()
+
+
+def run_bounded(cmd, timeout_s, env=None):
+    """subprocess.run for yt-dlp with a real wall-time limit: yt-dlp hands section downloads to an ffmpeg child, and
+    killing yt-dlp alone left that child running on its own (a stalled googlevideo ffmpeg ran 27 h, Dec 2026). At the
+    limit, or on any exit of the caller (an interrupt, a stage error), the whole tree is killed. The call stays in the
+    caller's process group, so a group kill of the run still reaches it. Raises subprocess.TimeoutExpired."""
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    try:
+        out, err = p.communicate(timeout=timeout_s)
+    except BaseException:
+        kill_tree(p.pid)
+        try:
+            p.communicate(timeout=10)
+        except Exception:  # noqa: BLE001 the pipes of a killed tree: nothing more to read
+            pass
         raise
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 

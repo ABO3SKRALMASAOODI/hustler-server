@@ -565,6 +565,12 @@ def _section_spans(marks, end, n_build, beat, B, cuts, snap, turn):
     got = _span_beats(end - lift, beat, [c for c in cuts if lift + 0.02 < c < end - 0.02], lift, False)
     if not got:
         return []
+    if got[0] % 4:
+        # whole bars into the build and the drop (round-5 review: a part-bar span skipped 2 beats into the drop)
+        whole = max(4, int(round(got[0] / 4.0)) * 4)
+        bs = (end - lift) / whole
+        if abs(bs / beat - 1.0) <= STRETCH_MAX + SECTION_SLACK:
+            got = (whole, bs) + tuple(got[2:])
     up = {"t0": lift, "t1": float(end), "beats": got[0], "beat_s": got[1], "lift": True}
     st = sec.get("setback")
     st = snap(float(st)) if st is not None else None

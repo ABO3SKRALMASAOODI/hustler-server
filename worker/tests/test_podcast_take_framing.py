@@ -101,3 +101,22 @@ def test_a_mono_scored_run_keeps_the_take_card_in_colour():
     patch = rhythm.scored_run(l1, dict(mono=True), 0, 60)
     treated = {it["pic"] for it in patch["items"] if (it.get("treat") or {}).get("mode") == "mono"}
     assert "own:cut1" not in treated and {"v01", "v02"} <= treated
+
+
+def test_a_head_drifting_toward_a_mark_moves_the_crop_smoothly_and_never_cuts_the_head():
+    # round 5 review: deciding per frame between a sideways move and a tighter crop jumped the crop 0.13 wide and
+    # zoomed 11% in one frame as the head drifted from .68 to .70; and the tighter crop cut a head under a top bug
+    xs = [.60 + .12 * i / 60 for i in range(61)]
+    bug = [.80, .02, .97, .10]
+    meta = _meta(_track(xs, y0=.06, h=.34), marks=[bug])
+    w = (1080 / 1920) / (1920 / 1080)
+    first = [.71 - w / 2, 0.0, .71 + w / 2, 1.0]
+    shot = dict(k="shot", id="t", pic="main", f=[0, 180], src=[0.0, 6.0], crop=[list(first) for _ in range(180)])
+    speaker_seats(dict(frame=[1080, 1920], fps=30, items=[shot]), {"main": meta})
+    crops = shot["crop"]
+    steps = [abs((b[0] + b[2]) - (a[0] + a[2])) / 2 for a, b in zip(crops, crops[1:])]
+    widths = [c[2] - c[0] for c in crops]
+    assert max(steps) < .01 and max(widths) - min(widths) < 1e-6
+    for f, (l, t, r, b) in enumerate(crops):
+        x = .60 + .12 * min(f / 30 / 6.0, 1.0)
+        assert l <= x + 1e-6 and x + .22 <= r + 1e-6 and t <= .06 + 1e-6      # the head whole, its top included
