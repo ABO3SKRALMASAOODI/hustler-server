@@ -328,6 +328,58 @@ def face_check(proxy, t0, t1, anchors, own_frames, work):
                 best=max((r["best"] or 0) for r in rows) if rows else None)
 
 
+CANDIDATES = 3            # the pick proposes this many moments per cut-in the film carries; story_fit ranks them
+FIT_FRAMES = 3            # frames of the stretch the fit step looks at
+
+FIT_SYSTEM = """You place a real person's own voice inside a short documentary: the narrator stops after one line, the person speaks, then the narrator goes on with the next line. You get the line before, the line after, the person's passage (with the words heard just before it in the same video), and frames from the seconds the passage plays, showing what is on screen and in the speaker's hands.
+
+Judge whether this passage, at this place, continues the film's chain of meaning for a viewer:
+- it is about the same thing the line before is about (the same product, event or decision; a passage about another product, another device, another time or an unrelated memory does not continue the chain, even when the words could be read that way);
+- what the frames show (the object in the speaker's hands, what the speaker is doing) agrees with what the line before says; a viewer believes the picture;
+- it starts at the start of a thought, not in the middle of a sentence, and makes sense on its own;
+- the line after still follows naturally once the passage has played.
+Answer with one JSON object only: {"about": what the passage is about, in a few words, "in_frames": what the frames show the speaker holding or doing, "continues": true or false, "starts_mid_thought": true or false, "grade": 0-5 (5 = the passage is the line's point said by the person, the frames agree), "why": one sentence}."""
+
+
+def story_fit(line_before, line_after, person, said, before_words, frames, budget_s=120.0):
+    """(verdict, usd): a model reads the passage against the lines either side and looks at the frames (what the speaker
+    holds and does). verdict: {about, in_frames, continues, starts_mid_thought, grade, why}; an unanswered call is an
+    outage, never a verdict: {"unjudged": True}."""
+    content = [dict(type="text", text=(
+        f"# The line before\n{line_before or '(the film opens with the voice)'}\n\n# The line after\n{line_after or '(the film ends after the voice)'}\n\n"
+        f"# The person\n{person}\n\n# Heard just before the passage in the same video\n{before_words or '(nothing: the passage starts the piece)'}\n\n"
+        f"# The passage\n{said}\n\n# Frames from the seconds the passage plays, in order"))]
+    for f in frames:
+        try:
+            content.append(ask.image_block(f))
+        except (OSError, TypeError):      # a frame that could not be read: judged on the words and the other frames
+            continue
+    try:
+        text, usd = ask.ask(FIT_SYSTEM, content, "footage_voice_fit", budget_s=budget_s, max_tokens=800)
+    except Exception:  # noqa: BLE001 an outage is not a verdict
+        return {"unjudged": True}, 0.0
+    v = ask.json_obj(text)
+    if not v or "continues" not in v:
+        return {"unjudged": True}, usd
+    try:
+        grade = float(v.get("grade") or 0)
+    except (TypeError, ValueError):
+        grade = 0.0
+    return dict(about=str(v.get("about") or "")[:160], in_frames=str(v.get("in_frames") or "")[:160],
+                continues=v.get("continues") is True, starts_mid_thought=v.get("starts_mid_thought") is True,
+                grade=grade, why=str(v.get("why") or "")[:240]), usd
+
+
+def fit_rank(v):
+    """The order candidates are cut in: passages that continue the chain and start a thought first, by grade; a passage
+    no model could judge ranks after every judged fitting one and before every judged misfit."""
+    if v.get("unjudged"):
+        return (1, 0.0)
+    if v.get("continues") and not v.get("starts_mid_thought"):
+        return (2, v.get("grade") or 0.0)
+    return (0, v.get("grade") or 0.0)
+
+
 def _picture_at(s, t0, t1, own_t):
     """The seconds of the source to show under a voice whose speaker is not on camera: the same length of the source's
     own frames of the person, around the frame the look passed nearest the stretch (their own lips are not at those
@@ -372,7 +424,7 @@ def find_voices(lines, subjects, sources, anchors, out_dir, W, H, stream_of=None
     os.makedirs(work, exist_ok=True)
     os.makedirs(os.path.join(out_dir, "voices"), exist_ok=True)
     try:
-        picks, usd = pick(lines, [p["name"] for p in people], [dict(title=s["title"], channel=s.get("channel"), transcript=s["transcript"]) for s in mine], most,
+        picks, usd = pick(lines, [p["name"] for p in people], [dict(title=s["title"], channel=s.get("channel"), transcript=s["transcript"]) for s in mine], most * CANDIDATES,
                           **({"repair": True} if repair else {}))
     except Exception as e:  # noqa: BLE001 repair: an unanswered pick is an outage, carried to a later call
         if not repair:
@@ -386,12 +438,10 @@ def find_voices(lines, subjects, sources, anchors, out_dir, W, H, stream_of=None
     if not picks:
         note(None, None, f"the model chose no moment in {len(mine)} heard sources")
     out, used_lines = [], set()
+    cands = []
     try:
-        for g in picks:
+        for g in picks[: most * CANDIDATES]:
             s = mine[g["src"]]
-            if len(out) >= most or g["after"] in used_lines:
-                note(g, s, "enough voices already, or one already after this line")
-                continue
             try:
                 words = heard_words(s["proxy"], max(g["piece_t0"] - 3.0, 0.0), g["piece_t0"] + 28.0, work)
             except Exception as e:  # noqa: BLE001
@@ -405,7 +455,7 @@ def find_voices(lines, subjects, sources, anchors, out_dir, W, H, stream_of=None
                 continue
             i, j, share = al
             t0, t1 = edges(words, i, j)
-            fixed, face = None, None
+            fixed = None
             if repair:
                 own_s = own_line(say_of.get(g["after"]), " ".join(w["w"] for w in words[i:j]))
                 top = OWN_MAX_S if own_s >= OWN_SHARE else REPAIR_MAX_S
@@ -425,6 +475,28 @@ def find_voices(lines, subjects, sources, anchors, out_dir, W, H, stream_of=None
             elif not MIN_S <= t1 - t0 <= MAX_S:
                 log(f"voices: {s['key']} {t1 - t0:.1f}s is outside {MIN_S}-{MAX_S}s")
                 note(g, s, f"{t1 - t0:.1f} s is outside {MIN_S}-{MAX_S} s")
+                continue
+            # what the passage says and what is in the speaker's hands, against the lines either side (round 5, 9 Dec:
+            # a 1980 clip of Morita describing a typing machine played as if it were the Walkman, right after "built
+            # just to play tapes"; a phonograph memory sat between two lines it connected to neither)
+            frames = [identity.full_frame(s["proxy"], t0 + (t1 - t0) * (k + 0.5) / FIT_FRAMES,
+                                          os.path.join(work, f"vfit_{s['key']}_{int(t0 * 100)}_{k}.jpg")) for k in range(FIT_FRAMES)]
+            before = " ".join(w["w"] for w in words[max(0, i - 12):i])
+            verdict, fu = story_fit(say_of.get(g["after"]), say_of.get(g["after"] + 1), g["person"],
+                                    " ".join(w["w"] for w in words[i:j]), before, frames)
+            usd += fu
+            cands.append(dict(g=g, s=s, words=words, i=i, j=j, share=share, t0=t0, t1=t1, fixed=fixed, fit=verdict))
+        cands.sort(key=lambda c: fit_rank(c["fit"]), reverse=True)
+        for c in cands:
+            g, s, words, i, j, share, t0, t1, fixed, verdict = (c[k] for k in ("g", "s", "words", "i", "j", "share", "t0", "t1", "fixed", "fit"))
+            face = None
+            if fit_rank(verdict)[0] == 0:
+                why = verdict.get("why") or "it does not continue the lines either side"
+                log(f"voices: {s['key']} {t0:.1f}-{t1:.1f}s after line {g['after']}: not this passage ({verdict.get('about')}; {why})")
+                note(g, s, f"does not continue the chain: {why}"[:200])
+                continue
+            if len(out) >= most or g["after"] in used_lines:
+                note(g, s, "enough voices already, or one already after this line")
                 continue
             pic_t = (t0, t1)
             if repair:
@@ -467,6 +539,7 @@ def find_voices(lines, subjects, sources, anchors, out_dir, W, H, stream_of=None
                             source=dict(url=s["url"], title=s["title"], channel=s.get("channel"), where=s.get("where")),
                             time_range=[round(t0, 3), round(t1, 3)],
                             **({"repaired": fixed} if fixed else {}),
+                            fit=verdict,
                             **({"face": face} if face else {}),
                             **({"picture_range": [round(pic_t[0], 3), round(pic_t[1], 3)]} if pic_t and pic_t != (t0, t1) else {}),
                             **({} if pic_t else {"picture": "the film's own picture of the person"})))

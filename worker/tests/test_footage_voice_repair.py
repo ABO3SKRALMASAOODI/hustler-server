@@ -120,6 +120,7 @@ def _voice_world(monkeypatch, tmp_path, words, face):
     monkeypatch.setattr(voice, "face_shows", lambda *a: 0)               # the product's check: 0 of 3 frames
     monkeypatch.setattr(voice, "face_check", lambda *a: face)
     monkeypatch.setattr(identity, "full_frame", lambda proxy, t, out: out)
+    monkeypatch.setattr(voice, "story_fit", lambda *a, **k: (dict(continues=True, starts_mid_thought=False, grade=4), 0.0))
     subjects = [dict(name="Steve Jobs", kind="person")]
     sources = [dict(key="s0", url="u", title="Macworld Boston 1997", transcript=[dict(t0=10, t1=22, text="x")], proxy="p", subjects=[0],
                     whole="w.mp4", duration=600.0)]
@@ -243,3 +244,44 @@ def test_an_unanswered_pick_in_the_stories_environment_is_carried_and_recovered(
     assert rec["voices"][0]["after"] == 5 and rec["voices"][0]["file"] and "voices_pending" not in rec
     assert [c["voice"] for c in rec["credits"]] == ["Steve Jobs"] and cuts and cuts[-1][0].startswith(str(keep))
     assert not os.path.exists(pend["kept"])            # the kept copies go once the voice is recovered
+
+
+def test_a_passage_about_another_machine_gives_way_to_the_next_that_continues_the_story(monkeypatch, tmp_path):
+    """Round 5 (9 Dec): Morita's 1980 words about a typing machine, keyboard in hand, played right after "built just to
+    play tapes". The fit step reads each candidate against the lines either side and the frames; the misfit is never
+    cut in, the next fitting passage is."""
+    typing = _words("You can carry this machine anywhere. And on the plane you can type and you can page.")
+    tapes = _words("I said we will sell it to young people who want their music with them all day.", t=40.0)
+    monkeypatch.setattr(voice, "pick", lambda *a, **k: ([
+        dict(src=0, piece_t0=10.0, after=5, person="Akio Morita", said=" ".join(w["w"] for w in typing)),
+        dict(src=0, piece_t0=40.0, after=5, person="Akio Morita", said=" ".join(w["w"] for w in tapes))], 0.0))
+    monkeypatch.setattr(voice, "heard_words", lambda proxy, t0, t1, work: typing if t0 < 20 else tapes)
+    monkeypatch.setattr(voice, "audio", lambda *a, **k: open(a[3], "w").close())
+    monkeypatch.setattr(voice.cut, "local", lambda src, t0, t1, out: open(out, "w").close())
+    monkeypatch.setattr(voice.cut, "finish", lambda raw, out, W, H, x: open(out, "w").close())
+    monkeypatch.setattr(voice, "face_shows", lambda *a: 3)
+    monkeypatch.setattr(identity, "full_frame", lambda proxy, t, out: out)
+    seen = []
+
+    def fit(line_before, line_after, person, said, before, frames, **k):
+        seen.append((line_before, line_after, said[:20], len(frames)))
+        if "type" in said:
+            return dict(about="a portable typing machine", in_frames="a keyboard device", continues=False,
+                        starts_mid_thought=False, grade=1, why="another product"), 0.0
+        return dict(about="who the player is for", in_frames="Morita speaking", continues=True,
+                    starts_mid_thought=False, grade=4, why="the order's reason"), 0.0
+    monkeypatch.setattr(voice, "story_fit", fit)
+    lines = [dict(i=5, say="He ordered the first batch, built just to play tapes."), dict(i=6, say="The press preview came next.")]
+    tried = []
+    out, _ = voice.find_voices(lines, [dict(name="Akio Morita", kind="person")],
+                               [dict(key="s0", url="u", title="Tom Snyder 1980", transcript=[dict(t0=10, t1=22, text="x")], proxy="p",
+                                     subjects=[0], whole="w.mp4", duration=600.0)],
+                               {}, str(tmp_path), 1080, 1920, log=lambda m: None, tried=tried)
+    assert [o["said"][:6] for o in out] == ["I said"] and out[0]["fit"]["continues"]
+    assert seen[0][:2] == ("He ordered the first batch, built just to play tapes.", "The press preview came next.") and seen[0][3] == 3
+    assert any(t["reason"] and "does not continue" in t["reason"] for t in tried)
+
+
+def test_a_passage_starting_mid_thought_ranks_below_one_that_starts_a_thought():
+    assert voice.fit_rank(dict(continues=True, starts_mid_thought=False, grade=3)) > \
+        voice.fit_rank(dict(unjudged=True)) > voice.fit_rank(dict(continues=True, starts_mid_thought=True, grade=5))
