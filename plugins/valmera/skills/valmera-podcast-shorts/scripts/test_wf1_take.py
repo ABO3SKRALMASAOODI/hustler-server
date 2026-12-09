@@ -798,3 +798,23 @@ def test_our_label_replaces_the_sources_burned_in_lower_third(tmp_path, quiet_en
     placed = [p for p in beats["pictures"] if p["kind"] == "clip"]
     assert placed and placed[0]["path"].endswith(".cleared.mp4") and placed[0]["mode"] == "bleed"
     assert {it["t"] for it in scene["items"] if it["k"] == "word" and it.get("name_picture")} == {"JACKIE BROSAMER, BLOCK"}
+
+
+def test_the_take_is_framed_on_one_frames_head_not_the_box_round_everywhere_it_went(tmp_path, quiet_engines, monkeypatch):
+    """Round 4, Ghodsi 30: the speaker span's face box was 0.42 of the picture wide (the envelope of a moving head),
+    his head 0.21. Framed on the envelope the take could not fill the portrait frame. The take's face is the median
+    tracked head; the compositor follows the rest."""
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    monkeypatch.setattr(film, "take_marks", lambda take, sup: [])
+    samples = [[round(i * .1, 2), .30 + .25 * i / 70, .12, .51 + .25 * i / 70, .70] for i in range(71)]
+    head = dict(box=[.30, .12, .76, .70], eyes=[[.45, .35], [.60, .35]], samples=samples)
+    cuts = [dict(t0=0, t1=7, faces=[dict(box=head["box"], eyes=head["eyes"], score=1.)],
+                 spans=[dict(t0=0, t1=7, who="speaker", box=head, track=0)])]
+    pack = _sup(tmp_path, cuts)
+    scene, _ = film.build(script=dict(segments=[dict(say="speaker", pictures=[]) for _ in range(2)]), sup=pack,
+                          style_id="footage-cut", direction=dict(coverage_final=True))
+    assert not any(it.get("source_frame") for it in scene["items"])
+    face = scene["speaker_layout"]["main"]["faces"][0]
+    assert abs(face[2] - .21) < .011 and abs((face[0] + face[2] / 2) - .53) < .02
+    assert film.tracked_face([[0, 0, .4, .5, .2]], []) == [[0, 0, .4, .5, .2]]

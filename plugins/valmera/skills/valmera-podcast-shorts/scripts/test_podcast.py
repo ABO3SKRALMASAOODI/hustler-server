@@ -1079,3 +1079,28 @@ def test_remake_starts_with_delivered_window_and_stops_before_delivery(tmp_path,
     assert podcast.remake_record(str(path), str(out), reselect_window=True) == 0
     assert json.loads((out/"abc.json").read_text())["window"] == [12,28]
     assert not (out / "ledger.json").exists()
+
+
+def test_a_long_bare_stretch_outside_every_window_takes_a_spare_picture_checked_on_its_own_words():
+    """Coherence round 4, Ghodsi 14: one framing held 19 s while found pictures sat unused, because the planner gave
+    those lines no window and fill_holes fills only inside windows. A stretch over STRETCH_S outside every window takes
+    spare pictures, each checked against the words under it; one the check turns down is not placed."""
+    FPS = wf1_film.FPS
+    clip = lambda n: dict(path=f"/c/{n}.mp4", seconds=2.0, subject="Coding")  # noqa: E731
+    coverage = dict(windows=[dict(name="Coding", must_show="coding agents at work", t0=0.0, t1=3.5)])
+    ins = [[wf1_film.LEAD_F, wf1_film.LEAD_F + 3 * FPS, "clip", "Coding", dict(clip("shown"), window=0, src=[0, 1.5])]]
+    footage = {0: [clip("shown"), clip("ide"), clip("terminal"), clip("unfit")]}
+    checked = []
+
+    def checker(rows):
+        checked.extend(r for r in rows)
+        ok = [r for r in rows if r[4]["path"] != "/c/unfit.mp4"]
+        return ok, dict(placements=[], spend=[dict(usd=0.0)])
+    last = wf1_film.LEAD_F + 20 * FPS
+    out, rep = wf1_film.fill_stretches(ins, coverage, footage, {}, dict(segments=[dict(say="a", pictures=[])]), [0],
+                                       wf1_film.LEAD_F + FPS, last, [], checker)
+    added = [x for x in out if x[4].get("stretch_fill")]
+    assert added and all(x[0] >= ins[0][1] for x in added)                       # only on the bare take after the window
+    assert all(x[4]["window"] is None and x[4]["clause"] is None for x in checked)  # judged on the words under them
+    assert "/c/unfit.mp4" not in {x[4]["path"] for x in out} and "/c/shown.mp4" not in {x[4]["path"] for x in added}
+    assert rep["proposed"] == len(checked) and rep["accepted"] == len(added)

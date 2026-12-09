@@ -433,6 +433,55 @@ def fill_holes(ins, coverage, footage, pics, script, seg_f, f_first, f_last, str
     return ins, report
 
 
+STRETCH_S = 4.0           # a stretch of the take this long outside every planned window takes a spare picture that fits it
+
+
+def fill_stretches(ins, coverage, footage, pics, script, seg_f, f_first, f_last, stress, checker, rejected=(), composed_stills=()):
+    """Long stretches of the take that no planned window covers take the film's spare pictures, each checked on the
+    words actually under it (coherence round 4: Ghodsi 14 held one framing 19 s and the three films showed a picture
+    on 13-25% of their seconds, while found pictures sat unused: the planner had given those lines no window, and
+    fill_holes fills only inside windows). Spares are offered nearest-window first; the placement check reads the
+    picture against the stretch's own words, so a picture that does not fit them is not placed. (ins, report)."""
+    from wf1_coverage import shared_candidates, same_picture
+    report = dict(proposed=0, accepted=0, rejected=0, spend=[], placements=[])
+    windows = coverage.get("windows") or []
+    pool = shared_candidates(coverage, footage)
+    skip = set(rejected)
+    unused = lambda r: r["path"] not in skip and not any(same_picture(r, x[4]) for x in ins)
+    clips = {i: [c for c in lst if unused(c) and c.get("seconds")] for i, lst in pool.items()}
+    photos = {n: [r for r in lst if unused(r)] for n, lst in pics.items()}
+    if not any(clips.values()) and not any(photos.values()):
+        return ins, report
+    key_f = {i: (round(w["t0"] * FPS) + round(w["t1"] * FPS)) // 2 + LEAD_F for i, w in enumerate(windows)}
+    # placed pictures and planned windows (their own holes are fill_holes' to fill) are covered; the rest is bare take
+    spans = sorted([[r[0], r[1]] for r in ins] + [[max(f_first, round(w["t0"] * FPS) + LEAD_F),
+                                                    min(f_last, round(w["t1"] * FPS) + LEAD_F)] for w in windows])
+    merged = []
+    for a, b in spans:
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    blocks = [[a, b, "covered", None, {"path": f"covered:{k}"}] for k, (a, b) in enumerate(merged)]
+    filled = fill_gaps(blocks, clips, photos, script, seg_f, f_first, f_last, stress,
+                       gap_s=STRETCH_S, hold_s=1.4, rest_s=1.0, key_f=key_f)
+    new = [r for r in filled if r[2] != "covered"]
+    if not new:
+        return ins, report
+    for r in new:
+        r[4] = dict(r[4], window=None, gap_fill=True, stretch_fill=True, clause=None, clause_t=None, illustration=None,
+                    claim=None, example=None)
+    accepted, result = checker(new)
+    for row in accepted:
+        if row[4]["path"] in composed_stills:
+            row[4]["verified_motion"] = False
+    report.update(proposed=len(new), accepted=len(accepted), rejected=len(new) - len(accepted),
+                  spend=list(result.get("spend") or []), placements=list(result.get("placements") or []))
+    return sorted([*ins, *accepted], key=lambda r: r[0]), report
+
+
 def clip_cover_up(rec):
     """The upscale a clip needs to fill the phone (cover): its height or its width onto the frame's, whichever binds."""
     pw, ph = float(rec.get("w") or W), float(rec.get("h") or H)
@@ -941,6 +990,22 @@ def take_marks(take, sup, n=16):
     return marks
 
 
+def tracked_face(fm, samples):
+    """The speaker's head as one frame shows it: the median size and place of his tracked head (samples [[t, x0, y0,
+    x1, y1]]), not the box round every place it went (round 4: Ghodsi 30's face box was 0.42 of the picture wide, his
+    head 0.21; framed on that envelope the take could neither fill the portrait frame nor punch in). The eyes keep
+    their place in the head. face_meta rows; fm as it was without a track."""
+    rows = [r for r in samples or [] if len(r) >= 5 and r[3] > r[1] and r[4] > r[2]]
+    if len(rows) < 3 or not fm:
+        return fm
+    med = lambda v: sorted(v)[len(v) // 2]
+    w, h = med([r[3] - r[1] for r in rows]), med([r[4] - r[2] for r in rows])
+    cx, cy = med([(r[1] + r[3]) / 2 for r in rows]), med([(r[2] + r[4]) / 2 for r in rows])
+    big = max(fm, key=lambda f: f[2] * f[3])
+    eyes = (big[4] - big[1]) / big[3] if len(big) > 4 and big[3] > 0 else 0.42
+    return [[round(cx - w / 2, 5), round(cy - h / 2, 5), round(w, 5), round(h, 5), round(cy - h / 2 + eyes * h, 5)]]
+
+
 def view_faces(view, pieces, meta, frame):
     """The speaker's face on a source portrait (a frame of the take at view["t"]): the tracked head of the take piece
     whose framing that portrait stands in for, at that moment, else that piece's face. face_meta rows, or []."""
@@ -1144,9 +1209,14 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             if at is None:
                 continue
             t = (at - LEAD_F) / FPS
+            # the comparison's own words are the gesture's moment: [its first word, the word after its last)
+            first = comparison.get("first") if type(comparison.get("first")) is int else step["at"]
+            last = comparison.get("last") if type(comparison.get("last")) is int else step["at"]
+            lo = word_frame(min(first, step["at"])) or at
+            hi = word_frame(max(last, step["at"]) + 1) or f_end
             for cut, shot in enumerate(tshots):
                 if shot["t0"] <= t < shot["t1"]:
-                    gesture_boxes.setdefault(cut, []).append((at, step["box"]))
+                    gesture_boxes.setdefault(cut, []).append((lo, hi, step["box"]))
                     break
 
     # Bind source pictures to the very same spread word clock used by captions.
@@ -1304,6 +1374,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         if fm:                                           # a speaker's head, not a face-shaped thing on the shelf behind him
             tall = max(f[3] for f in fm)
             fm = [f for f in fm if f[3] >= 0.5 * tall]
+        samples = next((f["samples"] for f in pc["faces"] or [] if f.get("samples")), [])
+        fm = tracked_face(fm, samples)
         up = float(d.get("take_up", TAKE_UP))
         meta[key] = dict(pw=int(take["w"]), ph=int(take["h"]), faces=fm, max_up=up,
                          face_h=PUNCH_FACE_H if pc["punch"] else medium_face_h(fm, int(take["h"]), up))
@@ -1332,6 +1404,10 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                                ffmpeg=sup["ffmpeg"])
         placement_report["gap_fill"] = {k: v for k, v in fill.items() if k != "spend"}
         placement_report["spend"].extend(fill["spend"])
+        ins, stretch = fill_stretches(ins, coverage, footage, pics, script, seg_f, LEAD_F+FPS, f_last, stress, checker,
+                                      placement_report.get("rejected_paths") or [], composed_stills)
+        placement_report["stretch_fill"] = {k: v for k, v in stretch.items() if k != "spend"}
+        placement_report["spend"].extend(stretch["spend"])
     from wf1_coverage import action_holds
     from placement_check import legacy_detail
     def detail(row, action):
@@ -1520,8 +1596,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             else:
                 tail_frame = None
         layout_edges.extend(f for lo,hi,_ in speaker_views for f in (lo,hi))
-        # A measured gesture is framed whole around its own moment (a second either side), not for the whole camera shot.
-        gesture_edges = [g for boxes in gesture_boxes.values() for at, _ in boxes for g in (at - FPS, at + FPS)]
+        # A measured gesture is framed whole across its comparison's words, not for the whole camera shot.
+        gesture_edges = [g for boxes in gesture_boxes.values() for lo, hi, _ in boxes for g in (lo, hi)]
         edges = sorted({a, b, *(f for f in layout_edges if a < f < b), *[c for c in tcuts + joins + list(panel) if a+3 <= c <= b-3],
                         *(f for span in stacks for f in span[:2] if a < f < b), *(f for f in gesture_edges if a+3 <= f <= b-3)})
         for fa, fb in zip(edges, edges[1:]):
@@ -1597,14 +1673,15 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             active_panel = stack or (panel if panel and panel[0] <= fa < panel[1] else None)
             info = meta[pieces[k]["key"]]
             cover = min(1., (W/H) / (info["pw"]/info["ph"]))
-            gestures = [box for at, box in gesture_boxes.get(pieces[k]["cut"], [])
-                        if min(fb, at + FPS) - max(fa, at - FPS) >= FPS // 2]
+            in_cut = gesture_boxes.get(pieces[k]["cut"], [])
+            gesturing = any(min(fb, hi) - max(fa, lo) >= FPS // 2 for lo, hi, _ in in_cut)
+            gestures = [box for _, _, box in in_cut]      # one contained view holds every gesture of that camera shot
             # The speaker fills the portrait frame: a head that moves is followed by the crop (the compositor's
             # speaker seats follow the tracked head), never shown as a 16:9 window on dark (coherence round 4: 19 s of
             # one letterboxed framing). The camera's own composition is kept in a fitted panel only where the portrait
             # crop cannot hold it: a head wider than the crop itself, or a measured gesture at its own moment.
             if (cover < .65 and not active_panel and not any(not r.get("episode_excerpt") for r in reading.get("inserts", [])) and pieces[k]["who"] == "speaker" and
-                    (any(face[2]*(1+2*HEAD_MARGIN) > cover for face in info["faces"]) or (gestures and info["faces"]))):
+                    (any(face[2]*(1+2*HEAD_MARGIN) > cover for face in info["faces"]) or (gesturing and info["faces"]))):
                 from scene.motion import fit_panel
                 face = max(info["faces"], key=lambda f:f[2]*f[3])
                 width = min(1., max(cover, 2*face[2]))
