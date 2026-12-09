@@ -1717,6 +1717,61 @@ def topup_once(ctx, script, pack, durs, short, spend, name, anchors, reel_kw, li
     return added
 
 
+SCENE_SYSTEM = """You are the archive researcher of a short documentary. Some of its lines still have no picture: the writer's picture notes describe moments too precisely for any archive to hold. For each listed line, name the one or two scenes a viewer should see that archives really do hold for that moment of the story: the period place, event, vehicle, shop, crowd, product or document, at the story's own time (the year, the city). Never a modern stand-in.
+For each scene write the searches an archivist would type: photograph searches (Wikimedia Commons, press and company archives: place + year + subject) and video searches (YouTube archival footage, period news reels, period commercials, company films: subject + year + "archival", "1970s footage", "commercial"...).
+Answer with one JSON object only: {"lines":[{"i": line number, "scenes":[{"thing": a short scene name, "must_show": what the picture must show, "as_of": the year or period, "photo": [2 searches], "video": [3 searches]}]}]}."""
+SCENES_PER_LINE = 2
+
+
+def scene_briefs(ctx, sc, rows):
+    """{line: [brief]}: period scenes archives hold for each line still short of pictures, with photograph and video
+    searches (one model call). Round 5 (9 Dec): the Walkman's 62 phrase notes ("Sony employees question the player")
+    found nothing for the press preview, the Yamanote Line or the sold-out stores, and nothing searched for those scenes
+    themselves. A brief carries the line's first missing word, so a picture fitting the scene serves that phrase and,
+    fitting the line, the others (reel.cut_fit line_ranks). An unanswered call leaves the top-up to the notes."""
+    short = [r for r in rows if r.get("short") and r.get("missing")]
+    if not short:
+        return {}, None
+    lines = "\n".join(f"{r['i']}. {sc['segments'][r['i']].get('say') or ''}\n   no picture yet for: "
+                      + "; ".join(str(x.get('thing')) for x in r["missing"]) for r in short)
+    content = [dict(type="text", text=f"# The film\n{sc.get('title') or ''}\n\n# Every line, for context\n"
+                    + "\n".join(f"{k}. {seg.get('say') or ''}" for k, seg in enumerate(sc.get('segments') or []))
+                    + f"\n\n# Lines still without pictures\n{lines}")]
+    try:
+        text, use = writer.ask(SCENE_SYSTEM, content, effort="medium", max_tokens=6000, what="scene searches")
+        got = writer.json_block(text)
+    except Exception as e:  # noqa: BLE001 an outage: the top-up searches the notes as before
+        ctx.log(f"scene searches: not answered ({str(e)[:160]}); the top-up searches the picture notes")
+        return {}, None
+    by_i = {r["i"]: r for r in short}
+    out = {}
+    for ln in got.get("lines") or []:
+        try:
+            i = int(ln.get("i"))
+        except (TypeError, ValueError):
+            continue
+        if i not in by_i:
+            continue
+        wi = by_i[i]["missing"][0].get("word_i", 0)
+        for scene in (ln.get("scenes") or [])[:SCENES_PER_LINE]:
+            thing = str(scene.get("thing") or "").strip()[:90]
+            photo = [str(q).strip()[:120] for q in scene.get("photo") or [] if str(q).strip()][:3]
+            video = [str(q).strip()[:120] for q in scene.get("video") or [] if str(q).strip()][:4]
+            if not thing or not (photo or video):
+                continue
+            out.setdefault(i, []).append(dict(thing=thing, entity=thing, kind="literal", word_i=wi, scene=True,
+                                              search=photo[0] if photo else thing, photo_searches=photo, video_searches=video,
+                                              must_show=str(scene.get("must_show") or thing)[:240], as_of=scene.get("as_of")))
+    ctx.log("scene searches: " + "; ".join(f"line {i}: " + ", ".join(b["thing"] for b in v) for i, v in sorted(out.items()))[:1500])
+    return out, use
+
+
+def scene_named(brief):
+    """The named entry photo_searches and the footage planner read for a scene brief."""
+    return {"name": brief["thing"], "is": "thing", "must_show": brief["must_show"],
+            "searches": brief.get("photo_searches") or [brief["search"]], "video_searches": brief.get("video_searches") or []}
+
+
 def fit_supply(ctx, script, pack, durs, spend, anchors, reel_kw):
     """Every picture of the supply identified once per take and judged against the lines it may carry (judge_supply,
     OpenAI vision): pack["fit"] is what the cutter may put on each line. Lines whose supply is short of the cut's demand
@@ -1733,18 +1788,28 @@ def fit_supply(ctx, script, pack, durs, spend, anchors, reel_kw):
     spend.append(dict(stage="supply", provider="openai", model=FIT.MODEL, what="picture identity and check", usd=round(usd, 4), calls=calls))
     rows = fit_report(pack, sc, durs)
     topups = []
+    scenes, scene_use = scene_briefs(ctx, sc, rows)
+    if scene_use:
+        spend.append(dict(stage="supply", what="scene searches", **{k: scene_use.get(k) for k in ("provider", "model", "usd")}))
+    pack["scene_searches"] = {str(i): v for i, v in scenes.items()}
     for k in range(TOPUP_CALLS):
         short = [r["i"] for r in rows if r["short"]]
         if not short:
             break
         import publisher_pictures
+        if k == 0 and scenes:
+            # the first top-up searches each short line's period scenes beside its picture notes
+            for row in rows:
+                if row["short"] and scenes.get(row["i"]):
+                    row["missing"] = list(row["missing"]) + scenes[row["i"]]
         briefs = []
         for row in rows:
             missing = row["missing"]
             if not missing:
                 continue
             requested = {x.get("thing") for x in missing}
-            named = [n for n in sc.get("named") or [] if n.get("name") in requested]
+            named = [n for n in sc.get("named") or [] if n.get("name") in requested] + \
+                [scene_named(x) for x in missing if x.get("scene")]
             for brief in photo_searches({"segments": [{"see": missing}]}, named):
                 briefs.append(dict(brief, search_for=row["i"], search_round=k + 2))
         reports, uses = publisher_pictures.supply(sc, briefs, pack["pictures"], os.path.join(ctx.supply,"pics"), 3)

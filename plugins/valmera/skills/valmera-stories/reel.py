@@ -48,6 +48,9 @@ import evidence_cut
 import fit
 
 FPS, W, H, LEAD_F = F.FPS, F.W, F.H, F.LEAD_F
+PHOTO_SHOWN_MAX = 2       # a reuse pass shows one photograph at most this many times in the film (its first showing included)
+HOLD_GAP_S = 3.5          # a phrase with no picture of any kind: the picture on screen runs on this long before a card
+HOLD_MAX_S = 5.0          # ... while the held picture's whole span stays within this
 Clock, r4, smooth = F.Clock, F.r4, F.smooth
 
 STYLES = {
@@ -753,8 +756,11 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
 
     owned, intervals, reserved_room = {}, {}, {}
     order = sorted(ranks, key=lambda i: (len(ranks[i]), i))
-    owned_line = {}
-    def reserve(index, rows=None, same_line_photo=False):
+    owned_line, shown = {}, {}
+    def least_shown(rows):
+        """A reuse pass offers the photographs seen least first (round 5: one portrait was offered 20 times)."""
+        return sorted(rows, key=lambda r: (shown.get((sp.group.get(r[2], r[2]), r[3]), 0), -r[0]))
+    def reserve(index, rows=None, same_line_photo=False, any_photo=False, fresh=False):
         line, wi, lo, hi, brief = slots[index]
         if brief.get("kind") == "card" and script["segments"][line].get("job") in ("time_jump","reveal"):
             return False
@@ -762,7 +768,10 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
             key = sp.group.get(path,path), ti
             if any(sp.group.get(p,p) == key[0] and t == ti for _,p,t in assigned[index]):
                 continue
-            reuse = same_line_photo and catalogue[path,ti][0] == "photo" and owned_line.get(key) == line
+            if fresh and key in owned:      # "not yet on screen": no second window of a take already placed
+                continue
+            reuse = catalogue[path,ti][0] == "photo" and (any_photo or (same_line_photo and owned_line.get(key) == line)) \
+                and shown.get(key, 0) < PHOTO_SHOWN_MAX
             if key in owned and (owned[key] != path or catalogue[path,ti][0] == "photo") and not reuse:
                 continue
             if assigned[index] and grade < assigned[index][0][0]:
@@ -784,6 +793,7 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
                 reserved_room[index,path,ti] = (start,end)
             owned[key] = path
             owned_line[key] = line
+            shown[key] = shown.get(key, 0) + 1
             assigned[index].append((grade,path,ti))
             return True
         return False
@@ -813,15 +823,46 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
             continue
         while len(assigned[index]) < hi-lo and reserve(index):
             pass
-    # Phrases still without a picture take one that fits their whole line: first one not yet on screen, then a
-    # photograph already shown on the same line (a second framing of it), before any card is considered.
-    for same_line_photo in (False, True):
-        for index in order:
-            if not assigned[index] and line_ranks[index] and not has_plant(index):
-                reserve(index, sorted(line_ranks[index], reverse=True), same_line_photo=same_line_photo)
+    # Phrases still without a picture, before any card (round 5, 9 Dec: the Walkman still printed 45% of its programme
+    # as narration cards): a picture not yet on screen that fits the whole line; a shot the plan audit doubted; a
+    # picture not yet on screen that fits a neighbouring line (the nearest scene: one line away, then two); a second
+    # framing of a photograph already on this line; a neighbour's photograph seen before.
+    nseg = len(script["segments"])
+    def neighbour_ranks(index):
+        line = slots[index][0]
+        rows = []
+        for (path, ti), (kind, name, rec, bounds) in catalogue.items():
+            if kind not in ("clip", "photo") or sp.take_used(path, ti):
+                continue
+            for d in (1, 2):
+                near = [n for n in (line - d, line + d) if 0 <= n < nseg and sp.fits(path, n, ti) and sp.ok(rec, n)]
+                verdicts = fit._rows(getattr(sp, "verdicts", {}).get(path, {})).get(ti, {})
+                fitting = [n for n in near if fit.carries(verdicts.get(n, verdicts.get(str(n), {}))) or not verdicts]
+                if fitting:
+                    v = verdicts.get(fitting[0], verdicts.get(str(fitting[0]), {}))
+                    rows.append((v.get("grade", sp.grade(path, ti, fitting[0])) - 1 - d,
+                                 take_motion(rec, bounds) if kind == "clip" else 0., path, ti))
+                    break
+        return sorted(rows, reverse=True)
+    def empty(index):
+        return not assigned[index] and not has_plant(index)
     for index in order:
-        if not assigned[index] and doubted_ranks[index] and not has_plant(index):
-            reserve(index, sorted(doubted_ranks[index], reverse=True))
+        if empty(index) and line_ranks[index]:
+            reserve(index, sorted(line_ranks[index], reverse=True), fresh=True)
+    for index in order:
+        if empty(index) and doubted_ranks[index]:
+            reserve(index, sorted(doubted_ranks[index], reverse=True), fresh=True)
+    near_of = {}
+    for index in order:
+        if empty(index):
+            near_of[index] = neighbour_ranks(index)
+            reserve(index, near_of[index], fresh=True)
+    for index in order:
+        if empty(index) and line_ranks[index]:
+            reserve(index, least_shown(line_ranks[index]), same_line_photo=True)
+    for index in order:
+        if empty(index) and near_of.get(index):
+            reserve(index, least_shown(near_of[index]), any_photo=True)
     out, plants = [], {}
     sp.shortfall, sp.fill_by_line, sp.fill_over = {}, {}, {}
     sp.plan = dict(phrases=[])
@@ -852,6 +893,17 @@ def cut_fit(script, clock, sp, f_end, stress, seed=1114, device_lines=(), prefer
                           if catalogue[path,ti][0] == "photo"), None)
             if photo:
                 selected = [photo]
+        if not selected and not card and out and out[-1][1] == lo and out[-1][2] in ("photo", "clip") \
+                and hi - lo <= HOLD_GAP_S * FPS and hi - out[-1][0] <= HOLD_MAX_S * FPS and seg.get("job") != "list":
+            # Nothing at all for this phrase: the picture on screen holds a little longer (its move or its footage runs
+            # on) rather than the sentence being printed on a card (round 5, 9 Dec).
+            previous = out[-1][4]
+            out[-1][1] = hi
+            previous.setdefault("phrase_spans",[
+                dict(word_i=previous.get("word_i",0),f=[out[-1][0],lo])]).append(dict(word_i=wi,f=[lo,hi]))
+            sp.shortfall[line] = sp.shortfall.get(line,0) + hi-lo
+            sp.plan["phrases"].append(dict(line=line,word_i=wi,f=[lo,hi],pictures=0,held=previous["path"],brief=brief))
+            continue
         if card or not selected:
             # Record exhausted research on the actual words so score_search can acquire the missing slot.
             next_word = slots[index+1][1] if index+1<len(slots) and slots[index+1][0]==line else None
