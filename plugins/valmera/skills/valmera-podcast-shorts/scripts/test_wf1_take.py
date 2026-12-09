@@ -697,3 +697,38 @@ def test_a_head_wider_than_the_portrait_crop_keeps_its_fitted_panel_only_there(t
     script = dict(segments=[dict(say="speaker", pictures=[]) for _ in range(2)])
     scene, _ = film.build(script, pack, "archive-reel", dict(coverage_final=True))
     assert any(it.get("source_frame") for it in scene["items"])
+
+
+def test_name_runs_name_a_person_once_across_his_run_of_pictures():
+    named = [(3, 15, "Robin Dunbar", "v1"), (15, 26, "Robin Dunbar", "v2"), (26, 38, "Other", "v3"),
+             (38, 50, "Robin Dunbar", "v4"), (112, 143, "Robin Dunbar", "v5"), (639, 683, "Alexander Booth, Texas Rangers", "v6")]
+    runs = film.name_runs(named)
+    assert [(a, b, pic) for a, b, t, pic in runs if t == "Robin Dunbar"] == [(3, 15, "v1"), (15, 26, "v2"), (38, 50, "v4")]
+    assert [(a, b) for a, b, t, _ in runs if t.startswith("Alexander")] == [(639, 683)]
+    assert [len(g) for g in film.label_groups(runs)] == [3, 1, 1]       # Dunbar: one label across the short gap
+
+
+def test_a_planned_label_on_short_pictures_is_drawn(tmp_path, quiet_engines, monkeypatch):
+    """Round 4, Ghodsi 30: "Robin Dunbar" was planned on a 31-frame picture and dropped for being under its reading
+    time, so a bearded man spoke under Ghodsi's voice unnamed. A planned label is always drawn."""
+    from PIL import Image
+    import placement_check
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    monkeypatch.setattr(film, "take_marks", lambda take, sup: [])
+    pack = _sup(tmp_path, cuts_two_shot())
+    words = pack["words"]["words"]
+    script = dict(title="Dunbar", segments=[dict(say=" ".join(w["w"] for w in words if w["seg"] == s), pictures=[]) for s in (0, 1)])
+    rows = []
+    for k, (a, b) in enumerate(((18, 30), (30, 44))):
+        path = tmp_path / f"dunbar{k}.jpg"
+        Image.new("RGB", (1280, 720), (90 + 40 * k, 80, 70)).save(path)
+        rows.append([a, b, "photo", "Robin Dunbar", dict(path=str(path), w=1280, h=720, faces=[], name_super="Robin Dunbar",
+                                                         page=f"https://example.org/{k}", window=0)])
+    pack["archived_placement_plan"] = dict(run_id="copy", rows=rows, report=dict(contract=placement_check.CONTRACT, spend=[]))
+    scene, beats = film.build(script, pack, "footage-cut", dict(coverage_final=True))
+    drawn = [it for it in scene["items"] if it["k"] == "word" and it.get("name_picture")]
+    assert {it["t"] for it in drawn} == {"ROBIN DUNBAR"}
+    assert min(it["f"][0] for it in drawn) == 18 and max(it["f"][1] for it in drawn) == 44
+    assert len({it["text_group"] for it in drawn}) == 1
+    assert [x["text"] for x in beats["labels"]] == ["Robin Dunbar", "Robin Dunbar"]

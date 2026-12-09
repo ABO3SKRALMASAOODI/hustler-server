@@ -687,6 +687,44 @@ def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None):
     return out
 
 
+LABEL_HOLD_F = int(2.4 * FPS)    # a person's name is up for about 2.4 s from the first picture of him
+LABEL_GAP_F = 15                 # pictures of one person this close together are one run under one label
+
+
+def name_runs(named, hold_f=LABEL_HOLD_F, gap_f=LABEL_GAP_F):
+    """Labels for the pictures that carry a person's name super: [(f0, f1, name, pic)], each person named once, from
+    the first picture of him through the pictures of him that follow (gaps up to gap_f frames), up to hold_f frames.
+    One entry per picture, so each stays bound to its own picture's visible frames. named: [(f0, f1, name, pic)]."""
+    out, done = [], set()
+    named = sorted(named)
+    for i, (f0, f1, name, pic) in enumerate(named):
+        if name in done or f1 <= f0:
+            continue
+        done.add(name)
+        end, last = f0 + hold_f, f1
+        run = [(f0, min(f1, end), name, pic)]
+        for g0, g1, other, opic in named[i + 1:]:
+            if g0 >= end or g0 - last > gap_f:
+                break
+            if other != name:
+                continue
+            run.append((g0, min(g1, end), name, opic))
+            last = g1
+        out.extend(r for r in run if r[1] > r[0])
+    return out
+
+
+def label_groups(labels):
+    """Labels grouped into runs: consecutive entries of one text whose frames meet (within a frame or two)."""
+    groups = []
+    for row in labels:
+        if groups and groups[-1][-1][2] == row[2] and 0 <= row[0] - groups[-1][-1][1] <= LABEL_GAP_F:
+            groups[-1].append(row)
+        else:
+            groups.append([row])
+    return groups
+
+
 MARK_ZONE = (0.22, 0.75)  # a source's own marks sit in its top or bottom band (a corner bug, a sponsor, a lower third)
 
 
@@ -1729,7 +1767,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             note(f0,f1,kind,name,rec,"print")
 
     document_pics = set()
-    pos, labelled, labels, flashes = 0, set(), [], []
+    pos, labels, named, flashes = 0, [], [], []
     runs = _runs(ins)
     layouts_used = []
     for run in runs:
@@ -1783,13 +1821,12 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             elif lay == "window":
                 window(f0, f1, kind, name, rec, keys[rec["path"]])
             cut_pts.append(f0)
-            label = rec.get("name_super")
-            if label and label not in labelled and f1 - f0 >= 16:
-                labelled.add(label)
-                labels.append((f0, min(f1, f0 + int(2.4 * FPS)), label, keys[rec["path"]]))
+            if rec.get("name_super"):
+                named.append((f0, f1, rec["name_super"], keys[rec["path"]]))
             P.events.append(f0)
         pos = r1
     take_shot(pos, f_end)
+    labels.extend(name_runs(named))
     if st["flash"] == "turn" and turn_f is not None and not dr:        # with a director its asks place every flash
         # the payoff's own cut, nearest its first word, among the film's real cuts (every picture's and every take
         # framing's first frame: the punch-in where it opens, else a picture cut a second either side of it); never a
@@ -1951,24 +1988,35 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         if span:
             a,b,key = span
             labels.append((a,min(b,a+max(minimum,3*FPS)),credit,key))
-    for a, b, text, pic in labels:
-        if demo_span and a < demo_span[1] and demo_span[0] < b:
-            continue
-        if b-a < round(FPS*(.55+len(text.split())/3.5)) or on_evidence(a,b):
-            continue
-        t = text.upper()
-        rows = [t]
-        words = t.split()
+    # Every planned label is drawn (round 4: "Robin Dunbar" was planned on a 1.0 s picture and dropped for being
+    # shorter than its reading time, so a third party spoke unnamed). A name held across the run of that person's
+    # pictures is one label; one too short for its title is drawn as the name alone, never left out.
+    def label_rows(t):
+        rows, words = [t], t.split()
         if P.R.width("lab", t) / W > 0.66 and len(words) > 1:          # a long name goes on two lines, never smaller
             n = min(range(1, len(words)), key=lambda n: max(P.R.width("lab", " ".join(words[:n])), P.R.width("lab", " ".join(words[n:]))))
             rows = [" ".join(words[:n]), " ".join(words[n:])]
-        wd = max(P.R.width("lab", r_) for r_ in rows) / W
-        if wd > 0.66:
+        return rows, max(P.R.width("lab", r_) for r_ in rows) / W
+
+    drawn_labels = []
+    for run in label_groups(labels):
+        a, b, text = run[0][0], run[-1][1], run[0][2]
+        if demo_span and a < demo_span[1] and demo_span[0] < b:
             continue
+        if on_evidence(a, b):
+            continue                                                  # the evidence card carries the source's own label
+        if b - a < round(FPS*(.55+len(text.split())/3.5)) and text.partition(",")[0].strip():
+            text = text.partition(",")[0].strip()                     # the name alone reads in the time the picture is up
+        rows, wd = label_rows(text.upper())
+        if wd > 0.66 and text.partition(",")[0].strip() != text:
+            text = text.partition(",")[0].strip()
+            rows, wd = label_rows(text.upper())
         y = min(.68, cap_y-.12-.036*(len(rows)-1))
-        for n, r_ in enumerate(rows):
-            P.word([a, b], r_, "lab", 0.5, y + 0.036 * n, pal["ink"], 0.95, align="c", z=7, role="stat", name_picture=pic,
-                   text_group=f"picture-credit-{pic}-{a}")
+        for a_, b_, _, pic in run:
+            for n, r_ in enumerate(rows):
+                P.word([a_, b_], r_, "lab", 0.5, y + 0.036 * n, pal["ink"], 0.95, align="c", z=7, role="stat", name_picture=pic,
+                       text_group=f"picture-credit-{run[0][3]}-{a}")       # one seat for the whole run
+            drawn_labels.append((a_, b_, text, pic))
     cue_starts = {r['first'] for r in reading.get('voice_entries', [])}
     reveal_words = range(len(clock.words))
     caption_clock, gaps = clock, []
@@ -2122,7 +2170,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                  pictures=P.pictures, on_screen=P.shown, caption_y=cap_y, caption_lines=lines, caption_contract=CAPTION_CONTRACT, display=[dict(f=[a, b], text=t) for a, b, t in shown],
                  display_facts=fact_pages, interview_accounts=[], research_facts=d.get("research_facts") or [], publisher_reading={}, field_report={}, thought_experiment={},
                  display_count=dict(proposed=len(proposed), landed=len(shown)),
-                 labels=[dict(f=[a, b], text=t, pic=pic) for a, b, t, pic in labels], turn_f=turn_f, story_turn_f=story_turn_f, pace=l1.get("pace"), cutaway_share=round(cover, 3),
+                 labels=[dict(f=[a, b], text=t, pic=pic) for a, b, t, pic in drawn_labels], turn_f=turn_f, story_turn_f=story_turn_f, pace=l1.get("pace"), cutaway_share=round(cover, 3),
                  style=style_id, layout=(sorted(set(layouts_used)) if dr and len(set(layouts_used)) > 1 else (layouts_used[0] if dr and layouts_used else st["layout"])), placement_check=placement_report, coverage=coverage_report,
                  title_layout=title_layout, caption_restarts=restarts, face_metadata=meta,
                  finishes=dict(black_and_white=len([p for p in P.pictures if p.get("finish")]), flashes=len(flashes), dark_ink_spans=len(bright),
