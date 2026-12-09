@@ -304,6 +304,13 @@ def lines_of(l1, index=None):
         last = b
     if cur:
         out.append((round(t0 / fps, 2), " ".join(cur)))
+    if not out and l1.get("lines"):
+        # A film whose voice is a recording with no captions in its plan (a
+        # marketing showcase plays the product's own export): the workflow
+        # hands the words it hears on the film's clock, so the music is read
+        # from what is said like every other film (9 Dec: five showcases read
+        # no line, no mood, and all five got a funk loop).
+        out = [(round(float(t), 2), str(x).strip()) for t, x in l1["lines"] if str(x or "").strip()]
     if out or not index:
         return out
     cur, t0, last = [], None, None

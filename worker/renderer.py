@@ -5346,6 +5346,9 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         # sampling map each). No motion keeps the legacy block graph
         # byte-identical.
         motion = item.get("motion")
+        if not motion and item.get("kind") == "image" and not crop \
+                and camera.still_holds(dur, motif=item.get("motion_motif")):
+            motion = "still_push"     # a held photo never sits frozen
         if motion:
             insert_motion.append((j, motion, dur))
         _normalize_video(parts, ins_in, f"v_ins{j}", W, H, fps,
@@ -5862,7 +5865,9 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         positions = tl.insert_positions()
         parts.extend(camera.camera_chain(
             vlabel, "vcins", W, H, fps,
-            [camera.insert_motion_shot(motion, positions[j][0], dur, fps)
+            [camera.still_push_shot(positions[j][0], dur, fps)
+             if motion == "still_push" else
+             camera.insert_motion_shot(motion, positions[j][0], dur, fps)
              for j, motion, dur in insert_motion],
             targeted=True, max_groups=2, max_instances=2,
             interpolation=cam_interp))
@@ -6580,6 +6585,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         op = item.get("opacity")
         opacity_animated = isinstance(op, list)
         chain = []
+        ov_src = f"{idx}:v"
         if item["kind"] != "image":
             off = float(item.get("source_start_s") or 0.0)
             # Keep a frame available through a fractional-rate handoff;
@@ -6650,6 +6656,18 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                 chain.append(f"scale={rect[2]}:{rect[3]}:"
                              f"force_original_aspect_ratio=increase,"
                              f"crop={rect[2]}:{rect[3]}")
+            if (item["kind"] == "image" and not opacity_animated
+                    and not item.get("rotation")
+                    and camera.still_holds(o_dur, motif=item.get("motion_motif"))):
+                # A photograph held over STILL_HOLD_S with no move of its
+                # own gets a slow push on its own clock, so it never reads
+                # as a frozen frame.
+                parts.append(f"[{ov_src}]{','.join(chain)}[ovs{j}]")
+                parts.extend(camera.camera_chain(
+                    f"ovs{j}", f"ovm{j}", rect[2], rect[3], fps,
+                    [camera.still_push_shot(0.0, o_dur, fps)],
+                    interpolation=cam_interp))
+                ov_src, chain = f"ovm{j}", []
         else:
             if scale_animated:
                 scale_expr = _anim_expr(scale_value, "t")
@@ -6715,7 +6733,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             chain.append(f"rotate={rad:.4f}:c=black@0.0"
                          f":ow=rotw({rad:.4f}):oh=roth({rad:.4f})")
         chain.append(f"setpts=PTS+{o_start:.3f}/TB")
-        parts.append(f"[{idx}:v]{','.join(chain)}[ovp{j}]")
+        parts.append(f"[{ov_src}]{','.join(chain) or 'null'}[ovp{j}]")
         # position: keyframed fractions of the MAIN frame, center-anchored.
         # Slide entrance/exit rides the position expression (quadratic ease
         # from/to one frame-width/height away).
@@ -7364,6 +7382,29 @@ def _plate_probe(edl, tl, src_path, src_size, W, H, frame_mode, frame_focus,
     return plate.Probe(edl, tl, src_path, src_size, W, H, tl.out_duration,
                        frame_mode=frame_mode, frame_focus=frame_focus,
                        insert_locals=insert_locals)
+
+
+def _firm_caption_contrast(ass_path, edl, tl, src_path, src_size, W, H,
+                           frame_mode, frame_focus, insert_locals):
+    """Every libass caption readable on the picture under it: the program
+    picture is measured under each caption event (plate.Probe: the footage,
+    a cutaway photo, an insert) and one that does not stand off it gets a
+    soft glyph scrim for its own span (captions.firm_contrast). A caption
+    is never dropped or moved; a measurement that fails leaves it as built."""
+    try:
+        probe = plate.Probe(edl, tl, src_path, src_size, W, H, tl.out_duration,
+                            frame_mode=frame_mode, frame_focus=frame_focus,
+                            insert_locals=insert_locals)
+        firmed = caplib.firm_contrast(ass_path, probe, (W, H), probe.cols)
+        if firmed:
+            print(f"[render] captions firmed on low contrast: "
+                  f"{len(firmed)} (worst {min(f['ratio'] for f in firmed)}:1)",
+                  flush=True)
+        return firmed
+    except Exception as e:  # noqa: BLE001 — the captions burn as built
+        print(f"[render] caption contrast unmeasured ({str(e)[:120]})",
+              flush=True)
+        return []
 
 
 def _render_canvas_edl(edl_dict, out_path, workdir, preview, progress_cb=None,
@@ -8979,6 +9020,10 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
         for note in pm.notes:
             print(f"[render] program matte: {note}", flush=True)
     next_idx = fx_box[0].bind_inputs(extra_inputs, next_idx)
+    if ass_path and cap_ass_override is None and not audio_only:
+        _firm_caption_contrast(ass_path, edl, tl, src_path,
+                               (info["width"], info["height"]), W, H,
+                               frame_mode, frame_focus, insert_locals)
 
     def _graph(**extra):
         return build_filtergraph(edl, src_dur, info["has_audio"], tl, ass_path,

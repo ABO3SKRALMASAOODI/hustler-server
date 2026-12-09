@@ -766,6 +766,32 @@ def insert_motion_shot(motion, start, dur, fps):
     return Shot(start, end, terms(time_var(fps)), terms)
 
 
+# A photograph held longer than this with no move of its own reads as a frozen
+# frame (Marketing 9 Dec, film 05: two xenomorph stills held ~3 s each, dead).
+STILL_HOLD_S = 2.0
+STILL_PUSH = 0.06          # a slow push: 1 -> 1.06 over the hold
+
+
+def still_holds(dur, motion=None, motif=None):
+    """True when a still on screen for `dur` seconds needs the renderer's own
+    slow move: longer than STILL_HOLD_S and given no move of its own."""
+    return not motion and not motif and float(dur or 0.0) > STILL_HOLD_S
+
+
+def still_push_shot(start, dur, fps, amount=STILL_PUSH):
+    """A held still's slow push as a Shot: 1 -> 1 + amount at constant speed
+    over its own frames (sub-pixel, on the shared perspective camera)."""
+    fps = round(float(fps), 3)
+    start = round(float(start), 3)
+    nframes = max(1, int(round(float(dur) * fps)))
+    span = round(nframes / float(fps), 6)
+    end = round(start + float(dur), 3)
+
+    def terms(t):
+        return Terms(clip((t - start) / span, 0.0, 1.0) * float(amount) * window_gate(t, start, end))
+    return Shot(start, end, terms(time_var(fps)), terms)
+
+
 # ffmpeg's expression parser spends one unit of a ~100-deep recursion budget
 # per operator in a flat chain AND per nesting level: 'val+0+0...' fails to
 # parse past ~100 terms (measured). A sum of many moves is therefore emitted

@@ -3056,6 +3056,169 @@ def write_ass(events, path, global_style=None, play_res=BASE_PLAY_RES):
     return path
 
 
+# Captions readable on any picture (Marketing 9 Dec, film 05: white "Oak
+# trees worms" over a bright sky, nearly illegible). The renderer measures the
+# program picture under each caption (worker/plate.py) and a caption whose ink
+# does not stand off it gets a soft dark (or light) glyph scrim: a blurred
+# border that follows its letterforms, on that caption event only, as strong
+# as the measured shortfall asks. Nothing else in the file changes.
+CAPTION_MIN_CONTRAST = 4.5          # WCAG's contrast ratio for body text
+
+
+def _rel_lum(v):
+    c = max(0.0, min(255.0, float(v))) / 255.0
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def contrast_ratio(a, b):
+    """WCAG contrast ratio of two 8-bit luma values (1 = none, 21 = max)."""
+    la, lb = _rel_lum(a), _rel_lum(b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def _ass_luma(colour):
+    """8-bit luma of an ASS colour (&HAABBGGRR or &HBBGGRR&)."""
+    h = str(colour or "").strip().strip("&").lstrip("Hh").rstrip("&")
+    h = h[-6:].rjust(6, "0")
+    try:
+        b, g, r = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    except ValueError:
+        return 255.0
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _ass_secs(t):
+    h, m, s = str(t).split(":")
+    return int(h) * 3600 + int(m) * 60 + float(s)
+
+
+def _tag(text, name):
+    m = re.findall(r"\\" + name + r"\(?([-\d.]+)(?:,([-\d.]+))?", text)
+    return m[-1] if m else None
+
+
+def caption_box(text, style, play_res):
+    r"""(x0, y0, x1, y1) in play_res pixels that a caption event's lines cover,
+    from its \pos/\an/\fs overrides else its style's alignment and margins."""
+    W, H = float(play_res[0]), float(play_res[1])
+    fs = _tag(text, "fs")
+    fs = float(fs[0]) if fs else float(style.get("Fontsize") or 48)
+    fscy = _tag(text, "fscy")
+    fs *= (float(fscy[0]) / 100.0) if fscy else 1.0
+    plain = re.sub(r"\{[^}]*\}", "", text)
+    lines = [ln for ln in plain.replace(r"\n", r"\N").split(r"\N")] or [""]
+    h = fs * 1.2 * max(1, len(lines))
+    w = min(W * 0.94, max(fs, max(len(ln) for ln in lines) * fs * 0.56))
+    an = _tag(text, "an")
+    align = int(float(an[0])) if an else int(float(style.get("Alignment") or 2))
+    pos = _tag(text, "pos") or _tag(text, "move")
+    col = (align - 1) % 3          # 0 left, 1 centre, 2 right
+    row = (align - 1) // 3         # 0 bottom, 1 middle, 2 top
+    if pos and pos[1] != "":
+        x, y = float(pos[0]), float(pos[1])
+    else:
+        mv = float(style.get("MarginV") or 0)
+        ml, mr = float(style.get("MarginL") or 0), float(style.get("MarginR") or 0)
+        x = ml if col == 0 else W - mr if col == 2 else W / 2
+        y = H - mv if row == 0 else mv if row == 2 else H / 2
+    x0 = x if col == 0 else x - w if col == 2 else x - w / 2
+    y0 = y - h if row == 0 else y if row == 2 else y - h / 2
+    return (max(0.0, x0), max(0.0, y0), min(W, x0 + w), min(H, y0 + h))
+
+
+def _under(grid, cols, box, play_res):
+    rows = max(1, len(grid) // cols)
+    W, H = float(play_res[0]), float(play_res[1])
+    c0, c1 = int(box[0] / W * cols), int(math.ceil(box[2] / W * cols))
+    r0, r1 = int(box[1] / H * rows), int(math.ceil(box[3] / H * rows))
+    return [grid[r * cols + c] for r in range(max(0, r0), min(rows, max(r1, r0 + 1)))
+            for c in range(max(0, c0), min(cols, max(c1, c0 + 1)))]
+
+
+def firm_contrast(path, measure, play_res, cols):
+    """Give every caption event in the .ass at `path` that does not stand off
+    the picture under it a soft glyph scrim. measure(times) -> one flat luma
+    grid (row-major, `cols` wide, 0-255) or None per program second, the
+    picture under the captions. Returns [{t, ratio, scrim}] for the events it
+    firmed; the file is rewritten in place only when one was."""
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    fmt, styles, events = None, {}, []
+    sfmt = None
+    for i, ln in enumerate(lines):
+        if ln.startswith("Format:") and sfmt is None:
+            sfmt = [x.strip() for x in ln[7:].split(",")]
+        elif ln.startswith("Style:") and sfmt:
+            vals = [x.strip() for x in ln[6:].split(",", len(sfmt) - 1)]
+            st = dict(zip(sfmt, vals))
+            styles[st.get("Name")] = st
+        elif ln.startswith("Format:"):
+            fmt = [x.strip() for x in ln[7:].split(",")]
+        elif ln.startswith("Dialogue:") and fmt:
+            vals = ln[9:].split(",", len(fmt) - 1)
+            events.append((i, dict(zip(fmt, [v.strip() if k != "Text" else v for k, v in zip(fmt, vals)]))))
+    panels = [(_ass_secs(e["Start"]), _ass_secs(e["End"])) for _i, e in events
+              if re.search(r"\\p[1-9]", e.get("Text") or "")]
+    todo = []
+    for i, e in events:
+        text = e.get("Text") or ""
+        st = styles.get(e.get("Style")) or styles.get("Default") or {}
+        if re.search(r"\\p[1-9]", text) or not re.sub(r"\{[^}]*\}", "", text).strip():
+            continue                          # a drawing (a panel) or no words
+        if str(st.get("BorderStyle")) == "3":
+            continue                          # an opaque box carries it already
+        a, b = _ass_secs(e["Start"]), _ass_secs(e["End"])
+        if b - a <= 0.0 or any(pa < b and a < pb for pa, pb in panels):
+            continue                          # on its own contrast panel
+        ink_l = _ass_luma(st.get("PrimaryColour"))
+        m = re.search(r"\\1?c&H([0-9A-Fa-f]{6})&", text)
+        if m:
+            ink_l = _ass_luma(m.group(1))
+        ts = sorted({round(a + min(0.15, (b - a) / 3), 3), round((a + b) / 2, 3),
+                     round(max(a, b - min(0.15, (b - a) / 3)), 3)})
+        todo.append((i, e, caption_box(text, st, play_res), ink_l, ts))
+    if not todo:
+        return []
+    times = [t for *_x, ts in todo for t in ts]
+    try:
+        grids = list(measure(times))
+    except Exception:  # noqa: BLE001 — unmeasured captions stay as they are
+        return []
+    out, k = [], 0
+    for i, e, box, ink_l, ts in todo:
+        worst = None
+        for _t in ts:
+            g = grids[k] if k < len(grids) else None
+            k += 1
+            if not g:
+                continue
+            cells = sorted(_under(g, cols, box, play_res))
+            if not cells:
+                continue
+            # the plate nearest the ink is what hides it: the bright end
+            # under light type, the dark end under dark type
+            q = cells[int(0.8 * (len(cells) - 1))] if ink_l >= 128 else cells[int(0.2 * (len(cells) - 1))]
+            r = contrast_ratio(ink_l, q)
+            worst = r if worst is None else min(worst, r)
+        if worst is None or worst >= CAPTION_MIN_CONTRAST:
+            continue
+        st = styles.get(e.get("Style")) or styles.get("Default") or {}
+        fs = _tag(e["Text"], "fs")
+        fs = float(fs[0]) if fs else float(st.get("Fontsize") or 48)
+        short = min(1.0, (CAPTION_MIN_CONTRAST - worst) / (CAPTION_MIN_CONTRAST - 1.0))
+        alpha = int(round(0xB0 - short * 0x70))        # &HB0 light .. &H40 strong
+        dark = ink_l >= 128
+        scrim = (r"{\3c&H" + ("000000" if dark else "FFFFFF") + r"&\3a&H" + f"{alpha:02X}"
+                 + r"&\bord" + f"{max(2.0, fs * 0.2):.0f}" + r"\blur" + f"{max(2.0, fs * 0.16):.0f}" + "}")
+        head = lines[i][:len(lines[i]) - len(e["Text"])]
+        lines[i] = head + scrim + e["Text"]
+        out.append(dict(t=round(_ass_secs(e["Start"]), 3), ratio=round(worst, 2), scrim=scrim))
+    if out:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+    return out
+
+
 # A caption that only grazes the edge of a mute window (a few frames of
 # overlap) is not what the user was pointing at when they said "no captions
 # during the effect" — dropping it would silently delete words either side of
