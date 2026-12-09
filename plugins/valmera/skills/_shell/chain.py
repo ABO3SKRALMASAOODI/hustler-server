@@ -668,6 +668,11 @@ def hear_devices(ctx, l1, beats, replan, name="l1_heard.json"):
     l1["sound_design"] = rep
     if beats is not None:
         beats["sound_design"] = rep
+        # a cue the Director read that landed on a picture change or on its own spoken word is an event the taste check
+        # counts with its sound (the story's hook, turn and payoff are moments of the film, not strays)
+        bound = {int(b["f"]) for b in rep.get("picture_bindings") or [] if isinstance(b, dict) and isinstance(b.get("f"), (int, float))}
+        if bound:
+            beats["events"] = sorted(set(int(f) for f in beats.get("events") or []) | bound)
     on = {int(e["f"]) for e in ev}
     heard = sorted({int(s["event_f"]) for s in sounds if any(abs(int(s.get("event_f", -99)) - f) <= 2 for f in on)})
     return dict(events=len(ev), sounds=len(l1["sound"]), on_devices=len(heard), frames=heard)
@@ -958,7 +963,7 @@ def music_version(ctx, rd, sc):
         if os.path.isfile(clean):
             does["encoded_card_bed"].update(brand.encoded_card_score(final, clean, chk["programme_s"], chk["outro_s"]))
     music = dict(picked_by_valmera=True, title=ch.get("title"), author=ch.get("author"), license=ch.get("license"), credit=ch.get("credit"),
-                 page_url=ch.get("page_url"), cid=ch.get("cid"), why=ch.get("why"), chosen_by=ch.get("chosen_by"), tried=rep.get("tried"), does=does,
+                 page_url=ch.get("page_url"), cid=ch.get("cid"), why=ch.get("why"), chosen_by=ch.get("chosen_by"), carries=ch.get("carries"), tried=rep.get("tried"), does=does,
                  tracks=ch.get("tracks"), pool=ch.get("pool"), entry=ch.get("entry"),
                  checks={k: chk.get(k) for k in ("length_ok", "endcard_ok", "mark_ok", "lufs", "lra", "true_peak_dbtp", "loud_ok")}, removable=True,
                  note="CC-BY: the credit line goes wherever the film is published; film_clean.mp4 is the same film without music")

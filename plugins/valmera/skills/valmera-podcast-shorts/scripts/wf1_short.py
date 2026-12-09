@@ -1724,6 +1724,9 @@ def prepare_picture_mix(ctx, sc):
         sounds = [s for s in sounds if s.get("device")] + fresh
     # A resumed score can still have an unbound hit in its audio sidecar.
     sc["beats"]["sound_design"] = report
+    bound = {int(b["f"]) for b in report.get("picture_bindings") or [] if isinstance(b, dict) and isinstance(b.get("f"), (int, float))}
+    if bound:
+        sc["beats"]["events"] = sorted(set(int(f) for f in sc["beats"].get("events") or []) | bound)
     for target in dict.fromkeys([path, scene_path, sc.get("l1_audio")]):
         if not target:
             continue
@@ -2410,6 +2413,8 @@ def check(ctx, rd, sc):
     # 16 Nov and found nothing the render review had not; the delivered record carries that review.
     r = wf3.check(ctx, rd, sc)
     b = sc.get("beats") or {}
+    if sc.get("story_turn_s") is not None or sc.get("turn_s") is not None:
+        r.setdefault("checks", {}).setdefault("music_cues", dict(turn_s=sc.get("story_turn_s"), payoff_s=sc.get("turn_s")))
     if not r.get("final_music") and (ctx.args or {}).get("music_ledger"):
         # The parent has the branded take and measured cuts after supply is pruned.
         # Keep the two authored score positions that it cannot read from those bytes.

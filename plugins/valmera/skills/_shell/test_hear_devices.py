@@ -104,3 +104,14 @@ def test_verified_device_picture_survives_sound_replan_and_reopens_on_source_cha
         if name=="heard":doc["sound"]=[{"id":"new"}]
         if name=="render":source.write_bytes(b"take B")
     assert len(calls)==2
+
+
+def test_a_cue_landing_the_director_bound_is_an_event_the_taste_check_counts(tmp_path, monkeypatch):
+    # a turn that took its own spoken word (no device mark near it) sounds; its frame is one of the film's events,
+    # so the taste check does not read the sound as a stray and the repair does not drop it (Raj Shamani, 9 Dec)
+    _laid(monkeypatch, [dict(f=40, kind="glitch", strength=0.9, dev="x", id="dr1")])
+    l1 = dict(dur_f=300, devices=[dict(dev="x", f=40)], sound=[])
+    beats = dict(events=[10])
+    binding = dict(f=212, kind="device", what="story moment", rebound=True)
+    chain.hear_devices(_ctx(tmp_path), l1, beats, lambda x: ([dict(id="n1", event_f=212)], dict(picture_bindings=[None, binding])))
+    assert 212 in beats["events"] and 10 in beats["events"]
