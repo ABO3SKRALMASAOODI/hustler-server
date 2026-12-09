@@ -398,11 +398,12 @@ ARC_RISE_DB = 9.0                  # the payoff's bars over the film's opening b
 ARC_PEAK_DB = 1.5                  # a bar this near the payoff's level is the song's peak material
 
 
-def arc_measures(song, seq, slots, kd, turn=None):
+def arc_measures(song, seq, slots, kd, turn=None, kl=None):
     """How a played bar sequence carries the story's arc, measured on the song's own bar levels (dB): the opening
     (its first bars), the payoff (the drop and the bar after it; the last bars when the film has no drop), the rise
     between them, bars played twice, bars of peak material spent before the turn, and the true joins (a bar that is
-    not the one the song plays next)."""
+    not the one the song plays next). kl: the slot the song's entrance plays on the story's turn (a plan with the
+    story's sections): peak_before_turn then counts the bars before it, and peak_before_payoff the climb's too."""
     k = np.array([float(b["k"]) for b in song["bars"]], np.float64)
     n = len(seq)
     if not n:
@@ -421,8 +422,19 @@ def arc_measures(song, seq, slots, kd, turn=None):
     peak_before = sum(1 for i in before if k[seq[i]] >= pay_db - ARC_PEAK_DB)
     repeats = len(seq) - len(set(seq))
     joins = sum(1 for i in range(1, n) if seq[i] != seq[i - 1] + 1)
-    return {"open_db": round(open_db, 1), "payoff_db": round(pay_db, 1), "rise_db": round(pay_db - open_db, 1),
-            "peak_before_turn": int(peak_before), "repeats": int(repeats), "joins": int(joins)}
+    out = {"open_db": round(open_db, 1), "payoff_db": round(pay_db, 1), "rise_db": round(pay_db - open_db, 1),
+           "peak_before_turn": int(peak_before), "repeats": int(repeats), "joins": int(joins)}
+    if kl is not None:
+        out["peak_before_turn"] = int(sum(1 for i in before if i < kl and k[seq[i]] >= pay_db - ARC_PEAK_DB))
+        out["peak_before_payoff"] = int(peak_before)
+        thin = [seq[i] for i, s in enumerate(slots) if s.get("role") == "thin"]
+        lead = [seq[i] for i, s in enumerate(slots) if i < kl and s.get("role") != "thin" and s["part"] != "pickup"][-4:]
+        if thin and lead:
+            out["thin_db"] = round(float(np.mean(k[thin])) - float(np.mean(k[lead])), 1)
+        prev = [seq[i] for i in range(max(0, kl - 2), kl)]
+        if prev:
+            out["lift_db"] = round(float(k[seq[kl]]) - float(np.mean(k[prev])), 1)
+    return out
 
 
 def _arc_run(song, F, slots, kd, n_build, J, P, has_free):
@@ -521,6 +533,207 @@ def _arc_run(song, F, slots, kd, n_build, J, P, has_free):
     return seq, float(c), arc_measures(song, seq, slots, kd)
 
 
+THIN_MIN_BARS = 1.0                # a setback closer than a bar to the turn is no section of its own
+LIFT_ROOM_BARS = 2                 # the turn's entrance needs this many bars of its own before the build
+LIFT_PEAK_COST = 0.15              # a bar of the payoff's own peak spent on the climb before the payoff
+# The turn's lift on a bar that is not the song's entrance, on the scale of the arrangement's other costs (a second of
+# the song's own rest under the words costs rest_cost_per_s, 48): the story's turn is worth more than a second of rest
+LIFT_MISS_COST = 60.0
+LIFT_STEP_COST = 25.0              # a section start that steps up 2 dB or more, not an entrance
+THIN_UNDER_DB = 3.0                # the setback's bars sit this far under the setup's last four, on the song's own level
+THIN_OVER_COST = 1.0               # per dB a setback bar stands over that (it steers the bars; the mix thins the bed there too)
+JOIN_EDIT_COST = 25.0              # a join is an edit the ear hears: the composed run is kept wherever the story allows it
+SECTION_SLACK = 0.001              # a section's lead may bend this much past STRETCH_MAX (0.1%: no ear tells 4.0% from 4.1%),
+                                   # so a song's entrance one bar short of the turn still lands on it (Walkman: 25 bars to 48.0 s)
+SECTION_BEND_W = 1.5               # what a lead's tempo bend at the limit costs against the sections it buys
+
+
+def _section_spans(marks, end, n_build, beat, B, cuts, snap, turn):
+    """The ways to cut the lead stretch [0, end] at the story's own sections (marks["sections"]: a narrated story's
+    beat sheet, read from the scene's music_marks.beats by marks_from_l1): [[span, ...], ...], each a lead from the
+    film's start to the turn at one whole count of beats inside the tempo's limit, its last bars the thin span under
+    the setback (the bar lines nearest the setback word, at the lead's own tempo), and a lift span from the turn
+    (snapped to the picture's cut there, as the drop is) to `end`. arrange plays each on the song's bars and keeps
+    the one that carries the story best. [] when the film names no sections or its turn has no room before the build
+    (the caller keeps one stretch, as before)."""
+    sec = marks.get("sections")
+    if not sec or turn is None:
+        return []
+    lift = snap(float(turn))
+    if not (2.0 * B <= lift <= end - (n_build + LIFT_ROOM_BARS) * B):
+        return []
+    got = _span_beats(end - lift, beat, [c for c in cuts if lift + 0.02 < c < end - 0.02], lift, False)
+    if not got:
+        return []
+    up = {"t0": lift, "t1": float(end), "beats": got[0], "beat_s": got[1], "lift": True}
+    st = sec.get("setback")
+    st = snap(float(st)) if st is not None else None
+    out = []
+    n0 = lift / beat
+    for n in range(max(8, int(math.floor(n0 * (1.0 - STRETCH_MAX)))) - 1, int(math.ceil(n0 * (1.0 + STRETCH_MAX))) + 2):
+        bs = lift / n
+        if abs(bs / beat - 1.0) > STRETCH_MAX + SECTION_SLACK or n % 4:
+            continue                                           # whole bars only: the thin and the turn fall on bar lines
+        m = int(round((lift - st) / (4.0 * bs))) if st is not None and st >= 2.0 * B else 0
+        m = max(0, min(m, n // 4 - 2))
+        if m and abs((lift - 4 * m * bs) - st) > 0.6 * 4 * bs:
+            m = 0
+        if m:                                                  # the setback's bars: the song thins there (and the mix with it)
+            a = lift - 4 * m * bs
+            out.append([{"t0": 0.0, "t1": a, "beats": n - 4 * m, "beat_s": bs},
+                        {"t0": a, "t1": lift, "beats": 4 * m, "beat_s": bs, "thin": True}, dict(up)])
+        else:
+            out.append([{"t0": 0.0, "t1": lift, "beats": n, "beat_s": bs}, dict(up)])
+    return out
+
+
+def _arc_sections(song, F, slots, kd, n_build, J, P, has_free, kt, kl):
+    """The story path's arrangement on the story's own sections (arrange(arc=True) with marks["sections"]): the setup
+    plays one run of the song, a run of its own quieter bars thins under the setback (slots kt..kl), the song's
+    entrance lands on the turn (slot kl: an entry, else a section that steps up) and from there one run climbs through
+    the build into the payoff's peak and plays on to the last hit. Never a bar twice; each section joins the next once
+    (an entrance covers its own join). Returns (bar per slot, cost, measures), or None (the caller plays the song's own
+    arc whole: arrange's _arc_run)."""
+    bars = song["bars"]
+    nb, N = len(bars), len(slots)
+    k = np.array([float(b["k"]) for b in bars], np.float64)
+    en, voc, entry, hitn, step, sec = F["en"], F["voc"], F["entry"], F["hit"], F["step"], F["sec_start"]
+    entrance = entry | (sec & (step >= 2.0) & (en >= 0.5))
+    k_top = float(np.percentile(k, 95))
+    sp = np.array([s["sp"] for s in slots], np.float64)
+    vcost = 6.0 * voc if has_free else np.zeros(nb)
+    rest = np.array([P.get("rest_cost_per_s", 0.) * b.get("rest_s", 0.) for b in bars], np.float64)
+    hole = (k < k_top - 26.0).astype(np.float64)              # a hole of the song itself under the words, not a quiet part
+    floor = (float(np.percentile(k, 90)) - float(P["build_floor_db"])) if P.get("build_floor_db") is not None else None
+    full2 = 0.5 * en + 0.5 * np.append(en[1:], en[-1])
+    has_entry = bool(entry.any())
+    ks = kd - n_build                                        # build slots ks..kd-1
+    n_set = kt if kt is not None else kl                     # setup slots 0..n_set-1
+    n_thin = (kl - kt) if kt is not None else 0
+    n_lift = ks - kl                                         # the turn's entrance and the climb, before the build
+    n_post = N - kd
+    if n_set < 1 or n_lift < 1 or n_set + n_thin + n_lift + n_build + n_post > nb:
+        return None
+
+    def lay(first_slot, run):
+        idx = np.arange(first_slot, first_slot + len(run))
+        r = np.asarray(run, np.int64)
+        return float(np.sum(vcost[r] * sp[idx] + rest[r] + hole[r]))
+
+    def runs_cost(n, first_slot):
+        """lay() of a run of n bars starting at each bar a (inf where the song has no room)."""
+        out = np.full(nb, np.inf)
+        for a in range(0, nb - n + 1):
+            out[a] = lay(first_slot, range(a, a + n))
+        return out
+    lay_set = runs_cost(n_set, 0)
+    lay_thin = runs_cost(n_thin, kt) if n_thin else None
+    thin_en = np.full(nb, np.inf)
+    thin_k = np.full(nb, np.inf)
+    if n_thin:
+        for a in range(0, nb - n_thin + 1):
+            thin_en[a] = float(np.mean(np.maximum(en[a:a + n_thin] - 0.4, 0.0)))
+            thin_k[a] = float(np.mean(k[a:a + n_thin]))
+    head = np.array([float(np.mean(k[a:a + min(4, n_set)])) if a + n_set <= nb else np.inf for a in range(nb)])
+    half = n_set // 2
+    lean = np.zeros(nb)
+    if half >= 2:
+        for a in range(0, nb - n_set + 1):
+            lean[a] = 0.3 * max(0.0, float(np.mean(k[a:a + half])) - float(np.mean(k[a + half:a + n_set])) - 1.0)
+
+    def join(i, j, cover=False):
+        if i + 1 == j:
+            return 0.0
+        return JOIN_EDIT_COST + (min(float(J[i, j]), 0.45) if cover else float(J[i, j]))
+
+    best = None
+    for d in range(n_build, nb - n_post + 1):
+        post = list(range(d, d + n_post))
+        build = list(range(d - n_build, d))
+        pay_db = float(np.mean(k[post[:2]]))
+        c0 = 4.0 * max(0.95 - full2[d], 0.0) - 0.5 * hitn[d]
+        c0 += (0.0 if entry[d] else 2.0) if has_entry else 1.5 * max(0.8 - en[d], 0.0)
+        c0 += 0.5 * max(0.0, k_top - 1.0 - pay_db)
+        c0 += 0.75 * sum(1 for b in post if en[b] < 0.3)
+        for q, b in enumerate(build):                        # the build climbs under the payoff
+            c0 += 0.3 * max(0.0, k[b] - (pay_db - 2.0))
+            if floor is not None and k[b] < floor:
+                c0 += 3.0
+            if q and k[b] < k[build[q - 1]] - 3.0:
+                c0 += 0.5
+        c0 += lay(ks, build + post)
+        first = build[0] if build else d
+        lifts = []
+        contiguous = first - n_lift
+        if contiguous >= 0:
+            lifts.append(contiguous)
+        lifts += [int(a) for a in np.flatnonzero(entrance) if a + n_lift <= first and a != contiguous]
+        peak = (k >= pay_db - ARC_PEAK_DB).astype(np.int64)
+        peak_cum = np.concatenate([[0], np.cumsum(peak)])
+        for L in lifts:
+            lift = list(range(L, L + n_lift))
+            c1 = c0 + (join(lift[-1], first) if lift[-1] + 1 != first else 0.0)
+            c1 += 0.0 if entry[L] else (LIFT_STEP_COST if entrance[L] else LIFT_MISS_COST)   # the turn lands on the song's entrance
+            c1 += 1.0 * max(0.0, 0.6 - en[L])
+            c1 += LIFT_PEAK_COST * int(peak_cum[L + n_lift] - peak_cum[L])   # the payoff keeps its own top
+            c1 += lay(kl, lift)
+            if best is not None and c1 >= best[1]:
+                continue
+            taken = np.zeros(nb, bool)
+            taken[L:L + n_lift] = True
+            taken[first:d + n_post] = True
+            tk = np.concatenate([[0], np.cumsum(taken)])
+            # the setup's own cost at each start a, for this payoff (its rise to the payoff, its peak bars, its lean)
+            cs0 = 0.6 * np.maximum(0.0, ARC_RISE_DB - (pay_db - head)) + lean + lay_set
+            cs0[:nb - n_set + 1] += peak_cum[n_set:] - peak_cum[:nb - n_set + 1]
+            cs0[nb - n_set + 1:] = np.inf
+            tail_k = np.array([float(np.mean(k[max(a, a + n_set - 4):a + n_set])) if a + n_set <= nb else np.inf for a in range(nb)])
+            if n_thin:
+                ok = (np.arange(nb) + n_thin <= nb)
+                ok[ok] &= (tk[np.arange(nb)[ok] + n_thin] - tk[np.arange(nb)[ok]]) == 0
+                ct = 1.2 * thin_en * n_thin + 0.3 * np.maximum(thin_k - (pay_db - 8.0), 0.0) + lay_thin
+                thins = [int(a) for a in np.flatnonzero(ok & np.isfinite(ct))]
+            else:
+                thins = [None]
+            for T in thins:
+                if T is not None:
+                    c2 = c1 + float(ct[T]) + join(T + n_thin - 1, L, cover=bool(entry[L]))
+                    nxt = T
+                else:
+                    c2, nxt = c1, L
+                if best is not None and c2 >= best[1]:
+                    continue
+                used = taken.copy()
+                if T is not None:
+                    used[T:T + n_thin] = True
+                uc = np.concatenate([[0], np.cumsum(used)])
+                starts = np.arange(nb - n_set + 1)
+                free = (uc[starts + n_set] - uc[starts]) == 0
+                if not free.any():
+                    continue
+                ends = starts + n_set - 1
+                jn = J[ends, nxt]
+                if T is None and entry[L]:
+                    jn = np.minimum(jn, 0.45)                  # the turn's entrance covers its own join
+                jn = np.where(ends + 1 == nxt, 0.0, JOIN_EDIT_COST + jn)
+                cs = cs0[:len(starts)] + jn + 0.5 * (starts > nxt)   # a setup taken from after the sections it leads into
+                if T is not None:                              # the setback thins under what the setup played last: each bar of it
+                    over = np.maximum(0.0, k[T:T + n_thin][None, :] - (tail_k[:len(starts)] - THIN_UNDER_DB)[:, None])
+                    cs = cs + THIN_OVER_COST * over.sum(axis=1)
+                cs = np.where(free, cs, np.inf)
+                A = int(np.argmin(cs))
+                if not np.isfinite(cs[A]):
+                    continue
+                total = c2 + float(cs[A])
+                if best is None or total < best[1]:
+                    seq = list(range(A, A + n_set)) + (list(range(T, T + n_thin)) if T is not None else []) + lift + build + post
+                    best = (seq, total)
+    if best is None:
+        return None
+    seq, c = best
+    return seq, float(c), arc_measures(song, seq, slots, kd, kl=kl)
+
+
 def arrange(song, marks, profile=None, arc=None):
     """Which bars of the song play where in the film, chosen by energy and novelty.
 
@@ -539,6 +752,7 @@ def arrange(song, marks, profile=None, arc=None):
     unchanged."""
     if arc is None:
         arc = bool(marks.get("arc"))
+    arc_on = bool(arc)
     bars = song.get("bars") or []
     if len(bars) < 4 or not song.get("bar_s"):
         return {"ok": False, "why": "no bar grid in this song"}
@@ -653,44 +867,65 @@ def arrange(song, marks, profile=None, arc=None):
                         join, n_build = c, nbd
                         n1, bs1 = got
                         break
+        lead_end = join if join is not None else drop_t
+        sect_options = _section_spans(marks, lead_end, n_build if join is None else 0, beat, B, cuts, _snap,
+                                      build_from if drop_on == "payoff" else None) if arc_on else []
         if join is not None:
             spans.append({"t0": join - n1 * bs1, "t1": join, "beats": n1, "beat_s": bs1})
-            spans.append({"t0": join, "t1": drop_t, "beats": 4 * n_build, "beat_s": (drop_t - join) / (4 * n_build), "build": True})
         else:
             spans.append({"t0": drop_t - n1 * bs1, "t1": drop_t, "beats": n1, "beat_s": bs1})
+        if join is not None:
+            spans.append({"t0": join, "t1": drop_t, "beats": 4 * n_build, "beat_s": (drop_t - join) / (4 * n_build), "build": True})
         spans.append({"t0": drop_t, "t1": t_end, "beats": n2, "beat_s": bs2, "drop": True})
     # ---- slots: a bar each, a pickup at the film's start and a short bar into the last hit where whole bars do not fit
-    slots = []
-    for si, sp in enumerate(spans):
-        n, bs, a = sp["beats"], sp["beat_s"], sp["t0"]
-        r, full = n % 4, n // 4
-        lead = si == 0                                             # counted back from its end: the odd beats open the film
-        if lead and r:
-            slots.append({"t0": a, "t1": a + r * bs, "beats": r, "part": "pickup", "span": si, "bs": bs})
-            a += r * bs
-        for q in range(full):
-            slots.append({"t0": a + 4 * q * bs, "t1": a + 4 * (q + 1) * bs, "beats": 4, "part": "full", "span": si, "bs": bs})
-        if not lead and r:
-            slots.append({"t0": a + 4 * full * bs, "t1": a + n * bs, "beats": r, "part": "short", "span": si, "bs": bs})
+    quiet = marks.get("quiet") or []
+
+    def lay_slots(spans):
+        """(slots with their roles, kd, kt, kl) for a set of spans."""
+        slots = []
+        for si, sp in enumerate(spans):
+            n, bs, a = sp["beats"], sp["beat_s"], sp["t0"]
+            r, full = n % 4, n // 4
+            lead = si == 0                                         # counted back from its end: the odd beats open the film
+            if lead and r:
+                slots.append({"t0": a, "t1": a + r * bs, "beats": r, "part": "pickup", "span": si, "bs": bs})
+                a += r * bs
+            for q in range(full):
+                slots.append({"t0": a + 4 * q * bs, "t1": a + 4 * (q + 1) * bs, "beats": 4, "part": "full", "span": si, "bs": bs})
+            if not lead and r:
+                slots.append({"t0": a + 4 * full * bs, "t1": a + n * bs, "beats": r, "part": "short", "span": si, "bs": bs})
+        kd = next((i for i, s in enumerate(slots) if spans[s["span"]].get("drop")), None) if drop_t is not None else None
+        nbu = n_build if kd is not None else 0
+        first_full = next(i for i, s in enumerate(slots) if s["part"] == "full")
+        kt = next((i for i, s in enumerate(slots) if spans[s["span"]].get("thin")), None) if kd is not None else None
+        kl = next((i for i, s in enumerate(slots) if spans[s["span"]].get("lift")), None) if kd is not None else None
+        if kl is not None and (kd - nbu - kl < 1 or kl < 1):
+            kt = kl = None                                         # no room for the lift before the build: one stretch, as before
+        for i, s in enumerate(slots):
+            if kd is None:
+                s["role"] = "open" if i == first_full else "groove"
+            elif i == kd:
+                s["role"] = "drop"
+            elif i > kd:
+                s["role"] = "post"
+            elif kd - i <= nbu:
+                s["role"], s["q"] = "build", kd - i
+            elif kl is not None and i == kl:
+                s["role"] = "lift"                                 # the story's turn: the song's entrance lands on it
+            elif kl is not None and kt is not None and kt <= i < kl:
+                s["role"] = "thin"                                 # the story's setback: the song thins under it
+            elif kl is not None and i > kl:
+                s["role"] = "climb"                                # from the turn the song climbs into the payoff
+            else:
+                s["role"] = "open" if i == first_full else "groove"
+            s["sp"] = _spoken_share(words, max(s["t0"], 0.0), s["t1"])
+            s["quiet"] = any(min(s["t1"], q1) - max(s["t0"], q0) > 0.5 * (s["t1"] - s["t0"]) for q0, q1 in quiet)
+        return slots, kd, kt, kl
+
+    slots, kd, kt, kl = lay_slots(spans)
     N = len(slots)
-    kd = next((i for i, s in enumerate(slots) if spans[s["span"]].get("drop")), None) if drop_t is not None else None
     if kd is None:
         n_build = 0
-    first_full = next(i for i, s in enumerate(slots) if s["part"] == "full")
-    quiet = marks.get("quiet") or []
-    for i, s in enumerate(slots):
-        if kd is None:
-            s["role"] = "open" if i == first_full else "groove"
-        elif i == kd:
-            s["role"] = "drop"
-        elif i > kd:
-            s["role"] = "post"
-        elif kd - i <= n_build:
-            s["role"], s["q"] = "build", kd - i
-        else:
-            s["role"] = "open" if i == first_full else "groove"
-        s["sp"] = _spoken_share(words, max(s["t0"], 0.0), s["t1"])
-        s["quiet"] = any(min(s["t1"], q1) - max(s["t0"], q0) > 0.5 * (s["t1"] - s["t0"]) for q0, q1 in quiet)
     open_s = marks.get("open_s")
     open_near = (np.array([abs(float(b["t0"]) - float(open_s)) <= 0.5 * B for b in bars], np.float64)
                  if open_s is not None else None)
@@ -712,6 +947,11 @@ def arrange(song, marks, profile=None, arc=None):
                 # bar underneath it turned a controlled payoff into a 42 dB gap.
                 floor = np.percentile(F['k'],90)-float(P['build_floor_db'])
                 c = np.where(F['k'] < floor, INF, c)
+        elif role == "thin":                                       # the setback: the song's own quieter bars, never a hole of it
+            c = 1.0 * np.abs(en - 0.25) + 1.0 * (F["k"] < np.percentile(F["k"], 95) - 26.0) + 0.5 * vp
+        elif role == "lift":                                       # the turn: an entrance, or a section that steps up
+            c = 2.0 * np.maximum(0.7 - en, 0.0) - 0.4 * np.clip(F["step"], 0.0, 9.0) / 9.0 + vp
+            c = c + np.where(entry, 0.0, np.where(F["sec_start"] & (F["step"] >= 2.0), 0.8, 2.0))
         elif role == "drop":                                       # an entrance that stays full: the bar it lands on and the one after
             full2 = 0.5 * en + 0.5 * np.append(en[1:], en[-1])
             c = 4.0 * np.maximum(0.95 - full2, 0.0) - 0.3 * np.clip(F["step"], 0.0, 12.0) / 12.0 - 0.5 * hitn + vp
@@ -720,7 +960,7 @@ def arrange(song, marks, profile=None, arc=None):
             else:
                 c = c + 1.5 * np.maximum(0.8 - en, 0.0)
         else:
-            tgt = 0.9 if role == "post" else (0.7 if kd is not None else 0.6 + 0.25 * i / max(N - 1, 1))
+            tgt = 0.9 if role == "post" else (0.75 if role == "climb" else 0.7 if kd is not None else 0.6 + 0.25 * i / max(N - 1, 1))
             if s["quiet"]:
                 tgt = min(tgt, 0.2)
                 c = 1.0 * np.abs(en - tgt) + vp
@@ -748,6 +988,33 @@ def arrange(song, marks, profile=None, arc=None):
     natural = np.zeros((nb, nb), bool)
     for i in range(nb - 1):
         natural[i, i + 1] = True
+    sect_pick = None
+    if arc and kd is not None and sect_options:
+        # the story's sections (a narrated story's setback and turn): each way of laying them on the song's bars
+        # (marks["sections"], _section_spans) is played by the song's own arc, and the one that carries them best
+        # with the least bend of the tempo is the film's (the Walkman, round 4: one "open" section from 0 to 88.9 s)
+        tail = spans[1:]
+        for lead in sect_options:
+            sp_ = lead + tail
+            sl_, kd_, kt_, kl_ = lay_slots(sp_)
+            if kl_ is None:
+                continue
+            got_ = _arc_sections(song, F, sl_, kd_, n_build, J, P, has_free, kt_, kl_)
+            if got_ is None:
+                continue
+            bend = max(abs(beat / x["beat_s"] - 1.0) for x in lead)
+            c_ = got_[1] + SECTION_BEND_W * bend / STRETCH_MAX
+            if sect_pick is None or c_ < sect_pick[0]:
+                sect_pick = (c_, sp_, sl_, kd_, kt_, kl_, got_)
+    if sect_pick is not None:
+        _c, spans, slots, kd, kt, kl, sect_got = sect_pick
+        N = len(slots)
+        first_full = next(i for i, s in enumerate(slots) if s["part"] == "full")
+    else:
+        kt = kl = None
+        for s_ in slots:
+            if s_["role"] in ("thin", "lift", "climb"):
+                s_["role"] = "groove"
     cost = np.full((N, nb), INF)
     back = np.zeros((N, nb), np.int32)
     run = np.ones((N, nb), np.int32)                               # bars played in a row ending here
@@ -757,8 +1024,8 @@ def arrange(song, marks, profile=None, arc=None):
         sc = slot_cost(kk)
         prev = cost[kk - 1]
         Jk = J.copy()
-        if kk == kd:
-            Jk[:, entry] = np.minimum(Jk[:, entry], 0.45)          # the drop covers its own join
+        if kk == kd or (kk == kl and kl is not None):
+            Jk[:, entry] = np.minimum(Jk[:, entry], 0.45)          # the drop (and the turn's entrance) covers its own join
         r = run[kk - 1]
         pen = np.where(r < MIN_SEG_BARS, 2.0, np.where(r < 4, 0.5, np.where(r % 4 == 0, -0.15, 0.0)))   # a stutter; a phrase cut short; a phrase end
         if slots[kk - 1]["part"] == "pickup":
@@ -786,7 +1053,10 @@ def arrange(song, marks, profile=None, arc=None):
             fin[j] -= 0.3
         if run[N - 1, j] < MIN_SEG_BARS and N > 1:
             fin[j] += 1.0
-    got = _arc_run(song, F, slots, kd, n_build, J, P, has_free) if arc else None
+    if arc and sect_pick is not None:
+        got = sect_got                                             # the song's arc on the story's own sections
+    else:
+        got = _arc_run(song, F, slots, kd, n_build, J, P, has_free) if arc else None
     if got is not None:
         seq, total, _m = got                                       # the story path: the song's own arc, one run, never a bar twice
     else:
@@ -836,6 +1106,8 @@ def arrange(song, marks, profile=None, arc=None):
     on_arc = got is not None
 
     def _setup(k):                                                 # on the story's arc a quiet setup is the arc, not a flat stretch
+        if kl is not None:
+            return k < kl
         return (k < kd - n_build) if kd is not None else (k < N // 2)
     tempos = [beat / sp["beat_s"] for sp in spans]
     return {"ok": True, "segments": segs, "tempo": round(float(np.median(tempos)), 5), "bar_s": round(4.0 * float(np.median([sp["beat_s"] for sp in spans])), 5),
@@ -845,13 +1117,16 @@ def arrange(song, marks, profile=None, arc=None):
             "drop_at": round(drop_t, 4) if kd is not None else None, "drop_is": ("entrance" if has_entry else "step") if kd is not None else None,
             "build_at": round(slots[kd - n_build]["t0"], 4) if kd is not None and n_build else None, "build_bars": n_build,
             "drop_on": drop_on if kd is not None else None,
+            "thin_at": round(slots[kt]["t0"], 4) if kt is not None else None,
+            "lift_at": round(slots[kl]["t0"], 4) if kl is not None else None,
+            "lift_is": (("entrance" if entry[seq[kl]] else "step" if F["step"][seq[kl]] >= 2.0 else "flat") if kl is not None else None),
             "turn_s": turn, "payoff_s": payoff, "turn_miss_s": round(drop_t - mark, 3) if kd is not None and mark is not None else None,
             "slots": N, "jumps": len(segs) - 1, "grid": grid,
             "cuts": {"n": len([c for c in cuts if c < t_end]), "on_beat": len(on), "on_down": len(on_down)},
             "bars_played": [{"bar": int(b), "role": slots[k]["role"], "e": float(en[b]), "t": round(slots[k]["t0"], 2)} for k, b in enumerate(seq)],
-            "intro_bars": int(sum(1 for k, b in enumerate(seq) if intro[b] and slots[k]["role"] != "build" and not (on_arc and _setup(k)))),
-            "low_bars": int(sum(1 for k, b in enumerate(seq) if en[b] < 0.3 and slots[k]["role"] != "build" and not slots[k]["quiet"] and not (on_arc and _setup(k)))),
-            "arc": dict(arc_measures(song, seq, slots, kd, turn), on=on_arc),
+            "intro_bars": int(sum(1 for k, b in enumerate(seq) if intro[b] and slots[k]["role"] not in ("build", "thin") and not (on_arc and _setup(k)))),
+            "low_bars": int(sum(1 for k, b in enumerate(seq) if en[b] < 0.3 and slots[k]["role"] not in ("build", "thin") and not slots[k]["quiet"] and not (on_arc and _setup(k)))),
+            "arc": dict(arc_measures(song, seq, slots, kd, turn, kl=kl), on=on_arc),
             "voiced_under_voice": round(float(np.mean([voc[b] >= VOICED and slots[k]["sp"] > 0.3 for k, b in enumerate(seq)])), 3),
             "cost": round(total, 3)}
 
@@ -1725,6 +2000,11 @@ def marks_from_l1(l1, index=None, turn_s=None, prog_end_f=None, payoff_s=None):
         out["drop_landing"] = round(own_turn[0] / fps, 4)
     if own.get("joints"):                 # a narrated story's section joints (valmera-stories): the bed breathes at them (flow)
         out["joints"] = [dict(j) for j in own["joints"] if isinstance(j, dict)]
+    beats = own.get("beats") if isinstance(own.get("beats"), dict) else {}
+    if isinstance(beats.get("turn"), (int, float)):
+        # a narrated story's own beat sheet (valmera-stories music_times): the song changes section with it, thinning
+        # under the setback and entering on the turn (arrange: _section_spans, _arc_sections)
+        out["sections"] = {k: float(beats[k]) for k in ("setback", "turn") if isinstance(beats.get(k), (int, float))}
     return out
 
 
@@ -1951,14 +2231,46 @@ def seat_programme_bed(music, voice, marks, plan):
     # Retain the larger-scale musical arc within a six-decibel window.
     centre = np.median(bed[live])
     desired = target + np.clip((bed - centre) * .25, -3., 3.)
+    # A narrated story's sections keep their distance through the seat: the bed thins under the setback and comes
+    # back on the turn's entrance, and the payoff sits a little over the rest (the window above alone kept a quarter
+    # of the song's own contrast: the Walkman's setback and turn measured no change in round 4)
+    offsets = section_offsets(plan, (np.arange(count) + .5) * hop / SR)
+    desired = desired + offsets
     gain = gaussian_filter1d(np.clip(desired - bed, -15., 14.), 1.6)
     # No gain from a silent bar leaks into the attack of the following phrase.
     gain = np.interp(np.arange(count), np.flatnonzero(live), gain[live])
     amp = 10 ** (np.interp(np.arange(len(music)), (np.arange(count) + .5) * hop, gain) / 20)
     music *= amp.reshape((-1,) + (1,) * (music.ndim-1))
-    return dict(target_dbfs=round(target, 2), voiced_blocks=int(voiced.sum()),
-                swing_before_db=round(float(np.ptp(np.percentile(bed[live], [10,90]))), 2),
-                swing_after_db=round(float(np.ptp(np.percentile(levels(music)[live], [10,90]))), 2))
+    out = dict(target_dbfs=round(target, 2), voiced_blocks=int(voiced.sum()),
+               swing_before_db=round(float(np.ptp(np.percentile(bed[live], [10,90]))), 2),
+               swing_after_db=round(float(np.ptp(np.percentile(levels(music)[live], [10,90]))), 2))
+    if offsets.any():
+        out["sections_db"] = {"thin": SECTION_THIN_DB, "payoff": SECTION_PAYOFF_DB}
+    return out
+
+
+SECTION_THIN_DB = -5.0             # the bed under the setback, against where the seat puts it (the references' turns: a hole of
+                                   # 6 dB or more before 42-53% of them, FLOW.json; a whole sentence is held a little less deep)
+SECTION_PAYOFF_DB = 1.5            # the payoff's bars over the rest of the film (its own peak keeps only a quarter through the seat)
+SECTION_EASE_S = 0.4               # the thinning eases in over this; the turn's entrance returns at once
+
+
+def section_offsets(plan, t):
+    """dB per time in t (seconds on the film's clock) that a plan with the story's sections adds to the seated bed:
+    SECTION_THIN_DB from the thin span (plan thin_at) to the turn's entrance (lift_at), eased in, and
+    SECTION_PAYOFF_DB from the drop to the last hit. Zeros for a plan without sections (every other film)."""
+    t = np.asarray(t, np.float64)
+    out = np.zeros(len(t))
+    lift, thin = plan.get("lift_at"), plan.get("thin_at")
+    if lift is None:
+        return out
+    if thin is not None and float(lift) - float(thin) >= 1.0:
+        a, b = float(thin), float(lift)
+        out += SECTION_THIN_DB * np.clip((t - a) / SECTION_EASE_S, 0.0, 1.0) * (t < b)
+    drop, end = plan.get("drop_at"), plan.get("end_hit_s")
+    if drop is not None and end is not None:
+        out += SECTION_PAYOFF_DB * np.clip((t - float(drop)) / 0.1, 0.0, 1.0) * (t <= float(end) + 0.5)
+    return out
 
 
 def podcast_bed(music, voice, marks, song, plan, song_path, report):
