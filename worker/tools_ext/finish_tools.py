@@ -905,6 +905,13 @@ def level_angles(ctx, hero_t=None, start=None, end=None, strength=1.0,
             b = min(hi, b)
         else:
             b = edges[r][0]
+        # a short section between two dissolves: both ramps share its
+        # frames (p6694 proxy, 9 Dec: 48 + 48 ramp frames on a 1.6 s
+        # section were refused by the schema and nothing was levelled)
+        room = max(0, int(round((b - a) * fps)) - 1)
+        if rin + rout > room:
+            k_ = room / float(rin + rout)
+            rin, rout = int(rin * k_), int(rout * k_)
         pieces = tl.span_to_out(a, b)
         for pi, (pa, pb) in enumerate(pieces):
             pa, pb = max(pa, s), min(pb, e)
