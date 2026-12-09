@@ -37,6 +37,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import writer  # noqa: E402
+SHELL = os.path.join(os.path.dirname(HERE), "_shell")
+if SHELL not in sys.path:
+    sys.path.append(SHELL)
+import spoken_numbers  # noqa: E402  a numeral in the rewrite is written out as said, never a reason to drop the line
 
 KEEP_LEN = 0.10           # the setup's segments keep about this much of their length (the hook and the close may land shorter)
 EAR_MODEL = "gpt-6.1-sol"   # pinned to OpenAI: writer.ask would turn to Anthropic when its key is present (Anthropic spend: $0)
@@ -279,6 +283,7 @@ def for_ear(script, form="story", effort="medium", log=print):
             g["pause_after"] = min(max(float(g.get("pause_after", s.get("pause_after") or 0.3)), 0.12), 1.2)
         except (TypeError, ValueError):
             g["pause_after"] = s.get("pause_after") or 0.3
+        spoken_numbers.speak_segment(g)
         p = measured_problems(s, g, names)
         if p:
             reverted[i] = "; ".join(p)

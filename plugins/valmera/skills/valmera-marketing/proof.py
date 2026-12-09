@@ -68,6 +68,7 @@ import delivered as DL  # noqa: E402
 import film as F  # noqa: E402
 import pictures as PX  # noqa: E402
 import reel as R  # noqa: E402
+import spoken_numbers  # noqa: E402
 import wf3 as W3  # noqa: E402
 import writer  # noqa: E402
 sys.modules.update(_held)
@@ -1177,13 +1178,15 @@ def script_problems(sc, ask_text, rc):
     b, a = pr.get("before_after"), pr.get("after_after")
     if not (isinstance(b, int) and isinstance(a, int) and 0 <= b < a <= len(segs) - 2):
         p.append("proof.before_after and proof.after_after must be segment indexes with before < after < the last segment")
-    if any(ch.isdigit() for s in segs for ch in str(s.get("say", ""))):
-        p.append("digits in say: write numbers as words")
+    # a numeral left in a spoken line is written out as it is said (speak_say, before this check), never refused; a
+    # typed sentence with a figure is said in that spoken form too
     want = norm_words(ask_text)
-    if not any(" ".join(want) in " ".join(norm_words(s.get("say", ""))) for s in segs):
+    spoken_want = norm_words(spoken_numbers.say_numbers(ask_text))
+    if not any(" ".join(w) in " ".join(norm_words(s.get("say", ""))) for s in segs for w in (want, spoken_want)):
         p.append(f"no segment says the typed sentence word for word: {ask_text!r}")
     for f in (rc or {}).get("follow_ups") or []:       # the film never says one sentence did what two did
-        if not any(" ".join(norm_words(f["typed"])) in " ".join(norm_words(s.get("say", ""))) for s in segs):
+        if not any(" ".join(norm_words(t)) in " ".join(norm_words(s.get("say", ""))) for s in segs
+                   for t in (f["typed"], spoken_numbers.say_numbers(f["typed"]))):
             p.append(f"no segment says the follow-up typed after the first result word for word: {f['typed']!r}")
     have = json.dumps(rc)
     for s in segs:
@@ -1473,6 +1476,9 @@ def script(ctx, ideas_out):
     for attempt in range(4):
         sc, use = write(ctx, idea, card, rc, notes, inventory, hook=hook)
         spend.append(use)
+        spoken = spoken_numbers.speak_segments(sc.get("segments"))     # 9 Dec: a numeral in say is written out, never refused
+        if spoken:
+            ctx.log("numerals written as spoken: " + "; ".join(spoken)[:600])
         fixed = anchor_show(sc)
         fill_display_phrases(sc)
         if fixed:

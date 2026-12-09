@@ -64,7 +64,20 @@ def test_script_problems_catch_untrue_or_missing_parts():
     probs = P.script_problems(sc, rc["typed"], rc)
     assert any("before_after" in p for p in probs)
     assert any("'3x'" in p for p in probs)
-    assert any("digits in say" in p for p in probs)
+    assert not any("digit" in p for p in probs)          # 9 Dec: a numeral in say is written out, never refused
+
+
+def test_a_numeral_in_say_is_written_out_and_the_typed_sentence_still_counts():
+    rc = {"typed": "Cut it to 30 seconds.", "first_result_s": 95}
+    segs = [dict(say=f"line {k} words here", show=[]) for k in range(8)]
+    segs[5]["say"] = "So I typed cut it to 30 seconds"
+    segs[-1]["show"] = ["VALMERA.IO"]
+    sc = dict(segments=segs, proof=dict(before_after=2, after_after=5))
+    import spoken_numbers
+    spoken_numbers.speak_segments(segs)
+    assert segs[5]["say"] == "So I typed cut it to thirty seconds"
+    assert not any(ch.isdigit() for s in segs for ch in s["say"])
+    assert not any("typed sentence" in p or "digit" in p for p in P.script_problems(sc, rc["typed"], rc))
 
 
 def test_recording_is_shown_as_delivered():

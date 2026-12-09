@@ -25,6 +25,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 STORIES = os.path.join(os.path.dirname(HERE), "valmera-stories")
 sys.path.insert(0, STORIES)
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "_shell"))
+import spoken_numbers  # noqa: E402  numerals in a spoken line written out as said (9 Dec: one "P450" stopped a film)
 import writer  # noqa: E402  lane O's writer: ask_web, ask, json_block, verify, quote_found, page_text, VOICES
 
 FORM = dict(name="long-form voiceover film", seconds=(600, 1200), words=(1850, 2500), segments=(55, 110), band="04",
@@ -202,7 +204,8 @@ def write(idea, dos, card, voices=None, notes=None, effort="high", line=None):
                "reflection)}], \"ledger\": {\"title\": one or two words, \"rows\": [two to four {\"id\": short id, \"label\": "
                "capitals, at most 10 characters, \"start\": the value shown at the start exactly as printed, \"number\": that "
                "value as a plain number}]}, \"segments\": [{\"chapter\": a chapter id, \"say\": the words spoken (the spoken "
-               "form), \"beat\": hook|promise|setup|loop|turn|low|payoff|close, \"pictures\": [names], ") +
+               "form: every number, year, unit and currency in words, and a name that carries a figure as it is said, "
+               "Gemini four, P four fifty, GPT five; the name keeps its digits only where it is printed), \"beat\": hook|promise|setup|loop|turn|low|payoff|close, \"pictures\": [names], ") +
                (DESIGN_KINDS) +
                (", "
                "\"ticks\": [{\"row\": a ledger row id, \"to\": the new value as printed, \"number\": plain number, \"word\": the "
@@ -252,8 +255,11 @@ def printed_strings(script):
 
 def check_script(script, dos):
     """Measured: the facts it cites exist and were verified, every printed figure stands in a verified quote, the length
-    is inside the form, the spoken form carries no digits."""
+    is inside the form. A numeral left in a spoken line is repaired, not refused: it is written out as it is said
+    (spoken_numbers; the designs, ledger and questions keep their digits) and the line stands. 9 Dec 2026, run
+    12092205-1ec3d7: "Cytochrome P450" in one say refused the whole script three times and stopped the film."""
     facts = {f["id"]: f for f in dos.get("facts") or []}
+    spoken = spoken_numbers.speak_segments(script.get("segments"))
     problems = []
     used = set()
     for i, s in enumerate(script.get("segments") or []):
@@ -265,8 +271,6 @@ def check_script(script, dos):
         for fid in [d.get("fact")] + [b.get("fact") for b in d.get("bars") or []] + [p.get("fact") for p in d.get("points") or []]:
             if fid and fid not in facts:
                 problems.append(f"segment {i}'s design cites {fid}, which is not a verified fact")
-        if any(ch.isdigit() for ch in str(s.get("say", ""))):
-            problems.append(f"segment {i}'s say has digits; write every number as it is spoken")
     have = set()
     for f in facts.values():
         have.update(writer.digits(f.get("quote", "")))
@@ -286,7 +290,7 @@ def check_script(script, dos):
     chs = {c.get("id") for c in script.get("chapters") or []}
     if len(chs) < 2:
         problems.append(f"{len(chs)} chapters; a long film needs distinct story movements")
-    return dict(ok=not problems, problems=problems, words=n, segments=len(script.get("segments") or []), facts_used=len(used),
+    return dict(ok=not problems, problems=problems, spoken=spoken, words=n, segments=len(script.get("segments") or []), facts_used=len(used),
                 figures_unbacked=unbacked)
 
 
