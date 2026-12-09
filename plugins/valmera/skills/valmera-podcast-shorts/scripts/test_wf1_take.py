@@ -732,3 +732,31 @@ def test_a_planned_label_on_short_pictures_is_drawn(tmp_path, quiet_engines, mon
     assert min(it["f"][0] for it in drawn) == 18 and max(it["f"][1] for it in drawn) == 44
     assert len({it["text_group"] for it in drawn}) == 1
     assert [x["text"] for x in beats["labels"]] == ["Robin Dunbar", "Robin Dunbar"]
+
+
+def _dip_clip(path, ffmpeg):
+    """4 s of a bright picture with a source fade to near-black at 1.5-1.8 s."""
+    import subprocess
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x8a8a8a:s=320x180:r=30:d=4",
+                    "-vf", "drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='between(t,1.5,1.8)'",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)], check=True, timeout=60)
+
+
+def test_a_clean_slice_moves_off_a_near_black_dip_inside_the_clip(tmp_path):
+    """Round 4, Ghodsi 01: the AMPLab window fell from luma 135 to 19 inside its supplied clip (a source transition)
+    while its words were captioned. The slice is moved by measured luma to a stretch with no dip."""
+    import shutil
+    import brand
+    ffmpeg = brand.FF if os.path.isfile(brand.FF) else shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("no ffmpeg")
+    clip = tmp_path / "clip.mp4"
+    _dip_clip(clip, ffmpeg)
+    rec = film.clean_slice(dict(path=str(clip), src=[1.0, 2.2]), ffmpeg)
+    a, b = rec["src"]
+    assert abs((b - a) - 1.2) < 1e-6 and (b <= 1.45 or a >= 1.85)
+    assert rec["dip_moved"]["was"] == [1.0, 2.2]
+    clean = dict(path=str(clip), src=[2.0, 3.5])
+    assert film.clean_slice(clean, ffmpeg) is clean                 # a slice with no dip is left as it is
+    long = film.clean_slice(dict(path=str(clip), src=[0.2, 3.9]), ffmpeg)
+    assert long["src"][0] >= 1.8 or long["src"][1] <= 1.5            # no clean stretch that long: the longest clean one

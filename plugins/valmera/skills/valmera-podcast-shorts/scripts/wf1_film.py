@@ -524,6 +524,66 @@ def clipped_source_ink(rec):
     return boxes if any(x0 < left - .008 or x1 > left + span + .008 for x0, _, x1, _ in boxes) else []
 
 
+DIP_ABS, DIP_REL = 40.0, 0.4   # a frame darker than this (0-255) and than this share of its clip's median is a dip
+DIP_FPS = 10.0                 # luma is read this many times a second
+_LUMA = {}
+
+
+def clip_luma(path, ffmpeg="ffmpeg", fps=DIP_FPS):
+    """The mean luma (0-255) of a clip, DIP_FPS times a second from its start: [(t, luma)]. [] when it cannot be read."""
+    if path in _LUMA:
+        return _LUMA[path]
+    import subprocess
+    try:
+        raw = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-vf", f"fps={fps},scale=64:36,format=gray",
+                              "-f", "rawvideo", "-"], capture_output=True, timeout=120, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    n = len(raw) // (64 * 36)
+    rows = [(round(i / fps, 3), sum(raw[i * 2304:(i + 1) * 2304]) / 2304.0) for i in range(n)]
+    _LUMA[path] = rows
+    return rows
+
+
+def clean_slice(rec, ffmpeg="ffmpeg"):
+    """A clip's slice moved off the near-black dips inside it (a source's fade or transition: round 4, Ghodsi 01's
+    AMPLab clip fell from luma 135 to 19 at 9.23 s and recovered by 9.47 while its words were captioned). Luma is
+    measured; a dip is a frame under DIP_ABS that is also under DIP_REL of the clip's own median (a night scene is
+    not a dip). The slice keeps its length and moves to the nearest stretch of the clip with no dip; when the clip has
+    no stretch that long, it takes the longest clean stretch (played across the same frames). Returns the record,
+    with src changed and `dip_moved` noting it, or as it was."""
+    src = rec.get("src")
+    path = rec.get("path")
+    if not (isinstance(src, (list, tuple)) and len(src) == 2 and path and os.path.isfile(path)):
+        return rec
+    rows = clip_luma(path, ffmpeg)
+    if len(rows) < 4:
+        return rec
+    lumas = sorted(l for _, l in rows)
+    median = lumas[len(lumas) // 2]
+    dark = [t for t, l in rows if l < DIP_ABS and l < DIP_REL * median]
+    t0, t1 = float(src[0]), float(src[1])
+    step = 1.0 / DIP_FPS
+    if not any(t0 - step / 2 <= t <= t1 + step / 2 for t in dark):
+        return rec
+    end = rows[-1][0] + step
+    length = t1 - t0
+    clean = lambda a, b: not any(a - step / 2 <= t <= b + step / 2 for t in dark)
+    starts = [round(i * step, 3) for i in range(int(max(end - length, 0) / step) + 1)]
+    fits = [a for a in starts if a + length <= end + 1e-6 and clean(a, a + length)]
+    if fits:
+        a = min(fits, key=lambda a: abs(a - t0))
+        new = [round(a, 4), round(a + length, 4)]
+    else:
+        edges = [0.0] + [t for t in dark] + [end]
+        runs = [(edges[i] + (step if i else 0.0), edges[i + 1] - step) for i in range(len(edges) - 1)]
+        a, b = max(runs, key=lambda r: r[1] - r[0])
+        if b - a < step:
+            return rec
+        new = [round(a, 4), round(b, 4)]
+    return dict(rec, src=new, dip_moved=dict(was=[t0, t1], dark=[round(t, 2) for t in dark if t0 - 1 <= t <= t1 + 1]))
+
+
 def clip_meta(rec):
     """What the pacing driver needs to frame a clip full bleed: its size, its faces, where the look placed its subject
     (x, the vertical crop centred there) and how far it may be pushed in. A clip already at the frame's shape keeps
@@ -1779,6 +1839,9 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             prints(run)
         for k in run:
             f0, f1, kind, name, rec = ins[k]
+            if kind == "clip":
+                rec = clean_slice(rec, sup.get("ffmpeg") or "ffmpeg")
+                ins[k] = [f0, f1, kind, name, rec]
             if rec.get("publication"):
                 from scene.motion import fit_panel
                 span = [f0,f1]
