@@ -2317,7 +2317,9 @@ def _await_first_cut_storyboard(ctx, worker_db):
     no storyboard the footage is framed as footage, never as a screen
     (_screen_like), which is the framing it had before storyboards existed.
     """
-    if not (ctx.index.get("visual_storyboard_pending") and dense_ui(ctx.index)):
+    # Speech waits too: whether the upload already prints what is said (its own subtitles, a narrated card) is read
+    # from the storyboard, and without it the cut captioned p6613 a second time over its burned subtitles.
+    if not (ctx.index.get("visual_storyboard_pending") and (dense_ui(ctx.index) or _speech(ctx.index))):
         return
     if getattr(ctx, "_storyboard_wait_done", False):
         return
