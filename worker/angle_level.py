@@ -243,12 +243,95 @@ def refine_edge(path, t_a, t_b, chain=None, timeout=120):
     return t, hard
 
 
+def transition_span(times, vecs, t_edge, lo=0.1, hi=0.9):
+    """(first, last) time of a gradual look change around ``t_edge``: the
+    frames whose look has left the outgoing look (progress > ``lo``) and
+    not yet reached the incoming one (< ``hi``). A dissolve is levelled
+    ACROSS these frames, so its strength follows the mix (#2745, q1208
+    req3: a 1 s ramp placed after the dissolve's middle let the brighter
+    angle play un-levelled, a +9..13 luma flash at every angle change)."""
+    n = len(vecs)
+    if n < 4:
+        return t_edge, t_edge
+    m = max(1, min(3, n // 4))
+    va = np.mean(vecs[:m], axis=0)
+    vb = np.mean(vecs[-m:], axis=0)
+    prog = []
+    for v in vecs:
+        da, db = look_distance(v, va), look_distance(v, vb)
+        prog.append(da / max(da + db, 1e-6))
+    k = int(np.argmin([abs(t - t_edge) for t in times]))
+    i = k
+    while i > 0 and prog[i - 1] > lo:
+        i -= 1
+    j = k
+    while j < n - 1 and prog[j] < hi:
+        j += 1
+    return float(times[i]), float(times[j])
+
+
+def refine_transition(path, t_a, t_b, chain=None, timeout=120):
+    """(edge time, hard, (first, last)) of the look change between source
+    t_a and t_b: ``refine_edge`` plus the span a gradual change covers."""
+    mid = 0.5 * (t_a + t_b)
+    try:
+        times, frames = _native(path, t_a, t_b, chain, timeout)
+    except Exception:  # noqa: BLE001 — the coarse edge still levels
+        return mid, False, (mid, mid)
+    if len(frames) < 3:
+        return mid, False, (mid, mid)
+    vecs = [look_vector(f) for f in frames]
+    t, hard = edge_from_diffs(times, vecs)
+    if t is None:
+        return mid, False, (mid, mid)
+    if hard:
+        return t, True, (t, t)
+    return t, False, transition_span(times, vecs, t)
+
+
+def _native(path, t_a, t_b, chain, timeout):
+    vf = f"scale={REFINE_W}:{REFINE_H}:flags=area"
+    if chain:
+        vf += "," + chain
+    vf += ",format=rgb24"
+    frames = _ffmpeg_raw(
+        ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1",
+         "-ss", f"{t_a:.3f}", "-t", f"{max(0.1, t_b - t_a):.3f}",
+         "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf,
+         "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        REFINE_W, REFINE_H, timeout)
+    fps = file_fps(path)
+    if fps:
+        f0 = math.ceil(t_a * fps - 1e-3)
+        times = [(f0 + k) / fps for k in range(len(frames))]
+    else:
+        dt = (t_b - t_a) / float(max(1, len(frames)))
+        times = [t_a + k * dt for k in range(len(frames))]
+    return times, frames
+
+
 # ── the levelling cube ──────────────────────────────────────────────────
 
 LEVEL_Q = np.linspace(1.0, 99.0, 25)
 LUMA_SHIFT_MAX = 28.0        # Lab L units any quantile may move
 CHROMA_K = (0.6, 1.8)        # chroma scale limits
 CAST_MAX = 12.0              # a*/b* shift limit
+
+
+BLACK_HOLD_Q = (5.0, 25.0)    # quantiles where a lift fades in (#2745)
+END_L = (6.0, 18.0, 92.0, 99.0)  # Lab L where the colour move fades in/out
+
+
+def _smooth(x):
+    x = np.clip(np.asarray(x, float), 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def end_weight(L):
+    """1 in the body of the tone range, 0 at black and white (Lab L)."""
+    a, b, c, e = END_L
+    L = np.asarray(L, float)
+    return _smooth((L - a) / (b - a)) * (1.0 - _smooth((L - c) / (e - c)))
 
 
 def level_params(src_rgb, ref_rgb):
@@ -259,7 +342,15 @@ def level_params(src_rgb, ref_rgb):
     lr = lutlib.rgb_to_lab(np.asarray(ref_rgb, float).reshape(-1, 3) / 255.0)
     qs = np.percentile(ls[:, 0], LEVEL_Q)
     qr = np.percentile(lr[:, 0], LEVEL_Q)
-    qr = qs + np.clip(qr - qs, -LUMA_SHIFT_MAX, LUMA_SHIFT_MAX)
+    d = np.clip(qr - qs, -LUMA_SHIFT_MAX, LUMA_SHIFT_MAX)
+    # #2745 (q1208 req3): the dark end was mapped onto the hero's too, so
+    # a greyer hero lifted every black of the levelled angle (darkest tenth
+    # 37-48 against 18). The darks may deepen toward the hero but are
+    # never lifted: no lift at or below p5, full move from p25.
+    d = np.where(d > 0, d * _smooth((LEVEL_Q - BLACK_HOLD_Q[0])
+                                    / (BLACK_HOLD_Q[1] - BLACK_HOLD_Q[0])),
+                 d)
+    qr = qs + d
     qs = np.maximum.accumulate(qs + np.arange(len(qs)) * 1e-6)
     qr = np.maximum.accumulate(qr)
     cs = float(np.hypot(ls[:, 1], ls[:, 2]).mean())
@@ -285,8 +376,12 @@ def level_lut(src_rgb, ref_rgb, size=33):
     lab = lutlib.rgb_to_lab(grid.reshape(-1, 3)).reshape(grid.shape)
     out = lab.copy()
     out[..., 0] = np.interp(lab[..., 0], xs, ys)
-    out[..., 1] = lab[..., 1] * k + da
-    out[..., 2] = lab[..., 2] * k + db
+    # the colour move fades out at black and white: a cast or a chroma
+    # gain on L 0 / L 100 tints the black floor and the paper white
+    w = end_weight(lab[..., 0])
+    kk = 1.0 + (k - 1.0) * w
+    out[..., 1] = lab[..., 1] * kk + da * w
+    out[..., 2] = lab[..., 2] * kk + db * w
     rgb = np.clip(lutlib.lab_to_rgb(out.reshape(-1, 3)), 0.0, 1.0)
     return lutlib.Lut(rgb.reshape(grid.shape).astype(np.float32),
                       title="level")
