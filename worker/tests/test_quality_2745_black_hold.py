@@ -131,3 +131,15 @@ def test_a_manual_lift_on_a_levelled_span_says_so(tmp_path, uploads):  # noqa: F
     out = ft.set_grade_window(ctx, start=14.0, end=18.0, ev=0.5, id="gwb1")
     assert out.startswith("EDL") and "gwa1" in out, out
     assert any(w.get("id") == "gwb1" for w in ctx.writes[-1][0]["fx"])
+
+
+def test_a_black_floor_shared_by_many_quantiles_stays_black():
+    # a fifth of the angle is a black bar; the hero is greyer everywhere
+    rng = np.random.default_rng(3)
+    bar = np.zeros((1000, 3)) + rng.uniform(0, 1.5, (1000, 1))
+    src = np.concatenate([bar, _px(30, 200, n=4000)])
+    hero = _px(55, 215, n=5000, seed=4)
+    lut = AL.level_lut(src, hero)
+    dark = np.array([[0, 0, 0], [1, 1, 1], [2, 2, 2]], float) / 255.0
+    after = lutlib.apply(lut, dark) * 255.0
+    assert np.all(after <= dark * 255.0 + 3.0), after

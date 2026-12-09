@@ -243,30 +243,52 @@ def refine_edge(path, t_a, t_b, chain=None, timeout=120):
     return t, hard
 
 
-def transition_span(times, vecs, t_edge, lo=0.1, hi=0.9):
-    """(first, last) time of a gradual look change around ``t_edge``: the
-    frames whose look has left the outgoing look (progress > ``lo``) and
-    not yet reached the incoming one (< ``hi``). A dissolve is levelled
-    ACROSS these frames, so its strength follows the mix (#2745, q1208
-    req3: a 1 s ramp placed after the dissolve's middle let the brighter
-    angle play un-levelled, a +9..13 luma flash at every angle change)."""
-    n = len(vecs)
+def mix_features(frame, gx=4, gy=3):
+    """Region mean colours of one frame: linear in a crossfade's mix (the
+    mean of a blend is the blend of the means), unlike Lab quantiles."""
+    f = np.asarray(frame, float)
+    h, w = f.shape[:2]
+    out = []
+    for r in range(gy):
+        for c in range(gx):
+            out.append(f[r * h // gy:(r + 1) * h // gy,
+                         c * w // gx:(c + 1) * w // gx].reshape(-1, 3)
+                       .mean(axis=0))
+    return np.concatenate(out)
+
+
+def transition_span(times, feats, t_edge):
+    """(first, last) time of a gradual look change around ``t_edge``.
+
+    ``feats`` are features linear in a crossfade (``mix_features``): each
+    frame's mix is its projection between the outgoing and incoming ends,
+    fitted with flat - linear ramp - flat (least squares), so the footage's
+    own motion before and after does not shift the span. A dissolve is
+    levelled ACROSS these frames, so its strength follows the mix (#2745,
+    q1208 req3: a 1 s ramp placed after the dissolve's middle let the
+    brighter angle play un-levelled, a +9..13 luma flash at every angle
+    change)."""
+    n = len(feats)
     if n < 4:
         return t_edge, t_edge
+    F = np.asarray(feats, float).reshape(n, -1)
     m = max(1, min(3, n // 4))
-    va = np.mean(vecs[:m], axis=0)
-    vb = np.mean(vecs[-m:], axis=0)
-    prog = []
-    for v in vecs:
-        da, db = look_distance(v, va), look_distance(v, vb)
-        prog.append(da / max(da + db, 1e-6))
-    k = int(np.argmin([abs(t - t_edge) for t in times]))
-    i = k
-    while i > 0 and prog[i - 1] > lo:
-        i -= 1
-    j = k
-    while j < n - 1 and prog[j] < hi:
-        j += 1
+    fa, fb = F[:m].mean(axis=0), F[-m:].mean(axis=0)
+    d = fb - fa
+    den = float(d @ d)
+    if den < 1e-9:
+        return t_edge, t_edge
+    prog = np.clip((F - fa) @ d / den, -0.5, 1.5)
+    x = np.arange(n, dtype=float)
+    best, span = None, (0, n - 1)
+    for i in range(n - 1):
+        js = np.arange(i + 1, n)
+        mdl = np.clip((x[None, :] - i) / (js[:, None] - i), 0.0, 1.0)
+        sse = ((mdl - prog[None, :]) ** 2).sum(axis=1)
+        k = int(np.argmin(sse))
+        if best is None or sse[k] < best:
+            best, span = float(sse[k]), (i, int(js[k]))
+    i, j = span
     return float(times[i]), float(times[j])
 
 
@@ -286,7 +308,8 @@ def refine_transition(path, t_a, t_b, chain=None, timeout=120):
         return mid, False, (mid, mid)
     if hard:
         return t, True, (t, t)
-    return t, False, transition_span(times, vecs, t)
+    return t, False, transition_span(times, [mix_features(f) for f in frames],
+                                     t)
 
 
 def _native(path, t_a, t_b, chain, timeout):
@@ -319,6 +342,8 @@ CAST_MAX = 12.0              # a*/b* shift limit
 
 
 BLACK_HOLD_Q = (5.0, 25.0)    # quantiles where a lift fades in (#2745)
+BLACK_HOLD_L = (4.0, 20.0)    # Lab L where a lift fades in
+TIE_L = 0.5                   # quantiles closer than this (Lab L) are one
 END_L = (6.0, 18.0, 92.0, 99.0)  # Lab L where the colour move fades in/out
 
 
@@ -347,10 +372,21 @@ def level_params(src_rgb, ref_rgb):
     # a greyer hero lifted every black of the levelled angle (darkest tenth
     # 37-48 against 18). The darks may deepen toward the hero but are
     # never lifted: no lift at or below p5, full move from p25.
-    d = np.where(d > 0, d * _smooth((LEVEL_Q - BLACK_HOLD_Q[0])
-                                    / (BLACK_HOLD_Q[1] - BLACK_HOLD_Q[0])),
-                 d)
+    # ... and by the value itself: a deep shadow (L under 4) is never lifted
+    # whatever share of the frame it is, full move from L 20
+    wq = _smooth((LEVEL_Q - BLACK_HOLD_Q[0])
+                 / (BLACK_HOLD_Q[1] - BLACK_HOLD_Q[0]))
+    wl = _smooth((qs - BLACK_HOLD_L[0]) / (BLACK_HOLD_L[1] - BLACK_HOLD_L[0]))
+    d = np.where(d > 0, d * np.minimum(wq, wl), d)
     qr = qs + d
+    # a value many quantiles share (a black floor holding a fifth of the
+    # frame: p1..p21 all at L 0) maps where its LOWEST quantile maps; the
+    # tied upper ones handed near-black pixels the p21 lift (proof, 9 Dec)
+    keep = np.ones(len(qs), bool)
+    for i in range(1, len(qs)):
+        if qs[i] - qs[np.flatnonzero(keep[:i])[-1]] < TIE_L:
+            keep[i] = False
+    qs, qr = qs[keep], qr[keep]
     qs = np.maximum.accumulate(qs + np.arange(len(qs)) * 1e-6)
     qr = np.maximum.accumulate(qr)
     cs = float(np.hypot(ls[:, 1], ls[:, 2]).mean())
