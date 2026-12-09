@@ -1737,6 +1737,7 @@ def build(script, sup, style_id, direction=None):
         timeline = evidence_cut.retain_checked(timeline, d.get("checked_shots"), sp)
         timeline = evidence_cut.place(script, clock, timeline, sp, sup.get("identity") or {})
     timeline = F.pin_voices(timeline, sup.get("voices") or [])
+    timeline, closed_on = close_on_moving(timeline)
     by_seg = {}
     for k, r in enumerate(timeline):
         by_seg.setdefault(seg_at(r[0]), []).append(k)
@@ -2379,11 +2380,15 @@ def build(script, sup, style_id, direction=None):
             return None
         return max(ts)
     caption_pool(P, f_end, cap_y, float(d.get("pool", 0.70)), holes=white if fit_on else (), tone_at=tone_at)
-    pay = next((i for i, s in enumerate(script["segments"]) if s.get("beat") == "payoff"), None)
+    pay = story_beat(script, "payoff")
     turn_f = min((c for c in cut_pts if c >= seg_f[pay] - 4), default=seg_f[pay]) if pay is not None else None
     turn_by = "payoff" if turn_f is not None else None
     film = dict(grain=float(st["grain"]), vignette=float(st["vignette"]), over_type=False, grade=dict(lift=0, gamma=1, gain=1, sat=1, contrast=1, temp=0, tint=0))
     l1 = P.done(sup.get("sid", "wf3"), f_end, int(d.get("seed", 1114)), film)
+    # the story's setback, turn and payoff on the film's clock: the sound design gives the landing at each its accent
+    # (worker/score/sound.plan_sounds, the scene's sound_beats)
+    l1["sound_beats"] = [dict(f=int(seg_f[i]), role=role) for role in ("setback", "turn", "payoff")
+                         for i in [story_beat(script, role)] if i is not None and 0 < i < nseg]
     if sourced:
         # The builder's fallback if direction is unavailable: the writer's payoff
         # figure actually appearing on screen. A later Director score owns its cues.
@@ -2391,7 +2396,7 @@ def build(script, sup, style_id, direction=None):
         l1["story_cues"] = []
         for a, b, text in shown:
             seg = sc["segments"][seg_at(a)]
-            if seg.get("beat") != "payoff" or not any(isinstance(x, dict) and x.get("role") == "figure"
+            if seg_at(a) != pay or not any(isinstance(x, dict) and x.get("role") == "figure"
                                                       and x.get("text") == text for x in seg.get("show") or []):
                 continue
             landed = next((it for it in l1["items"] if it["k"] == "word" and it["f"][0] == a and
@@ -2436,7 +2441,7 @@ def build(script, sup, style_id, direction=None):
     beats = dict(dur_f=f_end, voice_f=[LEAD_F, f_voice_end], cuts=sorted(set(cut_pts)), changes=changes,
                  events=sorted(set(P.events) | set(cut_pts) | set(changes)),
                  pictures=P.pictures, on_screen=P.shown, caption_y=cap_y, caption_lines=lines, display=[dict(f=[a, b], text=t) for a, b, t in shown],
-                 turn_f=turn_f, turn_by=turn_by, pace=l1.get("pace"), style=style_id, layout=d.get("layout", st["layout"]),
+                 turn_f=turn_f, turn_by=turn_by, close=closed_on, pace=l1.get("pace"), style=style_id, layout=d.get("layout", st["layout"]),
                  measured={**dict(new_pictures_10s=round(new_pics / max(secs, 1) * 10, 2), base_shots=len(timeline),
                                median_shot_s=round(sorted(r[1] - r[0] for r in timeline)[len(timeline) // 2] / FPS, 2) if timeline else None,
                                photo_most_uses=max(photo_uses.values()) if photo_uses else 0,
@@ -2454,6 +2459,67 @@ def build(script, sup, style_id, direction=None):
                  sound_design={k: v for k, v in (l1.get("sound_design") or {}).items() if k != "dropped"},
                  look=[f for f in look_f if 0 <= f < f_end])
     return l1, beats
+
+
+CLOSE_MIN_F = 30           # the closing picture holds at least a second before the brand's end card
+CLOSE_MAX_F = 45           # and takes at most the last 1.5 s of a long card (the card keeps its phrase's words before it)
+
+
+def close_on_moving(timeline, min_f=CLOSE_MIN_F):
+    """The film closes on a moving picture, then the brand's end card: the opening's picture again (a callback, the
+    loop the references close on), as live footage when it is a clip and pushed in its window when it is a
+    photograph. It takes over the card that ends the timeline (a phrase with no picture of its own printed as a card:
+    the Walkman's last 1.1 s was a static "WENT WITH YOU." in rounds 3 and 4), and when it holds less than min_f, the
+    stand-in cards and stills just before it too (never a clip, a pinned voice, a designed figure or reveal, or the
+    opening itself). The words it printed stay on the captions. A film that already ends on a picture keeps it; a film
+    with no picture to call back keeps its card. Returns (timeline, the close's record or None)."""
+    def stand_in(row):                    # a card printed for a phrase with no picture of its own, or a still
+        return (row[2] == "designed" and row[4].get("tier") == "missing") or (row[2] == "photo" and not row[4].get("voice"))
+    if not timeline or timeline[-1][2] != "designed" or not stand_in(timeline[-1]):
+        return timeline, None
+    opening = next((k for k, r in enumerate(timeline) if r[2] in ("clip", "photo") and not r[4].get("voice")
+                    and r[4].get("path")), None)
+    if opening is None or opening >= len(timeline) - 1:
+        return timeline, None
+    k = len(timeline) - 1                 # the last card, and the stand-ins before it only as far as a second needs
+    while k - 1 > opening and timeline[-1][1] - timeline[k][0] < min_f and stand_in(timeline[k - 1]):
+        k -= 1
+    a, b = timeline[k][0], timeline[-1][1]
+    keep = []
+    if k == len(timeline) - 1 and b - a > CLOSE_MAX_F + int(round(DESIGNED_MIN_S * FPS)):
+        # a long last card keeps its words for most of its phrase and gives the close its last CLOSE_MAX_F
+        a = b - CLOSE_MAX_F
+        keep = [[timeline[k][0], a] + list(timeline[k][2:])]
+    _f0, _f1, kind, name, first = timeline[opening]
+    last = timeline[-1][4]
+    rec = dict(first, tier="callback", use=2, close_callback=True, pick_line=last.get("pick_line", first.get("pick_line")),
+               word_i=last.get("word_i", first.get("word_i")), passages=[])
+    for key in ("phrase_spans", "depicted_name", "document_fact", "transcribes_voice", "fallback", "text"):
+        rec.pop(key, None)
+    if kind == "clip" and first.get("src"):
+        n_s = (b - a) / FPS
+        s0 = float(first["src"][0])
+        lo, hi = (first.get("take") or [s0, max(float(first["src"][1]), s0 + n_s)])[:2]
+        start = s0 if s0 + n_s <= float(hi) else max(float(lo), float(hi) - n_s)
+        rec["src"] = [round(start, 3), round(min(float(hi), start + n_s), 3)]
+    out = [list(r) for r in timeline[:k]] + keep + [[a, b, kind, name, rec]]
+    return out, dict(f=[a, b], took=[r[4].get("path") for r in timeline[k:]], picture=first.get("path"), kind=kind)
+
+
+BEAT_ROLES = {"low": "setback", "turn": "turn", "payoff": "payoff", "hook": "hook", "close": "meaning"}
+
+
+def story_beat(script, role):
+    """The segment a story beat falls on: the beat sheet's own index (script["beats"][role]: hook, setback, turn,
+    payoff, meaning, coda), else the first segment whose writer's beat names it (older scripts: "low" is the setback,
+    "close" the meaning line). None when the story names none. (A beat-sheet script marks its payoff only in its
+    beats: the Walkman's payoff segment is a "close" segment, so reading the segments alone gave its sound and its
+    music no payoff in round 4.)"""
+    segs = script.get("segments") or []
+    i = (script.get("beats") or {}).get(role)
+    if type(i) is int and 0 <= i < len(segs):
+        return i
+    return next((k for k, s_ in enumerate(segs) if BEAT_ROLES.get(s_.get("beat")) == role), None)
 
 
 def builder(style_id):
