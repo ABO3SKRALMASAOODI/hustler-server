@@ -38,7 +38,7 @@ def test_a_device_that_measures_broken_is_repaired_and_the_film_drawn_again(tmp_
             drawn.append(scene)
             open(line.split("--out ")[1].split(" ")[0], "w").write("film")
             return ""
-        assert "scene.palette.verify" in line
+        assert "scene.palette.verify" in line and "VALMERA_MODELS=" in line      # the face model is found where the palette finds it
         args = shlex.split(line.split("&&", 1)[1])
         out = args[args.index("--out") + 1]
         rnd = int(args[args.index("--round") + 1]) if "--round" in args else 99

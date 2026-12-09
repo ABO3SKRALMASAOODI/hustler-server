@@ -720,7 +720,7 @@ def verify_devices(ctx, film, scene_path, l1_path=None, rnd=0):
         if not os.path.isfile(os.path.join(wk, "scene", "palette", "verify.py")):
             return {}
         rep = f" --repair-l1 '{l1_path}' --round {int(rnd)}" if l1_path else ""
-        sh(ctx, ["zsh", "-c", f"cd '{wk}' && PYTHONPATH=.. FFMPEG_BIN='{brand.FF}' '{PY}' -m scene.palette.verify --film '{film}' "
+        sh(ctx, ["zsh", "-c", f"cd '{wk}' && {model_env()} PYTHONPATH=.. FFMPEG_BIN='{brand.FF}' '{PY}' -m scene.palette.verify --film '{film}' "
                               f"--scene '{scene_path}' --log '{os.path.join(ctx.supply, 'devices_log.json')}' --out '{out}'{rep}"],
            timeout=1800)
         with open(out) as f:
