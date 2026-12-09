@@ -1123,8 +1123,11 @@ def _wget(w, key):
 
 
 def _spoken_index_words(index):
-    """Index words minus hesitation fillers (never burned; see compiled_events)."""
-    return [w for w in (index.get("words") or [])
+    """Index words minus hesitation fillers (never burned; see compiled_events)
+    and minus the transcript's measured noise (#944: a decoder loop or a
+    110-letter token is not speech; transcript_noise)."""
+    import transcript_noise
+    return [w for w in transcript_noise.speech_words(index.get("words") or [])
             if not (w.get("filler") if isinstance(w, dict)
                     else getattr(w, "filler", False))]
 

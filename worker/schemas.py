@@ -3159,6 +3159,20 @@ class EDL(BaseModel):
     # Empty list, so edl_signature drops it and every pre-round-37 EDL keeps
     # its signature and its cached renders.
     caption_mutes: List[List[float]] = Field(default_factory=list)
+
+    @field_validator("caption_mutes", mode="before")
+    @classmethod
+    def _mute_pairs(cls, v):
+        # p6700: [{"start": 13.1, "end": 14.7}] was refused as "EDL shape
+        # invalid"; a span written as an object is the same span.
+        if isinstance(v, list):
+            out = []
+            for row in v:
+                if isinstance(row, dict) and "start" in row and "end" in row:
+                    row = [row["start"], row["end"]]
+                out.append(row)
+            return out
+        return v
     # round 39 — burned-in text/objects repainted OUT of the source pixels.
     # None on every EDL written before it existed, and edl_signature drops
     # None, so historical signatures and their cached renders are untouched.
