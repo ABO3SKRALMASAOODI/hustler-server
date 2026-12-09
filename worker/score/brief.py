@@ -133,7 +133,9 @@ def words_part(work, idx, per, x, scout):
         dur = per["dur"]
         out.append(f"Speech runs {w0:.2f} to {w1:.2f} of {dur:.2f} s. Language {idx.get('language')}, {idx.get('speakers', 1)} speaker(s).")
         conf = transcript_confidence.mean(words)
-        if (conf is not None and conf < 0.75) or len(words) < 4:
+        import transcript_noise
+        if (conf is not None and conf < 0.75) or len(words) < 4 or \
+                transcript_noise.unusable(words):
             confidence_label = f"{conf:.2f}" if conf is not None else "unknown"
             out.append(f"{len(words)} words at a mean measured transcript confidence of {confidence_label}: this is likely a song, a crowd or noise rather than speech, and the language is a guess. "
                        "These words are not captioned (the compiler leaves them out) and no title is taken from them. Build the film on the picture and the sound.")
@@ -599,7 +601,9 @@ def doubtful_words(idx):
     words = idx.get("words") or []
     if not words:
         return False
-    return len(words) < 4 or transcript_confidence.low_mean(words)
+    import transcript_noise
+    return len(words) < 4 or transcript_confidence.low_mean(words) or \
+        transcript_noise.unusable(words)
 
 
 def scout_part(scout, idx=None):

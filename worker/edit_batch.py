@@ -1081,9 +1081,15 @@ def apply_batch(before, operations, duration, allowed_keys, notes=None,
         elif action == "remove" and layer not in ID_LAYERS:
             # A field of an object layer by id; with no id, the whole layer.
             current = edl.get(layer)
-            if op.get("id") and isinstance(current, dict):
+            if op.get("id") and isinstance(current, dict) \
+                    and op["id"] in current:
                 edl[layer] = {k: v for k, v in current.items()
                               if k != op["id"]}
+            elif op.get("id"):
+                # #2834 (p6700): {"layer": "effects", "id": "zm1"} named a
+                # zoom row inside effects.zooms, not a field of effects, and
+                # answered NO CHANGE three times. The id is what it means.
+                near_ops.append(_remove_elsewhere(edl, layer, op["id"]))
             elif not op.get("id"):
                 edl[layer] = None if layer != "keep" else edl.get(layer)
         elif action in ("upsert", "remove") and layer in ID_LAYERS:

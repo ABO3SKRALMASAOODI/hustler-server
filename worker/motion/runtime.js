@@ -109,7 +109,13 @@
   MG.el = (tag, cls, text, parent) => {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
-    if (text != null) e.textContent = text;
+    if (text != null) {
+      e.textContent = text;
+      // #2833 (p6700): an Arabic title in a glass card sat hard left. Text
+      // takes its direction from its own first strong letter, so RTL lines
+      // start (and align) on the right in every template.
+      if (String(text).trim()) e.dir = 'auto';
+    }
     if (parent) parent.appendChild(e);
     return e;
   };

@@ -234,6 +234,32 @@ def _shot_boundaries_line(index):
             f"transitions may land): {', '.join(starts)}.")
 
 
+def _noise_line(words):
+    """#2825 #2832 (p6699, p6700): the recogniser's measured noise
+    (transcript_noise), said where the editor plans. Handed a noise
+    transcript as speech, the editor stopped and offered options instead of
+    building the brief from the pictures."""
+    import transcript_noise
+    try:
+        spans = transcript_noise.noise_spans(words)
+    except Exception:  # noqa: BLE001 - the transcript is shown as it is
+        return ""
+    if not spans:
+        return ""
+    where = ", ".join(f"{a:.1f}-{b:.1f}s ({why})" for a, b, why in spans[:6])
+    if transcript_noise.unusable(words):
+        return ("TRANSCRIPT IS NOISE (measured on the recogniser's output: "
+                + where + "): this upload has no usable speech. Plan from "
+                "the pictures (the filmstrips, look_at, the shot boundaries) "
+                "and the customer's brief, and build every part of the brief "
+                "they asked for — cutaways, callouts and titles written in "
+                "their language, music, SFX. Captions leave the noise out. "
+                "Build first; say in the reply what the pictures decided.")
+    return ("TRANSCRIPT NOISE (measured, not speech): " + where + ". Captions "
+            "leave these spans out; read the speech around them and build "
+            "the brief as asked.")
+
+
 def _index_summary(index):
     """The main footage's text senses: the transcript (complete when it
     fits), speakers, fillers, shot boundaries, silences, language. The
@@ -275,6 +301,9 @@ def _index_summary(index):
     else:
         lines.append("TRANSCRIPT: none (no speech detected or no audio "
                      "track).")
+    nl = _noise_line(words)
+    if nl:
+        lines.append(nl)
 
     sl = _speaker_line(index)
     if sl:
