@@ -4277,7 +4277,9 @@ def _compose_reading_screen(ctx, steps):
     margin = (1 - (9/16) * height / width) / 2 if width and height else 0
     size = min(.066, margin / 3)
     if not opening and isinstance(label, str) and label.strip() and size >= .028:
-        _run(ctx, steps, "add_text", {"text": label.strip(), "template": "title",
+        # The scout writes its hook with *emphasis* marks for the motion templates; plain text has no emphasis, so
+        # the marks would print (p6613 round 8: "APRENDER DE LOS *TROPIEZOS*").
+        _run(ctx, steps, "add_text", {"text": label.replace("*", "").strip(), "template": "title",
              "y": margin / 2, "font_size": size, "start": 0., "end": min(prog, 2.5),
              "mute_captions": False}, start)
     if not (edl.get("effects") or {}).get("zooms"):
