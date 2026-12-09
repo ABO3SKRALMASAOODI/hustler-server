@@ -201,6 +201,24 @@ def pace():
 WAYBACK = "https://web.archive.org/web/2/"      # the Wayback Machine's newest capture of a page; yt-dlp reads its archived YouTube videos
 
 
+def run_bounded(cmd, timeout_s, env=None):
+    """subprocess.run for yt-dlp with a real wall-time limit: yt-dlp hands section downloads to an ffmpeg child, and
+    killing yt-dlp alone left that child running on its own (a stalled googlevideo ffmpeg ran 27 h, Dec 2026). The call
+    runs in its own process group, and the whole group is killed at the limit. Raises subprocess.TimeoutExpired."""
+    import signal
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+    try:
+        out, err = p.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        p.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
 def run_ladder(url, args, timeout_s=CALL_S, done=None, lighter=None):
     """Run yt-dlp with args on url down the ladder. Returns (stdout, rung label). done(stdout) says a
     rung delivered (default: it exited 0). Raises FetchError with yt-dlp's own last words.
@@ -216,7 +234,7 @@ def run_ladder(url, args, timeout_s=CALL_S, done=None, lighter=None):
         if is_youtube(url):
             pace()                                        # one run-wide pace for YouTube rungs (opt-in, FOOTAGE_PACE_*)
         try:
-            r = subprocess.run(ytdlp_cmd() + extra + use + ["--", url], capture_output=True, text=True, timeout=timeout_s, env=env())
+            r = run_bounded(ytdlp_cmd() + extra + use + ["--", url], timeout_s, env=env())
         except subprocess.TimeoutExpired:
             return None, "timeout", f"{label}: timed out"
         if r.returncode == 0 and (done(r.stdout) if done else True):
@@ -242,7 +260,7 @@ def run_ladder(url, args, timeout_s=CALL_S, done=None, lighter=None):
             break
     if is_youtube(url) and os.environ.get("FOOTAGE_WAYBACK", "1") != "0":
         try:
-            r = subprocess.run(ytdlp_cmd() + args + ["--", WAYBACK + url], capture_output=True, text=True, timeout=timeout_s, env=env())
+            r = run_bounded(ytdlp_cmd() + args + ["--", WAYBACK + url], timeout_s, env=env())
             if r.returncode == 0 and (done(r.stdout) if done else True):
                 return r.stdout, "wayback"
             last += " || wayback: " + " | ".join(ln for ln in (r.stderr or "").strip().splitlines()[-1:])[:160]

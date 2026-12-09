@@ -349,13 +349,13 @@ def test_a_youtube_video_no_rung_opens_is_asked_of_the_wayback_machine(monkeypat
         def __init__(self, code, out="", err=""):
             self.returncode, self.stdout, self.stderr = code, out, err
 
-    def fake_run(cmd, **kw):
+    def fake_run(cmd, *a, **kw):
         url = cmd[-1]
         calls.append(url)
         if url.startswith(fetch.WAYBACK):
             return R(0, '{"id": "x"}')
         return R(1, "", "ERROR: [youtube] x: Sign in to confirm you're not a bot")
-    monkeypatch.setattr(fetch.subprocess, "run", fake_run)
+    monkeypatch.setattr(fetch, "run_bounded", fake_run)
     monkeypatch.setattr(fetch, "_rungs", lambda url: [([], "default")])
     monkeypatch.delenv("FOOTAGE_WAYBACK", raising=False)
     out, rung = fetch.run_ladder("https://www.youtube.com/watch?v=x", ["-J"], done=lambda s: s.strip().startswith("{"))
@@ -832,3 +832,23 @@ def test_a_footage_call_rides_out_a_dropped_network_through_the_local_proxy(monk
         raise AssertionError("a refusal is returned at once")
     except call.Refused:
         assert len(tries) == 1
+
+
+def test_a_timed_out_download_takes_its_ffmpeg_child_with_it(tmp_path):
+    """yt-dlp hands section downloads to ffmpeg; killing yt-dlp alone left a googlevideo ffmpeg running 27 h."""
+    import subprocess as sp
+    import time as _t
+    from footage import fetch
+    pidfile = tmp_path / "child.pid"
+    script = f"sleep 300 & echo $! > {pidfile}; wait"
+    t0 = _t.monotonic()
+    try:
+        fetch.run_bounded(["sh", "-c", script], 1.0)
+        raise AssertionError("expected a timeout")
+    except sp.TimeoutExpired:
+        pass
+    assert _t.monotonic() - t0 < 10
+    child = int(pidfile.read_text().strip())
+    _t.sleep(0.3)
+    alive = sp.run(["ps", "-p", str(child), "-o", "stat="], capture_output=True, text=True).stdout.strip()
+    assert alive in ("", "Z", "Z+")

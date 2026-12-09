@@ -38,6 +38,7 @@ def test_ipv4_opens_what_the_walled_family_could_not_and_the_run_leads_with_it(l
         ok = "--force-ipv4" in cmd
         return SimpleNamespace(returncode=0 if ok else 1, stdout="{}" if ok else "", stderr="" if ok else BOT)
     monkeypatch.setattr(fetch.subprocess, "run", run)
+    monkeypatch.setattr(fetch, "run_bounded", lambda cmd, timeout_s, env=None: run(cmd, timeout=timeout_s, env=env))
     out, rung = fetch.run_ladder(URL, ["-J"])
     assert rung == "default+ipv4" and len(calls) == 2
     assert (ladder / fetch.FAMILY_FILE).read_text() == "4"                 # shared with every process of the run
@@ -60,6 +61,7 @@ def test_an_open_default_family_is_unchanged(ladder, monkeypatch):
         calls.append(cmd)
         return SimpleNamespace(returncode=0, stdout="{}", stderr="")
     monkeypatch.setattr(fetch.subprocess, "run", run)
+    monkeypatch.setattr(fetch, "run_bounded", lambda cmd, timeout_s, env=None: run(cmd, timeout=timeout_s, env=env))
     assert fetch.run_ladder(URL, ["-J"])[1] == "default"
     assert len(calls) == 1 and "--force-ipv4" not in calls[0]
     assert not (ladder / fetch.FAMILY_FILE).exists()

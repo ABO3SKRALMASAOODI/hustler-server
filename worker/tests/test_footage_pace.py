@@ -55,6 +55,7 @@ def test_every_youtube_rung_of_the_ladder_waits_its_turn(tmp_path, monkeypatch):
     monkeypatch.setattr(fetch.time, "sleep", waits.append)
     bot = "ERROR: [youtube] x: Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies"
     monkeypatch.setattr(fetch.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=bot))
+    monkeypatch.setattr(fetch, "run_bounded", lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=bot))
     try:
         fetch.run_ladder("https://www.youtube.com/watch?v=abcdefghijk", [])
     except fetch.FetchError:
