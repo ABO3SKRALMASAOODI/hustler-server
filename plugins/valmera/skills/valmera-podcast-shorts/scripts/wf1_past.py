@@ -12,8 +12,10 @@ fake archive (17: the studio passed off as the first episode). Now:
     frames of such pictures; elsewhere the film keeps its colour.
 """
 import hashlib
+import importlib.util
 import json
 import os
+import sys
 
 # the finish surfaces that say "the past" (worker/scene/palette/finish.py names; the coherence lane's MEMORY_SURFACES)
 MEMORY = ("mono", "gate", "projector", "vhs", "crt", "xerox", "bloom", "rew", "paper")
@@ -45,6 +47,23 @@ def provenance(rec):
     return {k: v for k, v in out.items() if v}
 
 
+def shell_ask():
+    """The shell's model call (_shell/llm.py), loaded by its path under its own name: a podcast build that fetched
+    photographs has the worker's llm module under the name 'llm', which has no ask (Raj Shamani 09 remake, 10 Dec:
+    every first build stopped in score and only its resume went on)."""
+    name = "valmera_shell_llm"
+    if name not in sys.modules:
+        shell = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), "_shell")
+        if shell not in sys.path:
+            sys.path.append(shell)
+        path = os.path.join(shell, "llm.py")
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules[name] = mod
+    return sys.modules[name].ask
+
+
 def past_pictures(segments, past_segs, rows, interview=None, ask=None, cache_dir=None):
     """{picture path: True when it shows the past the story tells}. ``rows``: [(sentence index, rec)] for the pictures
     over sentences told in the past (only those are asked about; every other picture is the present). ``ask``: the
@@ -69,8 +88,7 @@ def past_pictures(segments, past_segs, rows, interview=None, ask=None, cache_dir
         except (OSError, ValueError):
             pass
     if ask is None:
-        import llm
-        ask = llm.ask
+        ask = shell_ask()
     got = {}
     try:
         text, _use = ask(SYSTEM, content, effort="low", max_tokens=4000)
