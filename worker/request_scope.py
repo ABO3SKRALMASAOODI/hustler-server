@@ -578,3 +578,35 @@ def demote_outside(findings, leave):
                                "change it"))
         out.append(row)
     return out
+
+
+# ── Findings that are the ask itself (#2830, #2278) ──────────────────────────
+def demote_asked(findings, classify):
+    """Blocking reviewer findings that a model read as the signature of what
+    the customer asked for (score/asks.asked_findings) become advisory, so
+    the editor keeps the asked change instead of repairing it away.
+    ``classify(messages) -> {index: (ask id, why)}``; a fault keeps them."""
+    if classify is None:
+        return findings
+    idx = [i for i, row in enumerate(findings)
+           if is_review(row) and row.get("severity") != "advisory"]
+    if not idx:
+        return findings
+    try:
+        verdict = classify([findings[i].get("message") for i in idx]) or {}
+    except Exception as exc:  # noqa: BLE001 - unread findings stay as they are
+        print(f"[quality] asked-finding read skipped: {exc}", flush=True)
+        return findings
+    out = list(findings)
+    for k, (ask, why) in verdict.items():
+        if not (0 <= k < len(idx)):
+            continue
+        i = idx[k]
+        row = out[i]
+        out[i] = dict(row, severity="advisory",
+                      evidence=dict(row.get("evidence") or {},
+                                    asked_for=ask or True, asked_why=why),
+                      repair=("advisory: this is what the customer asked for"
+                              + (f" ({ask})" if ask else "")
+                              + "; keep it, don't repair it away"))
+    return out

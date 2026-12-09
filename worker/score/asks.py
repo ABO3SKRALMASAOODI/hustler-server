@@ -693,6 +693,63 @@ def settle(value, edl, usage=None):
             "usage": usage or {}, "checks": [], "repairs": 0}
 
 
+# ── Findings that are the ask itself (#2830 p6697, #2278 p6694/p6693) ─────
+# p6697 asked for effects on the main cuts; the render check called the
+# glow's fog, the flash's white joins and the chromatic split defects, the
+# editor removed them, re-added others and looped 44 min to the no-progress
+# stop. p6694's performed repeat was re-raised after every render. A finding
+# is read against what the customer asked, by a model: one that only names
+# the visible or audible signature of an ask (or of something they said to
+# keep) is no defect, and repairing it would undo the ask.
+ASKED_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["findings"],
+    "properties": {"findings": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False,
+        "required": ["n", "asked", "ask", "why"],
+        "properties": {
+            "n": {"type": "integer", "description": "The finding's number as listed."},
+            "asked": {"type": "boolean",
+                      "description": "true when what the finding flags IS what an ask asked for, or what the customer said to keep, so repairing it would undo or weaken that ask."},
+            "ask": {"type": "string", "description": "The ask id (a1, a2, ...) it belongs to, or empty."},
+            "why": {"type": "string", "description": "One short sentence."}}}}},
+}
+
+ASKED_SYSTEM = """A video editor rendered an edit and its automatic checks listed findings about the render. You read each finding against the customer's asks and say whether it is the ask itself.
+
+asked = true when the thing the finding flags is the visible or audible signature of something an ask asked for, or of something the customer said to keep, so repairing it would undo or weaken their ask. Examples: they asked for glow, flash, light leaks, chromatic or glitch effects and the finding calls the glow foggy, the flash's frames white, or the colour fringes a defect; they asked for a dark, faded, warm or black-and-white look and the finding calls the picture dark, flat, warm or colourless; they said to keep a repeated or performed line, a pause, the ending or the loudness and the finding asks to cut or change exactly that; they asked for fast cuts and the finding calls the cuts fast.
+
+asked = false when the finding names a fault the ask did not ask for: text over a face, a picture cut off or stretched, black or frozen frames nobody asked for, an effect landing where no ask put it or far stronger than the ask said, a glitch outside the effect, words cut mid-syllable, unreadable captions, audio clipping. When unsure, false.
+
+Answer for every finding, by its number."""
+
+
+def asked_findings(ctx, ledger, messages):
+    """{index: (ask id, why)} of ``messages`` (finding texts) that are an
+    ask's own signature. Raises on a fault; the caller keeps the findings."""
+    asks = [a for a in (ledger or {}).get("asks") or []
+            if isinstance(a, dict)]
+    if not asks or not messages:
+        return {}
+    lines = [f"{a.get('id')}: ({a.get('kind')}) said {json.dumps(a.get('said') or '', ensure_ascii=False)}"
+             f" -> {a.get('want') or ''}" for a in asks]
+    content = ("The customer's asks:\n" + "\n".join(lines)
+               + "\n\nThe findings:\n"
+               + "\n".join(f"{n}. {str(m)[:600]}" for n, m in enumerate(messages, 1)))
+    value, _usage = _call(ctx, "classify_findings", ASKED_SCHEMA, ASKED_SYSTEM,
+                          content, max_tokens=2000)
+    known = {str(a.get("id")) for a in asks}
+    out = {}
+    for row in value.get("findings") or []:
+        try:
+            n = int(row.get("n"))
+        except (TypeError, ValueError):
+            continue
+        if row.get("asked") is True and 1 <= n <= len(messages):
+            ask = str(row.get("ask") or "")
+            out[n - 1] = (ask if ask in known else "", str(row.get("why") or "")[:240])
+    return out
+
+
 def requested_devices(ctx):
     ledger = getattr(ctx, "ask_ledger", None) or {}
     return {device for ask in ledger.get("asks", []) for device in ask.get("devices") or []}

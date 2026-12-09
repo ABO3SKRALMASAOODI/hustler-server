@@ -1332,7 +1332,7 @@ def build_verification_record(project_id, version, manifest, edl, index,
                               advisory_findings=None, prior_records=None,
                               media_keys=None, baseline_keys=None,
                               start_edl=None, semantic_contract=None,
-                              leave=None):
+                              leave=None, asked=None):
     """Version-stamped verification. ``visual/audio_findings`` are MEASURED
     defects of the render (picture QC, audio QC, duplication, execution gaps).
     Taste notes, a second model's opinion of the render and other craft
@@ -1368,6 +1368,8 @@ def build_verification_record(project_id, version, manifest, edl, index,
         findings, baseline_keys, start_edl, edl, request_text)
     # ``leave``: the parts the ask ledger read as untouched by this request
     findings = request_scope.demote_outside(findings, leave)
+    # ``asked``: a model's reading of which findings are the ask itself
+    findings = request_scope.demote_asked(findings, asked)
     preview = preview or {}
     findings += device_findings(preview)
     complete_preview = (int(preview.get("edl_version") or -1) == int(version)
