@@ -254,8 +254,29 @@ def test_the_story_reads_only_the_tracks_the_references_signal_admits(lib, monke
         seen.append(user)
         return {"order": [1], "why": "x"}
     pool = MC.set_tracks()
-    keep = {t["cid"] for t in MF.admitted_by_signal(_film(), pool)}
+    admitted, _refs = MF.admitted_by_signal(_film(), pool)
+    keep = {t["cid"] for t in admitted}
     assert len(keep) < len(pool) and keep <= {t["cid"] for t in pool}
     MF.choose(_film(), _marks(), "/nonexistent", call=model)
     asked = [ln for ln in seen[0].split("Candidates:")[1].splitlines() if ln[:1].isdigit()]
     assert len(asked) == len(keep)
+
+
+def test_the_story_reader_judges_fit_against_the_references_measures_not_a_list_of_kinds(lib, monkeypatch):
+    # 9 Dec review of the Raj Shamani music fix: the model judges which sound belongs under a speaker from what the
+    # kind's references measure (their tempo, key, the sounds that recur under them), read beside the story. The
+    # prompt names no kinds of music to avoid; the references and the model decide.
+    rows = [_described(f"cue-{i:02d}", f"A cinematic cue {i}.", "opens 14 dB under its peak; builds 0:30-0:58 (+12 dB).", bpm=92.0 + i) for i in range(12)]
+    _palette(lib, monkeypatch, rows)
+    prof = dict(n=7, bpm=dict(p25=84, p75=108), minor_share=.6, top_tags={"piano": 5, "strings": 4})
+    monkeypatch.setattr(MC, "profiles", lambda: {MC.kind_of(_film().get("kind")): prof})
+    seen = []
+
+    def model(system, user, schema):
+        seen.append((system, user))
+        return {"order": [1], "why": "x"}
+    MF.choose(_film(), _marks(), "/nonexistent", call=model)
+    system, user = seen[0]
+    assert "References of this kind (7 films, measured)" in user and "piano, strings" in user
+    assert "reference films" in system
+    assert not any(kind in system.casefold() for kind in ("groove", "funk", "hip-hop", "shuffle"))

@@ -2333,7 +2333,13 @@ def _rebind_unmatched(l1, partners):
         if out[i] is not None:
             continue
         tick = cue.get("sound") == "tick"
-        near = [e for e in events if abs(e["f"] - cue["f"]) <= reach and e["f"] not in taken and (e["kind"] == "display" or not tick)]
+        # The cue's own requested device was already read against its before/after pictures and showed no change (a
+        # slice that fell back to the host on both sides); taking that same landing again would sound over nothing.
+        asked = (cue.get("partner") or {}).get("device")
+        own = {e.get("id") for e in l1.get("composed_events") or []
+               if asked and e.get("beat") == cue.get("beat") and asked in (e.get("dev"), e.get("asked"))}
+        near = [e for e in events if abs(e["f"] - cue["f"]) <= reach and e["f"] not in taken and (e["kind"] == "display" or not tick)
+                and not (e["kind"] != "picture" and e.get("id") in own)]
         if near:
             got = min(near, key=lambda e: (abs(e["f"] - cue["f"]), e["f"]))
             out[i] = dict(got, rebound=True, **({"beat": cue["beat"]} if "beat" in cue else {}))
