@@ -2827,7 +2827,8 @@ def render(ctx, script, sc):
     mix = F.audio_master(pack["ffmpeg"], l1, pack["narration"], sound, ctx.tmp) if (
         not os.path.exists(sound) or marketing and dirty) else {}
     settle = os.environ.get("SHELL_RENDER_CMD")       # a renderer in place of the Mac engine: the box image's, where a film is settled
-    if dirty:
+
+    def draw(scene):
         if settle:
             log = chain.sh(ctx, ["zsh", settle, scene, ctx.supply, sound, out + ".part.mp4"], label=f"wf3-render-{ctx.run_id}", heavy=os.environ.get("SHELL_RENDER_REMOTE") != "1", timeout=7200)
             j = {}
@@ -2852,6 +2853,33 @@ def render(ctx, script, sc):
             except ValueError:
                 j = {}
         os.replace(out + ".part.mp4", out)
+        return j
+    if dirty:
+        j = draw(scene)
+        if not marketing:
+            # every device measured on the drawn frames; one that measures broken is repaired in the scene's own asks
+            # (corrected parameters, or its next device), laid and drawn again (chain.verify_devices; 9 Dec, Raj Shamani)
+            record = {"rounds": []}
+            for rnd in range(chain.VERIFY_ROUNDS + 1):
+                last = rnd == chain.VERIFY_ROUNDS
+                got = chain.verify_devices(ctx, out, scene, None if last else drawn, rnd)
+                if not got:
+                    break
+                record["rounds"].append(dict(measured=got.get("measured"), applied=got.get("applied") or [], failures=[
+                    {k: x.get(k) for k in ("id", "dev", "check", "detail", "frames")} for x in got.get("failures") or []]))
+                record["devices"] = got.get("devices")
+                if last or not any(not x.get("kept") for x in got.get("applied") or []):
+                    break
+                again = chain.lay_devices(ctx, drawn)
+                if again == scene:
+                    break
+                scene = again
+                if composed:
+                    sc["composed_l1"] = scene
+                j = draw(scene)
+            record["repaired"] = sum(len([x for x in r["applied"] if not x.get("kept")]) for r in record["rounds"])
+            with open(os.path.join(ctx.supply, "devices_verify.json"), "w") as f:
+                json.dump(record, f, indent=1)
         chain.measure_devices(ctx, out, scene)          # what the film did, by signal, beside the bar (a record only)
         json.dump(dict(j, mix=mix), open(out + ".log.json", "w"))
         if marketing:

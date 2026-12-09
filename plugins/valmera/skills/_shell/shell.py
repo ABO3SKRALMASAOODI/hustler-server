@@ -283,7 +283,8 @@ def deliver(ctx, state, out_root, results, engine=None):
                               asked=len(dlog or []), landed=sum(1 for r in dlog or [] if r.get("done") and not r.get("fallback")),
                               fell_back=sum(1 for r in dlog or [] if r.get("fallback")),
                               sections=(ddir or {}).get("sections"), log=dlog,
-                              measure=jload(os.path.join(ctx.supply, "devices_measure.json"), None))
+                              measure=jload(os.path.join(ctx.supply, "devices_measure.json"), None),
+                              verify=jload(os.path.join(ctx.supply, "devices_verify.json"), None))
     if ctx.workflow == "wf4":
         import wf4_sources
         wf4_sources.write(part, ctx.supply, results)

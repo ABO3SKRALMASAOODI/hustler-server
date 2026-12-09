@@ -706,17 +706,67 @@ def measure_devices(ctx, film, scene_path):
         getattr(ctx, "log", print)(f"devices measure not written: {str(e)[:200]}")
 
 
+VERIFY_ROUNDS = 2       # a film whose devices measure broken is laid and drawn again at most this many times
+
+
+def verify_devices(ctx, film, scene_path, l1_path=None, rnd=0):
+    """Every laid device measured on the drawn frames (worker/scene/palette/verify.py: skin in the faces, each word
+    against its ground, bars with their word, grids filled, frozen spans, words on words or on the watermark). With
+    ``l1_path`` the repairs it names are written into that scene's asks (the same device with corrected parameters, or
+    its next device). Returns the measurement, or {} when it could not run (the film is kept as drawn)."""
+    out = os.path.join(ctx.supply, f"devices_verify.{rnd}.json")
+    try:
+        wk = brand.worker_dir()
+        if not os.path.isfile(os.path.join(wk, "scene", "palette", "verify.py")):
+            return {}
+        rep = f" --repair-l1 '{l1_path}' --round {int(rnd)}" if l1_path else ""
+        sh(ctx, ["zsh", "-c", f"cd '{wk}' && PYTHONPATH=.. FFMPEG_BIN='{brand.FF}' '{PY}' -m scene.palette.verify --film '{film}' "
+                              f"--scene '{scene_path}' --log '{os.path.join(ctx.supply, 'devices_log.json')}' --out '{out}'{rep}"],
+           timeout=1800)
+        with open(out) as f:
+            return json.load(f)
+    except Exception as e:  # noqa: BLE001 - an unmeasured film is drawn as it is, and the record says so
+        getattr(ctx, "log", print)(f"devices not verified: {str(e)[:300]}")
+        return {}
+
+
 def render(ctx, script, sc):
-    """The engine draws the L1 film. Always through heavy.sh."""
+    """The engine draws the L1 film. Always through heavy.sh. Every device it laid is then measured on the frames, and a
+    device that measures broken is repaired (corrected parameters or its next device) and the film drawn again: the
+    unchanged segments are kept by hash, so a repair redraws only the seconds it changed (9 Dec, Raj Shamani: 17 of 21
+    films shipped a broken device and nothing looked at a frame)."""
     out = os.path.join(ctx.supply, "film_engine.mp4")
     kind = engine_kind()
     if not os.path.exists(out):
         if kind == "scene":
             wk = brand.worker_dir()
+
+            def draw(scene):
+                sh(ctx, ["zsh", "-c", f"cd {wk} && PYTHONPATH=.. {PY} -m scene.run --local --l1 {scene} --work {ctx.supply} --out {out}.part.mp4"],
+                   label=f"wf-render-{ctx.run_id}", heavy=True, timeout=7200)
+                os.replace(out + ".part.mp4", out)
             scene = lay_devices(ctx, sc['l1'])
-            sh(ctx, ["zsh", "-c", f"cd {wk} && PYTHONPATH=.. {PY} -m scene.run --local --l1 {scene} --work {ctx.supply} --out {out}.part.mp4"],
-               label=f"wf-render-{ctx.run_id}", heavy=True, timeout=7200)
-            os.replace(out + ".part.mp4", out)
+            draw(scene)
+            record = {"rounds": []}
+            for rnd in range(VERIFY_ROUNDS + 1):
+                last = rnd == VERIFY_ROUNDS
+                got = verify_devices(ctx, out, scene, None if last else sc['l1'], rnd)
+                if not got:
+                    break
+                record["rounds"].append(dict(measured=got.get("measured"), failures=[
+                    {k: x.get(k) for k in ("id", "dev", "check", "detail", "frames")} for x in got.get("failures") or []],
+                    applied=got.get("applied") or []))
+                record["devices"] = got.get("devices")
+                if last or not got.get("repairs") or not any(not x.get("kept") for x in got.get("applied") or []):
+                    break
+                again = lay_devices(ctx, sc['l1'])
+                if again == scene:
+                    break
+                scene = again
+                draw(scene)
+            record["repaired"] = sum(len([x for x in r["applied"] if not x.get("kept")]) for r in record["rounds"])
+            with open(os.path.join(ctx.supply, "devices_verify.json"), "w") as f:
+                json.dump(record, f, indent=1)
             measure_devices(ctx, out, scene)
         else:
             sh(ctx, [PY, "engine.py", "render", "--l1", sc["l1"], "--work", ctx.supply, "--out", out + ".part.mp4"],

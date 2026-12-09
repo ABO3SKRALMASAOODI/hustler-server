@@ -2191,14 +2191,23 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     # with a director the sections it prints in black and white are the mono ones, whatever the style; else the style's rule
     mono_dir = [(a_, min(b_, f_voice_end)) for a_, b_, s_ in secs if str(s_.get("surface")).lower() in ("mono", "gate") and
                 min(b_, f_voice_end) - a_ >= 12] if secs else None
-    # the take itself takes the section's finish too (low saturation while he tells of the past), cut at the joins
-    take_past = (mono_dir if mono_dir is not None else
-                 section_spans(past, seg_f, f_voice_end) if st["mono"] == "past" and by_section else [])
+    # the take is the interview as it is recorded today: it keeps its own colour, whatever the story tells (9 Dec, Raj
+    # Shamani 17: the past grade over 87% of the take passed today's studio off as the first episode)
+    take_past = []
+    # a found picture takes the past finish only where the story is told in the past AND the picture shows that past
+    # (archive, a photograph of the time): a model reads the pictures' provenance against the story (wf1_past)
+    import wf1_past
+    past_pics = wf1_past.past_pictures(
+        script["segments"], sorted(past), [(seg_at(r[0]), r[4]) for r in ins],
+        interview={k: script.get(k) for k in ("source_title", "channel", "upload_date", "title") if script.get(k)},
+        cache_dir=sup["work"]) if past and ins else {}
 
-    def is_mono(f0):
+    def is_mono(f0, rec=None):
+        if not (seg_at(f0) in past and rec is not None and past_pics.get(rec.get("path")) is True):
+            return False
         if mono_dir is not None:
-            return any(a_ <= f0 < b_ for a_, b_ in mono_dir)
-        return st["mono"] == "all" or (st["mono"] == "past" and by_section and seg_at(f0) in past)
+            return st["mono"] == "all" or any(a_ <= f0 < b_ for a_, b_ in mono_dir)
+        return st["mono"] in ("all", "past")
 
     def note(f0, f1, kind, name, rec, mode):
         # origin: the candidate this picture is (a copy the check cut clear of another editor's text is placed under a
@@ -2213,7 +2222,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                                w=rec.get("w"), h=rec.get("h"), upscaled_from=rec.get("upscaled_from"), rung=rec.get("rung"),
                                how=rec.get("how"), source_size=rec.get("source_size"),
                                illustration=rec.get('illustration'), source_evidence=rec.get('source') or dict(url=rec.get('page'),title=rec.get('title'),channel=rec.get('credit')),
-                               finish="black and white" if is_mono(f0) else None, motion_p90=rec.get('placed_motion_p90'),
+                               finish="black and white" if is_mono(f0, rec) else None, motion_p90=rec.get('placed_motion_p90'),
                                verified_motion=rec.get('verified_motion') is True,
                                source=(rec.get("source") or {}).get("url") if kind == "clip" else rec.get("page"), time_range=rec.get("time_range")))
 
@@ -2258,7 +2267,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         # A verified action's row already ends where the action ends (wf1_coverage.action_holds); the take returns
         # after it, and the row's credits end with it.
         n = f1 - f0
-        mono = is_mono(f0)
+        mono = is_mono(f0, rec)
         evidence = bool(source_ink or rec.get("action_box") or rec.get("attribution") or rec.get("reframe") or rec.get("full_source") or archive_event(rec)) or rec.get("provider") == "primary-document"
         if evidence:
             P.page([f0, f1], "#171B23", "#0D1015", grain=.018)
@@ -2398,7 +2407,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         source_ink = clipped_source_ink(rec) if kind == "clip" else []
         if rec.get("action_box") or rec.get("reframe") or rec.get("full_source") or rec.get("provider") == "primary-document" or source_ink or archive_event(rec) or (rec.get("attribution") and rec.get("verified_motion") is False):
             return window(f0, f1, kind, name, rec, key, source_ink)             # the approved document crop is already the editorial rectangle
-        bal = None if is_mono(f0) else clip_balance(take.get("still"), rec.get("still") if kind == "clip" else rec.get("path"))
+        bal = None if is_mono(f0, rec) else clip_balance(take.get("still"), rec.get("still") if kind == "clip" else rec.get("path"))
         gk = dict(grade=bal) if bal else {}               # matched to the take it cuts against, part of the way (round1 colour)
         if kind == "clip":                                   # moving footage fills the phone, whatever its size (fill_size)
             it = P.shot([f0, f1], key, None, src=list(rec["src"]), **gk)
@@ -2424,7 +2433,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                         pass
                 meta[key] = m
         drive_ids.add(it["id"])
-        if is_mono(f0):
+        if is_mono(f0, rec):
             mono_spans.append((f0, f1))
         if seat_luma(rec, kind, cap_y - 0.06, cap_y + 0.02) > 0.6:      # a bright ground under the seat: dark ink while it is up
             bright.append((f0, f1))
@@ -2437,7 +2446,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             if kind == "clip" or rec.get('provider') in ('interview-frame', 'primary-document'):
                 continue                                     # composed in its own layout below
             key = keys[rec["path"]]
-            bed_of(f0, f1, key, kind, rec, is_mono(f0))
+            bed_of(f0, f1, key, kind, rec, is_mono(f0, rec))
             aspect = float(rec.get("w") or W)/float(rec.get("h") or H)
             width = .91
             height = min(.38, width*W/H/aspect)
@@ -2448,7 +2457,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                     s=[r4(1+.025*(1-smooth(min(j/6,1)))) for j in range(n)],
                     shadow=dict(a=.62,blur=.03,dx=.004,dy=.014))
             if kind=="clip":kw['src']=list(rec['src'])
-            if is_mono(f0):kw['look']='mono_silver'
+            if is_mono(f0, rec):kw['look']='mono_silver'
             P.card([f0,f1],key,[cx-width/2,cy-height/2,cx+width/2,cy+height/2],**kw)
             note(f0,f1,kind,name,rec,"print")
 
@@ -3390,6 +3399,10 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         # a picture the film placed is its scene asset; one it did not is its path, which the palette reads from the pool
         by_id = {pid: keys.get(path) or path for pid, path in (dr.get("pictures") or {}).items()}
         asks, notes = DR.palette_asks(dr, word_frame, seg_span, by_id.get, f_end)
+        # a memory finish (gate, projector, tape, bloom...) is laid only over the pictures that show the past the story
+        # tells; the present (the take, today's pictures) keeps its colour (wf1_past)
+        asks, past_notes = wf1_past.past_finishes(asks, [tuple(p["f"]) for p in P.pictures if p.get("finish") == "black and white"])
+        notes = list(notes) + past_notes
         owned = list(model_spans) + ([demo_span] if demo_span else [])
         if thought:
             owned.append((word_frame(thought["first"]), word_frame(thought["last"]+1) or f_end))
@@ -3432,6 +3445,11 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                  title_layout=title_layout, caption_restarts=restarts, face_metadata=meta,
                  finishes=dict(black_and_white=len([p for p in P.pictures if p.get("finish")]), flashes=len(flashes), dark_ink_spans=len(bright),
                                take_past=[list(sp) for sp in take_past], past_share=round(past_share, 3),
+                               past_pictures=past_pics,
+                               past_look_share=round(len({f for p in P.pictures if p.get("finish") == "black and white"
+                                                          for f in range(int(p["f"][0]), int(p["f"][1]))}
+                                                         | {f for a in asks if wf1_past.memory_surface(a) and isinstance(a.get("f"), list)
+                                                            for f in range(int(a["f"][0]), int(a["f"][1]))}) / max(f_end, 1), 3),
                                balanced=sum(1 for it in l1["items"] if it.get("k") == "shot" and it.get("grade") and it.get("pic") not in {pc["key"] for pc in pieces})),
                  devices=dict(by=dr.get("by"), asked=[a["dev"] for a in asks], notes=why, layouts=sorted(set(layouts_used)),
                               sections=[dict(f=[a_, b_], words=[s_.get("start"), s_.get("end")], surface=s_.get("surface"),
