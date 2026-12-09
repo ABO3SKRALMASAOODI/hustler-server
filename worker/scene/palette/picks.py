@@ -46,6 +46,12 @@ def is_take(aid):
     return a == "main" or a.startswith("own:")
 
 
+def speaker_own(aid):
+    """The speaker's own pictures: his take, and the stills of him the podcast layout keys speaker_frame_N. A black and
+    white section leaves all of them in colour (round-5 review: his portrait stills turned grey beside his colour take)."""
+    return is_take(aid) or str(aid or "").startswith("speaker_frame")
+
+
 def shots(l1):
     return sorted((i for i in l1.get("items") or [] if i.get("k") == "shot"), key=lambda i: i["f"][0])
 

@@ -127,20 +127,49 @@ def share_display_copy(items):
             it["op"] = changed
 
 
+def marks_of(scene):
+    """[(effect, word, frames, boxes before)] for every palette mark drawn on a word (a highlight's bar, an underline):
+    the word's ink where the palette measured it, before the final layout moves it."""
+    width, height = scene["frame"]
+    hosts = {it["id"]: it for it in scene["items"] if it["k"] == "word"}
+    out = []
+    for effect in scene["items"]:
+        word = hosts.get(effect.get("underline_for"))
+        if word:
+            frames = range(*effect["f"])
+            out.append((effect, word, frames, [item_box(word, scene["voices"], width, height, f) for f in frames]))
+    return out
+
+
+def carry_marks(underlines, voices, width, height):
+    """Each mark follows its word through the layout: its rectangle mapped from the word's ink before onto the ink as
+    the layout left it, frame by frame, and drawn only while its word is."""
+    for effect, word, frames, before in underlines:
+        rects, alpha = [], []
+        lo, hi = word["f"]
+        for f, old in zip(frames, before):
+            rect = AR(effect["rect"], f, frames.start)
+            new = item_box(word, voices, width, height, f)
+            if old and new and old[2] > old[0] and old[3] > old[1]:
+                rect = [new[i%2] + (value-old[i%2])*(new[i%2+2]-new[i%2])/(old[i%2+2]-old[i%2])
+                        for i,value in enumerate(rect)]
+            rects.append(rect)
+            # a mark is never drawn without the word it marks: where the layout gives that word's frame to another copy
+            # of it, the bar leaves with it (an empty bar read as a broken render)
+            shown = A(word.get("op", 1), f, lo) > .01 if lo <= f < hi else True
+            alpha.append(A(effect.get("a", 1), f, frames.start) if shown else 0.0)
+        effect["rect"] = rects
+        if any(v == 0.0 for v in alpha):
+            effect["a"] = alpha
+
+
 def resolve(scene, speaker_layout=None):
     share_display_copy(scene["items"])
     width, height = scene["frame"]
     voices = scene["voices"]
     # Palette underlines are drawn on the measured glyphs before the final layout.
     # Preserve their position within the line through every later translation and scale.
-    hosts = {it["id"]: it for it in scene["items"] if it["k"] == "word"}
-    underlines = []
-    for effect in scene["items"]:
-        word = hosts.get(effect.get("underline_for"))
-        if word:
-            frames = range(*effect["f"])
-            before = [item_box(word, voices, width, height, f) for f in frames]
-            underlines.append((effect, word, frames, before))
+    underlines = marks_of(scene)
     occupied = defaultdict(lambda: [MARK])
     faces = speaker_seats(scene, speaker_layout or {})
     for frame, face in faces.items():
@@ -466,16 +495,7 @@ def resolve(scene, speaker_layout=None):
                     )
                 layer[key] = values[0] if min(values) == max(values) else values
 
-    for effect, word, frames, before in underlines:
-        rects = []
-        for f, old in zip(frames, before):
-            rect = AR(effect["rect"], f, frames.start)
-            new = item_box(word, voices, width, height, f)
-            if old and new and old[2] > old[0] and old[3] > old[1]:
-                rect = [new[i%2] + (value-old[i%2])*(new[i%2+2]-new[i%2])/(old[i%2+2]-old[i%2])
-                        for i,value in enumerate(rect)]
-            rects.append(rect)
-        effect["rect"] = rects
+    carry_marks(underlines, voices, width, height)
     # Keep etched footage recognizable and its overlapping titles legible. Bound the
     # line treatment to an open band between the final text and cited source regions.
     for effect in scene["items"]:

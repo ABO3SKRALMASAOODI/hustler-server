@@ -103,6 +103,9 @@ def grid_shape(n, W, H):
 
 # ----------------------------------------------------------------- grid
 
+BUILD_S = 1.0      # a grid's tiles have all landed this long after it starts
+
+
 def grid(l1, work, ask, sense_=None, pool=None):
     """A grid that fills one tile per beat (each cut or word), holds, and collapses tile by tile; or, with ``resolve``, one
     picture that resolves through its own tiles. ask: at/until, pics, rows, cols, steps [frames], ground (dark|paper),
@@ -140,9 +143,20 @@ def grid(l1, work, ask, sense_=None, pool=None):
     n_want = int(args.get("tiles") or (len(given) if given else 0) or (len(pics) if not args.get("resolve") else 6))
     n_want = min(max(n_want, 2), 12)
     rows, cols = int(args.get("rows") or 0), int(args.get("cols") or 0)
+    if not args.get("resolve"):
+        # a tile is a picture of its own: never more tiles than distinct pictures, the shape following the count (9 Dec,
+        # Raj Shamani 04 and 10: a 2x3 asked with two pictures tiled the studio and left cells empty)
+        distinct = len({p.aid for p in pics})
+        if distinct < 2:
+            return {"skip": "a grid needs two pictures or more"}
+        if rows * cols > distinct or n_want > distinct:
+            n_want = min(n_want, distinct)
+            rows, cols = grid_shape(n_want, W, H)
     if not rows or not cols:
         rows, cols = grid_shape(n_want, W, H)
     n = min(rows * cols, n_want) if not (args.get("rows") and args.get("cols")) else rows * cols
+    if not args.get("resolve"):
+        n = min(n, len({p.aid for p in pics}))
     y_top, y_bot = 0.06, 0.94
     gw = GUTTER
     gh = GUTTER * W / H
@@ -152,6 +166,11 @@ def grid(l1, work, ask, sense_=None, pool=None):
     order = list(range(n))
     rng.shuffle(order) if args.get("scatter") else None
     steps = _steps(a, z, n, args)
+    # the grid fills fast and then stands full: every tile has landed within BUILD_S of its start (or the span's first
+    # 60%), so no cell stands empty for most of the grid's life
+    build = max(min(int(round(BUILD_S * fps)), int(0.6 * (z - a))), n)
+    if steps and steps[-1] - a > build:
+        steps = [a + int(round((f - a) * build / max(steps[-1] - a, 1))) for f in steps]
     collapse = args.get("collapse", True)
     out_f = 5 if collapse else 0
     keep, gone, was = K.carve(l1, a, z)

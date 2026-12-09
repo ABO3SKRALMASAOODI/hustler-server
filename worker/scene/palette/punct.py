@@ -107,6 +107,9 @@ def neg(l1, work, ask, sense):
     return {"items": items, "lum": lum, "events": ev, "log": {"frames": [it["f"][0] for it in items]}}
 
 
+NEG_HOLD_TAKE_S = 0.6     # a full-frame negative held over the speaker's take lasts this long at most
+
+
 def neg_hold(l1, work, ask, sense):
     a, b = span(ask, l1)
     b = max(b, a + 6)
@@ -124,6 +127,12 @@ def neg_hold(l1, work, ask, sense):
     if a2 is None:
         return neg_split(l1, work, dict(ask, part="band"), sense)
     b = min(b + (a2 - a), int(l1["dur_f"]))
+    # a held negative over the speaker talking is a beat, not a stretch: longer, it reads as a broken picture (9 Dec, Raj
+    # Shamani 15 and 20); over any other picture it holds as asked
+    fps = float(l1.get("fps") or 30)
+    on_take = [sh for sh in sense.shots() if sh["f"][0] < b and sh["f"][1] > a2 and sense.is_take(sh)]
+    if on_take and b - a2 > int(round(NEG_HOLD_TAKE_S * fps)):
+        b = a2 + int(round(NEG_HOLD_TAKE_S * fps))
     return {"items": [flash(f"{ask['id']}nh", a2, b, "neg", 1.0)], "lum": [a2, b],
             "events": [{"f": a2, "kind": "neg_hold", "strength": 0.7}], "log": {"f": [a2, b]}}
 

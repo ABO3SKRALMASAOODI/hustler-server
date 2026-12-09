@@ -22,13 +22,30 @@ def keep_hue(l1, work, ask, sense):
     return {"items": [it], "log": {"key": key}, "events": [{"f": a, "kind": "colour", "strength": 0.4}]}
 
 
+FULL = 1.0      # the kept band's width at which every hue is kept and the chroma gate is open (common.glsl keep_hue)
+
+
+def hold_frames(ask, n, fps=30.0):
+    """The frames the grey holds before colour blooms out of it. ``hold`` is a share of the span (0-1); a model that
+    writes a count (12, 6) means frames when the span holds that many, else seconds. Never more than 0.6 of the span,
+    so the colour always comes back inside it (9 Dec, Raj Shamani: hold 12 was read as 12 spans, the grey outlasted
+    every bloom and skin stayed grey-cyan with blue lips in 12, 16 and 21)."""
+    h = num(ask, "hold", 0.35)
+    if h > 1.0:
+        k = h if h < n else h * float(fps)
+    else:
+        k = h * n
+    return int(min(max(k, 1), 0.6 * n))
+
+
 def bloom(l1, work, ask, sense):
-    """Grey with one hue kept, then the band of kept hues widens until the whole picture is in colour."""
+    """Grey with one hue kept, then the band of kept hues widens until the whole picture is in its own colour."""
     a, b = frames(l1, ask, default_len=30, min_len=8)
     key = _key(l1, ask, sense, a)
     n = b - a
-    hold = max(int(n * num(ask, "hold", 0.35)), 1)
-    th = [0.06] * hold + [round(v, 4) for v in ease(n - hold, 0.06, 0.62)]
+    hold = hold_frames(ask, n, float(l1.get("fps") or 30))
+    th = [0.06] * hold + [round(v, 4) for v in ease(n - hold, 0.06, FULL)]
+    th = (th + [FULL] * n)[:n]                  # one value a frame, exactly: the runtime reads the ramp by frame
     it = {"id": uid(l1, "pd_kb"), "k": "flash", "f": [a, b], "mode": "keep_hue", "c": key, "th": th, "z": 20}
     return {"items": [it], "log": {"key": key}, "events": [{"f": a + hold, "kind": "colour", "strength": 0.5}]}
 

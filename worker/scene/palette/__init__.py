@@ -57,7 +57,7 @@ from ..plan import eligible
 
 CONTRACT = 1
 LAYERS = ("rhythm", "surface", "type", "hud", "alien", "look")
-NOT_FAMILIES = ("sense", "measure", "run", "util")      # modules here that declare no devices
+NOT_FAMILIES = ("sense", "measure", "run", "util", "verify")      # modules here that declare no devices
 DEVICES = {}
 FAMILY_OF = {}            # an unknown device name a model may write -> the registered device of its family
 
@@ -619,8 +619,15 @@ def share_word_time(scene, patch, made):
             continue
         lo, hi = it["f"]
         visible_text = lettering(it["t"])
+
+        def says(line, text):
+            # a caption that inks a whole phrase in one item says the performed word inside it: the running caption
+            # gives the frames to the display that reads it (9 Dec, Raj Shamani 01, 06, 11, 12, 18, 21: RELATABLE stood
+            # over the caption "which is relatable to you,")
+            n = len(text)
+            return it.get("role") == "cap" and 0 < n < len(line) and any(line[q:q + n] == text for q in range(len(line) - n + 1))
         spans = sorted((max(lo,a), min(hi,b)) for text,owned,a,b in drawn
-                       if (it["id"] in owned or text == visible_text) and lo < b and a < hi)
+                       if (it["id"] in owned or text == visible_text or says(visible_text, text)) and lo < b and a < hi)
         if not spans:
             items.append(it)
             continue
@@ -768,6 +775,13 @@ def apply(l1, work, asks=None, pool=None):
                     picture_events.append(dict(event, items=placed, beat=row["beat"], id=row["id"], dev=dev, asked=asked))
         log.append(dict(row, done=True, landed=patch.get("presentation", dev), fallback=bool(tried) or "presentation" in patch, tried=tried, log=patch.get("log"),
                         marks=patch.get("marks") or [], seat=patch.get("seat"), **({"replaced": sorted(echoes)} if echoes else {})))
+    cur, flipped = polarity_ink(cur)
+    if flipped:
+        for r in log:
+            got = sorted(k for k in flipped if str(k).startswith(str(r["id"])))
+            if got:
+                r["ink_flipped"] = got
+        cur["ink_flipped"] = flipped
     cur, trimmed = behind_on_take(cur)
     if "documentary_cuts" in cur:
         from .kit import A, cut, picture_spans, picture_weights
@@ -807,6 +821,72 @@ def apply(l1, work, asks=None, pool=None):
     cur["device_events"] = sorted(events, key=lambda e: (int(e.get("f", 0)), str(e.get("id"))))
     cur["device_log"] = log
     return cur, log
+
+
+NEG_INK_MIN = 3        # a negative standing this many frames or more prints the words over it in its own polarity
+
+
+def negative_frames(l1):
+    """{frame: True} where the whole picture is printed negative: an odd number of full-frame negative flashes stand
+    on it, or a world-negative card (neg_world: the world inverted round the speaker) covers it."""
+    n = {}
+    for it in l1.get("items") or []:
+        neg_flash = it.get("k") == "flash" and it.get("mode") == "neg" and not it.get("rect")
+        neg_card = it.get("k") == "card" and (it.get("treat") or {}).get("mode") == "neg"
+        if not (neg_flash or neg_card):
+            continue
+        lo, hi = int(it["f"][0]), int(it["f"][1])
+        al = it.get("a", 1.0) if neg_flash else it.get("op", 1.0)
+        for f in range(lo, hi):
+            v = al[min(f - lo, len(al) - 1)] if isinstance(al, list) and al else al
+            if isinstance(v, (int, float)) and float(v) >= 0.5:
+                n[f] = n.get(f, 0) + 1          # a negative over a negative prints positive again
+    return {f for f, c in n.items() if c % 2 == 1}
+
+
+def polarity_ink(l1):
+    """(scene, {piece id: [a, b]}). Words over a held negative are printed in the negative's polarity: light ink turns
+    dark and dark ink light for exactly those frames, the word cut at the run's edges (9 Dec, Raj Shamani 06, 07, 09,
+    13, 15, 16, 20, 21: a negative turned the frame bright behind white captions and they could not be read). A flip of
+    one or two frames is punctuation and keeps the ink."""
+    from .kit import DARK, LIGHT, cut, lum
+    neg = negative_frames(l1)
+    if not neg:
+        return l1, {}
+    runs, f0, prev = [], None, None
+    for f in sorted(neg):
+        if f0 is None:
+            f0 = prev = f
+        elif f == prev + 1:
+            prev = f
+        else:
+            runs.append((f0, prev + 1))
+            f0 = prev = f
+    if f0 is not None:
+        runs.append((f0, prev + 1))
+    runs = [r for r in runs if r[1] - r[0] >= NEG_INK_MIN]
+    if not runs:
+        return l1, {}
+    items, flipped = [], {}
+    for it in l1.get("items") or []:
+        if it.get("k") != "word" or not it.get("ink") or not any(a < it["f"][1] and it["f"][0] < b for a, b in runs):
+            items.append(it)
+            continue
+        try:
+            light = lum(str(it["ink"])) > 0.5
+        except Exception:       # noqa: BLE001 - an ink the palette cannot read keeps its word as it is
+            items.append(it)
+            continue
+        lo, hi = int(it["f"][0]), int(it["f"][1])
+        edges = sorted({lo, hi} | {e for a, b in runs for e in (a, b) if lo < e < hi})
+        for k, (p, q) in enumerate(zip(edges, edges[1:])):
+            inside = any(a <= p and q <= b for a, b in runs)
+            piece = cut(it, p, q, it["id"] if k == 0 else f"{it['id']}~n{p}")
+            if inside:
+                piece = dict(piece, ink=DARK if light else LIGHT, ink_flipped=True)
+                flipped[piece["id"]] = [p, q]
+            items.append(piece)
+    return dict(l1, items=items), flipped
 
 
 def behind_on_take(l1):

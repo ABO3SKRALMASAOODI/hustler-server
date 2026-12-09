@@ -133,7 +133,10 @@ vec3 keep_hue(vec3 c, vec3 key, float width) {
   float d = abs(hue_of(c) - hue_of(key));
   d = min(d, 1.0 - d);
   float chroma = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
-  float keep = (1.0 - smoothstep(width * 0.6, width, d)) * smoothstep(0.05, 0.14, chroma);
+  // the chroma gate opens as the band widens past every hue, so a bloom ends on the picture's own colour (pale skin
+  // under a cool key stayed grey-cyan when the gate held to the end)
+  float open = smoothstep(0.5, 1.0, width);
+  float keep = (1.0 - smoothstep(width * 0.6, width, d)) * mix(smoothstep(0.05, 0.14, chroma), 1.0, open);
   return mix(vec3(luma(c)), c, keep);
 }
 // light that leaked in round the gate: two warm blooms sliding along the frame's edges. q is 0..1 of the frame,

@@ -206,8 +206,25 @@ def bounded(o, z, floor=None):
     return max(out, int(floor)) if floor is not None else out
 
 
-def times(l1, text, a, z, hit):
-    """Frame each word of ``text`` lands on: said words on their own frame, the rest spread between them."""
+def _same_word(spoken, shown):
+    """A spoken word and a word set on screen are one word: the same letters, or one the other's stem ("devotion" set
+    over "devotional", "categories" over "category")."""
+    p, q = norm(spoken), norm(shown)
+    if not p or not q:
+        return False
+    if p == q:
+        return True
+    k = min(len(p), len(q))
+    return k >= 4 and p[:max(4, k - 2)] == q[:max(4, k - 2)]
+
+
+def times(l1, text, a, z, hit, reach=None):
+    """Frame each word of ``text`` lands on: each word on the frame it is said, found in order on the film's word clock
+    inside [a, z) (the phrase's own run first, then word by word, so a list said with other words between its items
+    lands each item on its own word); a word never said is spread evenly between its neighbours, and after the last
+    said word across the rest of the span (9 Dec, Raj Shamani 13: five categories, only the first found, the other
+    four landed 3 frames apart and the last page froze on screen for 14.6 s). ``reach``: words said up to this frame
+    are found too (a device whose span ends on its first word's beat takes the rest of its words where they are said)."""
     ws = str(text or "").split()
     if not ws:
         return []
@@ -219,13 +236,30 @@ def times(l1, text, a, z, hit):
         if j < len(hit):
             got[i] = hit[j][1]
             j += 1
+    try:
+        spoken = [r for r in said(l1) if a <= int(r[1]) < max(z, reach or z)]
+    except Exception:       # noqa: BLE001 - a scene with no word clock: the words are spread
+        spoken = []
+    k, last = 0, a - 1
+    for i, w in enumerate(ws):
+        if i in got:
+            last = got[i]
+            k = next((q + 1 for q, r in enumerate(spoken) if r[1] >= got[i]), len(spoken))
+            continue
+        q = next((q for q in range(k, len(spoken)) if spoken[q][1] > last and _same_word(spoken[q][0], w)), None)
+        nxt = next((got[m] for m in range(i + 1, len(ws)) if m in got), None)
+        if q is not None and (nxt is None or spoken[q][1] < nxt):
+            got[i] = spoken[q][1]
+            last, k = spoken[q][1], q + 1
     out, last = [], a
     for i in range(len(ws)):
         if i in got:
             last = max(got[i], last)
         else:
-            nxt = next((got[k] for k in range(i + 1, len(ws)) if k in got), None)
-            step = 3 if nxt is None else max((nxt - last) // (sum(1 for k in range(i, len(ws)) if k not in got and (nxt is None or k < len(ws))) + 1), 1)
+            nxt_i = next((m for m in range(i + 1, len(ws)) if m in got), None)
+            end = got[nxt_i] if nxt_i is not None else z
+            left = (nxt_i if nxt_i is not None else len(ws)) - i
+            step = max((end - last) // (left + 1), 1)
             last = last + (0 if i == 0 and last == a else step)
         out.append(min(max(last, a), z - 1))
     return out

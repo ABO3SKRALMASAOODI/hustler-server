@@ -760,8 +760,10 @@ def highlight(l1, work, ask, sense=None):
         rects.append([round(r[0], 5), round(r[1], 5), round(r[0] + (r[2] - r[0]) * grow[q], 5), round(r[3], 5)])
     col = o.get("c") or pal["accent"]
     items = [K.rect(f"{ask['id']}.hl", (f_hit, end), rects, col, a=float(o.get("a", 1.0)), z=2)]
-    if style == "under":
-        items[0]["underline_for"] = it["id"]
+    # every style's bar is the word's own: the final text layout carries it with the word it marks (9 Dec, Raj Shamani 03,
+    # 05, 11, 20: a marker drawn where the caption stood before the layout seated it was left empty, and the phrase it had
+    # turned dark moved onto the dark picture: "1.6 billion" could not be read)
+    items[0]["underline_for"] = it["id"]
     drop = []
     turned = False
     if style != "under" and K.lum(col) > 0.45 and K.lum(it.get("ink") or "#FFFFFF") > 0.45:
@@ -769,6 +771,7 @@ def highlight(l1, work, ask, sense=None):
         got_i, drop = recolour(it, v, lo, hi, K.DARK, min(f_hit + 4, end - 1), W, H, tag="hl")
         items += got_i
         turned = True
+        items[0]["underline_for"] = f"{it['id']}~hlp"     # the phrase itself, in its dark ink, carries the bar
     return {"items": items, "drop": drop, "marks": _marks(f_hit, "marker sweeps", 0.5),
             "log": {"word": it["t"], "phrase": str(it["t"])[lo:hi], "style": style, "hit": f_hit, "on": it["id"], "ink_turned": turned}}
 
@@ -1018,6 +1021,9 @@ def chapter(l1, work, ask, sense=None):
             "seat": {"x": 0.5, "y": y0, "f": [a, z]}, "log": {"title": t, "polarity": pol, "frames": z - a}}
 
 
+LAST_PAGE_S = 1.2       # a type run's last page holds this long at most before the take comes back
+
+
 def type_run(l1, work, ask, sense=None):
     """A run of type alone: each word he says is a page of its own, cut on the word, set as large as the frame
     holds. Its pages change ground at most three times a second (picture changes, never a strobe of light)."""
@@ -1032,7 +1038,10 @@ def type_run(l1, work, ask, sense=None):
     if not words:
         return {"skip": "type_run needs words"}
     a, z, hit = K.span(l1, ask, need=int(o.get("hold", 14)), text=" ".join(words))
-    ts = K.times(l1, " ".join(words), a, z, hit) if hit else [a + int(o.get("every", 5)) * i for i in range(len(words))]
+    reach = K.bounded(o, min(dur, a + int(20 * fps)), z)
+    ts = K.times(l1, " ".join(words), a, z, hit, reach=reach)
+    if ts and max(ts) + 8 > z:                          # a word said after the span's end: the run reaches it
+        z = min(dur, max(ts) + 8)
     pages = []
     for i, w in enumerate(words):
         f0 = max(ts[i] if i < len(ts) else a, a)
@@ -1044,6 +1053,11 @@ def type_run(l1, work, ask, sense=None):
         pages[0][0] = a
     if z - pages[-1][0] < 6:
         z = min(dur, K.bounded(o, pages[-1][0] + 8, pages[-1][0] + 4))
+    # the last page holds a beat, then the take and its captions come back: a run's word is a page, never a still card
+    # held over the rest of the stretch (13, 9 Dec: ASTROLOGY held 14.6 s with the captions off)
+    last_hold = int(round(LAST_PAGE_S * fps))
+    if z - pages[-1][0] > last_hold:
+        z = pages[-1][0] + last_hold
     keep, gone, was = _carve(l1, a, z)
     ci, cd = K.clear_captions(l1, a, z)                  # the pages are the words: no caption over them
     keep, gone = keep + ci, gone + cd

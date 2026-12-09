@@ -16,6 +16,7 @@ import math
 import os
 
 from ..alien import sense as AS
+from .picks import is_take, speaker_own
 
 SURFACE_OF = {"bw": "mono", "black_and_white": "mono", "silver": "mono", "film": "gate", "projector": "gate",
               "archive": "gate", "tv": "crt", "rew": "crt", "vhs": "crt", "tape": "crt", "scanlines": "crt",
@@ -81,6 +82,9 @@ def looked(l1, a, b, ident, look=None, treat=None):
         it = AS.slice_shot(sh, lo, hi, new_id=sh["id"] if whole else f"{sh['id']}~{ident}{k}")
         if sh.get("pic") == "plate":
             inside.append(it)
+            continue
+        if (look == "mono_silver" or (treat or {}).get("mode") == "mono") and speaker_own(sh.get("pic")):
+            inside.append(it)                       # the speaker stays in colour; found pictures take the section's black and white
             continue
         if look:
             it["look"] = look
