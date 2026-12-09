@@ -325,7 +325,9 @@ def scored_run(l1, args, a, z, *, keep_single=False):
     items, drop = [], []
     if args.get("mono"):
         for it in layers:
-            if it.get("look") or it.get("treat"):
+            # Found pictures go black and white; the speaker's own take stays in colour (coherence round 4: his face
+            # was the only black-and-white picture under 'done by coding agents').
+            if it.get("look") or it.get("treat") or K.is_take(it.get("pic")):
                 continue
             lo, hi = it["f"]
             edges = sorted({lo, max(a, lo), min(z, hi), hi})
