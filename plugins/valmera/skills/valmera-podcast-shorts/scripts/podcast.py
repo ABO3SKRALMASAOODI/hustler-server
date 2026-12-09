@@ -1088,8 +1088,12 @@ def remake_record(record_path, out_root, *, reselect_window=False):
         rid += "-window"
     work = run.p("work", rid)
     os.makedirs(work, exist_ok=True)
+    import wf1_caption_truth
+    # The delivered film's own caption text is a witness the remake's captions are settled against (round 5: a cached
+    # window hearing printed "optimization," where the delivered film read "organization").
     args = dict(moment=moment, words=words, style=record["style"]["id"], delivered_ledger="off",
-                audit_out=run.p("evidence", rid), **{k: v for k, v in source.items() if k in
+                audit_out=run.p("evidence", rid), delivered_captions=wf1_caption_truth.delivered_phrases(record),
+                **{k: v for k, v in source.items() if k in
                 ("video_id", "source_url", "channel", "upload_date", "source_title")})
     if not os.path.isfile(os.path.join(work, "run.json")):
         script = dict(record["script"], source=fetched["video"], window=record["window"], idea=moment,

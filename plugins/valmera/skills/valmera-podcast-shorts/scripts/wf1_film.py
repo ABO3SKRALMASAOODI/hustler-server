@@ -90,6 +90,7 @@ TAKE_UP = 3.0            # the take may be pushed to the taste ceiling (TASTE 4.
 PUNCH_STEP = 1.3         # the punch-in is at least this much tighter than the medium, inside the take's own pixels
 TAKE_EASE = (0.12, 0.20)  # a motivated move on the take: 12-20% in or out
 TAKE_DRIFT = 0.01        # between moves the take keeps a slow push
+HEAD_MARGIN = 0.14       # a head is whole with this much of its own size each side (scene.motion.FACE_MARGIN)
 BREATH_F = 27            # the programme holds 0.9 s after the last word (the clip keeps 1 s): the end card joins after it
 BED = dict(lift=0, gamma=1.0, gain=0.34, sat=0.6, contrast=1, temp=0, tint=0)
 DIM = dict(lift=0, gamma=1.0, gain=0.46, sat=0.8, contrast=1, temp=0, tint=0)
@@ -432,6 +433,55 @@ def fill_holes(ins, coverage, footage, pics, script, seg_f, f_first, f_last, str
     return ins, report
 
 
+STRETCH_S = 4.0           # a stretch of the take this long outside every planned window takes a spare picture that fits it
+
+
+def fill_stretches(ins, coverage, footage, pics, script, seg_f, f_first, f_last, stress, checker, rejected=(), composed_stills=()):
+    """Long stretches of the take that no planned window covers take the film's spare pictures, each checked on the
+    words actually under it (coherence round 4: Ghodsi 14 held one framing 19 s and the three films showed a picture
+    on 13-25% of their seconds, while found pictures sat unused: the planner had given those lines no window, and
+    fill_holes fills only inside windows). Spares are offered nearest-window first; the placement check reads the
+    picture against the stretch's own words, so a picture that does not fit them is not placed. (ins, report)."""
+    from wf1_coverage import shared_candidates, same_picture
+    report = dict(proposed=0, accepted=0, rejected=0, spend=[], placements=[])
+    windows = coverage.get("windows") or []
+    pool = shared_candidates(coverage, footage)
+    skip = set(rejected)
+    unused = lambda r: r["path"] not in skip and not any(same_picture(r, x[4]) for x in ins)
+    clips = {i: [c for c in lst if unused(c) and c.get("seconds")] for i, lst in pool.items()}
+    photos = {n: [r for r in lst if unused(r)] for n, lst in pics.items()}
+    if not any(clips.values()) and not any(photos.values()):
+        return ins, report
+    key_f = {i: (round(w["t0"] * FPS) + round(w["t1"] * FPS)) // 2 + LEAD_F for i, w in enumerate(windows)}
+    # placed pictures and planned windows (their own holes are fill_holes' to fill) are covered; the rest is bare take
+    spans = sorted([[r[0], r[1]] for r in ins] + [[max(f_first, round(w["t0"] * FPS) + LEAD_F),
+                                                    min(f_last, round(w["t1"] * FPS) + LEAD_F)] for w in windows])
+    merged = []
+    for a, b in spans:
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    blocks = [[a, b, "covered", None, {"path": f"covered:{k}"}] for k, (a, b) in enumerate(merged)]
+    filled = fill_gaps(blocks, clips, photos, script, seg_f, f_first, f_last, stress,
+                       gap_s=STRETCH_S, hold_s=1.4, rest_s=1.0, key_f=key_f)
+    new = [r for r in filled if r[2] != "covered"]
+    if not new:
+        return ins, report
+    for r in new:
+        r[4] = dict(r[4], window=None, gap_fill=True, stretch_fill=True, clause=None, clause_t=None, illustration=None,
+                    claim=None, example=None)
+    accepted, result = checker(new)
+    for row in accepted:
+        if row[4]["path"] in composed_stills:
+            row[4]["verified_motion"] = False
+    report.update(proposed=len(new), accepted=len(accepted), rejected=len(new) - len(accepted),
+                  spend=list(result.get("spend") or []), placements=list(result.get("placements") or []))
+    return sorted([*ins, *accepted], key=lambda r: r[0]), report
+
+
 def clip_cover_up(rec):
     """The upscale a clip needs to fill the phone (cover): its height or its width onto the frame's, whichever binds."""
     pw, ph = float(rec.get("w") or W), float(rec.get("h") or H)
@@ -521,6 +571,158 @@ def clipped_source_ink(rec):
     preview = cv2.resize(image, (overlay.WIDTH, round(height * overlay.WIDTH / width)))
     _, boxes = overlay.lines(preview)
     return boxes if any(x0 < left - .008 or x1 > left + span + .008 for x0, _, x1, _ in boxes) else []
+
+
+DIP_ABS, DIP_REL = 40.0, 0.4   # a frame darker than this (0-255) and than this share of its clip's median is a dip
+DIP_FPS = 10.0                 # luma is read this many times a second
+_LUMA = {}
+
+
+def clip_luma(path, ffmpeg="ffmpeg", fps=DIP_FPS):
+    """The mean luma (0-255) of a clip, DIP_FPS times a second from its start: [(t, luma)]. [] when it cannot be read."""
+    if path in _LUMA:
+        return _LUMA[path]
+    import subprocess
+    try:
+        raw = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-vf", f"fps={fps},scale=64:36,format=gray",
+                              "-f", "rawvideo", "-"], capture_output=True, timeout=120, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    n = len(raw) // (64 * 36)
+    rows = [(round(i / fps, 3), sum(raw[i * 2304:(i + 1) * 2304]) / 2304.0) for i in range(n)]
+    _LUMA[path] = rows
+    return rows
+
+
+def clean_slice(rec, ffmpeg="ffmpeg"):
+    """A clip's slice moved off the near-black dips inside it (a source's fade or transition: round 4, Ghodsi 01's
+    AMPLab clip fell from luma 135 to 19 at 9.23 s and recovered by 9.47 while its words were captioned). Luma is
+    measured; a dip is a frame under DIP_ABS that is also under DIP_REL of the clip's own median (a night scene is
+    not a dip). The slice keeps its length and moves to the nearest stretch of the clip with no dip; when the clip has
+    no stretch that long, it takes the longest clean stretch (played across the same frames). Returns the record,
+    with src changed and `dip_moved` noting it, or as it was."""
+    src = rec.get("src")
+    path = rec.get("path")
+    if not (isinstance(src, (list, tuple)) and len(src) == 2 and path and os.path.isfile(path)):
+        return rec
+    rows = clip_luma(path, ffmpeg)
+    if len(rows) < 4:
+        return rec
+    lumas = sorted(l for _, l in rows)
+    median = lumas[len(lumas) // 2]
+    dark = [t for t, l in rows if l < DIP_ABS and l < DIP_REL * median]
+    t0, t1 = float(src[0]), float(src[1])
+    step = 1.0 / DIP_FPS
+    if not any(t0 - step / 2 <= t <= t1 + step / 2 for t in dark):
+        return quiet_slice(rec, ffmpeg, dark) if rec.get("name_super") else rec
+    end = rows[-1][0] + step
+    length = t1 - t0
+    clean = lambda a, b: not any(a - step / 2 <= t <= b + step / 2 for t in dark)
+    starts = [round(i * step, 3) for i in range(int(max(end - length, 0) / step) + 1)]
+    fits = [a for a in starts if a + length <= end + 1e-6 and clean(a, a + length)]
+    if fits:
+        a = min(fits, key=lambda a: abs(a - t0))
+        new = [round(a, 4), round(a + length, 4)]
+    else:
+        edges = [0.0] + [t for t in dark] + [end]
+        runs = [(edges[i] + (step if i else 0.0), edges[i + 1] - step) for i in range(len(edges) - 1)]
+        a, b = max(runs, key=lambda r: r[1] - r[0])
+        if b - a < step:
+            return rec
+        new = [round(a, 4), round(b, 4)]
+    return dict(rec, src=new, dip_moved=dict(was=[t0, t1], dark=[round(t, 2) for t in dark if t0 - 1 <= t <= t1 + 1]))
+
+
+MOUTH_FPS = 15.0
+QUIETER = 0.6                  # another stretch is taken when its mouth moves at most this share of the slice's
+
+
+def mouth_motion(path, ffmpeg="ffmpeg", faces=(), fps=MOUTH_FPS):
+    """How much a clip's subject is articulating, frame by frame: [(t, energy)]. The face is found in every frame
+    (OpenCV's frontal detector, else the record's face box) and cut out at one size, so the head's travel across the
+    frame cancels; energy is the mean grey change of the mouth region of that face between frames. A face that holds
+    still and silent reads near 0, a talking one several grey levels. [] when the clip cannot be read."""
+    import subprocess
+    try:
+        import cv2
+        import numpy as np
+        w = 320
+        probe = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-frames:v", "1", "-vf", f"scale={w}:-2,format=gray",
+                                "-f", "rawvideo", "-"], capture_output=True, timeout=60, check=True).stdout
+        h = len(probe) // w
+        raw = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-vf", f"fps={fps},scale={w}:{h},format=gray",
+                              "-f", "rawvideo", "-"], capture_output=True, timeout=120, check=True).stdout
+    except (ImportError, OSError, subprocess.SubprocessError):
+        return []
+    if not h or len(raw) < 2 * w * h:
+        return []
+    frames = np.frombuffer(raw[:len(raw) // (w * h) * w * h], np.uint8).reshape(-1, h, w)
+    det = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    box = None
+    if faces:
+        x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])[:4]
+        box = (int(x * w), int(y * h), max(int(fw * w), 8), max(int(fh * h), 8))
+    out, prev = [], None
+    for i, f in enumerate(frames):
+        hits = det.detectMultiScale(f, 1.1, 5, minSize=(24, 24))
+        if len(hits):
+            box = tuple(int(v) for v in max(hits, key=lambda r: r[2] * r[3]))
+        if box is None:
+            prev = None
+            continue
+        x, y, fw, fh = box
+        crop = f[max(y, 0):y + fh, max(x, 0):x + fw]
+        if crop.size == 0:
+            prev = None
+            continue
+        face = cv2.GaussianBlur(cv2.resize(crop, (64, 64)).astype(np.float32), (3, 3), 0)
+        if prev is not None:
+            out.append((round(i / fps, 3), float(np.abs(face - prev)[42:62, 18:46].mean())))
+        prev = face
+    return out
+
+
+def quiet_window(motion, length, current, avoid=(), step=1.0 / MOUTH_FPS, quieter=QUIETER):
+    """The start of the stretch of `length` seconds where the subject's mouth moves least, if it moves at most
+    `quieter` of the current slice's (starting at `current`) and holds none of the `avoid` times; else None."""
+    if not motion:
+        return None
+    times = [t for t, _ in motion]
+    end = times[-1] + step
+    eps = step / 2
+
+    def score(a):
+        e = [m for t, m in motion if a - eps <= t < a + length - eps]
+        return sum(e) / len(e) if e else None
+    now = score(current)
+    if not now:
+        return None
+    best = None
+    for a in [0.0] + times:
+        if a + length > end + 1e-6:
+            break
+        sc = score(a)
+        if sc is None or any(a - eps <= t <= a + length + eps for t in avoid):
+            continue
+        if best is None or sc < best[0] - 1e-9 or (abs(sc - best[0]) <= 1e-9 and abs(a - current) < abs(best[1] - current)):
+            best = (sc, a)
+    return best[1] if best and best[0] <= quieter * now else None
+
+
+def quiet_slice(rec, ffmpeg="ffmpeg", avoid=()):
+    """A named third party's clip (a name super: he is not the voice we hear) moves its slice to where he is not
+    talking (round 4, Ghodsi 30: Robin Dunbar was shown speaking into a microphone under Ghodsi's voice, so a viewer
+    read him as the speaker). Measured mouth motion, never a guess; the slice keeps its length inside the clip."""
+    src = rec.get("src")
+    path = rec.get("path")
+    if not (isinstance(src, (list, tuple)) and len(src) == 2 and path and os.path.isfile(path)):
+        return rec
+    t0, t1 = float(src[0]), float(src[1])
+    motion = mouth_motion(path, ffmpeg, F.face_meta(rec))
+    a = quiet_window(motion, t1 - t0, t0, avoid)
+    if a is None or abs(a - t0) < 1e-3:
+        return rec
+    return dict(rec, src=[round(a, 4), round(a + t1 - t0, 4)], quiet_moved=dict(was=[t0, t1]))
 
 
 def clip_meta(rec):
@@ -684,6 +886,140 @@ def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None):
             if k is not None:
                 out[k]["punch"] = True
     return out
+
+
+LABEL_HOLD_F = int(2.4 * FPS)    # a person's name is up for about 2.4 s from the first picture of him
+LABEL_GAP_F = 15                 # pictures of one person this close together are one run under one label
+
+
+def name_runs(named, hold_f=LABEL_HOLD_F, gap_f=LABEL_GAP_F):
+    """Labels for the pictures that carry a person's name super: [(f0, f1, name, pic)], each person named once, from
+    the first picture of him through the pictures of him that follow (gaps up to gap_f frames), up to hold_f frames.
+    One entry per picture, so each stays bound to its own picture's visible frames. named: [(f0, f1, name, pic)]."""
+    out, done = [], set()
+    named = sorted(named)
+    for i, (f0, f1, name, pic) in enumerate(named):
+        if name in done or f1 <= f0:
+            continue
+        done.add(name)
+        end, last = f0 + hold_f, f1
+        run = [(f0, min(f1, end), name, pic)]
+        for g0, g1, other, opic in named[i + 1:]:
+            if g0 >= end or g0 - last > gap_f:
+                break
+            if other != name:
+                continue
+            run.append((g0, min(g1, end), name, opic))
+            last = g1
+        out.extend(r for r in run if r[1] > r[0])
+    return out
+
+
+def label_groups(labels):
+    """Labels grouped into runs: consecutive entries of one text whose frames meet (within a frame or two)."""
+    groups = []
+    for row in labels:
+        if groups and groups[-1][-1][2] == row[2] and 0 <= row[0] - groups[-1][-1][1] <= LABEL_GAP_F:
+            groups[-1].append(row)
+        else:
+            groups.append([row])
+    return groups
+
+
+MARK_ZONE = (0.22, 0.75)  # a source's own marks sit in its top or bottom band (a corner bug, a sponsor, a lower third)
+
+
+def take_marks(take, sup, n=16):
+    """Boxes [x0, y0, x1, y1] (picture fractions) of the source's own marks on the speaker's take: text lines that
+    hold their place through the whole take in its top or bottom band (a show's corner bug, a sponsor's 'presented by',
+    a burned-in lower third), measured by signal (footage.overlay's stroke-structure lines, seated across frames read
+    over the take, and placement_check's still marks). Nothing reads what they say. The compositor keeps the portrait
+    crop clear of them (scene.text_layout.clear_of_marks). Cached by the take's bytes; [] when it cannot be read."""
+    path = (take or {}).get("path")
+    if not path or not os.path.isfile(path):
+        return []
+    work = (sup or {}).get("work") or os.path.dirname(path)
+    try:
+        from placement_check import file_digest
+        cache = os.path.join(work, f"take-marks-{file_digest(path)[:16]}.json")
+        if os.path.isfile(cache):
+            with open(cache) as f:
+                return json.load(f)
+    except OSError:
+        cache = None
+    try:
+        from placement_check import _overlay, still_marks, STILL_SD
+        import cv2
+        import numpy as np
+        overlay = _overlay()
+        frames = overlay.frames(path, n=n)
+        if len(frames) < 4:
+            return []
+        lines = [overlay.lines(f)[1] for f in frames]
+        zone = lambda b: b[1] >= MARK_ZONE[1] or b[3] <= MARK_ZONE[0]
+        found = []
+        for i, boxes in enumerate(lines):
+            for b in boxes:
+                if not zone(b):
+                    continue
+                held = sum(1 for other in lines if any(overlay._iou(b, o) >= .5 for o in other))
+                if held >= max(3, .5 * len(lines)):
+                    found.append([float(v) for v in b])
+        g = np.stack([cv2.cvtColor(f, cv2.COLOR_BGR2GRAY).astype(np.float32) for f in frames])
+        sd = g.std(0)
+        edges = np.stack([cv2.Canny(f, 80, 160) > 0 for f in g.astype(np.uint8)]).mean(0) > .5
+        found += [b for b in still_marks(sd < STILL_SD, edges, sd) if zone(b)]
+    except Exception:  # noqa: BLE001 - a take nobody could measure is framed on the face alone
+        return []
+    marks = []
+    for b in sorted(found):
+        b = [max(0., b[0] - .01), max(0., b[1] - .01), min(1., b[2] + .01), min(1., b[3] + .01)]
+        hit = next((m for m in marks if b[0] <= m[2] and m[0] <= b[2] and b[1] <= m[3] and m[1] <= b[3]), None)
+        if hit:
+            hit[:] = [min(hit[0], b[0]), min(hit[1], b[1]), max(hit[2], b[2]), max(hit[3], b[3])]
+        else:
+            marks.append(b)
+    marks = [[round(v, 4) for v in m] for m in marks]
+    if cache:
+        try:
+            with open(cache + ".part", "w") as f:
+                json.dump(marks, f)
+            os.replace(cache + ".part", cache)
+        except OSError:
+            pass
+    return marks
+
+
+def tracked_face(fm, samples):
+    """The speaker's head as one frame shows it: the median size and place of his tracked head (samples [[t, x0, y0,
+    x1, y1]]), not the box round every place it went (round 4: Ghodsi 30's face box was 0.42 of the picture wide, his
+    head 0.21; framed on that envelope the take could neither fill the portrait frame nor punch in). The eyes keep
+    their place in the head. face_meta rows; fm as it was without a track."""
+    rows = [r for r in samples or [] if len(r) >= 5 and r[3] > r[1] and r[4] > r[2]]
+    if len(rows) < 3 or not fm:
+        return fm
+    med = lambda v: sorted(v)[len(v) // 2]
+    w, h = med([r[3] - r[1] for r in rows]), med([r[4] - r[2] for r in rows])
+    cx, cy = med([(r[1] + r[3]) / 2 for r in rows]), med([(r[2] + r[4]) / 2 for r in rows])
+    big = max(fm, key=lambda f: f[2] * f[3])
+    eyes = (big[4] - big[1]) / big[3] if len(big) > 4 and big[3] > 0 else 0.42
+    return [[round(cx - w / 2, 5), round(cy - h / 2, 5), round(w, 5), round(h, 5), round(cy - h / 2 + eyes * h, 5)]]
+
+
+def view_faces(view, pieces, meta, frame):
+    """The speaker's face on a source portrait (a frame of the take at view["t"]): the tracked head of the take piece
+    whose framing that portrait stands in for, at that moment, else that piece's face. face_meta rows, or []."""
+    piece = next((pc for pc in pieces if pc["f"][0] <= frame < pc["f"][1]), pieces[0] if pieces else None)
+    info = meta.get(piece["key"]) if piece else None
+    if not info or not info.get("faces"):
+        return []
+    track, t = info.get("track") or [], view.get("t")
+    if track and isinstance(t, (int, float)):
+        row = min(track, key=lambda r: abs(float(r[0]) - float(t)))
+        if abs(float(row[0]) - float(t)) <= 0.5:
+            x0, y0, x1, y1 = row[1:5]
+            return [[x0, y0, x1 - x0, y1 - y0]]
+    return [list(f) for f in info["faces"]]
 
 
 def medium_face_h(faces, ph, up=TAKE_UP):
@@ -873,9 +1209,14 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             if at is None:
                 continue
             t = (at - LEAD_F) / FPS
+            # the comparison's own words are the gesture's moment: [its first word, the word after its last)
+            first = comparison.get("first") if type(comparison.get("first")) is int else step["at"]
+            last = comparison.get("last") if type(comparison.get("last")) is int else step["at"]
+            lo = word_frame(min(first, step["at"])) or at
+            hi = word_frame(max(last, step["at"]) + 1) or f_end
             for cut, shot in enumerate(tshots):
                 if shot["t0"] <= t < shot["t1"]:
-                    gesture_boxes.setdefault(cut, []).append(step["box"])
+                    gesture_boxes.setdefault(cut, []).append((lo, hi, step["box"]))
                     break
 
     # Bind source pictures to the very same spread word clock used by captions.
@@ -1033,6 +1374,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         if fm:                                           # a speaker's head, not a face-shaped thing on the shelf behind him
             tall = max(f[3] for f in fm)
             fm = [f for f in fm if f[3] >= 0.5 * tall]
+        samples = next((f["samples"] for f in pc["faces"] or [] if f.get("samples")), [])
+        fm = tracked_face(fm, samples)
         up = float(d.get("take_up", TAKE_UP))
         meta[key] = dict(pw=int(take["w"]), ph=int(take["h"]), faces=fm, max_up=up,
                          face_h=PUNCH_FACE_H if pc["punch"] else medium_face_h(fm, int(take["h"]), up))
@@ -1061,6 +1404,10 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                                ffmpeg=sup["ffmpeg"])
         placement_report["gap_fill"] = {k: v for k, v in fill.items() if k != "spend"}
         placement_report["spend"].extend(fill["spend"])
+        ins, stretch = fill_stretches(ins, coverage, footage, pics, script, seg_f, LEAD_F+FPS, f_last, stress, checker,
+                                      placement_report.get("rejected_paths") or [], composed_stills)
+        placement_report["stretch_fill"] = {k: v for k, v in stretch.items() if k != "spend"}
+        placement_report["spend"].extend(stretch["spend"])
     from wf1_coverage import action_holds
     from placement_check import legacy_detail
     def detail(row, action):
@@ -1096,6 +1443,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                 if rec.get("provider") == "primary-document":
                     from wf1_documents import uncropped_image
                     row[4] = uncropped_image(row[4])
+    for row in ins:
+        rec = row[4]
+        if row[2] == "clip" and rec.get("name_super") and rec.get("attribution") and not rec.get("text_cleared"):
+            # Our label names him, so the source's own burned-in lower third goes (round 4, Ghodsi 30: "Jackie Brosamer
+            # / Block" stood under our "JACKIE BROSAMER, BLOCK"). Its seated text is measured and the clip is cut clear
+            # of it; a clip that cannot shed it keeps it, as before.
+            from placement_check import clear_seated_text
+            cleared, how = clear_seated_text(rec, sup.get("ffmpeg") or "ffmpeg", sup.get("work") or os.path.dirname(rec["path"]))
+            if how == "cleared":
+                row[4] = dict(cleared, attribution=None, source_label_cleared=rec["attribution"])
     for row in ins:                                      # a clip the check cut clear of another editor's text is a new file
         if row[4]["path"] not in keys:
             keys[row[4]["path"]] = (P.video if row[2] == "clip" else P.image)(asset_id("v" if row[2]=="clip" else "p",row[4]), row[4])
@@ -1239,8 +1596,10 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             else:
                 tail_frame = None
         layout_edges.extend(f for lo,hi,_ in speaker_views for f in (lo,hi))
+        # A measured gesture is framed whole across its comparison's words, not for the whole camera shot.
+        gesture_edges = [g for boxes in gesture_boxes.values() for lo, hi, _ in boxes for g in (lo, hi)]
         edges = sorted({a, b, *(f for f in layout_edges if a < f < b), *[c for c in tcuts + joins + list(panel) if a+3 <= c <= b-3],
-                        *(f for span in stacks for f in span[:2] if a < f < b)})
+                        *(f for span in stacks for f in span[:2] if a < f < b), *(f for f in gesture_edges if a+3 <= f <= b-3)})
         for fa, fb in zip(edges, edges[1:]):
             k = sum(1 for c in tcuts if c <= (fa+fb)/2)
             t0, t1 = max(fa-LEAD_F,0)/FPS, min(max(fb-LEAD_F,1)/FPS,float(take["dur"]))
@@ -1313,21 +1672,20 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             stack = next((span for span in stacks if span[0] <= fa < span[1]), None)
             active_panel = stack or (panel if panel and panel[0] <= fa < panel[1] else None)
             info = meta[pieces[k]["key"]]
-            # A landscape single already in close-up cannot fit shoulders and gestures in
-            # the portrait cover. Keep the camera's own composition in a fitted live panel.
             cover = min(1., (W/H) / (info["pw"]/info["ph"]))
-            from scene.continuity import tracked_head_span
-            head = None if any(lo < fb and fa < hi for lo,hi in depth_spans) else tracked_head_span(info.get("track", []), t0, t1)
-            gestures = gesture_boxes.get(pieces[k]["cut"], [])
+            in_cut = gesture_boxes.get(pieces[k]["cut"], [])
+            gesturing = any(min(fb, hi) - max(fa, lo) >= FPS // 2 for lo, hi, _ in in_cut)
+            gestures = [box for _, _, box in in_cut]      # one contained view holds every gesture of that camera shot
+            # The speaker fills the portrait frame: a head that moves is followed by the crop (the compositor's
+            # speaker seats follow the tracked head), never shown as a 16:9 window on dark (coherence round 4: 19 s of
+            # one letterboxed framing). The camera's own composition is kept in a fitted panel only where the portrait
+            # crop cannot hold it: a head wider than the crop itself, or a measured gesture at its own moment.
             if (cover < .65 and not active_panel and not any(not r.get("episode_excerpt") for r in reading.get("inserts", [])) and pieces[k]["who"] == "speaker" and
-                    (any(face[2] > .82*cover for face in info["faces"]) or (gestures and info["faces"]) or (head and head[1]-head[0] > cover))):
+                    (any(face[2]*(1+2*HEAD_MARGIN) > cover for face in info["faces"]) or (gesturing and info["faces"]))):
                 from scene.motion import fit_panel
                 face = max(info["faces"], key=lambda f:f[2]*f[3])
                 width = min(1., max(cover, 2*face[2]))
                 centre = face[0]+face[2]/2
-                if head:
-                    width = max(width, head[1]-head[0])
-                    centre = sum(head)/2
                 left = max(0., min(1.-width, centre-width/2))
                 full = [min([left] + [g[0] for g in gestures]), 0.,
                         max([left+width] + [g[2] for g in gestures]), 1.]
@@ -1648,7 +2006,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             note(f0,f1,kind,name,rec,"print")
 
     document_pics = set()
-    pos, labelled, labels, flashes = 0, set(), [], []
+    pos, labels, named, flashes = 0, [], [], []
     runs = _runs(ins)
     layouts_used = []
     for run in runs:
@@ -1660,6 +2018,9 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             prints(run)
         for k in run:
             f0, f1, kind, name, rec = ins[k]
+            if kind == "clip":
+                rec = clean_slice(rec, sup.get("ffmpeg") or "ffmpeg")
+                ins[k] = [f0, f1, kind, name, rec]
             if rec.get("publication"):
                 from scene.motion import fit_panel
                 span = [f0,f1]
@@ -1702,13 +2063,12 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             elif lay == "window":
                 window(f0, f1, kind, name, rec, keys[rec["path"]])
             cut_pts.append(f0)
-            label = rec.get("name_super")
-            if label and label not in labelled and f1 - f0 >= 16:
-                labelled.add(label)
-                labels.append((f0, min(f1, f0 + int(2.4 * FPS)), label, keys[rec["path"]]))
+            if rec.get("name_super"):
+                named.append((f0, f1, rec["name_super"], keys[rec["path"]]))
             P.events.append(f0)
         pos = r1
     take_shot(pos, f_end)
+    labels.extend(name_runs(named))
     if st["flash"] == "turn" and turn_f is not None and not dr:        # with a director its asks place every flash
         # the payoff's own cut, nearest its first word, among the film's real cuts (every picture's and every take
         # framing's first frame: the punch-in where it opens, else a picture cut a second either side of it); never a
@@ -1870,24 +2230,35 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         if span:
             a,b,key = span
             labels.append((a,min(b,a+max(minimum,3*FPS)),credit,key))
-    for a, b, text, pic in labels:
-        if demo_span and a < demo_span[1] and demo_span[0] < b:
-            continue
-        if b-a < round(FPS*(.55+len(text.split())/3.5)) or on_evidence(a,b):
-            continue
-        t = text.upper()
-        rows = [t]
-        words = t.split()
+    # Every planned label is drawn (round 4: "Robin Dunbar" was planned on a 1.0 s picture and dropped for being
+    # shorter than its reading time, so a third party spoke unnamed). A name held across the run of that person's
+    # pictures is one label; one too short for its title is drawn as the name alone, never left out.
+    def label_rows(t):
+        rows, words = [t], t.split()
         if P.R.width("lab", t) / W > 0.66 and len(words) > 1:          # a long name goes on two lines, never smaller
             n = min(range(1, len(words)), key=lambda n: max(P.R.width("lab", " ".join(words[:n])), P.R.width("lab", " ".join(words[n:]))))
             rows = [" ".join(words[:n]), " ".join(words[n:])]
-        wd = max(P.R.width("lab", r_) for r_ in rows) / W
-        if wd > 0.66:
+        return rows, max(P.R.width("lab", r_) for r_ in rows) / W
+
+    drawn_labels = []
+    for run in label_groups(labels):
+        a, b, text = run[0][0], run[-1][1], run[0][2]
+        if demo_span and a < demo_span[1] and demo_span[0] < b:
             continue
+        if on_evidence(a, b):
+            continue                                                  # the evidence card carries the source's own label
+        if b - a < round(FPS*(.55+len(text.split())/3.5)) and text.partition(",")[0].strip():
+            text = text.partition(",")[0].strip()                     # the name alone reads in the time the picture is up
+        rows, wd = label_rows(text.upper())
+        if wd > 0.66 and text.partition(",")[0].strip() != text:
+            text = text.partition(",")[0].strip()
+            rows, wd = label_rows(text.upper())
         y = min(.68, cap_y-.12-.036*(len(rows)-1))
-        for n, r_ in enumerate(rows):
-            P.word([a, b], r_, "lab", 0.5, y + 0.036 * n, pal["ink"], 0.95, align="c", z=7, role="stat", name_picture=pic,
-                   text_group=f"picture-credit-{pic}-{a}")
+        for a_, b_, _, pic in run:
+            for n, r_ in enumerate(rows):
+                P.word([a_, b_], r_, "lab", 0.5, y + 0.036 * n, pal["ink"], 0.95, align="c", z=7, role="stat", name_picture=pic,
+                       text_group=f"picture-credit-{run[0][3]}-{a}")       # one seat for the whole run
+            drawn_labels.append((a_, b_, text, pic))
     cue_starts = {r['first'] for r in reading.get('voice_entries', [])}
     reveal_words = range(len(clock.words))
     caption_clock, gaps = clock, []
@@ -1937,8 +2308,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                 en = (section_at(it["f"][0]) or {}).get("energy") or "brisk"
                 if en in ("strobe", "hold"):
                     groups.setdefault((en, it.get("pic") in take_keys), set()).add(it["id"])
-                    if any(a_ <= it["f"][0] < b_ for a_, b_ in mono_spans):
-                        it["look"] = "mono_silver"           # the section's black and white, before its framings are cut
+                    if any(a_ <= it["f"][0] < b_ for a_, b_ in mono_spans) and it.get("pic") not in take_keys:
+                        it["look"] = "mono_silver"           # the section's black and white (found pictures; the speaker stays in colour)
         for en, is_take in sorted(groups):
             ids = groups[(en, is_take)]
             try:
@@ -1974,6 +2345,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             rec = next((r for rows in list(pics.values()) + list(footage.values()) for r in rows if r["path"] == path), {})
             meta[key] = dict(faces=F.face_meta(rec))
     l1["speaker_layout"] = {pc["key"]: meta[pc["key"]] for pc in pieces if meta[pc["key"]]["faces"]}
+    marks = take_marks(take, sup)
+    for key in l1["speaker_layout"]:
+        l1["speaker_layout"][key] = dict(l1["speaker_layout"][key], marks=marks)
+    # A source portrait of the speaker (a frame of the take) is his face too: the captions keep off it and its crop
+    # keeps the source's marks out (round 4: the close-up still carried the caption across his mouth).
+    for lo, hi, view in speaker_views:
+        faces = view_faces(view, pieces, meta, lo)
+        if faces and any(it.get("pic") == view["key"] for it in l1["items"]):
+            l1["speaker_layout"][view["key"]] = dict(pw=int(view["w"]), ph=int(view["h"]), faces=faces,
+                                                     max_up=float(d.get("take_up", TAKE_UP)), marks=marks)
     # A name super on the interview follows both the audible turn and the visible
     # camera asset. The palette resolves actual picture spans after its other cuts.
     turns = script.get("speaking_turns") or d.get("claims") or []
@@ -2031,7 +2412,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                  pictures=P.pictures, on_screen=P.shown, caption_y=cap_y, caption_lines=lines, caption_contract=CAPTION_CONTRACT, display=[dict(f=[a, b], text=t) for a, b, t in shown],
                  display_facts=fact_pages, interview_accounts=[], research_facts=d.get("research_facts") or [], publisher_reading={}, field_report={}, thought_experiment={},
                  display_count=dict(proposed=len(proposed), landed=len(shown)),
-                 labels=[dict(f=[a, b], text=t, pic=pic) for a, b, t, pic in labels], turn_f=turn_f, story_turn_f=story_turn_f, pace=l1.get("pace"), cutaway_share=round(cover, 3),
+                 labels=[dict(f=[a, b], text=t, pic=pic) for a, b, t, pic in drawn_labels], turn_f=turn_f, story_turn_f=story_turn_f, pace=l1.get("pace"), cutaway_share=round(cover, 3),
                  style=style_id, layout=(sorted(set(layouts_used)) if dr and len(set(layouts_used)) > 1 else (layouts_used[0] if dr and layouts_used else st["layout"])), placement_check=placement_report, coverage=coverage_report,
                  title_layout=title_layout, caption_restarts=restarts, face_metadata=meta,
                  finishes=dict(black_and_white=len([p for p in P.pictures if p.get("finish")]), flashes=len(flashes), dark_ink_spans=len(bright),

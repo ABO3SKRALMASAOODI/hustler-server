@@ -665,3 +665,156 @@ def test_a_verified_action_one_frame_short_of_the_next_picture_never_leaves_an_e
     for f in range(30, 91):
         assert _bases(l1, f), f                                    # a picture on every frame
     assert any(it["k"] == "card" and it["f"] == [30, 61] for it in l1["items"])
+
+
+def test_a_moving_head_fills_the_portrait_frame_and_the_crop_follows_it(tmp_path, quiet_engines, monkeypatch):
+    """Coherence round 4: a speaker who leans across his webcam frame was shown as a 16:9 window on dark for 19 s.
+    He fills the portrait frame; the compositor's seats follow his tracked head and keep the source's marks out."""
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    monkeypatch.setattr(film, "take_marks", lambda take, sup: [[.78, .86, .98, .98]])
+    samples = [[round(i * .1, 2), .25 + .3 * i / 70, .13, .47 + .3 * i / 70, .75] for i in range(71)]
+    head = dict(box=[.25, .13, .47, .75], eyes=[[.32, .4], [.40, .4]], samples=samples)
+    cuts = [dict(t0=0, t1=7, faces=[dict(box=head["box"], eyes=head["eyes"], score=1.)],
+                 spans=[dict(t0=0, t1=7, who="speaker", box=head, track=0)])]
+    pack = _sup(tmp_path, cuts)
+    script = dict(segments=[dict(say="speaker", pictures=[]) for _ in range(2)])
+    scene, beats = film.build(script, pack, "archive-reel", dict(coverage_final=True))
+    assert not any(it.get("source_frame") for it in scene["items"])
+    takes = [it for it in scene["items"] if it["k"] == "shot" and str(it.get("pic")).startswith(("main", "own:"))]
+    assert sum(it["f"][1] - it["f"][0] for it in takes) >= .9 * beats["dur_f"]
+    layout = scene["speaker_layout"]
+    assert all(m["marks"] == [[.78, .86, .98, .98]] and m["track"] for m in layout.values())
+
+
+def test_a_head_wider_than_the_portrait_crop_keeps_its_fitted_panel_only_there(tmp_path, quiet_engines, monkeypatch):
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    monkeypatch.setattr(film, "take_marks", lambda take, sup: [])
+    assert .30 * (1 + 2 * film.HEAD_MARGIN) > (1080 / 1920) / (1920 / 1080)
+    face = dict(box=[.35, .10, .65, .80], eyes=[[.45, .4], [.55, .4]], score=1.)
+    pack = _sup(tmp_path, [dict(t0=0, t1=7, faces=[face])])
+    script = dict(segments=[dict(say="speaker", pictures=[]) for _ in range(2)])
+    scene, _ = film.build(script, pack, "archive-reel", dict(coverage_final=True))
+    assert any(it.get("source_frame") for it in scene["items"])
+
+
+def test_name_runs_name_a_person_once_across_his_run_of_pictures():
+    named = [(3, 15, "Robin Dunbar", "v1"), (15, 26, "Robin Dunbar", "v2"), (26, 38, "Other", "v3"),
+             (38, 50, "Robin Dunbar", "v4"), (112, 143, "Robin Dunbar", "v5"), (639, 683, "Alexander Booth, Texas Rangers", "v6")]
+    runs = film.name_runs(named)
+    assert [(a, b, pic) for a, b, t, pic in runs if t == "Robin Dunbar"] == [(3, 15, "v1"), (15, 26, "v2"), (38, 50, "v4")]
+    assert [(a, b) for a, b, t, _ in runs if t.startswith("Alexander")] == [(639, 683)]
+    assert [len(g) for g in film.label_groups(runs)] == [3, 1, 1]       # Dunbar: one label across the short gap
+
+
+def test_a_planned_label_on_short_pictures_is_drawn(tmp_path, quiet_engines, monkeypatch):
+    """Round 4, Ghodsi 30: "Robin Dunbar" was planned on a 31-frame picture and dropped for being under its reading
+    time, so a bearded man spoke under Ghodsi's voice unnamed. A planned label is always drawn."""
+    from PIL import Image
+    import placement_check
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    monkeypatch.setattr(film, "take_marks", lambda take, sup: [])
+    pack = _sup(tmp_path, cuts_two_shot())
+    words = pack["words"]["words"]
+    script = dict(title="Dunbar", segments=[dict(say=" ".join(w["w"] for w in words if w["seg"] == s), pictures=[]) for s in (0, 1)])
+    rows = []
+    for k, (a, b) in enumerate(((18, 30), (30, 44))):
+        path = tmp_path / f"dunbar{k}.jpg"
+        Image.new("RGB", (1280, 720), (90 + 40 * k, 80, 70)).save(path)
+        rows.append([a, b, "photo", "Robin Dunbar", dict(path=str(path), w=1280, h=720, faces=[], name_super="Robin Dunbar",
+                                                         page=f"https://example.org/{k}", window=0)])
+    pack["archived_placement_plan"] = dict(run_id="copy", rows=rows, report=dict(contract=placement_check.CONTRACT, spend=[]))
+    scene, beats = film.build(script, pack, "footage-cut", dict(coverage_final=True))
+    drawn = [it for it in scene["items"] if it["k"] == "word" and it.get("name_picture")]
+    assert {it["t"] for it in drawn} == {"ROBIN DUNBAR"}
+    assert min(it["f"][0] for it in drawn) == 18 and max(it["f"][1] for it in drawn) == 44
+    assert len({it["text_group"] for it in drawn}) == 1
+    assert [x["text"] for x in beats["labels"]] == ["Robin Dunbar", "Robin Dunbar"]
+
+
+def _dip_clip(path, ffmpeg):
+    """4 s of a bright picture with a source fade to near-black at 1.5-1.8 s."""
+    import subprocess
+    subprocess.run([ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x8a8a8a:s=320x180:r=30:d=4",
+                    "-vf", "drawbox=x=0:y=0:w=iw:h=ih:color=black@1:t=fill:enable='between(t,1.5,1.8)'",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)], check=True, timeout=60)
+
+
+def test_a_clean_slice_moves_off_a_near_black_dip_inside_the_clip(tmp_path):
+    """Round 4, Ghodsi 01: the AMPLab window fell from luma 135 to 19 inside its supplied clip (a source transition)
+    while its words were captioned. The slice is moved by measured luma to a stretch with no dip."""
+    import shutil
+    import brand
+    ffmpeg = brand.FF if os.path.isfile(brand.FF) else shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("no ffmpeg")
+    clip = tmp_path / "clip.mp4"
+    _dip_clip(clip, ffmpeg)
+    rec = film.clean_slice(dict(path=str(clip), src=[1.0, 2.2]), ffmpeg)
+    a, b = rec["src"]
+    assert abs((b - a) - 1.2) < 1e-6 and (b <= 1.45 or a >= 1.85)
+    assert rec["dip_moved"]["was"] == [1.0, 2.2]
+    clean = dict(path=str(clip), src=[2.0, 3.5])
+    assert film.clean_slice(clean, ffmpeg) is clean                 # a slice with no dip is left as it is
+    long = film.clean_slice(dict(path=str(clip), src=[0.2, 3.9]), ffmpeg)
+    assert long["src"][0] >= 1.8 or long["src"][1] <= 1.5            # no clean stretch that long: the longest clean one
+
+
+def test_a_named_third_party_is_shown_where_his_mouth_is_still():
+    """Round 4, Ghodsi 30: Dunbar spoke into a microphone under Ghodsi's voice. The slice of a named person's clip
+    moves to the stretch where his measured mouth motion is lowest; a stretch no quieter keeps the slice."""
+    talk = [(round(i / 15, 3), 6.0 if i < 15 else 0.8) for i in range(1, 30)]      # talking for 1 s, then listening
+    assert film.quiet_window(talk, 0.4, 0.2) >= 1.0
+    flat = [(round(i / 15, 3), 3.0) for i in range(1, 30)]
+    assert film.quiet_window(flat, 0.4, 0.2) is None
+    assert film.quiet_window(talk, 0.4, 0.2, avoid=[1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8]) is None or \
+        film.quiet_window(talk, 0.4, 0.2, avoid=[1.2]) >= 1.25
+
+
+def test_our_label_replaces_the_sources_burned_in_lower_third(tmp_path, quiet_engines, monkeypatch):
+    """Round 4, Ghodsi 30: the source's "Jackie Brosamer / Block" lower third stood under our own super. A clip we
+    name ourselves is cut clear of its seated label and fills the phone; the name is our label."""
+    import placement_check
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    monkeypatch.setattr(film, "take_marks", lambda take, sup: [])
+    seen = []
+
+    def clear(rec, ffmpeg, work):
+        seen.append(rec["path"])
+        return dict(rec, path=rec["path"] + ".cleared.mp4", h=860, text_cleared=dict(from_path=rec["path"])), "cleared"
+    monkeypatch.setattr(placement_check, "clear_seated_text", clear)
+    pack = _sup(tmp_path, cuts_two_shot())
+    words = pack["words"]["words"]
+    script = dict(title="Customers", segments=[dict(say=" ".join(w["w"] for w in words if w["seg"] == s), pictures=[]) for s in (0, 1)])
+    rec = dict(path=str(tmp_path / "jackie.mp4"), w=1920, h=1080, src=[0.0, 1.4], faces=[], name_super="Jackie Brosamer, Block",
+               attribution="Jackie Brosamer, Block", verified_motion=False, source=dict(url="https://example.org/v"), window=0)
+    pack["archived_placement_plan"] = dict(run_id="copy", rows=[[30, 72, "clip", "Block", rec]],
+                                           report=dict(contract=placement_check.CONTRACT, spend=[]))
+    scene, beats = film.build(script, pack, "footage-cut", dict(coverage_final=True))
+    assert seen == [rec["path"]]
+    placed = [p for p in beats["pictures"] if p["kind"] == "clip"]
+    assert placed and placed[0]["path"].endswith(".cleared.mp4") and placed[0]["mode"] == "bleed"
+    assert {it["t"] for it in scene["items"] if it["k"] == "word" and it.get("name_picture")} == {"JACKIE BROSAMER, BLOCK"}
+
+
+def test_the_take_is_framed_on_one_frames_head_not_the_box_round_everywhere_it_went(tmp_path, quiet_engines, monkeypatch):
+    """Round 4, Ghodsi 30: the speaker span's face box was 0.42 of the picture wide (the envelope of a moving head),
+    his head 0.21. Framed on the envelope the take could not fill the portrait frame. The take's face is the median
+    tracked head; the compositor follows the rest."""
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    monkeypatch.setattr(film, "take_marks", lambda take, sup: [])
+    samples = [[round(i * .1, 2), .30 + .25 * i / 70, .12, .51 + .25 * i / 70, .70] for i in range(71)]
+    head = dict(box=[.30, .12, .76, .70], eyes=[[.45, .35], [.60, .35]], samples=samples)
+    cuts = [dict(t0=0, t1=7, faces=[dict(box=head["box"], eyes=head["eyes"], score=1.)],
+                 spans=[dict(t0=0, t1=7, who="speaker", box=head, track=0)])]
+    pack = _sup(tmp_path, cuts)
+    scene, _ = film.build(script=dict(segments=[dict(say="speaker", pictures=[]) for _ in range(2)]), sup=pack,
+                          style_id="footage-cut", direction=dict(coverage_final=True))
+    assert not any(it.get("source_frame") for it in scene["items"])
+    face = scene["speaker_layout"]["main"]["faces"][0]
+    assert abs(face[2] - .21) < .011 and abs((face[0] + face[2] / 2) - .53) < .02
+    assert film.tracked_face([[0, 0, .4, .5, .2]], []) == [[0, 0, .4, .5, .2]]
