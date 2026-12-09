@@ -26555,7 +26555,8 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
                 semantic_contract=getattr(ctx, "semantic_contract", None),
                 start_edl=(getattr(ctx, "turn_start_edl", None)
                            or {}).get("json"),
-                leave=(getattr(ctx, "ask_ledger", None) or {}).get("leave"))
+                leave=(getattr(ctx, "ask_ledger", None) or {}).get("leave"),
+                asked=_asked_classifier(ctx))
             if not hasattr(ctx, "verification_records"):
                 ctx.verification_records = {}
             ctx.verification_records[version] = verification
@@ -26595,13 +26596,23 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
                          "leaves these parts as they are; keep them "
                          "unchanged and offer them in your reply): "
                          + "; ".join(m[:220] for m in outside[:4]) + ".")
+            as_asked = [row for row in verification.get("advisories") or []
+                        if (row.get("evidence") or {}).get("asked_for")]
+            if as_asked:
+                note += (" AS ASKED (#2830: these checks describe what the "
+                         "customer asked for; keep it as it is and do not "
+                         "repair it away): "
+                         + "; ".join(str(r["message"])[:200]
+                                     for r in as_asked[:4]) + ".")
             craft_notes = [row["message"] for row in
                            verification.get("advisories") or []
                            if row.get("code") != "taste_advisory"
                            and not (row.get("evidence") or {}).get(
                                "recurring_after_repair")
                            and not (row.get("evidence") or {}).get(
-                               "outside_request")]
+                               "outside_request")
+                           and not (row.get("evidence") or {}).get(
+                               "asked_for")]
             if craft_notes:
                 note += (" VERIFICATION ADVISORIES ("
                          + quality_verifier.ADVISORY_LABEL + "; they do not "
@@ -26628,6 +26639,32 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
             f"is still running as job {job_id}. "
             f"Call wait_for_job(job_id={job_id}), then render_preview(complete=true) "
             "to adopt and review the existing result. Do not restart the edit.")
+
+
+def _asked_classifier(ctx):
+    """The ledger's reading of which review findings are the ask itself
+    (score/asks.asked_findings), cached per finding text for the turn, or
+    None when this request has no ledger."""
+    ledger = getattr(ctx, "ask_ledger", None) or {}
+    if not ledger.get("asks"):
+        return None
+    cache = getattr(ctx, "_asked_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            ctx._asked_cache = cache
+        except Exception:  # noqa: BLE001 - a frozen ctx reads every time
+            pass
+
+    def classify(messages):
+        from score import asks as score_asks
+        todo = [m for m in dict.fromkeys(messages) if m not in cache]
+        if todo:
+            got = score_asks.asked_findings(ctx, ledger, todo)
+            for i, m in enumerate(todo):
+                cache[m] = got.get(i)
+        return {i: cache[m] for i, m in enumerate(messages) if cache.get(m)}
+    return classify
 
 
 def justify_verification_findings(ctx, finding_ids, justification,
