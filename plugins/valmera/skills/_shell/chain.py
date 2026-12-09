@@ -497,6 +497,20 @@ def model_env():
     return " ".join(f"{k}='{v}'" for k, v in env.items())
 
 
+def _placement_check():
+    """The podcast skill's placement_check, whoever called: the podcast runner puts its scripts folder on the path, and
+    any other caller (a batch driver, a test, another skill's shell) finds it beside this shell, so the device layout
+    of a podcast film never stops on an import."""
+    try:
+        import placement_check
+    except ModuleNotFoundError:
+        scripts = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "valmera-podcast-shorts", "scripts")
+        if scripts not in sys.path:
+            sys.path.append(scripts)
+        import placement_check
+    return placement_check
+
+
 def lay_devices(ctx, l1_path):
     """The devices a scene asks for are laid out before the engine draws it (worker/scene/palette: the Director's
     per-moment asks under ``devices``, and the alien bank's asks under ``alien``). Every render path of every workflow
@@ -519,7 +533,7 @@ def lay_devices(ctx, l1_path):
     h = hashlib.sha256(json.dumps(source,sort_keys=True).encode())
     wk = brand.worker_dir()
     if shared:
-        from placement_check import file_digest
+        file_digest = _placement_check().file_digest
         for entries in ((doc.get("assets") or {}).values(), doc.get("pool") or []):
             for record in entries:
                 path = os.path.join(ctx.supply,record.get("path") or "")
