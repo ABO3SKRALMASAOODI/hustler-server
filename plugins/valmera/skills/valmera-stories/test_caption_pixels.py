@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import caption_pixels
@@ -69,3 +70,52 @@ def test_a_written_address_keeps_the_writers_phrase_lines():
     assert lines[2][0] == display.words[6]["t0"]
     plain = {"segments":[{"phrases":[[0,3],[3,9],[9,13]]}]}
     assert film.written_captions(clock, plain) == (clock, clock.phrases_of(plain))
+
+
+def test_a_long_film_is_sampled_in_bounded_passes(tmp_path, monkeypatch):
+    """9 Dec m06: ffmpeg refuses a select() of ~300 eq() terms, so no sample came back and a good film stopped."""
+    ff = os.environ.get("FFMPEG_BIN", "ffmpeg")
+    path = str(tmp_path / "programme.mp4")
+    subprocess.run([ff,"-v","error","-f","lavfi","-i","color=black:s=64x96:r=30:d=12",
+                    "-c:v","libx264",path],check=True)
+    frames = {f: [dict(k="word", v="cap", t="x", f=[f, f+1])] for f in range(2, 350, 1)}
+    assert len(frames) > 300
+    size = [64, 96]
+    got = []
+    for f, data in caption_pixels._sample_pass(path, sorted(frames)[:64], size, ff):
+        got.append(f)
+        assert len(data) == 32*48
+    assert got == sorted(frames)[:64]
+    seen = []
+    real = caption_pixels._sample_pass
+
+    def spy(film, wanted, size, ffmpeg):
+        assert len(wanted) <= caption_pixels.SELECT_TERMS
+        seen.extend(wanted)
+        return real(film, wanted, size, ffmpeg)
+
+    monkeypatch.setattr(caption_pixels, "_sample_pass", spy)
+    monkeypatch.setattr(caption_pixels, "geometry", lambda it, size, f, sprite: ((0, 0), None))
+    monkeypatch.setattr(caption_pixels, "visible", lambda frame, mask, pos: True)
+    sprites = {("cap", "x"): None}
+    assert caption_pixels.missing_ink(path, frames, sprites, size, ff) == []
+    assert seen == sorted(frames)
+
+
+def test_a_resumed_check_finds_the_scene_engine_without_the_render_step(tmp_path):
+    """9 Dec m02/m06: a short resumed at the check stage died with No module named 'scene' on every try."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    code = ("import sys; sys.path[:] = [p for p in sys.path if not p.rstrip('/').endswith('/worker')]\n"
+            f"sys.path.insert(0, {os.path.join(os.path.dirname(here), '_shell')!r})\n"
+            f"sys.path.insert(0, {here!r})\n"
+            "import chain, brand\n"
+            "brand.put_worker_on_path()\n"
+            "import caption_pixels\n"
+            "print('ok', caption_pixels.A.__module__)\n")
+    r = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True,
+                       env=dict(os.environ, PYTHONPATH=""))
+    assert r.returncode == 0 and "ok scene.plan" in r.stdout, r.stderr[-400:]
+    bare = code.replace("brand.put_worker_on_path()\n", "")
+    r = subprocess.run([sys.executable, "-I", "-c", bare], capture_output=True, text=True,
+                       env=dict(os.environ, PYTHONPATH=""))
+    assert r.returncode == 0 and "ok scene.plan" in r.stdout, r.stderr[-400:]

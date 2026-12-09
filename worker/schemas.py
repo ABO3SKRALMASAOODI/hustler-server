@@ -3988,10 +3988,19 @@ def validate_edl(data, duration=None, *, render_fragment=False):
         # 1.22 - 1.0 + 0.01 is just below 0.23. A valid proof boundary must
         # not fail because its duration rounded to the other side of that bit.
         overlay_limit = max(0.2, prog_dur - ov.start + 0.01)
-        if not (0.2 <= ov.duration_s <= overlay_limit + 1e-9):
-            raise EDLValidationError(
-                f"overlays[{i}].duration_s {ov.duration_s} must be 0.2s to "
-                f"the end of the program ({round(prog_dur - ov.start, 2)}s).")
+        # An overlay that runs past the end of the program is held to the
+        # end, and one shorter than the 0.2 s floor is held for 0.2 s: both
+        # deliver what was asked. Refusing them failed whole batches over a
+        # rounding sliver (#2666: duration 3.02 on a 3.0 s program, refused
+        # three times in a row and the customer's request never landed).
+        # Keyframed properties are trimmed with the window.
+        if ov.duration_s > overlay_limit + 1e-9:
+            ov.duration_s = _r(max(0.2, prog_dur - ov.start))
+            for prop in ("x", "y", "scale", "opacity", "rotation"):
+                setattr(ov, prop, clip_anim(getattr(ov, prop),
+                                            ov.duration_s))
+        elif ov.duration_s < 0.2:
+            ov.duration_s = 0.2
         ov.x = _norm_anim(ov.x, f"overlays[{i}].x", -0.5, 1.5,
                           max_t=ov.duration_s)
         ov.y = _norm_anim(ov.y, f"overlays[{i}].y", -0.5, 1.5,

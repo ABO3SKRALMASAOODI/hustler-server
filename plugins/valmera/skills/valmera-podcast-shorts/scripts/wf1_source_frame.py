@@ -131,6 +131,25 @@ def episode_excerpt(ctx, moment, views, context=None):
     return excerpt
 
 
+GRAB_TIMEOUTS = (60, 120, 240)
+
+
+def grab_png(ffmpeg, src, t, timeouts=GRAB_TIMEOUTS):
+    """One native frame of the source at t, as PNG bytes. A one-frame seek can stall past its time under load (8 Dec
+    m04: 60 s on a busy Mac stopped the whole short at supply, and it later ran fine), so the grab is tried again with
+    more time. None when every try failed: the caller carries on with the other looks, never stops the short."""
+    for limit in timeouts:
+        try:
+            raw = subprocess.run([ffmpeg, "-v","error","-ss",f"{t:.3f}","-i",src,"-frames:v","1","-c:v","png",
+                                  "-f","image2pipe","-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=limit, check=True).stdout
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            continue
+        if raw:
+            return raw
+    return None
+
+
 def place_callback(src, coverage, work, ffmpeg):
     """Recover the exact approved frame from the local original, retaining its blur and both clocks."""
     cue = coverage.get("callback") or {}
@@ -144,8 +163,7 @@ def place_callback(src, coverage, work, ffmpeg):
     dest = Path(work) / f"episode-{t:.3f}.png"
     try:
         if not dest.exists():
-            raw = subprocess.check_output([ffmpeg, "-v","error","-ss",str(t),"-i",src,
-                "-frames:v","1","-c:v","png","-f","image2pipe","-"],timeout=60)
+            raw = grab_png(ffmpeg, src, t)
             if not raw:
                 return
             write_cache(dest,raw)
@@ -198,8 +216,7 @@ def samples(src, shots, dur, work, ffmpeg):
     for t, a, b in times:
         path = folder / f'{t:.3f}.png'
         if not path.is_file():
-            raw = subprocess.check_output([ffmpeg, '-v','error','-ss',f'{t:.3f}','-i',src,
-                       '-frames:v','1','-c:v','png','-f','image2pipe','-'], timeout=60)
+            raw = grab_png(ffmpeg, src, t)
             if not raw:
                 continue
             write_cache(path,raw)

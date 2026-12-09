@@ -274,3 +274,36 @@ def test_2635_review_times_are_not_floored_to_whole_seconds(tmp_path):
                                captions.FONTS_DIR, FFMPEG)
     early, settled = (int(caption_qc.drawn(f).sum()) for f in frames)
     assert early > settled * 1.3, (early, settled)
+
+
+# Replay of #2635 on main (8 Dec 2026): the same request drew plain
+# (no-preset) captions in the default bold face at xl x2.1 with the punch
+# entrance. "AND ABOUT" wrapped to two lines, but "ABOUT" alone was ~580 px
+# on a 480 px frame: the line budget floors at 8 characters and the plain
+# path had no fit, so the frame edge cut the word (a real text-cut).
+STYLE_6651_PLAIN = {
+    "size": "xl", "color": "#FFFFFF", "shadow": 4.0, "anchor_y": 0.68,
+    "animation": "punch", "uppercase": True, "size_scale": 2.1,
+    "motion_look": "stack", "single_line": True, "outline_color": "#000000",
+    "outline_width": 8.0, "emphasis_scale": 1.5,
+    "highlight_color": "#FFD21F"}
+
+
+@pytest.mark.skipif(not FFMPEG, reason="needs ffmpeg with libass")
+def test_2635_plain_caption_word_wider_than_frame_is_fitted(tmp_path):
+    W, H = 480, 854
+    tl = Timeline([[0.0, 30.0]], [], None)
+    items = [{"start": 0.0, "end": 0.6, "text": "OUT",
+              "style": STYLE_6651_PLAIN},
+             {"start": 0.6, "end": 1.4, "text": "AND ABOUT",
+              "style": STYLE_6651_PLAIN},
+             {"start": 1.4, "end": 2.0, "text": "GOOD",
+              "style": STYLE_6651_PLAIN}]
+    events = captions.events_from_items(items, tl, play_res=(W, H))
+    assert r"\fs" in events[1]["text"]          # ABOUT is sized to fit
+    assert r"\fs" not in events[0]["text"]      # OUT already fits
+    path = tmp_path / "c.ass"
+    captions.write_ass(events, str(path), STYLE_6651_PLAIN, play_res=(W, H))
+    assert caption_qc.check(str(path), W, H, str(tmp_path / "q"),
+                            fontsdir=captions.FONTS_DIR, ffmpeg=FFMPEG,
+                            duration=2.0) == []

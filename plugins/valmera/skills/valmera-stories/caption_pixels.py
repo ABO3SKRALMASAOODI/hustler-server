@@ -1,14 +1,39 @@
 """Measure planned glyph shapes in encoded picture and paint any lost caption sprites."""
 import os
 import subprocess
+import sys
 import tempfile
 from collections import defaultdict
 
 import cv2
 import numpy as np
 from PIL import Image, ImageColor, ImageFilter
-from scene.plan import A
-from scene.type_atlas import build_sprite
+
+
+def _worker_on_path():
+    """The scene engine lives in the worker. A short that resumes at the check stage has not run the render step
+    that puts the worker on sys.path, so this module puts it there itself, in every launch route."""
+    try:
+        import scene  # noqa: F401
+        return
+    except ImportError:
+        pass
+    shell = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "_shell")
+    if shell not in sys.path:
+        sys.path.insert(0, shell)
+    import brand
+    worker = brand.worker_dir()
+    if worker not in sys.path:
+        sys.path.insert(0, worker)
+
+
+_worker_on_path()
+from scene.plan import A  # noqa: E402
+from scene.type_atlas import build_sprite  # noqa: E402
+
+# ffmpeg's expression parser refuses a select() of a few hundred terms ("Error while parsing expression"), so a
+# long film's samples are read in bounded passes.
+SELECT_TERMS = 64
 
 
 def geometry(item, size, frame, sprite):
@@ -44,24 +69,41 @@ def visible(frame, mask, pos):
     return abs(float(np.median(roi[inside])-np.median(roi[ring]))) >= 14
 
 
-def missing_ink(film, frames, sprites, size, ffmpeg):
+def _sample_pass(film, wanted, size, ffmpeg):
+    """Decode the picture at these frame numbers (ascending) and yield (frame number, gray half-size bytes)."""
     w,h = [int(n)//2 for n in size]
-    pick = "+".join(f"eq(n\\,{f})" for f in sorted(frames))
+    pick = "+".join(f"eq(n\\,{f})" for f in wanted)
     cmd = [ffmpeg,"-v","error","-i",film,"-vf",f"select={pick},scale={w}:{h}","-fps_mode","vfr",
            "-an","-pix_fmt","gray","-f","rawvideo","pipe:1"]
-    missing = []
-    with subprocess.Popen(cmd,stdout=subprocess.PIPE) as reader:
-        for f, items in sorted(frames.items()):
+    with tempfile.TemporaryFile() as log, subprocess.Popen(cmd,stdout=subprocess.PIPE,stderr=log) as reader:
+        got = []
+        for f in wanted:
             data = reader.stdout.read(w*h)
             if len(data) != w*h:
-                raise IOError(f"Incomplete encoded caption sample at frame {f}")
+                reader.stdout.close()
+                reader.wait()
+                log.seek(0)
+                why = log.read().decode("utf-8","replace").strip()[-300:]
+                raise IOError(f"Incomplete encoded caption sample at frame {f}" + (f": {why}" if why else ""))
+            got.append((f,data))
+        reader.stdout.close()
+        if reader.wait():
+            log.seek(0)
+            raise IOError("Could not decode caption samples: " + log.read().decode("utf-8","replace").strip()[-300:])
+    return got
+
+
+def missing_ink(film, frames, sprites, size, ffmpeg):
+    w,h = [int(n)//2 for n in size]
+    order = sorted(frames)
+    missing = []
+    for i in range(0, len(order), SELECT_TERMS):
+        for f, data in _sample_pass(film, order[i:i+SELECT_TERMS], size, ffmpeg):
             frame = np.frombuffer(data,np.uint8).reshape(h,w)
-            for it in items:
+            for it in frames[f]:
                 pos,mask = geometry(it,size,f,sprites[it["v"],it["t"]])
                 if not visible(frame,mask,pos):
                     missing.append(it)
-        if reader.wait():
-            raise IOError("Could not decode caption samples")
     return missing
 
 

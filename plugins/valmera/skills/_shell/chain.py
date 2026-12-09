@@ -12,6 +12,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 
 import brand
 
@@ -729,6 +730,10 @@ def cached_finish(ctx, programme, final, *, receipt=None, caption_scene=None, **
     from shell import jload, jsave
     key = dict(programme=file_sha(programme), receipt=receipt, options=options)
     if caption_scene:
+        brand.put_worker_on_path()
+        stories = os.path.join(os.path.dirname(brand.HERE), "valmera-stories")
+        if stories not in sys.path:
+            sys.path.insert(0, stories)
         import caption_pixels
         key["caption_scene"] = file_sha(caption_scene)
         key["caption_renderer"] = file_sha(caption_pixels.__file__)

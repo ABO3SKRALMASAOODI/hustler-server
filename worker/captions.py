@@ -2877,6 +2877,43 @@ def events_premium(out_words, style=None, max_words=None,
     return events
 
 
+# Advance of a bold caption face we do not bundle (DejaVu Sans Bold, the
+# plain path's default), per font-size px: its capitals run about 0.67.
+PLAIN_BOLD_CHAR_W = 0.68
+
+
+def _plain_fit_tag(s, play_res, lines):
+    """A plain (no-preset) caption line wider than the frame's text width
+    is cut by the frame edge: one long word cannot wrap, and the line budget
+    never goes under 8 characters. Measure each line at the size style_line
+    sets (outline included) and, when the widest does not fit, set the font
+    size that fits for this event ("{\\fsN}"); '' when it already fits.
+    Ticket #2635: 'ABOUT' at xl x 2.1 on a 480 px wide 9:16 preview."""
+    if not lines:
+        return ""
+    W, H = play_res
+    fx = W / BASE_PLAY_RES[0]
+    f = max(fx, H / BASE_PLAY_RES[1])
+    px = max(10, round(FONT_SIZES.get(s["size"], 40) * f * _size_scale(s)))
+    usable = W - 2 * max(10, round(60 * fx))
+    raw_outline = 2.4 if s.get("outline_width") is None \
+        else float(s["outline_width"])
+    outline = max(0.0, raw_outline * f)
+    tracking = float(s.get("tracking") or 0.0) * f
+    fam = s.get("font") or "DejaVu Sans"
+    upper = bool(s.get("uppercase"))
+    widest = max((_type_width(l.upper() if upper else l, fam, px,
+                              PLAIN_BOLD_CHAR_W, tracking)
+                  for l in lines), default=0.0)
+    if widest <= 0:
+        return ""
+    room = 0.96 * usable - 2 * outline
+    if widest <= room:
+        return ""
+    fitted = max(8, int(px * max(0.2, room) / widest))
+    return rf"{{\fs{fitted}}}"
+
+
 def events_from_items(items, tl, play_res=BASE_PLAY_RES):
     """Explicit caption items (source time) -> output-time events. A span
     crossing a cut boundary is clipped to its surviving pieces; items whose
@@ -2956,7 +2993,8 @@ def events_from_items(items, tl, play_res=BASE_PLAY_RES):
                 get("text"), item_chars, MAX_LINES, start, end):
             lines = _wrap(text, item_chars)[:MAX_LINES]
             events.append({"start": p_start, "end": p_end,
-                           "text": r"\N".join(_esc(l) for l in lines),
+                           "text": _plain_fit_tag(ns, play_res, lines)
+                           + r"\N".join(_esc(l) for l in lines),
                            "item_style": get("style"),
                            "motion_mode": item_motion_mode,
                            "motion_motif": item_motion_motif})
