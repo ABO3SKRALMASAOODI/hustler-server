@@ -760,3 +760,14 @@ def test_a_clean_slice_moves_off_a_near_black_dip_inside_the_clip(tmp_path):
     assert film.clean_slice(clean, ffmpeg) is clean                 # a slice with no dip is left as it is
     long = film.clean_slice(dict(path=str(clip), src=[0.2, 3.9]), ffmpeg)
     assert long["src"][0] >= 1.8 or long["src"][1] <= 1.5            # no clean stretch that long: the longest clean one
+
+
+def test_a_named_third_party_is_shown_where_his_mouth_is_still():
+    """Round 4, Ghodsi 30: Dunbar spoke into a microphone under Ghodsi's voice. The slice of a named person's clip
+    moves to the stretch where his measured mouth motion is lowest; a stretch no quieter keeps the slice."""
+    talk = [(round(i / 15, 3), 6.0 if i < 15 else 0.8) for i in range(1, 30)]      # talking for 1 s, then listening
+    assert film.quiet_window(talk, 0.4, 0.2) >= 1.0
+    flat = [(round(i / 15, 3), 3.0) for i in range(1, 30)]
+    assert film.quiet_window(flat, 0.4, 0.2) is None
+    assert film.quiet_window(talk, 0.4, 0.2, avoid=[1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8]) is None or \
+        film.quiet_window(talk, 0.4, 0.2, avoid=[1.2]) >= 1.25

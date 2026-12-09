@@ -565,7 +565,7 @@ def clean_slice(rec, ffmpeg="ffmpeg"):
     t0, t1 = float(src[0]), float(src[1])
     step = 1.0 / DIP_FPS
     if not any(t0 - step / 2 <= t <= t1 + step / 2 for t in dark):
-        return rec
+        return quiet_slice(rec, ffmpeg, dark) if rec.get("name_super") else rec
     end = rows[-1][0] + step
     length = t1 - t0
     clean = lambda a, b: not any(a - step / 2 <= t <= b + step / 2 for t in dark)
@@ -582,6 +582,98 @@ def clean_slice(rec, ffmpeg="ffmpeg"):
             return rec
         new = [round(a, 4), round(b, 4)]
     return dict(rec, src=new, dip_moved=dict(was=[t0, t1], dark=[round(t, 2) for t in dark if t0 - 1 <= t <= t1 + 1]))
+
+
+MOUTH_FPS = 15.0
+QUIETER = 0.6                  # another stretch is taken when its mouth moves at most this share of the slice's
+
+
+def mouth_motion(path, ffmpeg="ffmpeg", faces=(), fps=MOUTH_FPS):
+    """How much a clip's subject is articulating, frame by frame: [(t, energy)]. The face is found in every frame
+    (OpenCV's frontal detector, else the record's face box) and cut out at one size, so the head's travel across the
+    frame cancels; energy is the mean grey change of the mouth region of that face between frames. A face that holds
+    still and silent reads near 0, a talking one several grey levels. [] when the clip cannot be read."""
+    import subprocess
+    try:
+        import cv2
+        import numpy as np
+        w = 320
+        probe = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-frames:v", "1", "-vf", f"scale={w}:-2,format=gray",
+                                "-f", "rawvideo", "-"], capture_output=True, timeout=60, check=True).stdout
+        h = len(probe) // w
+        raw = subprocess.run([ffmpeg, "-v", "error", "-i", path, "-vf", f"fps={fps},scale={w}:{h},format=gray",
+                              "-f", "rawvideo", "-"], capture_output=True, timeout=120, check=True).stdout
+    except (ImportError, OSError, subprocess.SubprocessError):
+        return []
+    if not h or len(raw) < 2 * w * h:
+        return []
+    frames = np.frombuffer(raw[:len(raw) // (w * h) * w * h], np.uint8).reshape(-1, h, w)
+    det = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+    box = None
+    if faces:
+        x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])[:4]
+        box = (int(x * w), int(y * h), max(int(fw * w), 8), max(int(fh * h), 8))
+    out, prev = [], None
+    for i, f in enumerate(frames):
+        hits = det.detectMultiScale(f, 1.1, 5, minSize=(24, 24))
+        if len(hits):
+            box = tuple(int(v) for v in max(hits, key=lambda r: r[2] * r[3]))
+        if box is None:
+            prev = None
+            continue
+        x, y, fw, fh = box
+        crop = f[max(y, 0):y + fh, max(x, 0):x + fw]
+        if crop.size == 0:
+            prev = None
+            continue
+        face = cv2.GaussianBlur(cv2.resize(crop, (64, 64)).astype(np.float32), (3, 3), 0)
+        if prev is not None:
+            out.append((round(i / fps, 3), float(np.abs(face - prev)[42:62, 18:46].mean())))
+        prev = face
+    return out
+
+
+def quiet_window(motion, length, current, avoid=(), step=1.0 / MOUTH_FPS, quieter=QUIETER):
+    """The start of the stretch of `length` seconds where the subject's mouth moves least, if it moves at most
+    `quieter` of the current slice's (starting at `current`) and holds none of the `avoid` times; else None."""
+    if not motion:
+        return None
+    times = [t for t, _ in motion]
+    end = times[-1] + step
+    eps = step / 2
+
+    def score(a):
+        e = [m for t, m in motion if a - eps <= t < a + length - eps]
+        return sum(e) / len(e) if e else None
+    now = score(current)
+    if not now:
+        return None
+    best = None
+    for a in [0.0] + times:
+        if a + length > end + 1e-6:
+            break
+        sc = score(a)
+        if sc is None or any(a - eps <= t <= a + length + eps for t in avoid):
+            continue
+        if best is None or sc < best[0] - 1e-9 or (abs(sc - best[0]) <= 1e-9 and abs(a - current) < abs(best[1] - current)):
+            best = (sc, a)
+    return best[1] if best and best[0] <= quieter * now else None
+
+
+def quiet_slice(rec, ffmpeg="ffmpeg", avoid=()):
+    """A named third party's clip (a name super: he is not the voice we hear) moves its slice to where he is not
+    talking (round 4, Ghodsi 30: Robin Dunbar was shown speaking into a microphone under Ghodsi's voice, so a viewer
+    read him as the speaker). Measured mouth motion, never a guess; the slice keeps its length inside the clip."""
+    src = rec.get("src")
+    path = rec.get("path")
+    if not (isinstance(src, (list, tuple)) and len(src) == 2 and path and os.path.isfile(path)):
+        return rec
+    t0, t1 = float(src[0]), float(src[1])
+    motion = mouth_motion(path, ffmpeg, F.face_meta(rec))
+    a = quiet_window(motion, t1 - t0, t0, avoid)
+    if a is None or abs(a - t0) < 1e-3:
+        return rec
+    return dict(rec, src=[round(a, 4), round(a + t1 - t0, 4)], quiet_moved=dict(was=[t0, t1]))
 
 
 def clip_meta(rec):
