@@ -14871,9 +14871,10 @@ def cut_output_range(ctx, start, end):
     if src_cuts:
         new_keep = [list(x) for x in audit.subtract_spans(keep, src_cuts)]
         if not new_keep:
-            return ("REJECTED: that would remove ALL the kept footage. Cut "
-                    "a smaller span, or remove the inserts individually and "
-                    "reset_edit for the footage.")
+            if not new_inserts:
+                return ("REJECTED: that span is the whole film (every second of "
+                        "the footage and every insert); nothing would remain.")
+            return _cut_all_footage(ctx, edl, keep, speed, tl, new_inserts, a, b)
         # The new edges land where the viewer's clock put them, not on the
         # sound: place them audio-safely like every other keep write.
         new_keep, audio_notes, _quiet = _audio_safe_keep(
@@ -14907,6 +14908,77 @@ def cut_output_range(ctx, start, end):
              f"({'; '.join(bits)})")
     if notes and res.startswith("EDL v"):
         res += "\n" + "\n".join(notes)
+    return res
+
+
+def _cut_all_footage(ctx, edl, keep, speed, tl, rest, a, b):
+    """cut_output_range over every second of the footage while inserts stay.
+
+    9 Dec 2026, p5740: the customer asked for the supplied photo "as
+    replaced of the original". The editor spliced the photo in front of the
+    footage (insert_media adds time) and cut the footage's span with this
+    tool twice; both were refused ("would remove ALL the kept footage"), so
+    the 7 s film shipped at 21 s with the original still playing.
+
+    Inserted STILLS have no sound: cutting the footage under them would leave
+    a silent slideshow. They take the footage's place instead: the inserted
+    time goes, and each still is laid over the footage's own clock and sound
+    as the animated photograph restyle_video lays (filling the frame with its
+    measured subject whole), in program order, sharing the film by their
+    lengths. Inserted CLIPS carry their own sound: the film becomes those
+    clips, as cut (a canvas of the inserts)."""
+    stills = all(i.get("kind") == "image" for i in rest)
+    if not stills:
+        first = rest[0]
+        asset = ctx.db.run(dbx.asset_by_key, ctx.project_id, first.get("asset_key")) or {}
+        try:
+            canvas = _canvas_for_asset(ctx, asset) if asset else None
+        except Exception:  # noqa: BLE001
+            canvas = None
+        if not canvas:
+            from score import asks as _asks
+            size = _asks.output_size(edl, ctx.index or {}) or [1920, 1080]
+            canvas = {"width": int(size[0]), "height": int(size[1]),
+                      "fps": DEFAULT_CANVAS_FPS, "bg_color": "#000000"}
+        edl["keep"] = []
+        edl["canvas"] = canvas
+        edl["inserts"] = rest
+        new_tl = Timeline([], rest, speed)
+        notes = _remap_program_items(edl, tl, new_tl) + _prune_stray_look_sfx(ctx, edl)
+        res = ctx.write_edl(
+            edl, f"cut {round(a, 2)}-{round(b, 2)}s of the ASSEMBLED program: that was all "
+                 "of the original footage, so the film is now the inserted media "
+                 f"({', '.join(str(i.get('id')) for i in rest)}) with their own sound")
+        if notes and res.startswith("EDL v"):
+            res += "\n" + "\n".join(notes)
+        return res
+    wins = insert_windows(rest, Timeline(keep, rest, speed))
+    order = sorted(rest, key=lambda i: (wins.get(i.get("id")) or (0.0, 0.0))[0])
+    base_tl = Timeline(keep, [], speed)
+    footage = base_tl.out_duration
+    total = sum(max(0.2, float(i.get("duration_s") or 0.0)) for i in order) or 1.0
+    edl["inserts"] = []
+    notes = _remap_program_items(edl, tl, base_tl) + _prune_stray_look_sfx(ctx, edl)
+    res = ctx.write_edl(
+        edl, f"cut {round(a, 2)}-{round(b, 2)}s of the ASSEMBLED program: that was all of the "
+             "original footage, so its PICTURE is replaced by the inserted still(s) "
+             f"{', '.join(str(i.get('id')) for i in order)} over its own sound for its "
+             f"{round(footage, 2)}s, and the inserted time is gone")
+    if not res.startswith("EDL v"):
+        return res
+    if notes:
+        res += "\n" + "\n".join(notes)
+    import videorestyle
+    at = 0.0
+    for k, item in enumerate(order):
+        share = footage * max(0.2, float(item.get("duration_s") or 0.0)) / total
+        end = footage if k == len(order) - 1 else round(at + share, 2)
+        asset, err = _resolve_media_asset(ctx, item["asset_key"], ("image_ref",))
+        if err:
+            res += "\n" + err
+            continue
+        res += "\n" + videorestyle.animate_reference(ctx, asset, round(at, 2), round(end, 2))
+        at = end
     return res
 
 
@@ -15450,26 +15522,9 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         return ("REJECTED: there is no program yet to overlay onto — place "
                 "footage first (insert_media / keep), then add the overlay.")
     cover = {}
-    if (kind == "image" and source_crop is None
-            and str(fit or "").strip().lower() in ("cover", "picture")
-            and (frame_fit.supplied(asset) or getattr(ctx, "ask_ledger", None))):
-        # A full-frame still keeps its subject whole: every measured head
-        # inside a slid crop (p5472, round 3: a portrait cut through the
-        # face), or the WHOLE picture over a blurred copy of itself when a
-        # crop would cut it (p5740: the customer's wide photo of Valentina
-        # lost her hair and the second child to a 9:16 centre crop). Its
-        # measured faces go with it, so titles and captions keep off them.
-        try:
-            from score import asks as _asks
-            size = _asks.output_size(edl, ctx.index or {})
-            if size and str(fit).strip().lower() == "picture":
-                _x, _y, pw, ph = renderer.picture_pixels(
-                    size[0], size[1], (edl.get("frame") or {}).get("picture"))
-                size = [pw, ph]
-            cover = frame_fit.cover_plan(ctx, asset, size)
-        except Exception:  # noqa: BLE001 - the centre crop, as before
-            cover = {}
-        source_crop = cover.get("source_crop")
+    plan_cover = (kind == "image" and source_crop is None
+                  and str(fit or "").strip().lower() in ("cover", "picture")
+                  and (frame_fit.supplied(asset) or getattr(ctx, "ask_ledger", None)))
     try:
         s = round(min(max(float(start), 0.0), max(0.0, prog - 0.2)), 2)
     except (TypeError, ValueError):
@@ -15508,6 +15563,34 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
                           f"{off or 0:g}s — used {dur}s)")
     if dur < 0.2:
         return "REJECTED: the overlay window is shorter than 0.2s."
+    shape_note = ""
+    if plan_cover:
+        # A full-frame still keeps its whole measured subject (the people,
+        # hair included, and every head) in a crop slid to hold it (p5472,
+        # round 3: a portrait cut through the face). A still that replaces
+        # the WHOLE film and that no crop of the frame can hold sets the
+        # film's frame to its own shape (9 Dec, p5740: the 9:16 crop cut
+        # Valentina's hair, and a thumbnail over a blurred copy is not a
+        # replacement); only a subject no frame holds is shown whole over a
+        # blurred copy. Its measured heads go with it, so titles and
+        # captions keep off them.
+        try:
+            from score import asks as _asks
+            size = _asks.output_size(edl, ctx.index or {})
+            picture_fit = str(fit).strip().lower() == "picture"
+            if size and picture_fit:
+                _x, _y, pw, ph = renderer.picture_pixels(
+                    size[0], size[1], (edl.get("frame") or {}).get("picture"))
+                size = [pw, ph]
+            cover = frame_fit.cover_plan(
+                ctx, asset, size, whole=not picture_fit and frame_fit.whole_programme(edl, s, s + dur),
+                source_ar=frame_fit.source_aspect(ctx))
+            if cover.get("frame"):
+                frame_fit.set_shape(edl, cover["frame"])
+                shape_note = f", frame now {cover['frame']}"
+        except Exception:  # noqa: BLE001 - the centre crop, as before
+            cover = {}
+        source_crop = cover.get("source_crop")
     dropped_anim = []
     if entrance is not None and entrance not in OVERLAY_ANIMS:
         dropped_anim.append(f"entrance={entrance}")
@@ -15576,6 +15659,27 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         item["motion_motif"] = motif
     overlays.append(item)
     edl["overlays"] = overlays
+    hidden = []
+    if fitv == "cover" and kind == "image":
+        # One picture per window: a camera move over this same still that the
+        # new full-frame overlay would hide entirely (restyle_video's
+        # animated photograph, 9 Dec p5740: both were laid and the editor saw
+        # one while the check saw the other) gives way to it.
+        kept_fx = []
+        for it in edl.get("fx") or []:
+            try:
+                same = (it.get("kind") in ("ken_burns", "parallax")
+                        and (it.get("source") or {}).get("asset_key") == asset_key
+                        and float(it["start"]) >= s - 0.05
+                        and float(it["end"]) <= s + dur + 0.05)
+            except (KeyError, TypeError, ValueError):
+                same = False
+            if same:
+                hidden.append(str(it.get("id")))
+            else:
+                kept_fx.append(it)
+        if hidden:
+            edl["fx"] = kept_fx
     keep_out_notes = []
     if fitv in ("cover", "picture"):
         # The picture now under the titles is this one: a title placed
@@ -15597,7 +15701,7 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         extra += " (ignored unknown " + ", ".join(dropped_anim) + ")"
     res = ctx.write_edl(
         edl, f"overlay {kind} '{name}' at {s}-{round(s + dur, 2)}s "
-             f"(program time), {what} [{item['id']}]{extra}")
+             f"(program time), {what} [{item['id']}]{extra}{shape_note}")
     if res.startswith("EDL v"):
         notes = []
         if fitv in ("cover", "picture"):
@@ -15611,10 +15715,13 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         notes.append("overlays render above the footage but BELOW captions, "
                      "and do not track objects in the footage")
         res += "\nNote: " + "; ".join(notes) + "."
-        if cover.get("note") and item.get("fill"):
+        if cover.get("note") and (item.get("fill") or cover.get("frame")):
             res += "\n" + cover["note"]
         if keep_out_notes:
             res += "\n" + "\n".join(keep_out_notes)
+        if hidden:
+            res += ("\nThe camera move over the same picture (" + ", ".join(hidden)
+                    + ") lay entirely under this overlay and was removed, so the picture is laid once.")
     return res
 
 

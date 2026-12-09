@@ -18,7 +18,7 @@ Like every fx_schemas member this imports pydantic, the standard library and
 its own package only (the backend loads schemas.py by path).
 """
 
-from typing import ClassVar, Literal, Optional
+from typing import ClassVar, List, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -74,6 +74,10 @@ class DepthMove(BaseModel):
     amount: float = Field(default=0.35, ge=0.05, le=1.0, allow_inf_nan=False)
     fit: Literal["cover", "contain"] = "cover"
     ease: Literal["linear", "in_out", "out"] = "in_out"
+    # Where a still's cover crop centres (fractions of the still): its
+    # measured subject (frame_fit.cover_plan). None: the still's own focus.
+    focus_x: Optional[float] = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    focus_y: Optional[float] = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
 
 class DepthFocus(BaseModel):
@@ -125,6 +129,11 @@ class DepthFx(FxItemBase):
     trails: Optional[int] = Field(default=None, ge=0, le=8)
     backdrop: Optional[Literal["black", "dim", "program"]] = None
     text: Optional[str] = Field(default=None, min_length=1, max_length=40)
+    # A still that replaces the picture carries the heads measured on it
+    # (fractions of the still) and its aspect, so titles and captions keep
+    # off the faces the viewer sees (keepout.face_track), as a cover overlay's do.
+    faces: Optional[List[List[float]]] = None
+    picture_ar: Optional[float] = Field(default=None, gt=0.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _kind_fields(self):

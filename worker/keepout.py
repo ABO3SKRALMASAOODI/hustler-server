@@ -938,10 +938,50 @@ def _consistent(moments):
     return out
 
 
+def _still_moves(edl):
+    """The camera moves over a project still that replace the picture (a
+    ken_burns or parallax depth effect with an asset source, as
+    restyle_video lays the customer's photograph): [(start, end, item)]."""
+    out = []
+    for it in edl.get("fx") or []:
+        try:
+            if not isinstance(it, dict) or it.get("type") != "depth" \
+                    or it.get("kind") not in ("ken_burns", "parallax") \
+                    or (it.get("source") or {}).get("kind") != "asset":
+                continue
+            out.append((float(it["start"]), float(it["end"]), it))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def _still_as_cover(item, W, H):
+    """A still move as the cover picture picture_face_boxes reads: its crop
+    is the frame-shaped window around the move's focus (the measured
+    subject), or the whole still when the move contains it."""
+    move = item.get("move") or {}
+    out = {"fit": "cover", "faces": item.get("faces"), "picture_ar": item.get("picture_ar")}
+    if move.get("fit") == "contain":
+        out["fill"] = "contain"
+        return out
+    try:
+        a_img, a_out = float(item.get("picture_ar") or 0), float(W) / float(H)
+        fx, fy = move.get("focus_x"), move.get("focus_y")
+        if a_img > 0 and fx is not None and fy is not None:
+            wf, hf = (a_out / a_img, 1.0) if a_img >= a_out else (1.0, a_img / a_out)
+            cx = min(max(float(fx), wf / 2.0), 1.0 - wf / 2.0)
+            cy = min(max(float(fy), hf / 2.0), 1.0 - hf / 2.0)
+            out["source_crop"] = (cx - wf / 2.0, cy - hf / 2.0, cx + wf / 2.0, cy + hf / 2.0)
+    except (TypeError, ValueError, ZeroDivisionError):
+        pass
+    return out
+
+
 def _cover_windows(edl):
     """Program windows where an opaque overlay replaces the picture (a b-roll
-    cutaway with fit 'cover' or 'picture'): the speaker is not on screen."""
-    out = []
+    cutaway with fit 'cover' or 'picture'), or a camera move over a project
+    still does: the speaker is not on screen."""
+    out = [(a, b) for a, b, _it in _still_moves(edl)]
     for o in edl.get("overlays") or []:
         try:
             if o.get("fit") not in ("cover", "picture") or o.get("screen"):
@@ -1023,6 +1063,13 @@ def _cover_pictures(edl, W, H):
     highest rank is the one on top."""
     out = []
     frame = edl.get("frame") if isinstance(edl.get("frame"), dict) else {}
+    # A still's camera move draws under every overlay (the renderer's screen
+    # stage comes first): it ranks below them.
+    for k, (a, b, it) in enumerate(_still_moves(edl)):
+        try:
+            out.append((a, b, -1 - k, picture_face_boxes(_still_as_cover(it, W, H), W, H, frame)))
+        except (TypeError, ValueError, AttributeError, ZeroDivisionError):
+            continue
     for n, o in enumerate(edl.get("overlays") or []):
         try:
             if o.get("fit") not in ("cover", "picture") or o.get("screen"):

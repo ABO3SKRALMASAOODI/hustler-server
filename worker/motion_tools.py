@@ -1023,15 +1023,28 @@ def keep_out_under_camera(ctx, edl, start, end, why="the camera move"):
             if b - a < 0.1 or m.get("allow_face_overlap") or m.get("layer") == "behind_subject":
                 continue
             spec = motion_templates.spec(m["template"])
-            box = (m.get("footprint") or {}).get("box")
-            if not box or not keepout.applicable(m["template"], spec, m.get("layer")):
+            if not keepout.applicable(m["template"], spec, m.get("layer")):
                 continue
+            # The stored box holds only at the frame shape it was measured
+            # at: after the frame changed (a picture that replaces the film
+            # sets its own shape, p5740) the graphic is measured again.
+            fp = m.get("footprint") or {}
+            if not fp.get("box"):
+                continue
+            box = caption_carry.footprint_box(m, caption_carry.frame_ar(W, H)) \
+                if fp.get("ar") is not None else fp["box"]
+            rep = None
+            if box is None:
+                err, _where_note, box, rep = _probe_full(ctx, edl, m)
+                if err or not box:
+                    continue
             track = keepout.face_track(edl, index, W, H, a, b, measure=_face_measure(ctx))
             if not keepout.assess(tuple(box), track)["hit"]:
                 continue
-            err, _where_note, _bbox, rep = _probe_full(ctx, edl, m)
-            if err:
-                continue
+            if rep is None:
+                err, _where_note, _bbox, rep = _probe_full(ctx, edl, m)
+                if err:
+                    continue
             note, _moved = _keep_out(ctx, edl, m, rep)
             items[k] = m
             changed = True
@@ -1090,6 +1103,10 @@ def _pinned_size(spec, item, ctx=None):
     None when the size is the template default or the first-film chain
     selected it automatically. Explicit editor dimensions remain pinned."""
     if (getattr(ctx, "first_cut_auto_graphic", False) or
+            # the product itself just changed the frame's shape (a supplied
+            # picture that replaces the film takes its own, p5740): a size
+            # chosen for the old shape is placed again for this one
+            getattr(ctx, "frame_reshaped", False) or
             (getattr(ctx, "first_cut_auto_title_size", False)
              and item.get("template") == "hook_title")):
         return None

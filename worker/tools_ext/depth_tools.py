@@ -245,7 +245,7 @@ def add_depth_effect(ctx, kind, start=None, end=None, word=None,
                      focus=None, focus_from=None, rack_at=None, text=None,
                      colour=None, blur=None, strength=None, backdrop=None,
                      density=None, stage=None, user_asked=False, id=None,
-                     allow_speech=False, target=None):
+                     allow_speech=False, target=None, picture=None):
     edl, _v = _edl(ctx)
     kind = str(kind or "").strip().lower()
     if kind not in DEPTH_KINDS:
@@ -413,6 +413,12 @@ def add_depth_effect(ctx, kind, start=None, end=None, word=None,
             "backdrop": backdrop if kind == "point_cloud" else None,
             "density": density if kind == "point_cloud" else None,
             "device": f"depth_{kind}", "bind": bind}
+    if picture and kind in ("parallax", "ken_burns") and source \
+            and source.get("kind") == "asset":
+        # the heads measured on the still (frame_fit.cover_plan), so the
+        # keep-out sees the faces this picture puts on screen
+        item["faces"] = picture.get("faces") or None
+        item["picture_ar"] = picture.get("picture_ar") or None
     gone = _unavailable("depth")
     if gone:
         return gone

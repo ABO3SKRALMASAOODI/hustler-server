@@ -16,13 +16,19 @@ Two films of the wave-4 gate shipped a frame the editor's own check had named:
 
 What this module does instead, at the source:
 
-* cover_plan: how a still fills the frame when it covers the programme. A
-  picture the customer supplied that a cover crop would cut hard (it keeps
-  under WHOLE_KEEP of its long side) is shown whole over a blurred copy of
-  itself (overlay fill 'contain'); any picture whose measured heads cannot
-  all fit the crop window is too; otherwise the crop slides to hold the
-  heads. The picture's measured faces travel with the overlay, so the
-  keep-out places titles and captions off them (keepout.face_track).
+* cover_plan: how a still fills the frame when it covers the programme.
+  The still's SUBJECT is measured (picture_subject: the people the person
+  segmenter finds, hair included, and every detected head; face detection
+  alone misses cartoon faces and found p5740's hair as a "face"). The
+  cover crop slides to hold the whole subject, through the camera move's
+  tightest moment. When no crop of the film's frame can hold it and the
+  still replaces the WHOLE programme, the film's frame follows the picture
+  (frame_for: the supported shape nearest the current one that holds the
+  subject; 9 Dec, p5740: a thumbnail over a blurred copy is not "replaced",
+  and the 9:16 crop cut her hair). Only a subject that no frame can hold is
+  shown whole over a blurred copy of itself (fill 'contain'). The measured
+  heads travel with the picture, so the keep-out places titles and
+  captions off them (keepout.face_track).
 * protect_printed_text: on every write, a crop that cuts through printed
   text that persists in a shot with no face slides to hold the text, or
   fits that shot whole (a pad_blur focus span) when the text is wider than
@@ -37,7 +43,12 @@ What this module does instead, at the source:
 import copy
 import os
 
-WHOLE_KEEP = 0.75     # a cover keeping less of a supplied picture's long side than this shows it whole
+SUBJECT_MIN_AREA = 0.015   # a segmented person smaller than this share of the still is not the subject
+SUBJECT_PROB = 0.5          # the person segmenter's probability that counts as the person
+HEAD_TOP = 0.15             # the top share of a segmented person whose widest row is its head's width
+HEAD_ASPECT = 1.15          # a segmented person's head reaches down this many head widths from its top
+# Frame shapes set_frame writes, as width / height ("source" is the upload's own).
+RATIOS = {"9:16": 9 / 16, "4:5": 4 / 5, "1:1": 1.0, "16:9": 16 / 9}
 MIN_LINE_W = 0.12     # printed lines narrower than this share of the frame are not a card or title
 EDGE_Y = 0.02         # lines touching the frame's top or bottom edge are texture, not print
 CUT_SHARE = 0.10      # a line is cut when at least this share of it is inside AND outside the crop
@@ -81,41 +92,123 @@ def picture_faces(path):
     return [[round(float(v), 4) for v in f[:4]] for f in found or [] if len(f) >= 4]
 
 
+def picture_subject(path, faces=None):
+    """{"box": [l, t, r, b] or None, "heads": [[l, t, r, b], ...]} measured on
+    a still, in fractions of the picture: the union of the people the person
+    segmenter finds (every one at least SUBJECT_MIN_AREA of the picture, hair
+    and arms included) and the heads of the detected faces. A segmented
+    person's head is the top of its silhouette, so a drawn face the face
+    detector cannot read still has a head the keep-out avoids. With no
+    segmenter the detected heads alone are the subject, as before."""
+    from score import asks
+    faces = picture_faces(path) if faces is None else faces
+    heads = [list(asks.head_box(f)) for f in faces]
+    people = []
+    try:
+        import cv2
+        import numpy as np
+        import personseg
+        if personseg.available():
+            img = cv2.imread(str(path))
+            if img is not None:
+                h, w = img.shape[:2]
+                prob = cv2.resize(personseg.segment(img, cv2), (w, h))
+                mask = (prob >= SUBJECT_PROB).astype(np.uint8)
+                n, labels, stats, _c = cv2.connectedComponentsWithStats(mask, 8)
+                for k in range(1, n):
+                    x, y, bw, bh, area = (int(v) for v in stats[k])
+                    if area < SUBJECT_MIN_AREA * w * h:
+                        continue
+                    people.append([x / w, y / h, (x + bw) / w, (y + bh) / h])
+                    # a head is about as tall as the silhouette is wide near its top
+                    top = labels[y:y + max(1, int(HEAD_TOP * bh))] == k
+                    reach = min(bh, max(1, int(round(HEAD_ASPECT * top.sum(axis=1).max()))))
+                    cols = np.where((labels[y:y + reach] == k).any(axis=0))[0]
+                    if cols.size:
+                        heads.append([cols[0] / w, y / h, (cols[-1] + 1) / w, (y + reach) / h])
+    except Exception as exc:  # noqa: BLE001 - the detected heads stand alone
+        print(f"[frame_fit] subject of {str(path)[-60:]} not segmented: "
+              f"{type(exc).__name__}: {str(exc)[:120]}", flush=True)
+    boxes = people + heads
+    box = None
+    if boxes:
+        box = [min(b[0] for b in boxes), min(b[1] for b in boxes),
+               max(b[2] for b in boxes), max(b[3] for b in boxes)]
+        box = [round(min(max(v, 0.0), 1.0), 4) for v in box]
+    return {"box": box, "heads": [[round(float(v), 4) for v in b] for b in heads]}
+
+
+def _window(a_img, a_out):
+    """(share of the still's width, share of its height) a cover of a frame
+    of aspect ``a_out`` shows."""
+    return (a_out / a_img, 1.0) if a_img >= a_out else (1.0, a_img / a_out)
+
+
+def _hold(a_img, a_out, box, margin=1.0):
+    """(source_crop or None, fits): the cover crop slid so the subject box
+    sits inside its centre 1/margin (where a push toward the centre ends);
+    None when the centre crop already holds it."""
+    if not box:
+        return None, True
+    wf, hf = _window(a_img, a_out)
+    cx = min(max((box[0] + box[2]) / 2.0, wf / 2.0), 1.0 - wf / 2.0)
+    cy = min(max((box[1] + box[3]) / 2.0, hf / 2.0), 1.0 - hf / 2.0)
+    iw, ih = wf / margin / 2.0, hf / margin / 2.0
+    if box[0] < cx - iw - 0.005 or box[2] > cx + iw + 0.005 \
+            or box[1] < cy - ih - 0.005 or box[3] > cy + ih + 0.005:
+        return None, False
+    if abs(cx - 0.5) < 0.005 and abs(cy - 0.5) < 0.005:
+        return None, True
+    return [round(cx - wf / 2.0, 4), round(cy - hf / 2.0, 4),
+            round(cx + wf / 2.0, 4), round(cy + hf / 2.0, 4)], True
+
+
 def _slide(a_img, a_out, heads):
     """(source_crop or None, heads fit): the cover crop slid to hold every
     head box, None when the centre crop already holds them."""
     if not heads:
         return None, True
-    u = (min(h[0] for h in heads), min(h[1] for h in heads),
-         max(h[2] for h in heads), max(h[3] for h in heads))
-    if a_img < a_out:          # taller than the frame: the crop slides up or down
-        hf = a_img / a_out
-        if u[3] - u[1] > hf + 0.005:
-            return None, False
-        top = (1.0 - hf) / 2.0
-        if u[1] >= top - 0.005 and u[3] <= top + hf + 0.005:
-            return None, True
-        top = min(max(u[1] - (hf - (u[3] - u[1])) * 0.3, 0.0), 1.0 - hf)
-        return [0.0, round(top, 4), 1.0, round(top + hf, 4)], True
-    wf = a_out / a_img         # wider than the frame: the crop slides sideways
-    if u[2] - u[0] > wf + 0.005:
-        return None, False
-    left = (1.0 - wf) / 2.0
-    if u[0] >= left - 0.005 and u[2] <= left + wf + 0.005:
-        return None, True
-    left = min(max((u[0] + u[2]) / 2.0 - wf / 2.0, 0.0), 1.0 - wf)
-    return [round(left, 4), 0.0, round(left + wf, 4), 1.0], True
+    u = [min(h[0] for h in heads), min(h[1] for h in heads),
+         max(h[2] for h in heads), max(h[3] for h in heads)]
+    return _hold(a_img, a_out, u)
 
 
-def cover_plan(ctx, asset, out_size):
+def frame_for(a_img, box, a_now, source_ar, margin=1.0):
+    """The frame shape a whole programme of this still takes when the
+    current one (aspect ``a_now``) cannot hold its subject under a cover:
+    the supported shape nearest the current one in which it can, as
+    (ratio name, aspect) with ratio "source" for the upload's own shape;
+    None when no shape holds it."""
+    shapes = dict(RATIOS)
+    if source_ar:
+        for name, ar in list(shapes.items()):
+            if abs(ar - source_ar) / source_ar < 0.02:
+                del shapes[name]
+        shapes["source"] = float(source_ar)
+    import math
+    best = None
+    for name, ar in shapes.items():
+        if not _hold(a_img, ar, box, margin)[1]:
+            continue
+        d = abs(math.log(ar / a_now))
+        if best is None or d < best[0]:
+            best = (d, name, ar)
+    return (best[1], best[2]) if best else None
+
+
+def cover_plan(ctx, asset, out_size, margin=1.0, whole=False, source_ar=None):
     """How a still that covers the programme fills the frame:
-    {"source_crop", "fill", "faces", "picture_ar", "note"} (absent keys:
-    the plain cover). Never raises: an unreadable picture plans nothing."""
+    {"source_crop", "fill", "faces", "picture_ar", "subject", "focus",
+    "frame", "note"} (absent keys: the plain cover). ``margin`` is the
+    camera move's zoom at its tightest (the subject must stay in frame
+    through it); ``whole`` says the still replaces the whole programme, so
+    the frame may follow it (``frame``: the ratio name for set_frame, with
+    "source" the upload's own shape). Never raises: an unreadable picture
+    plans nothing."""
     try:
         if not out_size or (asset or {}).get("kind") != "image_ref":
             return {}
         import cv2
-        from score import asks
         local = _local(ctx, asset["storage_key"])
         img = cv2.imread(local)
         if img is None:
@@ -123,30 +216,78 @@ def cover_plan(ctx, asset, out_size):
         h_px, w_px = img.shape[:2]
         a_img = w_px / float(h_px)
         a_out = float(out_size[0]) / float(out_size[1])
-        faces = picture_faces(local)
-        plan = {"faces": faces or None, "picture_ar": round(a_img, 4)}
-        keep = min(a_img, a_out) / max(a_img, a_out)
-        if keep >= 0.98:
+        subject = picture_subject(local)
+        box = subject["box"]
+        plan = {"faces": subject["heads"] or None, "picture_ar": round(a_img, 4),
+                "subject": box}
+        if box:
+            plan["focus"] = [round((box[0] + box[2]) / 2.0, 4), round((box[1] + box[3]) / 2.0, 4)]
+        if min(a_img, a_out) / max(a_img, a_out) >= 0.98:
             return plan
-        heads = [asks.head_box(f) for f in faces]
-        if supplied(asset) and keep < WHOLE_KEEP:
-            plan.update(fill="contain", note=(
-                f"The supplied picture ({w_px}x{h_px}) is shown WHOLE, fitted over a blurred copy of "
-                f"itself: filling the frame would have cut {100 * (1 - keep):.0f}% of it away."))
+        crop, fits = _hold(a_img, a_out, box, margin)
+        if not fits and margin > 1.0:
+            # a smaller move keeps the subject: the still frame first
+            crop, fits = _hold(a_img, a_out, box)
+            if fits:
+                plan["margin"] = 1.0
+        if fits:
+            if crop:
+                plan["source_crop"] = crop
             return plan
-        crop, fits = _slide(a_img, a_out, heads)
-        if not fits:
-            plan.update(fill="contain", note=(
-                f"The picture is shown WHOLE over a blurred copy of itself: its {len(heads)} measured "
-                "heads do not all fit a crop that fills the frame."))
-            return plan
-        if crop:
-            plan["source_crop"] = crop
+        if whole:
+            shape = frame_for(a_img, box, a_out, source_ar, margin) or \
+                frame_for(a_img, box, a_out, source_ar)
+            if shape:
+                name, ar = shape
+                plan["frame"] = name
+                crop, _fits = _hold(a_img, ar, box)
+                if crop:
+                    plan["source_crop"] = crop
+                plan["note"] = (
+                    f"The supplied picture ({w_px}x{h_px}) replaces the whole film, and no crop of the "
+                    f"current frame holds its subject (x {box[0]:.2f}-{box[2]:.2f}, y {box[1]:.2f}-"
+                    f"{box[3]:.2f} of the picture, measured), so the film's frame now follows the picture "
+                    f"({'its upload shape' if name == 'source' else name}) and the picture fills it.")
+                return plan
+        plan.update(fill="contain", note=(
+            f"The picture ({w_px}x{h_px}) is shown WHOLE over a blurred copy of itself: its measured "
+            "subject does not fit a crop that fills this frame."))
         return plan
     except Exception as exc:  # noqa: BLE001 - the renderer's centre crop, as before
         print(f"[frame_fit] cover plan for {str((asset or {}).get('storage_key'))[:60]} skipped: "
               f"{type(exc).__name__}: {str(exc)[:120]}", flush=True)
         return {}
+
+
+def source_aspect(ctx):
+    """The upload's own picture shape (width / height), or None."""
+    video = (getattr(ctx, "index", None) or {}).get("video") or {}
+    try:
+        w, h = float(video["width"]), float(video["height"])
+        if int(video.get("rotation") or 0) % 180 == 90:
+            w, h = h, w
+        return w / h if w > 0 and h > 0 else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def set_shape(edl, name):
+    """Write the frame a whole-programme picture follows into ``edl``
+    (mutates; "source" is the upload's own frame)."""
+    if name == "source":
+        edl["frame"] = None
+    else:
+        edl["frame"] = {"ratio": name, "mode": "crop"}
+
+
+def whole_programme(edl, a, b):
+    """True when program [a, b] is the whole film."""
+    try:
+        from timeline import Timeline
+        prog = Timeline(edl.get("keep") or [], edl.get("inserts") or [], edl.get("speed") or []).out_duration
+    except Exception:  # noqa: BLE001
+        return False
+    return float(a) <= 0.05 and float(b) >= prog - 0.05
 
 
 # ---------------------------------------------------------------- focus spans
@@ -316,14 +457,27 @@ def _still_move(edl, t):
     return None
 
 
+def _replan(ctx, edl, key, a, b, margin, may_shape):
+    """cover_plan for the still under a reframe finding, in the film's frame."""
+    if not key:
+        return {}
+    from score import asks
+    return cover_plan(ctx, {"kind": "image_ref", "storage_key": key},
+                      asks.output_size(edl, getattr(ctx, "index", None) or {}) or [9, 16],
+                      margin=margin, whole=may_shape and whole_programme(edl, a, b),
+                      source_ar=source_aspect(ctx))
+
+
 def repair_framing(ctx, rows):
     """Repair the ask check's 'reframe' findings on the film (rows are
     asks.harm rows: at_s in film seconds). Writes one version when anything
     changed; returns the notes for the editor ([] when nothing applied)."""
     try:
+        texts = [float(r["at_s"]) for r in rows or [] if r.get("fix") == "move_text"
+                 and isinstance(r.get("at_s"), (int, float))]
         rows = [r for r in rows or [] if r.get("fix") == "reframe"
                 and isinstance(r.get("at_s"), (int, float))]
-        if not rows:
+        if not rows and not texts:
             return []
         from timeline import Timeline
         edl = copy.deepcopy(ctx.latest_edl()["json"])
@@ -335,26 +489,59 @@ def repair_framing(ctx, rows):
                 n, o = top
                 if o.get("kind") != "image" or o.get("fill") == "contain":
                     continue
-                o = dict(o, fill="contain", source_crop=None)
-                if not o.get("picture_ar"):
-                    plan = cover_plan(ctx, {"kind": "image_ref", "storage_key": o["asset_key"]}, [9, 16])
-                    o["faces"], o["picture_ar"] = plan.get("faces"), plan.get("picture_ar")
-                edl["overlays"][n] = o
                 a = float(o["start"])
-                windows.append((a, a + float(o["duration_s"])))
-                notes.append(f"picture {o.get('id')} at {a:g}-{windows[-1][1]:g}s is now shown whole "
-                             "over a blurred copy of itself")
+                b = a + float(o["duration_s"])
+                plan = _replan(ctx, edl, o["asset_key"], a, b, 1.0, o.get("fit") == "cover")
+                was = (o.get("fill"), o.get("source_crop"))
+                o = dict(o, faces=plan.get("faces") or o.get("faces"),
+                         picture_ar=plan.get("picture_ar") or o.get("picture_ar"))
+                if plan.get("frame"):
+                    set_shape(edl, plan["frame"])
+                    o.update(fill=None, source_crop=plan.get("source_crop"))
+                    how = f"fills the frame, which now follows it ({plan['frame']})"
+                elif plan.get("fill") != "contain" and (None, plan.get("source_crop")) != was \
+                        and plan.get("subject"):
+                    o.update(fill=None, source_crop=plan.get("source_crop"))
+                    how = "fills the frame with its measured subject whole"
+                else:
+                    # the measured framing is what the eye saw cut: the whole picture
+                    o.update(fill="contain", source_crop=None)
+                    how = "is now shown whole over a blurred copy of itself"
+                edl["overlays"][n] = o
+                windows.append((a, b))
+                notes.append(f"picture {o.get('id')} at {a:g}-{b:g}s {how}")
                 continue
             move = _still_move(edl, t)
             if move is not None:
                 n, it = move
-                if (it.get("move") or {}).get("fit") == "contain":
+                mv = dict(it.get("move") or {})
+                if mv.get("fit") == "contain":
                     continue
-                it = dict(it, move=dict(it.get("move") or {}, fit="contain"))
-                edl["fx"][n] = it
-                windows.append((float(it["start"]), float(it["end"])))
-                notes.append(f"the camera move over the still {it.get('id')} now keeps the whole "
-                             "picture in frame")
+                a, b = float(it["start"]), float(it["end"])
+                margin = 1.0
+                try:
+                    import depth_fx
+                    margin = depth_fx.ken_burns_margin(mv)
+                except Exception:  # noqa: BLE001
+                    pass
+                plan = _replan(ctx, edl, (it.get("source") or {}).get("asset_key"), a, b, margin, True)
+                focus = plan.get("focus")
+                held = focus and [mv.get("focus_x"), mv.get("focus_y")] == list(focus)
+                it = dict(it, faces=plan.get("faces") or it.get("faces"),
+                          picture_ar=plan.get("picture_ar") or it.get("picture_ar"))
+                if plan.get("frame") and focus:
+                    set_shape(edl, plan["frame"])
+                    mv.update(focus_x=focus[0], focus_y=focus[1])
+                    how = f"fills the frame, which now follows it ({plan['frame']})"
+                elif plan.get("fill") != "contain" and focus and not held:
+                    mv.update(focus_x=focus[0], focus_y=focus[1])
+                    how = "fills the frame with the still's measured subject whole"
+                else:
+                    mv.update(fit="contain")
+                    how = "now keeps the whole picture in frame"
+                edl["fx"][n] = dict(it, move=mv)
+                windows.append((a, b))
+                notes.append(f"the camera move over the still {it.get('id')} {how}")
                 continue
             geo = _geometry(ctx, edl)
             if not geo:
@@ -378,17 +565,24 @@ def repair_framing(ctx, rows):
             windows.append((p[0] or t, p[1] or t))
             notes.append(f"the shot at {t:g}s (source {lo:g}-{hi:g}s) is fitted whole over a "
                          "blurred copy of itself")
-        if not notes:
-            return []
         import motion_tools
         moved = []
+        for t in texts:
+            # a title on a face the check saw: the keep-out every graphic's
+            # write runs places it again off the faces on screen there
+            moved += motion_tools.keep_out_under_camera(ctx, edl, max(0.0, t - 0.5), t + 0.5,
+                                                        why="the check's finding")
+        if not notes and not moved:
+            return []
         for a, b in windows:
             moved += motion_tools.keep_out_under_camera(ctx, edl, a, b, why="the repaired framing")
-        res = ctx.write_edl(edl, "the check's framing findings repaired: " + "; ".join(notes))
+        res = ctx.write_edl(edl, "the check's framing findings repaired: "
+                            + "; ".join(notes or ["titles moved off the faces"]))
         if not str(res).startswith("EDL v"):
             return []
-        return ["FRAMING REPAIRED by the product (the check saw a subject or printed text cut): "
-                + "; ".join(notes) + ". Render to see it; nothing else changed."] + moved
+        head = (["FRAMING REPAIRED by the product (the check saw a subject or printed text cut): "
+                 + "; ".join(notes) + ". Render to see it; nothing else changed."] if notes else [])
+        return head + moved
     except Exception as exc:  # noqa: BLE001 - the editor's note stands as before
         print(f"[frame_fit] framing repair skipped: {type(exc).__name__}: {str(exc)[:160]}", flush=True)
         return []

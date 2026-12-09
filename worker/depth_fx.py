@@ -259,6 +259,27 @@ def still_focus(img, W, H):
     return (round(centre, 4), 0.5) if across else (0.5, round(centre, 4))
 
 
+def _move_centre(move):
+    """The cover centre a move names (its measured subject), or None."""
+    try:
+        fx, fy = (move or {}).get("focus_x"), (move or {}).get("focus_y")
+        if fx is None or fy is None:
+            return None
+        return (min(max(float(fx), 0.0), 1.0), min(max(float(fy), 0.0), 1.0))
+    except (TypeError, ValueError):
+        return None
+
+
+def ken_burns_margin(move):
+    """How much tighter than a plain cover the tightest frame of a ken_burns
+    move is (render_ken_burns: the base margin times the push's zoom)."""
+    m = move or {}
+    amount = float(m.get("amount") or 0.35)
+    path = m.get("path") or "push_in"
+    s, _tx, _ty = move_params(path, amount * 0.8, 0.5, 1.0 if path != "pull_out" else 0.0, 1, 1)
+    return (1.0 + 0.12 * amount) * float(s)
+
+
 def _still_centre(img, W, H):
     """still_focus, or the plain centre: a crop never fails an edit."""
     try:
@@ -1122,7 +1143,7 @@ class _Depth:
         out = os.path.join(plan.workdir, f"w4d_{_key(item, plan)}.mkv")
         move = item.get("move") or {"path": "push_in", "amount": 0.35,
                                     "ease": "in_out"}
-        centre = _still_centre(img, W, H)
+        centre = _move_centre(move) or _still_centre(img, W, H)
         if item["kind"] == "ken_burns":
             w = ClipWriter(out, W, H, plan.fps3, "rgb24")
             render_ken_burns(img, W, H, n, move, w, centre)

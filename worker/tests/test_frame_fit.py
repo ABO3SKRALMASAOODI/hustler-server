@@ -42,13 +42,62 @@ STOCK = {"kind": "image_ref", "storage_key": "stock/1/x.jpg",
 
 # ------------------------------------------------------------------ cover plan
 
-def test_a_supplied_wide_photo_over_a_portrait_film_is_shown_whole(photo, tmp_path, monkeypatch):
-    monkeypatch.setattr(frame_fit, "picture_faces", lambda path: [[0.35, 0.10, 0.52, 0.45]])
-    plan = frame_fit.cover_plan(NS(workdir=str(tmp_path)), SUPPLIED, [720, 1280])
-    assert plan["fill"] == "contain" and not plan.get("source_crop")
-    assert plan["faces"] == [[0.35, 0.10, 0.52, 0.45]]
-    assert abs(plan["picture_ar"] - 1392 / 736) < 1e-3
-    assert "WHOLE" in plan["note"]
+def _subject(box, heads=None):
+    return lambda path, faces=None: {"box": box, "heads": heads or [box]}
+
+
+def test_a_supplied_wide_photo_fills_a_portrait_film_with_its_subject_whole(photo, tmp_path, monkeypatch):
+    """9 Dec (p5740): a thumbnail over a blurred copy is not a replacement. A subject narrow
+    enough for the 9:16 window fills the frame, the crop slid to hold all of it."""
+    monkeypatch.setattr(frame_fit, "picture_subject", _subject([0.05, 0.1, 0.25, 0.9]))
+    plan = frame_fit.cover_plan(NS(workdir=str(tmp_path)), SUPPLIED, [720, 1280], margin=1.04)
+    assert not plan.get("fill") and not plan.get("frame")
+    l, t, r, b = plan["source_crop"]
+    assert l <= 0.05 and r >= 0.25 and abs((r - l) - (720 / 1280) / (1392 / 736)) < 1e-3
+    assert plan["faces"] == [[0.05, 0.1, 0.25, 0.9]] and abs(plan["picture_ar"] - 1392 / 736) < 1e-3
+
+
+def test_a_wide_subject_replacing_the_whole_film_sets_the_frame_to_the_picture(photo, tmp_path, monkeypatch):
+    """p5740: Valentina and the child span x 0.17-0.88 of the 1392x736 photo. No 9:16, 4:5 or 1:1
+    crop holds them; the photo replaces the whole film, so the film takes the upload's 16:9 shape
+    and the photo fills it. Over part of the film the frame stays and the photo is shown whole."""
+    monkeypatch.setattr(frame_fit, "picture_subject", _subject([0.17, 0.05, 0.88, 0.92]))
+    plan = frame_fit.cover_plan(NS(workdir=str(tmp_path)), SUPPLIED, [720, 1280], margin=1.04,
+                                whole=True, source_ar=16 / 9)
+    assert plan["frame"] == "source" and not plan.get("fill")
+    l, _t, r, _b = plan["source_crop"]
+    assert l <= 0.17 and r >= 0.88
+    assert "frame now follows the picture" in plan["note"]
+    plan = frame_fit.cover_plan(NS(workdir=str(tmp_path / "b")), SUPPLIED, [720, 1280], margin=1.04,
+                                whole=False, source_ar=16 / 9)
+    assert plan["fill"] == "contain" and not plan.get("frame")
+    # a subject the square holds: the nearest shape to the portrait one that holds it
+    monkeypatch.setattr(frame_fit, "picture_subject", _subject([0.2, 0.05, 0.68, 0.95]))
+    plan = frame_fit.cover_plan(NS(workdir=str(tmp_path / "c")), SUPPLIED, [720, 1280],
+                                whole=True, source_ar=16 / 9)
+    assert plan["frame"] == "1:1"
+
+
+def test_the_subject_is_the_segmented_people_with_their_heads(tmp_path, monkeypatch):
+    """Face detection reads a cartoon's hair as a face and misses the drawn faces; the person
+    segmenter finds the people, hair included. Their union is the subject, the top of each
+    silhouette a head."""
+    import cv2
+    import personseg
+    path = tmp_path / "still.png"
+    cv2.imwrite(str(path), np.zeros((100, 200, 3), np.uint8))
+    prob = np.zeros((100, 200), np.float32)
+    prob[5:95, 30:90] = 1.0          # a tall figure, hair to the waist
+    prob[40:90, 140:170] = 1.0       # a small child
+    prob[2:4, 190:192] = 1.0         # a speck, not a person
+    monkeypatch.setattr(personseg, "available", lambda: True)
+    monkeypatch.setattr(personseg, "segment", lambda img, cv: cv2.resize(prob, (320, 320)))
+    got = frame_fit.picture_subject(path, faces=[])
+    l, t, r, b = got["box"]
+    assert abs(l - 0.15) < 0.02 and abs(r - 0.85) < 0.02 and abs(t - 0.05) < 0.02 and abs(b - 0.95) < 0.02
+    assert len(got["heads"]) == 2
+    tall = got["heads"][0]
+    assert tall[1] < 0.06 and tall[3] < 0.95, "the head is the top of the figure"
 
 
 def test_a_found_picture_slides_to_its_heads_or_is_shown_whole_when_they_do_not_fit(photo, tmp_path, monkeypatch):
@@ -65,12 +114,14 @@ def test_a_found_picture_slides_to_its_heads_or_is_shown_whole_when_they_do_not_
     assert not plan.get("fill") and not plan.get("source_crop")          # nothing measured: as before
 
 
-def test_add_overlay_writes_the_whole_supplied_photo_and_moves_the_title_off_its_face(photo, monkeypatch):
+def test_add_overlay_fills_the_film_with_the_whole_supplied_photo_and_moves_the_title_off_its_face(
+        photo, monkeypatch):
     import agent_tools
     import motion_tools
     from schemas import default_edl
     from test_insert_fit import _Ctx
-    monkeypatch.setattr(frame_fit, "picture_faces", lambda path: [[0.35, 0.10, 0.52, 0.45]])
+    heads = [[0.2, 0.05, 0.6, 0.55], [0.69, 0.37, 0.88, 0.6]]
+    monkeypatch.setattr(frame_fit, "picture_subject", _subject([0.17, 0.05, 0.88, 0.92], heads))
     edl = default_edl(7.086)
     edl["frame"] = {"ratio": "9:16", "mode": "crop", "focus_x": 0.53}
     ctx = _Ctx(edl, duration=7.086)
@@ -79,22 +130,30 @@ def test_add_overlay_writes_the_whole_supplied_photo_and_moves_the_title_off_its
     seen = {}
 
     def keep_out(c, e, a, b, why="the camera move"):
-        seen["track"] = keepout.face_track(e, c.index, 720, 1280, a, b)
-        seen["why"] = why
+        seen["track"] = keepout.face_track(e, c.index, 1280, 720, a, b)
         return ["KEEP-OUT under " + why + ": graphic 'mg1' moved"]
     monkeypatch.setattr(motion_tools, "keep_out_under_camera", keep_out)
     res = agent_tools.add_overlay(ctx, SUPPLIED["storage_key"], 0, duration_s=7.09, fit="cover")
     assert res.startswith("EDL v"), res
-    ov = ctx.latest_edl()["json"]["overlays"][0]
-    assert ov["fill"] == "contain" and ov["faces"] and ov["picture_ar"]
-    assert "shown WHOLE" in res and "graphic 'mg1' moved" in res
-    # the face track under the photo is the PHOTO's face, where the render puts it
+    now = ctx.latest_edl()["json"]
+    ov = now["overlays"][0]
+    assert now.get("frame") is None, "the film takes the photo's (the upload's) 16:9 shape"
+    assert not ov.get("fill") and ov["faces"] == heads and ov["picture_ar"]
+    assert "frame now follows the picture" in res and "graphic 'mg1' moved" in res
     faces = [f for _t, fs in seen["track"] for f in fs]
-    assert faces, "the photo's face reaches the keep-out"
-    x0, y0, x1, y1 = faces[0]
-    assert abs(x0 - 0.35) < 0.01 and abs(x1 - 0.52) < 0.01
-    band = 720 / (1392 / 736) / 1280                       # the photo's height in the 9:16 frame
-    assert abs(y0 - ((1 - band) / 2 + 0.10 * band)) < 0.01
+    assert faces, "the photo's heads reach the keep-out"
+    l, _t, r, _b = ov["source_crop"]
+    x0 = (0.2 - l) / (r - l)
+    assert any(abs(f[0] - x0) < 0.01 for f in faces)
+    # the same photo over part of the film keeps the frame and is shown whole
+    edl2 = default_edl(7.086)
+    edl2["frame"] = {"ratio": "9:16", "mode": "crop"}
+    ctx2 = _Ctx(edl2, duration=7.086)
+    ctx2.index["video"].update(width=1280, height=720)
+    ctx2.db.assets[SUPPLIED["storage_key"]] = dict(SUPPLIED, id=9)
+    res = agent_tools.add_overlay(ctx2, SUPPLIED["storage_key"], 1, duration_s=3, fit="cover")
+    now = ctx2.latest_edl()["json"]
+    assert now["frame"]["ratio"] == "9:16" and now["overlays"][0]["fill"] == "contain"
 
 
 def test_picture_face_boxes_follow_the_cover_crop_and_the_contained_fit():

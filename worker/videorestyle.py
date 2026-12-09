@@ -123,6 +123,128 @@ def _save_asset(conn, project, key, clip_bytes, duration, model, start, end):
                               "generated": True, "source_window": [start, end]})
 
 
+def _laid_picture(edl, key, a, b):
+    """(kind, item) of a full-frame picture of this still already over
+    program [a, b]: a cover overlay or a moving still. None when none."""
+    for o in edl.get("overlays") or []:
+        try:
+            if o.get("asset_key") == key and o.get("fit") == "cover" \
+                    and float(o["start"]) <= a + .05 and float(o["start"]) + float(o["duration_s"]) >= b - .05:
+                return "overlay", o
+        except (KeyError, TypeError, ValueError):
+            continue
+    for m in edl.get("motion") or []:
+        try:
+            if m.get("template") == "still_motion" and (m.get("params") or {}).get("image") == key \
+                    and float(m["start"]) <= a + .05 and float(m["end"]) >= b - .05:
+                return "moving still", m
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def animate_reference(ctx, image, a, b):
+    """The supplied photograph replaces program [a, b] as an animated
+    photograph over the original sound, with no video editor configured.
+
+    9 Dec 2026, p5740 ("puts the hair down version on video as replaced of
+    the original"): this laid the 1392x736 photo CONTAINED in the 9:16 film,
+    a small picture over a blurred copy of itself, which the customer's eye
+    and the ask check both read as "not replaced"; the editor then spliced
+    the photo in as a 14 s insert and the film tripled. Now the photo FILLS
+    the frame: the crop centres on its measured subject (the people, hair
+    included) through the whole push; when the photo replaces the whole
+    film and no crop of the current frame can hold that subject, the
+    film's frame follows the photo; only a subject no frame holds is shown
+    whole over a blurred copy. Titles move off the faces it shows. A cover
+    overlay or moving still of the same photo already over the window is
+    the replacement: nothing is laid twice."""
+    import agent_tools as tools
+    import depth_fx
+    import frame_fit
+    from score import asks
+    from tools_ext.depth_tools import add_depth_effect
+    key = image["storage_key"]
+    edl = ctx.latest_edl()["json"]
+    laid = _laid_picture(edl, key, a, b)
+    if laid:
+        what, item = laid
+        return (f"The reference photograph already replaces {a:g}–{b:g}s as {what} {item.get('id')}, "
+                "over the original sound; nothing was laid twice.")
+    ident = "ref_" + hashlib.sha256(f"{key}|{a:.3f}|{b:.3f}".encode()).hexdigest()[:15]
+    move = {"path": "push_in", "amount": .15, "ease": "in_out"}
+    whole = frame_fit.whole_programme(edl, a, b)
+    plan = frame_fit.cover_plan(ctx, image, asks.output_size(edl, ctx.index or {}),
+                                margin=depth_fx.ken_burns_margin(move), whole=whole,
+                                source_ar=frame_fit.source_aspect(ctx))
+    notes = []
+    if plan.get("frame"):
+        shaped = dict(edl)
+        frame_fit.set_shape(shaped, plan["frame"])
+        res = ctx.write_edl(shaped, "the film's frame follows the supplied picture "
+                                    f"({'the upload shape' if plan['frame'] == 'source' else plan['frame']}), "
+                                    "which replaces the whole film")
+        if str(res).startswith("EDL v"):
+            notes.append(plan.get("note") or "")
+    if plan.get("fill") == "contain":
+        move["fit"] = "contain"
+        if plan.get("note"):
+            notes.append(plan["note"])
+    elif plan.get("focus"):
+        move["focus_x"], move["focus_y"] = plan["focus"]
+    if plan.get("margin") == 1.0:
+        move["amount"] = .05          # the smallest push keeps the whole subject
+    edl = ctx.latest_edl()["json"]
+    placed = next((i for i in edl.get("fx") or [] if i.get("id") == ident
+                   and i.get("kind") == "ken_burns" and (i.get("source") or {}).get("asset_key") == key
+                   and ((i.get("move") or {}).get("fit") or "cover") == move.get("fit", "cover")
+                   and all((i.get("move") or {}).get(k) == move.get(k) for k in ("focus_x", "focus_y"))
+                   and abs(i["start"] - a) < .01 and abs(i["end"] - b) < .01), None)
+    if placed:
+        return f"The reference photograph already covers {a:g}–{b:g}s with camera motion ({ident})."
+    result = add_depth_effect(ctx, "ken_burns", start=a, end=b, asset_key=key, move=move, id=ident,
+                              picture=plan)
+    if result.startswith("UNAVAILABLE:"):
+        result = tools.add_overlay(ctx, key, a, duration_s=b-a, fit="cover")
+        if result.startswith("EDL "):
+            result += "\nPlaced the full-frame reference photograph over the original soundtrack."
+        return result
+    if result.startswith("EDL "):
+        fills = ("shown whole over a blurred copy of itself" if move.get("fit") == "contain"
+                 else "filling the frame with its measured subject whole")
+        result += (f"\nUsed a camera move across the supplied reference photograph, {fills}. The original "
+                   "sound and programme length are preserved. Describe this as an animated photograph.")
+        result += "".join("\n" + n for n in notes if n)
+        result += "".join("\n" + n for n in _titles_off_the_picture(
+            ctx, a, b, ident, reshaped=bool(plan.get("frame"))))
+    return result
+
+
+def _titles_off_the_picture(ctx, a, b, ident, reshaped=False):
+    """Titles placed against the footage the photograph now hides move off
+    the photograph's faces (motion_tools.keep_out_under_camera, the same
+    keep-out every graphic's own write runs). Notes; [] when none moved."""
+    try:
+        import copy
+        import motion_tools
+        edl = copy.deepcopy(ctx.latest_edl()["json"])
+        before = copy.deepcopy(edl.get("motion"))
+        was = getattr(ctx, "frame_reshaped", False)
+        try:
+            # a graphic sized for the frame shape this picture replaced may be resized for its own
+            ctx.frame_reshaped = was or reshaped
+            notes = motion_tools.keep_out_under_camera(ctx, edl, a, b, why=f"the picture {ident}")
+        finally:
+            ctx.frame_reshaped = was
+        if edl.get("motion") == before:
+            return []
+        res = ctx.write_edl(edl, f"titles moved off the faces of the picture {ident}")
+        return notes if str(res).startswith("EDL v") else []
+    except Exception as exc:  # noqa: BLE001 - the picture stands as placed
+        print(f"[restyle] title keep-out skipped: {type(exc).__name__}: {str(exc)[:160]}", flush=True)
+        return []
+
+
 def restyle(ctx, instruction, reference_asset_key, start, end, clock="auto"):
     import agent_tools as tools
     import db
@@ -152,25 +274,7 @@ def restyle(ctx, instruction, reference_asset_key, start, end, clock="auto"):
     if not instruction or b <= a:
         return "Supply a visual change and a window with moving footage on the programme."
     if not available():
-        from tools_ext.depth_tools import add_depth_effect
-        key = image["storage_key"]
-        ident = "ref_" + hashlib.sha256(f"{key}|{a:.3f}|{b:.3f}".encode()).hexdigest()[:15]
-        placed = next((i for i in edl.get("fx") or [] if i.get("id") == ident
-                       and i.get("kind") == "ken_burns" and (i.get("source") or {}).get("asset_key") == key
-                       and (i.get("move") or {}).get("fit") == "contain"
-                       and abs(i["start"] - a) < .01 and abs(i["end"] - b) < .01), None)
-        if placed:
-            return f"The reference photograph already covers {a:g}–{b:g}s with camera motion ({ident})."
-        result = add_depth_effect(ctx, "ken_burns", start=a, end=b, asset_key=key,
-                                  move={"path":"push_in", "amount":.15, "fit":"contain"}, id=ident)
-        if result.startswith("UNAVAILABLE:"):
-            result = tools.add_overlay(ctx, key, a, duration_s=b-a, fit="cover")
-            if result.startswith("EDL "):
-                result += "\nPlaced the full-frame reference photograph over the original soundtrack."
-        elif result.startswith("EDL "):
-            result += ("\nUsed a camera move across the supplied reference photograph. The original "
-                       "sound and programme length are preserved. Describe this as an animated photograph.")
-        return result
+        return animate_reference(ctx, image, a, b)
     ref = videogen.reference_image(tools._asset_local_path(ctx, image))
     count = max(1, math.ceil((b - a) / 10.0))
     model, price = config.VIDEO_RESTYLE_MODEL, rate()

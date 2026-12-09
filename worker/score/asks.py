@@ -848,7 +848,7 @@ def editor_note(ledger, done_by=None):
 
 # ------------------------------------------------------------------ the check on the rendered film
 
-HARM_FIXES = ("remove", "reframe", "respell", "restore", "replace", "other")
+HARM_FIXES = ("remove", "reframe", "move_text", "respell", "restore", "replace", "other")
 
 CHECK_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["asks", "unasked"],
@@ -860,7 +860,10 @@ CHECK_SCHEMA = {
             "evidence": {"type": "string", "description": "What the frames, the numbers or the items list show."},
             "items": {"type": "array", "items": {"type": "string"},
                       "description": "Ids to take out to undo it, exactly as printed (move ids from the moves rows, item ids from the items list); [] when taking out is not the fix."},
-            "fix": {"type": "string", "enum": list(HARM_FIXES)},
+            "fix": {"type": "string", "enum": list(HARM_FIXES),
+                    "description": "reframe: the picture's crop or fit cuts a face or the subject; move_text: a "
+                                   "title, card or caption sits over a face or the subject (the picture itself is "
+                                   "framed well); remove, respell, restore, replace or other otherwise."},
         }}},
         "asks": {"type": "array", "items": {
         "type": "object", "additionalProperties": False,
