@@ -50,6 +50,9 @@ _inventory_spec.loader.exec_module(VI)
 _devices_spec = importlib.util.spec_from_file_location("_wf2_devices", os.path.join(HERE, "devices.py"))
 D = importlib.util.module_from_spec(_devices_spec)
 _devices_spec.loader.exec_module(D)
+_supply_spec = importlib.util.spec_from_file_location("_wf2_source_supply", os.path.join(HERE, "source_supply.py"))
+SUP = importlib.util.module_from_spec(_supply_spec)
+_supply_spec.loader.exec_module(SUP)
 SKILLS = os.path.dirname(HERE)
 STORIES = os.path.join(SKILLS, "valmera-stories")
 # this folder's own film.py (the three built styles) must not shadow the stories' film.py that reel.py and wf3.py import
@@ -162,17 +165,29 @@ def boundaries(words, gap_s=0.7):
 
 
 def sources():
-    """The clips the owner already works from: podcast sources downloaded by the podcast workflow, with captions."""
+    """The clips the owner already works from: podcast sources downloaded by the podcast workflow, with captions, and the
+    one or two sources marketing fetched for itself (source_supply.CACHE_ROOT, the same layout)."""
     out = []
-    for d in sorted(os.listdir(SRC_ROOT)) if os.path.isdir(SRC_ROOT) else []:
-        s = os.path.join(SRC_ROOT, d, "source")
-        vid = next((os.path.join(s, n) for n in ("podcast.mp4", "source.mp4") if os.path.exists(os.path.join(s, n))
-                    and os.path.getsize(os.path.join(s, n)) > 50e6), None)
-        cap = os.path.join(s, "captions.en-orig.json3")
-        if vid and os.path.exists(cap):
-            yt = next((x for x in d.split("-") if len(x) == 11), d.split("-")[0])
-            out.append(dict(id=yt, file=vid, captions=cap))
+    for root in dict.fromkeys((SRC_ROOT, SUP.CACHE_ROOT)):
+        for d in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            s = os.path.join(root, d, "source")
+            vid = next((os.path.join(s, n) for n in ("podcast.mp4", "source.mp4") if os.path.exists(os.path.join(s, n))
+                        and os.path.getsize(os.path.join(s, n)) > SUP.MIN_BYTES), None)
+            cap = os.path.join(s, "captions.en-orig.json3")
+            if vid and os.path.exists(cap):
+                yt = (jload(os.path.join(s, "info.json"), {}) or {}).get("id") or next((x for x in d.split("-") if len(x) == 11), d.split("-")[0])
+                out.append(dict(id=yt, file=vid, captions=cap))
     return out
+
+
+def supply_source(ctx):
+    """No source on this Mac (the podcast workflow deletes its work folder, the janitor its old sources): marketing
+    fetches one itself through the podcast workflow's fetch stage, a recent high-interest interview a model chooses
+    that no workflow delivered (source_supply.py), and keeps it cached for reruns."""
+    def delivered(vid):
+        return DL.find([f"yt:{vid}"])[0] is not None
+    SUP.supply(ask, delivered, DL.prompt_block(ctx.workflow), log=print)
+    return sources()
 
 
 LOOK_V = 1                # the measures below; a cached look of another version is measured again
@@ -471,9 +486,9 @@ def idea_frames(menu, files, per=IDEA_FRAMES, w=384):
 
 def ideas(ctx):
     able = able_cards(ctx)
-    srcs = sources()
+    srcs = sources() or supply_source(ctx)
     if not srcs:
-        raise RuntimeError(f"no source clip with captions under {SRC_ROOT}")
+        raise RuntimeError(f"no source clip with captions under {SRC_ROOT} or {SUP.CACHE_ROOT}")
     count = ctx.args.get("batch_candidates")
     recordings = {} if count else recorded_pool(srcs)
     rows = ledger_rows(ctx)
