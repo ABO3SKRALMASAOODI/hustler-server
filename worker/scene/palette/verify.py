@@ -245,6 +245,17 @@ def frozen(g, fps, a, b):
     return (a + s, n) if n >= int(round(FREEZE_S * fps)) else None
 
 
+LIGHT_DEVICES = ("white", "black", "strobe", "flash", "light_leak", "glow", "lamp", "spotlight", "burn")
+RELIT_SURFACES = ("neg", "threshold", "halftone", "xray", "blueprint", "solarise", "posterise", "line", "thermal", "night_vision")
+
+
+def relights(dev, surface=""):
+    """A device that changes the light under the words (a negative, a white or black frame, a frame re-rendered): a word
+    it leaves unreadable is its fault. A black-and-white or colour finish keeps the picture's light, so a caption hard to
+    read over it was hard to read before it."""
+    return dev in NEG_FAMILY or dev in LIGHT_DEVICES or (dev == "finish" and surface in RELIT_SURFACES)
+
+
 def next_device(dev, tried=()):
     from . import DEVICES, _discover
     _discover()
@@ -346,7 +357,7 @@ def verify(film, l1, log):
                     continue
                 mine = owner(it["id"], asks) == r["id"]
                 con.append(dict(f=f, word=str(it["t"])[:40], role=it.get("role"), ratio=c, own=mine))
-                if c < CONTRAST_MIN and (mine or layer_of(dev) in ("surface", "look") or dev in NEG_FAMILY):
+                if c < CONTRAST_MIN and (mine or relights(dev, surface)):
                     fails.append(dict(check="contrast", frames=[f, f + 1], word=str(it["t"])[:40],
                                       detail=f"'{str(it['t'])[:30]}' reads {c:.2f}:1 against its ground at frame {f}",
                                       repair=_next_or_set(dev, r, {"style": "under"} if dev == "highlight" else None)))
