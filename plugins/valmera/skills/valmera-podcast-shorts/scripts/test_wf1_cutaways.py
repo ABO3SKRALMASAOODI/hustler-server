@@ -305,6 +305,7 @@ def test_a_text_cleared_clip_found_twice_by_the_composed_review_leaves_its_windo
 
 
 def test_a_finding_that_survives_every_repair_gives_its_window_to_the_speaker_then_stands_on_record(tmp_path, monkeypatch):
+    # Raj Shamani 02, 08, 17 (9 Dec): before the speaker, the window is searched again with the check's reasons
     import wf1_short as wf
     import wf1_coverage
     from types import SimpleNamespace
@@ -313,10 +314,11 @@ def test_a_finding_that_survives_every_repair_gives_its_window_to_the_speaker_th
     monkeypatch.setattr(wf, "score", lambda *a: dict(beats=dict(pictures=[dict(path="/w/c.mp4", origin="/c.mp4", window=2, reframed=True)]), spend=[]))
     sc = dict(beats=dict(pictures=[dict(path="/w/c.mp4", origin="/c.mp4", window=2)]), spend=[])
     finding = dict(placements=[dict(id=0, ok=False, fault="reframe")])
-    assert [wf._rebuild_rejected(ctx, {}, sc, finding) for _ in range(4)] == [True, True, True, False]
+    assert [wf._rebuild_rejected(ctx, {}, sc, finding, defer=True) for _ in range(5)] == [True, True, True, True, False]
     rows = wf.current_rejections(str(tmp_path))
     assert [(r["window"], r["path"], r["fault"]) for r in rows] == [(2, "/c.mp4", "reframe"), (2, "/c.mp4", "contradiction"),
-                                                                     (2, None, "speaker")]
+                                                                     (2, None, "research"), (2, None, "speaker")]
+    assert sc["beats"]["research_windows"] == [2]
     pairs = {(r["window"], r["path"]) for r in rows if r["fault"] != "reframe"}
     assert wf1_coverage.is_rejected(pairs, 2, dict(path="/other.mp4"))                   # the window rests on the speaker
     assert not wf1_coverage.is_rejected(pairs, 1, dict(path="/c.mp4"))                    # every other window keeps it

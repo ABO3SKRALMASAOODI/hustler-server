@@ -493,6 +493,10 @@ an honest subject; never invent one.'''
                     remaining.append(dict(w, first=a, last=b, t0=words[a]["start"], t1=words[b]["end"],
                                           say=" ".join(v["w"] for v in words[a:b+1])))
         windows = remaining
+    # Pictures for what each phrase says over every long stretch the plan left on the speaker (Raj Shamani, 9 Dec:
+    # a clip naming no one got no window at all, a clip naming one held the speaker 15-32 s after it).
+    import wf1_phrase_pictures
+    windows = wf1_phrase_pictures.fill(out, windows, words, story, llm, spend)
     fit_route_examples(windows, routes, words)
     for row in windows:
         row['depictions'] = ladder(row.get('depictions'))

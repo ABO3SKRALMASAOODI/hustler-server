@@ -136,6 +136,26 @@ approved pictures the film has not shown, each checked on its own words (`wf1_fi
 shown twice: a window whose candidates were all shown takes a fresh interval of the same kept original beside the
 verified one (`wf1_coverage.fresh_interval`).
 
+The named referents are only where the plan starts. Every stretch the plan still leaves on the speaker for more than
+6.5 s is measured on the words' clock and handed to a model, which plans pictures for what its phrases say (the
+object, place, action, number or subject being discussed; a genuine example of its kind when nothing is named),
+spread over the whole stretch, or says why the speaker's own face is the moment there (`wf1_phrase_pictures.fill`).
+Those windows are illustrations of what the words mean (`association`), judged as such by the placement check, and
+research, the ladder and the hold research work on them like on any other window. A picture-led style (footage-cut,
+archive-reel, prints) that still has fewer than two pictures once research and the ladder are spent is built as
+window instead (`wf1_short.rechoose_style`).
+
+The script stage's window is checked at its edges by a model (`wf1_edges.design`): the first line must stand alone
+for a stranger and hook, the last must land the payoff; otherwise the edge moves (an opening from inside the moment
+that states its stakes is often stronger), past any stutter or false start.
+
+A composed check's finding repairs, never only removes: the picture is framed again, the window's next candidate
+takes the slot, the window is searched again with the check's own reasons (`rejected_for`), then it goes down its
+depiction ladder; only with nothing left is the window the speaker's. A measured hold left after the first research
+pass sends its windows down their ladder too (`HOLD_PASSES`). The record's `checks.film` measures the delivered
+programme (pictures, longest hold, holds over 7 s that are not a face moment) and decides `checks_ok`; the README
+reports those measures for every short and never calls the selection's story grade the film's bar.
+
 ## What every short is built from
 
 | Part | How | Engine |

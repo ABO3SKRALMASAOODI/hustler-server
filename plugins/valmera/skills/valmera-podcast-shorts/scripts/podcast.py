@@ -942,6 +942,25 @@ def refused(hit, sid, link):
                       ensure_ascii=False)
 
 
+def _secs(x):
+    return f"{float(x):.1f} s" if isinstance(x, (int, float)) else "not measured"
+
+
+def checks_problems(checks):
+    """What failed in a film's checks, in plain words, for the README and shorts.json (never only a true or false)."""
+    out = list((checks.get("film") or {}).get("problems") or [])
+    taste = ((checks.get("stories") or {}).get("taste") or {})
+    if taste.get("ok") is False:
+        out += [f"taste: {p}" for p in taste.get("problems") or []][:3]
+    for key in ("length_ok", "endcard_ok", "mark_ok", "loud_ok"):
+        if checks.get(key) is False:
+            out.append(key.replace("_ok", "") + " check failed")
+    rejected = ((checks.get("podcast") or {}).get("rendered_check") or {}).get("rejected")
+    if rejected:
+        out.append(f"{rejected} pictures the composed check still rejects")
+    return out
+
+
 def deliver(run, fetched, sel, built, out_root, test=False):
     import wf1_film
     if test and built['failed']:
@@ -996,6 +1015,8 @@ def deliver(run, fetched, sel, built, out_root, test=False):
         listing.append(dict(n=r["n"], file=fn, clean=f"clean/{fn}", record=f"records/{r['n']:02d}.json", title=r["title"], rank=r["rank"], strength=r["moment"].get("strength"),
                             style=r["style"], window=f.get("window"), seconds=ch.get("final_s"), hook=(f.get("script") or {}).get("hook_line"),
                             close=(f.get("script") or {}).get("close_line"), why=r["moment"].get("why"), checks_ok=ch.get("ok"),
+                            longest_hold_s=(ch.get("film") or {}).get("longest_hold_s", (pc.get("measured") or {}).get("longest_hold_s")),
+                            holds_over_bar=(ch.get("film") or {}).get("holds_over_bar"), checks_problems=checks_problems(ch),
                             end_card=ch.get("endcard_ok"), watermark=ch.get("mark_ok"), lufs=ch.get("lufs"),
                             pictures=pc.get("pictures"), clips=pc.get("clips"), photographs=pc.get("photographs"), new_pictures_10s=pc.get("new_pictures_10s"),
                             display_words=pc.get("display_words"), finishes=pc.get("finishes"), alien=pc.get("alien"),
@@ -1026,10 +1047,16 @@ def deliver(run, fetched, sel, built, out_root, test=False):
                  + ("Post the `clean/` file of each short with the song platform_music.json names, added from the platform's own catalog.\n" if any(x.get("platform_music") for x in listing) else "")
                  + 
                  "Rights: the real footage is not licensed, and the music needs its credit line wherever a short is posted. See SOURCES.md.\n\n"
-                 "| # | Short | Style | Seconds | Pictures | Music |\n|---|---|---|---:|---:|---|\n"
-                 + "\n".join(f"| {x['n']:02d} | {x['title']} | {x['style']} | {x['seconds'] or 0:.1f} | {x['pictures'] or 0} | {(x['music'] or {}).get('title') or 'none'} |" for x in listing)
+                 "| # | Short | Style | Seconds | Pictures | Longest hold | Checks | Music |\n|---|---|---|---:|---:|---:|---|---|\n"
+                 + "\n".join(f"| {x['n']:02d} | {x['title']} | {x['style']} | {x['seconds'] or 0:.1f} | {x['pictures'] or 0} | "
+                             f"{_secs(x.get('longest_hold_s'))} | {'pass' if x.get('checks_ok') else 'FAIL: ' + '; '.join(x.get('checks_problems') or ['see record'])} | "
+                             f"{(x['music'] or {}).get('title') or 'none'} |" for x in listing)
                  + "\n\n" + (("Not made:\n" + "\n".join(f"- {x['title']}: {x['error']}" for x in failed) + "\n\n") if failed else "")
-                 + f"Moments found: {sel.get('found')}; at or over the bar ({sel.get('bar'):g} of 10): {len(sel['moments'])}. shorts.json has every number.\n")
+                 + f"Checks passed: {sum(1 for x in listing if x.get('checks_ok'))} of {len(listing)}. Longest hold is the longest stretch of the "
+                   "delivered film with no new picture, measured on its pixels. Pictures counts the footage and photographs it shows. "
+                   "No one has rated these films yet; an independent rating is the measure of their quality.\n\n"
+                 + f"Moments found: {sel.get('found')}; the selection graded {len(sel['moments'])} of them {sel.get('bar'):g} or more out of 10 "
+                   "for their story (a grade of the moment, not of the edit). shorts.json has every number.\n")
     if test:                                             # a test run: its own folder, never the ledger
         os.rename(part, final)
     else:                                                # the rename and the ledger row in one lock; an exact source delivered meanwhile is refused

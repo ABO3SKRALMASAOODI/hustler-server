@@ -61,6 +61,7 @@ RECOVERY_PASSES = 2
 # or fewer cuts than this a 10 s, sends the windows under it back to research once a short (never a gate: the film is
 # delivered whatever the second measure says). Round 1, 19 Nov: holds of 34 s and 15 s, and a film with no cut at all.
 RESEARCH_HOLD_S = 6.0
+HOLD_PASSES = 2          # the render's hold repair: research the windows under a hold, then take their next depiction rung
 RESEARCH_CUTS_10S = 4.0
 # Below each coverage window's own depiction, up to this many lower rungs the plan names (wf1_coverage.plan): a window
 # research left empty takes the next rung before the final build (19 Nov: m03 ran 34 s on the speaker once its windows'
@@ -218,6 +219,15 @@ def script(ctx, ideas_out):
             s = dict(title=idea.get("title"), hook_line=idea.get("hook"), close_line=idea.get("payoff"))
         s.update({"in": round(max(float(idea["t0"]) - 0.2, 0.0), 2), "out": round(float(idea["t1"]) + 0.5, 2)})
     t0, t1 = float(s["in"]), float(s["out"])
+    # The edges are designed, not inherited from a sentence break: a model reads whether the first line stands alone and
+    # hooks and whether the last lands the payoff, and moves either edge (past any stutter) when it does not (Raj
+    # Shamani 04, 05, 08, 15 opened mid-thought or on a stutter; 18 and 20 closed before the turn).
+    import wf1_edges
+    t0, t1, edges = wf1_edges.design(context, t0, t1, idea, llm, spend)
+    if edges.get("hook_line"):
+        s["hook_line"] = edges["hook_line"]
+    if edges.get("close_line"):
+        s["close_line"] = edges["close_line"]
     named = [r for r in s.get("named") or [] if isinstance(r, dict) and r.get("name")]
     from wf1_source_frame import episode_excerpt
     selected = earlier.get(str(s.get("callback_id")))
@@ -229,7 +239,7 @@ def script(ctx, ideas_out):
                 speaking_turns=[t for t in s.get("speaking_turns") or [] if isinstance(t, dict)],
                 claims=claims,
                 speakers=int(s.get("speakers") or idea.get("speakers") or 1), names=[r["name"] for r in named], named=named,
-                direction=f"{reg['name']}: {reg.get('look', '')} {s.get('brief') or ''}".strip(), idea=idea, spend=spend)
+                direction=f"{reg['name']}: {reg.get('look', '')} {s.get('brief') or ''}".strip(), idea=idea, edges=edges, spend=spend)
 
 
 def supply(ctx, script):
@@ -1096,6 +1106,12 @@ def motion_research(ctx, pack, shortage):
     return True
 
 
+def rejected_note(window):
+    """What the picture check rejected in this window and why, for the next search (its own words, the last two)."""
+    notes = [str(n) for n in window.get("rejected_for") or [] if str(n).strip()][-2:]
+    return (" Pictures already rejected here, so find a different one: " + " | ".join(notes)) if notes else ""
+
+
 def refill(ctx, script, pack, shortage):
     """Research missing coverage through the same engines, preserving all checked originals."""
     coverage = pack['coverage']
@@ -1254,7 +1270,7 @@ def refill(ctx, script, pack, shortage):
     if rescout:name+='-recovered-sources' if recovered_sources else '-expanded-context'
     prior = [os.path.join(ctx.supply,n,'footage.json') for n in os.listdir(ctx.supply)
              if n.startswith('footage') and os.path.isfile(os.path.join(ctx.supply,n,'footage.json'))]
-    subjects = {windows[i]['name']:windows[i]['must_show'] for i in wanted}
+    subjects = {windows[i]['name']:windows[i]['must_show'] + rejected_note(windows[i]) for i in wanted}
     fscript = dict(title=footage_title(script['title'], coverage.get('context') or '', coverage)+' — supplementary documentary coverage. Prefer original institutional or company films with visible action; avoid influencer promotions and unrelated banners.',
                    segments=[wf1_coverage.footage_segment(i, w) for i,w in enumerate(windows)],
                    named=[dict(name=n,must_show=show,video_sources=primary.get(n,[]),video_searches=list(dict.fromkeys(q for w in windows if w['name']==n for q in w.get('video_searches',[]))),**{'is':'thing'}) for n,show in subjects.items()])
@@ -1447,6 +1463,27 @@ def score(ctx, script):
     return compose(ctx, script, pack, direction_of(ctx, script, pack))
 
 
+PICTURE_LED = ("footage-cut", "archive-reel", "prints")   # styles whose look is the footage itself, full bleed or printed
+THIN_PICTURES = 2                                        # fewer than this, once research is spent, and the style is re-chosen
+SPEAKER_STYLE = "window"                                 # the style that frames what it has over the speaker himself
+
+
+def rechoose_style(script, beats, spent):
+    """A picture-led style whose pictures research could not find, once research is spent, is re-chosen: the film is
+    built in the style that carries the speaker with what it has, so no footage-cut, archive reel or prints ships with
+    no footage (Raj Shamani 09, 12, 13, 14). Returns the change, or None. Research comes first: this runs only after
+    the recovery passes and the depiction ladder."""
+    style = (script.get("style") or {}).get("id")
+    n = len(beats.get("pictures") or [])
+    if style not in PICTURE_LED or n >= THIN_PICTURES or not spent or SPEAKER_STYLE not in wf1_film.STYLES:
+        return None
+    reg = next((r for r in shell.registry()["wf1"]["styles"] if r["id"] == SPEAKER_STYLE), None)
+    if reg is None:
+        return None
+    script["style"] = reg
+    return dict(was=style, now=SPEAKER_STYLE, pictures=n)
+
+
 def compose(ctx, script, pack, d, reviewed_clauses=()):
     import wf1_coverage
     import wf1_experiment
@@ -1547,6 +1584,12 @@ def compose(ctx, script, pack, d, reviewed_clauses=()):
     else:
         knobs["coverage_final"] = True
         l1, beats = wf1_film.build(sc, pack, script["style"]["id"], knobs, read_report=read_report)
+    rechosen = rechoose_style(script, beats, knobs["coverage_final"] or research_spent(pack))
+    if rechosen:
+        ctx.log(f"{rechosen['was']} is led by pictures and research found {rechosen['pictures']} for it: the film is built "
+                f"as {rechosen['now']} instead")
+        l1, beats = wf1_film.build(sc, pack, script["style"]["id"], knobs, read_report=read_report)
+        beats["style_rechosen"] = rechosen
     early = seat_brand_words(l1)
     if early:
         beats.setdefault("taste_moved",[]).extend(early)
@@ -2155,9 +2198,11 @@ def _rebuild_holds(ctx, script, sc, rd, defer=False):
     if not measured:
         return False
     pack = wf3.load_pack(ctx)
-    if pack.get("holds_researched"):
+    passes = int(pack.get("holds_researched") or 0)
+    if passes >= HOLD_PASSES:
         return False
-    sc.setdefault("beats", {})["measured_before_research"] = measured
+    if passes == 0:
+        sc.setdefault("beats", {})["measured_before_research"] = measured
     coverage = pack.get("coverage") or {}
     if sc["beats"].get("thought_experiment"):
         from wf1_experiment import local_windows
@@ -2171,8 +2216,19 @@ def _rebuild_holds(ctx, script, sc, rd, defer=False):
     weak = [i for i in weak if i not in pack.get("settled_hold_windows", [])]
     if not weak:
         return False
-    pack["holds_researched"] = True
+    pack["holds_researched"] = passes + 1
     save_pack(ctx, pack)
+    if passes >= 1:
+        # the first research pass left these holds: their windows take the next rung of their depiction ladder (a
+        # broader subject with its own searches) before the film is delivered (Raj Shamani 01, 20: 20-32 s holds)
+        lower = [i for i in weak if int((coverage.get("windows") or [{}] * (i + 1))[i].get("rung") or 0)
+                 < len((coverage.get("windows") or [{}] * (i + 1))[i].get("depictions") or [])]
+        if lower and descend(ctx, script, wf3.load_pack(ctx), lower):
+            ctx.log(f"the film still holds {measured['longest_hold_s']} s: windows {lower} go down their depiction ladder")
+            if not defer:
+                _rescore(ctx, script, sc)
+            return True
+        return False
     ctx.log(f"the rendered film holds {measured['longest_hold_s']} s and cuts {measured['cuts_per_10s']} a 10 s: "
             f"research windows {weak} once more")
     report = dict(real_seconds=0, moving_seconds=0, required_moving_seconds=0, new_pictures=0, missing_windows=[])
@@ -2315,6 +2371,14 @@ def _rebuild_rejected(ctx, script, sc, report, defer=False):
     before = {(r.get("window"), r.get("origin") or r.get("path"), r.get("fault")) for r in previous}
     added = []
     boundary_findings = []
+    pack = wf3.load_pack(ctx) if os.path.isfile(os.path.join(ctx.supply, "pack.json")) else {}
+    windows = (pack.get("coverage") or {}).get("windows") or []
+
+    def rung_left(i):
+        return isinstance(i, int) and 0 <= i < len(windows) and int(windows[i].get("rung") or 0) < len(windows[i].get("depictions") or [])
+
+    def rung_fault(i):
+        return f"rung-{int(windows[i].get('rung') or 0) + 1}"
 
     def has(key):
         return key in before or any((a["window"], a["path"], a["fault"]) == key for a in added)
@@ -2341,6 +2405,12 @@ def _rebuild_rejected(ctx, script, sc, report, defer=False):
             step = (window, origin, "reframe")
         elif not has((window, origin, "contradiction")):
             step = (window, origin, "contradiction")
+        elif window is not None and not has((window, None, "research")):
+            # the window is searched again with the check's own account of what is wrong and what to look for, never
+            # simply handed to the speaker (Raj Shamani 02, 08, 17: rejected pictures left the speaker in their place)
+            step = (window, None, "research")
+        elif window is not None and rung_left(window) and not has((window, None, rung_fault(window))):
+            step = (window, None, rung_fault(window))
         elif window is not None and not has((window, None, "speaker")):
             step = (window, None, "speaker")
         else:
@@ -2364,6 +2434,20 @@ def _rebuild_rejected(ctx, script, sc, report, defer=False):
     if not added:
         ctx.log("composed picture check: every finding has had each repair; the film is delivered with them on record")
         return False
+    research = sorted({a["window"] for a in added if a["fault"] == "research"})
+    rungs = sorted({a["window"] for a in added if a["fault"].startswith("rung-")})
+    if research or rungs:
+        for a in added:
+            if a["fault"] == "research" and isinstance(a["window"], int) and a["window"] < len(windows) and a.get("reason"):
+                notes = windows[a["window"]].setdefault("rejected_for", [])
+                if a["reason"] not in notes:
+                    notes.append(a["reason"][:400])
+        if pack:
+            save_pack(ctx, pack)
+        if research:
+            sc["beats"].setdefault("research_windows", []).extend(research)
+        if rungs and pack:
+            descend(ctx, script, pack, rungs)
     rejected_path = os.path.join(ctx.supply, "render_rejected.json")
     history = current_rejections(ctx.supply, active_only=False)
     with open(rejected_path+".part", "w") as handle:
@@ -2373,7 +2457,8 @@ def _rebuild_rejected(ctx, script, sc, report, defer=False):
     json.dump(CONTRACT, open(os.path.join(ctx.supply,"render_rejected_contract.json"),"w"))
     ctx.log(f"composed picture check: {sum(a['fault'] == 'reframe' for a in added)} framed again, "
             f"{sum(a['fault'] == 'contradiction' for a in added)} windows given their next picture, "
-            f"{sum(a['fault'] == 'speaker' for a in added)} given to the speaker")
+            f"{len(research)} searched again with the check's reasons, {len(rungs)} down their depiction ladder, "
+            f"{sum(a['fault'] == 'speaker' for a in added)} given to the speaker with nothing left to try")
     # A contradiction that comes from a window running into the next subject's words is a timing fault: the director
     # moves that boundary. Reframes need no boundary.
     _repair_window_boundaries(ctx, boundary_findings)
@@ -2404,6 +2489,39 @@ def measure_cuts(path, ffmpeg, threshold=0.3, hold_s=None):
     return dict(cuts=len(times), cuts_per_10s=round(len(times) * 10 / max(dur, 0.01), 2),
                 longest_hold_s=round(max(b - a for a, b in zip(edges, edges[1:])), 2), seconds=round(dur, 2), threshold=threshold,
                 holds=[[round(a, 2), round(b, 2)] for a, b in zip(edges, edges[1:]) if b - a > hold_s])
+
+
+HOLD_BAR_S = 7.0      # the longest a delivered film stays on the speaker with no new picture (references: 6-7 s at most)
+
+
+def film_check(measured, pictures, style, face_holds=(), words=(), rechosen=None):
+    """The edit's own measures, for the record and the README (Raj Shamani, 9 Dec: the README called 21 films 'at or
+    over the bar' from the selection's story grade while 4 had no picture and holds ran to 32 s). Measured on the
+    delivered programme's pixels: the pictures it shows, its longest stretch with no new picture, and every stretch
+    over HOLD_BAR_S that is not a moment the plan kept on the speaker's face. ok is False when the film still holds the
+    speaker past the bar or a picture-led style shows almost no pictures; the render stage repairs both first."""
+    n = len(pictures or [])
+    longest = (measured or {}).get("longest_hold_s")
+    spans = []
+    for f in face_holds or []:
+        try:
+            spans.append((float(words[int(f["first"])]["start"]), float(words[int(f["last"])]["end"])))
+        except (IndexError, KeyError, TypeError, ValueError):
+            continue
+    lead = wf1_film.LEAD_F / F.FPS
+
+    def on_face(a, b):
+        return any(min(b, y + lead) - max(a, x + lead) >= 0.5 * (b - a) for x, y in spans)
+    over = [h for h in (measured or {}).get("holds") or [] if h[1] - h[0] > HOLD_BAR_S and not on_face(*h)]
+    problems = []
+    for a, b in over:
+        problems.append(f"the speaker holds {b - a:.1f} s with no new picture ({a:.1f}-{b:.1f} s)")
+    if style in PICTURE_LED and n < THIN_PICTURES:
+        problems.append(f"{n} pictures in {style}, a style led by pictures")
+    return dict(ok=not problems, problems=problems, pictures=n, longest_hold_s=longest, hold_bar_s=HOLD_BAR_S,
+                **({} if measured else {"note": "the delivered programme could not be measured"}),
+                holds_over_bar=[[round(a, 2), round(b, 2)] for a, b in over], face_holds=len(spans),
+                **({"style_rechosen": rechosen} if rechosen else {}))
 
 
 def check(ctx, rd, sc):
@@ -2450,7 +2568,13 @@ def check(ctx, rd, sc):
     film = rd.get("film")
     if film and os.path.isfile(film):
         r["checks"]["podcast"]["measured"] = rd.get("measured_cuts") or measure_cuts(film, PX.FF)
-    r["checks"]["ok"] = bool(r["checks"].get("ok") and not (b.get("rendered_check") or {}).get("rejected"))
+    faces = []
+    if os.path.isfile(os.path.join(ctx.supply, "pack.json")):
+        faces = ((wf3.load_pack(ctx).get("coverage") or {}).get("face_holds") or [])
+    r["checks"]["film"] = film_check(r["checks"]["podcast"].get("measured"), pics, b.get("style"),
+                                     faces, (b.get("coverage") or {}).get("words") or [], b.get("style_rechosen"))
+    r["checks"]["ok"] = bool(r["checks"].get("ok") and not (b.get("rendered_check") or {}).get("rejected")
+                             and r["checks"]["film"]["ok"])
     audit=(ctx.args or {}).get('audit_out')
     if audit:retain_audit(ctx,audit)
     return r
