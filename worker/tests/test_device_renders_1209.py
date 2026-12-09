@@ -308,3 +308,20 @@ def test_a_devices_own_word_is_read_once_landed_and_mended_by_its_ink(tmp_path):
     assert rep["repair"] == {"set": {"ink": V.DARK_INK}}                    # mended, not kept as it was
     asks, applied = V.apply_repairs([{"dev": "verb", "id": "dr2", "at": 10, "args": {"t": "RAJ"}}], got["repairs"])
     assert asks[0]["args"]["ink"] == V.DARK_INK and not applied[0].get("kept")
+
+
+@pytest.mark.skipif(not HB, reason="uharfbuzz is not installed")
+def test_a_two_frame_hit_of_a_word_is_not_read_as_a_line(tmp_path):
+    import numpy as np
+    from scene.palette import verify as V
+    frames = [np.full((480, 270, 3), 30 + (i % 2), np.uint8) for i in range(60)]
+    frames[12][:] = 250; frames[13][:] = 250                  # the verb's hit: the word grown into a white block
+    film = _film(str(tmp_path / "h.mp4"), frames)
+    l1 = scene(dur=60)
+    l1["frame"] = [270, 480]
+    l1["items"] += [{"id": "dr2.v0h", "k": "word", "f": [12, 14], "t": "RAJ", "v": "cap", "x": 0.3, "y": 0.5, "ink": "#FFFFFF",
+                     "role": "big", "on": 12, "z": 8},
+                    {"id": "dr2.v0", "k": "word", "f": [14, 60], "t": "RAJ", "v": "cap", "x": 0.3, "y": 0.5, "ink": "#F2C14E",
+                     "role": "big", "on": 14, "z": 8}]
+    got = V.verify(film, l1, [{"id": "dr2", "dev": "verb", "done": True, "landed": "verb", "f": [12, 14]}])
+    assert not [x for x in got["failures"] if x["check"] == "contrast"], got["failures"]

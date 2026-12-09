@@ -305,6 +305,8 @@ def verify(film, l1, log):
             continue
         lo, hi = int(it["f"][0]), int(it["f"][1])
         on = max(lo, int(it.get("on", lo)))
+        if hi - on < SETTLE_F:
+            continue                    # a stage of its performance (a 2-frame hit, a flash of the word), not a line to read
         f = min(max(on + SETTLE_F, (on + hi) // 2), hi - 1)
         if 0 <= f < n:
             settled[it["id"]] = f
@@ -369,7 +371,7 @@ def verify(film, l1, log):
                     continue
                 boxes.append((it, box))
                 mine = owner(it["id"], asks) == r["id"]
-                if mine and settled.get(it["id"], f) != f:
+                if mine and settled.get(it["id"]) != f:
                     continue                    # its own words are read where they have landed, never mid-entrance
                 got = word_contrast(imgs[f], box, it.get("ink"), ground_too=True)
                 if got is None:
