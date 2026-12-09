@@ -190,7 +190,12 @@ def y_table(ev=None, contrast=None):
             y = _soft_shoulder(y) if ev > 0 else y
         else:
             y = xc
-        if abs(c - 1.0) > 1e-9:
+        if c < 1.0 - 1e-9:
+            # #2745: a flatter window kept its black and white (the pivot
+            # form put black at 0.46(1 - c): contrast 0.9 lifted it 10 Y)
+            y = min(max(y, 0.0), 1.0)
+            y = y + (c - 1.0) * (y - 0.46) * 4.0 * y * (1.0 - y)
+        elif abs(c - 1.0) > 1e-9:
             y = 0.46 + (y - 0.46) * c
         y = min(max(y, 0.0), 1.0)
         out.append(int(round(16 + 219 * y)))

@@ -246,8 +246,34 @@ def set_grade_window(ctx, start=None, end=None, saturation=None, ev=None,
     gone = _unavailable("grade_window")
     if gone:
         return gone
-    return _commit(ctx, [_upsert(item)], f"grade window {item['id']} "
-                   f"{s:g}-{e:g}s") + c_note
+    out = _commit(ctx, [_upsert(item)], f"grade window {item['id']} "
+                  f"{s:g}-{e:g}s") + c_note
+    if ev or (contrast not in (None, 1.0)):
+        lv = _levelled_under(edl, s, e, item["id"])
+        if lv:
+            # #2745 (q1208 req3): manual lifts gwb1-4 landed on spans the
+            # leveller had already brought to the hero's light, and doubled
+            # it. Say what is under this window so the move is meant.
+            out += ("\nUnder this window the angle levelling already puts "
+                    "the picture at the hero's light (" + ", ".join(lv) +
+                    "); this ev/contrast applies on top of that level. "
+                    "To re-level instead, run match_grade(to='angles') "
+                    "again (it re-measures every angle).")
+    return out
+
+
+def _levelled_under(edl, s, e, own_id):
+    """Ids of the angle-levelling windows that overlap [s, e)."""
+    out = []
+    for it in edl.get("fx") or []:
+        if not isinstance(it, dict) or it.get("type") != "grade_window":
+            continue
+        iid = str(it.get("id", ""))
+        if iid == own_id or not iid.startswith("gwa"):
+            continue
+        if float(it.get("start", 0)) < e and float(it.get("end", 0)) > s:
+            out.append(iid)
+    return out[:8]
 
 
 # #2177 (p6576): temperature -1.2/-2/-4 and a split_tone shape were refused
@@ -784,10 +810,20 @@ def level_angles(ctx, hero_t=None, start=None, end=None, strength=1.0,
     for r in range(len(runs) - 1):
         a = times[runs[r][2]] - 0.5 * step
         b = times[runs[r + 1][1]] + 0.5 * step
-        t, hard = AL.refine_edge(proxy, max(lo, a), min(hi, b), chain or None)
-        edges.append((t, hard))
+        t, hard, span = AL.refine_transition(proxy, max(lo, a), min(hi, b),
+                                             chain or None)
+        edges.append((t, hard, span))
     fps = _fps(ctx)
-    ramp_f = max(1, int(round(AL.SOFT_RAMP_S * fps)))
+
+    def soft_span(edge):
+        # (first, last) of the dissolve, read off the native frames; one
+        # too gradual to locate gets the old 1 s, centred on the edge
+        t_, _h, (a_, b_) = edge
+        if b_ - a_ < 1.0 / fps:
+            half = 0.5 * AL.SOFT_RAMP_S
+            a_, b_ = t_ - half, t_ + half
+        n_ = max(1, min(48, int(round((b_ - a_) * fps))))
+        return a_, a_ + n_ / fps, n_
     # fit one LUT per look that is off the hero
     luts, lines = {}, []
     names = {k: chr(ord("A") + n) for n, k in enumerate(
@@ -849,10 +885,26 @@ def level_angles(ctx, hero_t=None, start=None, end=None, strength=1.0,
     for r, (k, i, j) in enumerate(runs):
         if k not in luts:
             continue
-        a = lo if r == 0 else edges[r - 1][0]
-        b = hi if r == len(runs) - 1 else edges[r][0]
         soft_in = r > 0 and not edges[r - 1][1]
         soft_out = r < len(runs) - 1 and not edges[r][1]
+        rin = rout = 0
+        # a hard cut: the window starts ON the cut frame. A dissolve: the
+        # window covers it and its ramp runs across it, so the level
+        # follows the mix instead of arriving after it (q1208 req3 flashes)
+        if r == 0:
+            a = lo
+        elif soft_in:
+            a, _b, rin = soft_span(edges[r - 1])
+            a = max(lo, a)
+        else:
+            a = edges[r - 1][0]
+        if r == len(runs) - 1:
+            b = hi
+        elif soft_out:
+            _a, b, rout = soft_span(edges[r])
+            b = min(hi, b)
+        else:
+            b = edges[r][0]
         pieces = tl.span_to_out(a, b)
         for pi, (pa, pb) in enumerate(pieces):
             pa, pb = max(pa, s), min(pb, e)
@@ -870,9 +922,9 @@ def level_angles(ctx, hero_t=None, start=None, end=None, strength=1.0,
                             "origin": "match"},
                     "device": "grade_shot_match"}
             if soft_in and pi == 0:
-                item["ramp_in_f"] = ramp_f
+                item["ramp_in_f"] = rin
             if soft_out and pi == len(pieces) - 1:
-                item["ramp_out_f"] = ramp_f
+                item["ramp_out_f"] = rout
             ops.append(_upsert(item))
             wins.append(f"{gid} {names[k]} {pa:.2f}-{pb:.2f}s")
     hero_s = len(hero_idx) * step

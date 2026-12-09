@@ -1629,7 +1629,7 @@ class GradeCustom(BaseModel):
     grade (captions/graphics are never graded). All optional; a value of
     None means 'leave that axis alone', so a custom grade that only warms
     the image says only that."""
-    exposure: Optional[float] = None       # -1..1 (maps to eq brightness)
+    exposure: Optional[float] = None       # -1..1 stops, as light (+gain)
     contrast: Optional[float] = None       # 0.5..1.6 (1.0 neutral)
     saturation: Optional[float] = None     # 0..2   (1.0 neutral)
     temperature: Optional[float] = None    # -1 (cool) .. 1 (warm)
@@ -1639,7 +1639,7 @@ class GradeCustom(BaseModel):
     warmth: Optional[float] = None
     # Exposure as light (renderer.gain_curves): -1 .. 1 stops, multiplied in
     # linear light, black kept black, highlights rolled off. exposure above
-    # is an eq brightness offset that lifts black.
+    # renders the same way (#2745: as an offset it lifted black).
     gain: Optional[float] = None
     # Round 82: "more light and remove shadows" is how a real user asked for
     # a lift — the agent translated it to shadows=0.35 and the tool rejected

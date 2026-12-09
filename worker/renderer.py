@@ -540,7 +540,7 @@ def gain_curves(gain):
     texture and the grain flattened: frame-to-frame noise 3.5 against the
     source's 5.4) and lowered the contrast it had raised."""
     try:
-        g = max(-1.0, min(1.0, float(gain or 0.0)))
+        g = max(-2.0, min(2.0, float(gain or 0.0)))
     except (TypeError, ValueError):
         return ""
     if abs(g) < 1e-3:
@@ -568,6 +568,27 @@ def gain_curves(gain):
     return "curves=master='" + " ".join(pts) + "'"
 
 
+def anchored_contrast_curves(c):
+    """A master curve that changes contrast by ``c`` about mid grey (0.46)
+    while black and white stay put: y = x + (c - 1)(x - .46)·4x(1 - x).
+    Monotone for 0.5 <= c <= 1. '' when neutral."""
+    try:
+        c = max(0.5, min(1.0, float(c)))
+    except (TypeError, ValueError):
+        return ""
+    if abs(c - 1.0) < 1e-4:
+        return ""
+    pts, last = [], -1.0
+    for i in range(17):
+        x = i / 16.0
+        y = x + (c - 1.0) * (x - 0.46) * 4.0 * x * (1.0 - x)
+        y = min(1.0, max(0.0, y))
+        y = max(y, last + 1e-3) if 0 < i < 16 else y
+        last = y
+        pts.append(f"{x:.4f}/{y:.4f}")
+    return "curves=master='" + " ".join(pts) + "'"
+
+
 def grade_custom_chain(gc):
     """The grade_custom filter chain, as build_filtergraph emits it — shared
     with the agent's grade contact strip (round 91), which must show EXACTLY
@@ -580,10 +601,26 @@ def grade_custom_chain(gc):
     across ffmpeg majors; colorbalance does not).
     """
     eq_bits = []
-    if gc.get("exposure") is not None:
-        eq_bits.append(f"brightness={0.35 * float(gc['exposure']):.3f}")
+    # #2745 (p6665 q1208 req1, p5873 v2c): exposure was eq brightness, an
+    # offset that lifted black with everything else; the recital's black
+    # ending sat at Y 53 and every shadow went milky. Exposure is light
+    # now (gain_curves: black stays black, whites roll off), added to gain.
+    stops = 0.0
+    for ax in ("exposure", "gain"):
+        try:
+            stops += float(gc.get(ax) or 0.0)
+        except (TypeError, ValueError):
+            pass
+    flat = None
     if gc.get("contrast") is not None:
-        eq_bits.append(f"contrast={float(gc['contrast']):.3f}")
+        c = float(gc["contrast"])
+        if c < 1.0 - 1e-4:
+            # eq contrast pivots at mid grey, so a flatter picture lifted
+            # black (0.92 put black at Y 10): flatten on a curve whose ends
+            # stay where they are.
+            flat = anchored_contrast_curves(c)
+        else:
+            eq_bits.append(f"contrast={c:.3f}")
     if gc.get("saturation") is not None:
         eq_bits.append(f"saturation={float(gc['saturation']):.3f}")
     cb_bits = []
@@ -606,7 +643,9 @@ def grade_custom_chain(gc):
     warm = warmth_curves(gc.get("warmth"))
     if warm:
         chain.append(warm)
-    lift = gain_curves(gc.get("gain"))
+    if flat:
+        chain.append(flat)
+    lift = gain_curves(stops)
     if lift:
         chain.append(lift)
     # shadows/highlights are TONAL-REGION controls, so they are a master
@@ -618,7 +657,9 @@ def grade_custom_chain(gc):
     sh = float(gc.get("shadows") or 0.0)
     hl = float(gc.get("highlights") or 0.0)
     if abs(sh) > 1e-4 or abs(hl) > 1e-4:
-        y0 = min(max(0.12 * sh, 0.0), 0.35)
+        # black stays black (#2745: y0 = 0.12 * shadows lifted the black
+        # floor of every frame; "lift the shadows" means the darks, not it)
+        y0 = 0.0
         y1 = min(max(0.25 + 0.14 * sh, 0.02), 0.48)
         y2 = min(max(0.75 + 0.14 * hl, 0.52), 0.98)
         y3 = min(1.0, max(1.0 + 0.10 * hl, y2 + 0.01))
