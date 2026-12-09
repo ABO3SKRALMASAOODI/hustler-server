@@ -47,48 +47,124 @@ def proof_bounds(card, frame, width, height):
     return project(card["proof_line"]) if card.get("proof_line") and page[3] - page[1] > .74 else page
 
 
-def speaker_seats(scene, metadata):
-    """Keep the active tracked face inside the final animated crop, including device moves."""
+FOLLOW_S = 0.35            # the head the crop follows is the track averaged this far either side (detector jitter, not motion)
+
+
+def smooth_track(track, half_s=FOLLOW_S):
+    """The tracked head boxes [[t, x0, y0, x1, y1]] averaged over a window of +-half_s seconds: a camera operator
+    follows the head's motion, not the face detector's frame-to-frame jitter (a 0.01 wobble of a 1920 source is
+    34 output pixels at a portrait crop's scale)."""
+    rows = [list(map(float, r[:5])) for r in track or [] if len(r) >= 5]
+    if len(rows) < 3:
+        return rows
+    out = []
+    for t, *_ in rows:
+        near = [r for r in rows if abs(r[0] - t) <= half_s]
+        out.append([t] + [sum(r[k] for r in near) / len(near) for k in range(1, 5)])
+    return out
+
+
+def _track_at(track, times, t):
     from bisect import bisect_left
+    j = min(bisect_left(times, t), len(track) - 1)
+    prev = max(0, j - 1)
+    u = min(1, max(0, (t - times[prev]) / max(1e-6, times[j] - times[prev])))
+    return [v + (w - v) * u for v, w in zip(track[prev][1:], track[j][1:])]
+
+
+def clear_of_marks(cam, crop, head, marks, pad=0.006):
+    """Move, else tighten, a crop so it shows none of the source's own marks (a corner bug, a sponsor's mark, a burned-in
+    lower third: boxes [x0, y0, x1, y1] in picture fractions, measured on the take), keeping the head (x0, y0, x1, y1)
+    inside. A sideways move is tried first, the smaller one that keeps the head; else the crop's edge is drawn in above
+    (or below) the mark, as tight as the pixels allow. Returns the crop."""
+    l, top, right, bot = crop
+    hx0, hy0, hx1, hy1 = head
+    for _ in range(4):
+        hit = [m for m in marks if m[0] < right and l < m[2] and m[1] < bot and top < m[3]]
+        if not hit:
+            break
+        ax0, ay0, ax1, ay1 = hit[0]
+        w = right - l
+        moves = []
+        to_right = ax1 + pad                            # the crop's left edge just past the mark
+        if to_right + w <= 1.0 and to_right <= hx0 and hx1 <= to_right + w:
+            moves.append(to_right - l)
+        to_left = ax0 - pad                             # or its right edge just before it
+        if to_left - w >= 0.0 and to_left - w <= hx0 and hx1 <= to_left:
+            moves.append(to_left - right)
+        others = [m for m in marks if m is not hit[0]]
+        moves = sorted(moves, key=lambda dx: (any(m[0] < right + dx and l + dx < m[2] and m[1] < bot and top < m[3]
+                                                  for m in others), abs(dx)))
+        if moves:
+            l, right = l + moves[0], right + moves[0]
+            continue
+        # no sideways room: draw the crop's edge nearest the mark in past it, on the head, as tight as the pixels allow
+        below = (ay0 + ay1) / 2 >= (top + bot) / 2
+        h = max((ay0 - pad - top) if below else (bot - ay1 - pad), 1e-3)
+        w2 = max(h * cam.aspect * cam.ph / cam.pw, cam.w_min)
+        if w2 >= w - 1e-6:
+            break                                       # nothing tighter is possible: the mark stays (never the head)
+        h2 = cam.h_of(w2)
+        l, top, right, bot = cam.rect((hx0 + hx1) / 2, top + h2 / 2 if below else bot - h2 / 2, w2)
+    return [l, top, right, bot]
+
+
+def speaker_seats(scene, metadata):
+    """Keep the active tracked face inside the final animated crop, including device moves.
+
+    A take's crop follows the head: the driver framed it on the take's reference face, and every frame the crop moves
+    by how far the (smoothed) tracked head has moved from that reference, so the speaker fills the portrait frame
+    while he leans and turns (coherence round 4: a moving head was shown as a 16:9 window on dark for 19 s). The crop
+    stays clear of the source's own marks (meta "marks": its corner bugs and burned-in labels). A card showing a take
+    (a fitted source frame) keeps its own crop, but its face is still a seat the captions keep off."""
     seats = {}
     width, height = scene["frame"]
     for shot in scene["items"]:
         meta = metadata.get(shot.get("pic"))
         panel = shot.get("speaker_panel")
-        if (shot["k"] != "shot" and not panel) or not meta or not meta.get("faces"):
+        framed = shot["k"] == "card" and shot.get("source_frame") and not panel
+        if (shot["k"] != "shot" and not panel and not framed) or not meta or not meta.get("faces"):
             continue
         lo, hi = shot["f"]
-        w, h = (shot["w"], shot["h"]) if panel else (1., 1.)
+        if hi <= lo:
+            continue
+        w, h = (shot["w"], shot["h"]) if (panel or framed) else (1., 1.)
         cam = Cam(meta["pw"], meta["ph"], width*w/(height*h), width*w, meta.get("max_up", 3))
-        track = meta.get("track") or []
+        track = smooth_track(meta.get("track") or [])
         times = [row[0] for row in track]
         fx, fy, fw, fh = max(meta["faces"], key=lambda r:r[2]*r[3])[:4]
+        marks = [list(map(float, m[:4])) for m in meta.get("marks") or [] if len(m) >= 4]
         crops = []
         for f in range(lo, hi):
             if track:
                 a, b = shot.get("src", [lo/scene["fps"], hi/scene["fps"]])
                 t = a + (b-a)*(f-lo)/(hi-lo)
-                j = min(bisect_left(times,t),len(track)-1)
-                prev = max(0,j-1)
-                u = min(1,max(0,(t-times[prev])/max(1e-6,times[j]-times[prev])))
-                x,y,r,bottom = [v+(w-v)*u for v,w in zip(track[prev][1:],track[j][1:])]
+                x,y,r,bottom = _track_at(track, times, t)
             else:
                 x,y,r,bottom = fx,fy,fx+fw,fy+fh
             crop = shot.get("crop") or [0,0,1,1]
             l,top,right,bot = crop[f-lo] if isinstance(crop[0],list) else crop
-            # Anchor even when a palette pan has already taken the head's centre outside the crop.
-            cx,cy = (x+r)/2,(y+bottom)/2
-            if not (l<cx<right and top<cy<bot):
-                l,top,right,bot = cam.rect(cx,cy,right-l)
-            l,top,right,bot = cam.keep_whole([l,top,right,bot],[(x,y,r-x,bottom-y)])
+            if not framed:
+                cx,cy = (x+r)/2,(y+bottom)/2
+                if track and shot["k"] == "shot" and shot.get("crop"):
+                    # follow: the framing keeps the head where the driver set it on the reference face
+                    dx, dy = cx - (fx + fw/2), cy - (fy + fh/2)
+                    l,top,right,bot = cam.rect((l+right)/2 + dx, (top+bot)/2 + dy, right-l)
+                # Anchor even when a palette pan has already taken the head's centre outside the crop.
+                if not (l<cx<right and top<cy<bot):
+                    l,top,right,bot = cam.rect(cx,cy,right-l)
+                l,top,right,bot = cam.keep_whole([l,top,right,bot],[(x,y,r-x,bottom-y)])
+                if marks:
+                    l,top,right,bot = clear_of_marks(cam, [l,top,right,bot], (x,y,r,bottom), marks)
             crops.append([l,top,right,bot])
             face = [(x-l)/(right-l),(y-top)/(bot-top),(r-l)/(right-l),(bottom-top)/(bot-top)]
-            if panel:
+            if panel or framed:
                 scale = A(shot.get("s",1),f,lo)
-                cx, cy = A(shot["x"],f,lo), A(shot["y"],f,lo)
+                cx, cy = A(shot.get("x",.5),f,lo), A(shot.get("y",.5),f,lo)
                 face = [cy+(q-.5)*h*scale if i%2 else cx+(q-.5)*w*scale for i,q in enumerate(face)]
             seats[f] = face
-        shot["crop"] = crops
+        if not framed:
+            shot["crop"] = crops
     return seats
 
 
@@ -176,15 +252,21 @@ def resolve(scene, speaker_layout=None):
     overflow = set()
     active = defaultdict(list)
     document_baselines = {}
+    seated = speaker_layout or {}
     for layer in scene["items"]:
         if layer.get("source_ink") or layer.get("proof_line") or layer.get("source_frame"):
             lo, hi = layer["f"]
+            # A fitted card of the speaker's own take is his picture, not a page: its face is the seat the words keep
+            # off (speaker_seats), and the rest of the picture may carry them (round 4: the whole card was taken, so
+            # the caption landed on his mouth wherever the layout found room).
+            on_face = (layer.get("k") == "card" and layer.get("source_frame") and not layer.get("proof_line")
+                       and (seated.get(layer.get("pic")) or {}).get("faces"))
             for f in range(lo, hi):
                 if A(layer.get("op", 1), f, lo) > .01:
                     occupied[f].extend(layer.get("source_ink", []))
                     if "caption_baseline" in layer:
                         document_baselines[f] = layer["caption_baseline"]
-                    if layer.get("proof_line") or layer.get("source_frame"):
+                    if (layer.get("proof_line") or layer.get("source_frame")) and not (on_face and f in faces):
                         occupied[f].append(proof_bounds(layer, f, width, height))
     fixed = {f: list(boxes) for f,boxes in occupied.items()}
     # Choose the reading baseline for the continuous interview picture. Word
