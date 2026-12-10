@@ -113,6 +113,40 @@ def _iou(a, b):
     return inter / union
 
 
+def _distinct_glyphs(candidates, iou=0.72, cell=16):
+    """The candidate boxes, in order, minus each one that overlaps a box
+    already kept by more than ``iou``.
+
+    Kept boxes are filed by grid cell. A box can only match a kept box it
+    overlaps, and two overlapping boxes share a cell, so each candidate meets
+    its neighbours instead of every glyph kept so far: a text-dense frame
+    compared 1.3 million pairs (ticket #555). The boxes kept are exactly the
+    ones the all-pairs scan kept."""
+    chars, grid = [], {}
+
+    def cells(b):
+        for cx in range(b[0] // cell, (b[2] - 1) // cell + 1):
+            for cy in range(b[1] // cell, (b[3] - 1) // cell + 1):
+                yield cx, cy
+    for box in candidates:
+        seen, clash = set(), False
+        for key in cells(box):
+            for j in grid.get(key, ()):
+                if j not in seen:
+                    seen.add(j)
+                    if _iou(box, chars[j]) > iou:
+                        clash = True
+                        break
+            if clash:
+                break
+        if clash:
+            continue
+        for key in cells(box):
+            grid.setdefault(key, []).append(len(chars))
+        chars.append(box)
+    return chars
+
+
 def _text_regions(cv2, gray):
     """Broad text-line boxes from MSER character components.
 
@@ -130,7 +164,7 @@ def _text_regions(cv2, gray):
         regions, boxes = mser.detectRegions(gray)
     except Exception:
         return []
-    chars = []
+    candidates = []
     for pts, raw in zip(regions, boxes):
         x, y, bw, bh = (int(v) for v in raw)
         if not (max(4, int(h * 0.012)) <= bh <= int(h * 0.11)):
@@ -142,11 +176,9 @@ def _text_regions(cv2, gray):
             continue
         if len(pts) / max(1.0, bw * bh) < 0.12:
             continue
-        box = (x, y, x + bw, y + bh)
-        # MSER returns nested regions for the same glyph. Keep one.
-        if any(_iou(box, old) > 0.72 for old in chars):
-            continue
-        chars.append(box)
+        candidates.append((x, y, x + bw, y + bh))
+    # MSER returns nested regions for the same glyph. Keep one.
+    chars = _distinct_glyphs(candidates)
     chars.sort(key=lambda b: ((b[1] + b[3]) / 2.0, b[0]))
     lines = []
     for box in chars:
