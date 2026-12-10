@@ -275,9 +275,10 @@ def test_an_empty_enum_reads_as_its_default():
     out = motion_templates.check_params(
         "word_slam", {"text": "TWO AGAINST / *10,000*", "tier": ""})
     assert out["tier"] == "display"
-    with pytest.raises(ValueError, match="tier must be one of"):
-        motion_templates.check_params("word_slam",
-                                      {"text": "X", "tier": "kicker"})
+    # an off-list tier draws the default instead of refusing (#2623)
+    assert motion_templates.check_params(
+        "word_slam", {"text": "X", "tier": "kicker"})["tier"] in \
+        motion_templates.spec("word_slam")["params"]["tier"]["values"]
 
 
 # ── stock picks keep the thumbnail evidence across MCP calls ────────────

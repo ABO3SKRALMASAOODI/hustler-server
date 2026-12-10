@@ -103,8 +103,30 @@ def test_lenient_normalize_drops_unknown_and_clamps_but_strict_check_explains():
     # strict passes too: a parameter the template lacks draws nothing
     assert "bogus" not in motion_templates.check_params(
         "hook_title", {"text": "x", "bogus": 1})
-    with pytest.raises(ValueError, match="must be one of"):
-        motion_templates.check_params("hook_title", {"text": "x", "treatment": "sparkle"})
+    # an off-list value draws the template's own default and says so (#2623)
+    notes = []
+    out = motion_templates.check_params(
+        "hook_title", {"text": "x", "treatment": "sparkle"}, notes=notes)
+    spec = motion_templates.spec("hook_title")["params"]["treatment"]
+    assert out["treatment"] == spec["default"] and "sparkle" in notes[0]
+
+
+def test_hook_title_font_outside_the_list_resolves_and_applies():
+    # #2623: user 3760's request ended short after add_motion_graphic was
+    # refused six times on hook_title.font; the write now applies.
+    def font(v):
+        notes = []
+        got = motion_templates.check_params(
+            "hook_title", {"text": "x", "font": v}, notes=notes)["font"]
+        return got, notes
+    assert font("Anton") == ("Anton", [])
+    assert font("anton")[0] == "Anton"
+    assert font("bebas-neue")[0] == "Bebas Neue"
+    assert font("Inter")[0] == "Inter Display"
+    assert font("Montserrat ExtraBold")[0] == "Montserrat"
+    assert font("Poppins Black")[0] == "Poppins"
+    got, notes = font("Space Grotesk")
+    assert got == "Inter Display" and "Space Grotesk" in notes[0]
 
 
 def test_every_template_spec_parses_and_internal_ones_are_hidden():

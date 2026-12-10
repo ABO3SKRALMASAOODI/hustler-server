@@ -3031,10 +3031,14 @@ def add_motion_graphic(ctx, template, start, end=None, params=None, html=None,
         except ValueError:
             return "REJECTED: params must be a JSON object."
     params, allow_face_overlap = _hoist_face_flag(spec, params, allow_face_overlap)
+    resolved = []
     try:
-        motion_templates.check_params(template, params or {}, html=html)
+        motion_templates.check_params(template, params or {}, html=html,
+                                      notes=resolved)
     except ValueError as e:
         return f"REJECTED: {e}"
+    for note in resolved:
+        at.call_note(ctx, note)
     edl = json.loads(json.dumps(ctx.latest_edl()["json"]))
     # one type system: an accent (ink, font role) the editor did not pass
     # comes from the short's Look, never from the template's own default
@@ -3238,10 +3242,15 @@ def set_motion_graphic(ctx, id, start=None, end=None, params=None, html=None,
     merged.update(params or {})
     if html is not None:
         hit["html"] = html
+    resolved = []
     try:
-        hit["params"] = motion_templates.check_params(hit["template"], merged, html=hit.get("html"))
+        hit["params"] = motion_templates.check_params(hit["template"], merged,
+                                                      html=hit.get("html"),
+                                                      notes=resolved)
     except ValueError as e:
         return f"REJECTED: {e}"
+    for note in resolved:
+        _at().call_note(ctx, note)
     wrong_way = _size_direction_refusal(hit, json.loads(old_shape)[3] or {}, purpose)
     if wrong_way:
         return wrong_way
