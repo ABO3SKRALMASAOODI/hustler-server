@@ -312,3 +312,29 @@ def test_json_block_repairs_a_quote_the_model_left_unescaped():
     assert got["references"][0]["sources"][0]["url"] == "https://x.example/a"
     with pytest.raises(ValueError):
         llm.json_block('{"placements":[{"id":0,"ok":true},{"id":1,"ok"')
+
+
+def test_a_footage_pass_that_runs_out_of_time_is_logged_and_the_film_carries_on(tmp_path, monkeypatch):
+    """Round 5 (9 Dec): a top-up ran silent for two hours and its output was lost with the timeout, and the timeout
+    stopped the whole run. The engine's words now go to engine.log as it runs; a pass out of time is logged and the
+    film carries on with what it has."""
+    import subprocess
+    import types
+    import chain
+    import warm_film_tools
+    monkeypatch.setattr(warm_film_tools, "enabled", False)
+
+    def run(cmd, **kw):
+        kw["stdout"].write("opening source 7 of 16\n")
+        kw["stdout"].flush()
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
+    monkeypatch.setattr(chain.subprocess, "run", run)
+    monkeypatch.setenv("OPENAI_API_KEY", "x")
+    monkeypatch.setenv("CODEX_PROXY_LOCAL", "1")
+    for d in ("run", "sup", "tmp"):
+        (tmp_path / d).mkdir()
+    logs = []
+    ctx = types.SimpleNamespace(supply=str(tmp_path / "sup"), run_dir=str(tmp_path / "run"), tmp=str(tmp_path / "tmp"), workflow="wf3",
+                                run_id="r", log=logs.append, log_raw=logs.append)
+    assert chain.footage(ctx, dict(script={}), out_name="footage2") is None
+    assert any("carries on" in m and "opening source 7 of 16" in m for m in logs)

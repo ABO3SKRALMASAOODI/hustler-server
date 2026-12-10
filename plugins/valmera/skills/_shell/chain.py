@@ -390,12 +390,26 @@ def footage(ctx, script, durs=None, W=1080, H=1920, anchors=None, preserve_sourc
             r = warm_film_tools.call("footage", cmd[3:], worker=brand.worker_dir(), env=env, timeout=timeout,
                                      log=os.path.join(ctx.run_dir, "log.txt"))
         else:
-            r = subprocess.run(cmd, cwd=brand.worker_dir(), env=env, capture_output=True, text=True, timeout=3600)
+            # The engine's own words go to a file as it runs, so a pass that runs out of time still says where it was
+            # (round 5, 9 Dec: a top-up ran silent for two hours and its output was lost with the timeout).
+            timeout = int(env.get("CODEX_PROXY_FOOTAGE_TIMEOUT_SECONDS", 10800)) if env.get("CODEX_PROXY_LOCAL") == "1" else 3600
+            engine_log = os.path.join(out, "engine.log")
+            os.makedirs(out, exist_ok=True)
+            with open(engine_log, "w") as lf:
+                r = subprocess.run(cmd, cwd=brand.worker_dir(), env=env, stdout=lf, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+            with open(engine_log, errors="replace") as lf:
+                r.stdout, r.stderr = lf.read(), ""
         ctx.log_raw(r.stdout[-4000:] + r.stderr[-2000:])
     except subprocess.SubprocessError as e:
-        if not optional and os.environ.get('CODEX_PROXY_LOCAL')=='1':
-            raise RuntimeError('footage acquisition interrupted; preserve its originals and inspect the failure before resuming') from e
-        ctx.log(f"footage skipped: {str(e)[:300]}")
+        # The pass ran out of time: what it says is logged and the film carries on with the pictures it already has
+        # (the next top-up, the photographs, the cutter's ladder), never a stopped run.
+        tail = ""
+        try:
+            with open(os.path.join(out, "engine.log"), errors="replace") as lf:
+                tail = lf.read()[-1500:]
+        except OSError:
+            pass
+        ctx.log(f"footage pass did not finish ({str(e)[:200]}); the film carries on without it. Its last words: {tail}")
         return None
     if r.returncode != 0 or not os.path.exists(rec):
         if not optional and os.environ.get('CODEX_PROXY_LOCAL')=='1':
