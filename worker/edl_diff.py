@@ -460,6 +460,32 @@ def _verify_plan(prev, new, max_tiles):
                        f'a deliberate {it.get("kind") or "stylize"} effect '
                        "is visibly applied to the picture"))
 
+    # junctions (p6737, #2908): a transition lasts a few frames and the
+    # overview sheet almost never lands inside one, so an editor asked to
+    # "improve the transitions" could not see any of its own changes and
+    # cycled styles on the same cuts for 42 renders. Each changed junction
+    # gets a tile ON its cut, the middle of the transition, with what that
+    # frame must show.
+    def junctions(e):
+        return {(round(float(j.get("at") or 0.0), 2)): j
+                for j in (e.get("fx") or [])
+                if isinstance(j, dict) and j.get("type") == "junction"
+                and j.get("at") is not None}
+    p, n = junctions(prev), junctions(new)
+    for t, it in n.items():
+        if t in p and _canon(p[t]) == _canon(it):
+            continue
+        style = str(it.get("style") or "transition").replace("_", " ")
+        d = float(it.get("duration_s") or 0.4)
+        claims.append((at(t), f"the middle of the {style} transition "
+                       f"({d:g} s) at the cut {t:g} s: the frame is visibly "
+                       f"between the two shots, the {style} drawn (not a "
+                       "clean frame of either shot)"))
+    for t, it in p.items():
+        if t not in n:
+            claims.append((at(t), f"a hard cut at {t:g} s: a clean frame "
+                           "of one shot, no transition drawn"))
+
     # windowed custom filter chains (round 96) — the agent WROTE this chain,
     # so a parse that succeeded proves nothing about the look: the claim is
     # that the described effect is actually visible there.
