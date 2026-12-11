@@ -64,7 +64,6 @@ from video_services import held_request as _held_request
 from video_services import upload_handoff
 from video_services import chat_display
 from video_services.render_export import (
-    deterministic_final_failure as _deterministic_final_failure,
     export_edl_error as _service_export_edl_error,
 )
 
@@ -8256,32 +8255,13 @@ def _request_final(cur, user_id, project_id, version, render_group=None,
             origin="server")
         return jsonify({"error": "A final render is already in progress",
                         "code": "already_running"}), 409
-    # A final renders an immutable EDL. Re-enqueueing the exact version
-    # after a deterministic safety failure (black frames, invalid timing,
-    # impossible duration) cannot improve it; it only repeats a long
-    # encode and teaches the user to hammer Download. Require a new edit.
-    cur.execute("""SELECT id, error, result FROM video_jobs
-                   WHERE project_id = %s AND type = 'final'
-                     AND state = 'failed'
-                     AND CASE WHEN payload->>'edl_version' ~ '^[0-9]+$'
-                              THEN (payload->>'edl_version')::int
-                              ELSE -1 END = %s
-                   ORDER BY id DESC LIMIT 1""", (project_id, version))
-    prior_failure = cur.fetchone()
-    if _deterministic_final_failure(prior_failure):
-        record_client_event(
-            user_id, project_id, "export_blocked",
-            detail={"code": "edit_required", "version": version,
-                    "failed_job_id": prior_failure["id"]},
-            origin="server")
-        return jsonify({
-            "error": "This edit did not pass the export safety check. "
-                     "The timeline needs to be repaired before exporting; "
-                     "pressing Download again on the same version will "
-                     "not fix it.",
-            "code": "edit_required",
-            "failed_job_id": prior_failure["id"],
-        }), 409
+    # A failed final never closes its version for good (#1932). Every
+    # renderer-side failure kind (an ffmpeg exit, an unreadable input, a
+    # budget) is our code meeting this timeline, and a release can fix it:
+    # p6604's v84 was refused here for days after the ffmpeg fault that
+    # failed it (sub-frame slivers on rotated 4K) was fixed and live. A
+    # timeline that is itself invalid is caught by the preflight above
+    # before any render, so Download always renders again.
     # Download is an explicit, user-confirmed durable request. Other work
     # by this account may affect when a worker claims it, but must never
     # refuse it before it reaches the queue: production project 1139 had
