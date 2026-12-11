@@ -2173,6 +2173,11 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     # An attributed claim carries the reading on the ground below its source picture.
     fact_pages = []
     proposed = d.get("display") or []
+    # the names the film's supers show: its speakers and every pictured person's super ("ALI GHODSI, CEO, DATABRICKS"
+    # shows "Ali Ghodsi"); a display row of exactly such a name is the super's (round 5)
+    super_names = {F.norm_word(t.get("speaker")) for t in (script.get("speaking_turns") or []) if t.get("speaker")}
+    super_names |= {F.norm_word(str(p.get("name_super")).split(",")[0]) for p in P.pictures if p.get("name_super")}
+    super_names.discard("")
     for row in proposed:
         if len(shown) >= DISPLAY_MOST:
             break
@@ -2210,6 +2215,10 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         role = row.get("role") or "hook"
         if role == "name" and not (row.get("picture_path") or row.get("perform")):
             # Captions retain the spoken name. The identifying super belongs to its picture.
+            continue
+        if F.norm_word(text) in super_names:
+            # A person's name is the super's to show (round 5, Ghodsi 14: "Ali Ghodsi" in italic serif under the
+            # "ALI GHODSI, CEO, DATABRICKS" super, one name twice in two typefaces); the captions keep the spoken words.
             continue
         import palette_menu
         # A Director can name the same phrase in both its display list and its timed type ask.

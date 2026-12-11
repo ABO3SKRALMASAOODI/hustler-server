@@ -866,3 +866,19 @@ def test_mouth_motion_measures_nothing_where_no_face_is_found(tmp_path):
     assert rows and all(e is None for _, e in rows)
     rec = dict(path=str(clip), src=[0.2, 0.8], name_super="Robin Dunbar", faces=[])
     assert film.quiet_slice(rec, ffmpeg) is rec
+
+
+def test_a_display_row_of_a_supered_name_is_left_to_the_super(tmp_path, quiet_engines, monkeypatch):
+    """Round 5, Ghodsi 14: "Ali Ghodsi" was drawn as a big display word in italic serif under the "ALI GHODSI, CEO,
+    DATABRICKS" super, one name twice in two typefaces."""
+    import wf1_coverage
+    monkeypatch.setattr(wf1_coverage, "speaker_moves", lambda *a: ([], []))
+    pack = _sup(tmp_path, cuts_two_shot())
+    words = pack["words"]["words"]
+    for row, token in zip(words[13:15], ("Ali", "Ghodsi")):
+        row["w"] = token
+    script = dict(title="Ghodsi", speaking_turns=[dict(start=0, end=30, speaker="Ali Ghodsi")],
+                  segments=[dict(say=" ".join(w["w"] for w in words if w["seg"] == s), pictures=[]) for s in (0, 1)])
+    scene, beats = film.build(script, pack, "prints", dict(coverage_final=True,
+                              display=[dict(seg=1, text="Ali Ghodsi", key="Ghodsi", role="payoff")]))
+    assert not any(it.get("role") == "big" and "ghodsi" in str(it.get("t", "")).lower() for it in scene["items"])
