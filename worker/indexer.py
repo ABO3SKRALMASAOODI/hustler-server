@@ -1085,7 +1085,9 @@ def run_index_job(worker_db, job):
             video=VideoInfo(duration=info["duration"], fps=info["fps"],
                             width=info["width"], height=info["height"],
                             has_audio=info["has_audio"],
-                            vfr_normalized=info["vfr"]),
+                            vfr_normalized=info["vfr"],
+                            dark_tail_s=media.dark_tail_start(
+                                proxy_local, info["duration"])),
             shots=shots,
             words=words,
             sentences=sentences,
@@ -1946,8 +1948,11 @@ def _finish_setup(worker_db, project_id, session_id, info, index,
     edl_was_reset = False
     _latest = worker_db.run(dbx.latest_edl, project_id)
     if not _latest:
+        # p6737 (#2908): the upload's own dark ending (a logo outro, a fade
+        # to black) is left out of v1, so it never sits before the end card
+        from schemas import first_edl
         worker_db.run(dbx.insert_edl, project_id,
-                      default_edl(info["duration"]), "agent")
+                      first_edl(index, info["duration"]), "agent")
     elif is_canvas_program(_latest["json"]):
         # The user built a canvas program (images/clips, no main video) FIRST,
         # then uploaded a main video. Migrate to a main-video program that keeps
