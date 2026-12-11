@@ -5146,9 +5146,11 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
     # except a key on a still background). Decided here, before the key: a
     # key then runs once per cluster input instead of on the whole source.
     owners = None
+    handle_owner = {}
     if main_video_inputs and n > 1 and not patch_inputs and src_pad <= 0 \
-            and not fx_taps and (key_input is None
-                                 or chroma_key.per_input_ok(key_input[1])):
+            and (not fx_taps or key_input is None) \
+            and (key_input is None
+                 or chroma_key.per_input_ok(key_input[1])):
         owners = []
         for seg_a, seg_b in keep:
             hit = [ix for ix, a, b in main_video_inputs
@@ -5157,6 +5159,33 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                 owners = None
                 break
             owners.append(hit[0])
+        # A junction's source handles read the cluster input whose window
+        # holds them (render_edl widens the windows by
+        # KEEP_CLUSTER_HANDLE_PAD_S); one handle outside every window keeps
+        # the single whole-source read (#93).
+        if owners is not None and fx_taps:
+            f3h = round(float(fps), 3)
+            for sp in fx_juncs:
+                for key in ("a_src", "b_src"):
+                    src = sp.get(key)
+                    if not src:
+                        continue
+                    i = src["seg"]
+                    if key == "a_src":
+                        h0 = float(keep[i][0])
+                        h1 = h0 + (src["frames"] + sp["h"] + 2) / f3h
+                    else:
+                        h0 = float(src["start"])
+                        h1 = float(keep[i][0]) + 2.0 / f3h
+                    own = owners[i]
+                    if not any(ix == own and a - 0.01 <= h0
+                               and h1 <= b + 0.01
+                               for ix, a, b in main_video_inputs):
+                        owners, handle_owner = None, {}
+                        break
+                    handle_owner[(sp["k"], key)] = own
+                if owners is None:
+                    break
     if n >= 1 and key_input is not None and owners is None:
         # Chroma key (worker/chroma_key.py): the screen keyed out of the
         # SOURCE picture and the new background laid under it, so every
@@ -5175,10 +5204,22 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
     # With owners, each segment's video tap comes from the cluster input that
     # holds it; every frame it receives carries the same source timestamp
     # (-copyts) the single split delivered.
-    if fx_taps:
+    handle_taps = {}
+    if fx_taps and owners:
+        # Source handles from their own cluster input (#93): one more output
+        # of that input's split each, carrying the same source timestamps.
+        t_n = 0
+        for sp in fx_juncs:
+            for key in ("a_src", "b_src"):
+                if sp.get(key):
+                    tap = f"fxh{t_n}"
+                    t_n += 1
+                    sp[key]["tap"] = tap
+                    handle_taps.setdefault(
+                        handle_owner[(sp["k"], key)], []).append(tap)
+    elif fx_taps:
         # Source handles for fx junctions read the main picture like the
-        # blocks do: one more tap each (the bounded per-cluster reads stay
-        # off — a handle may sit outside every cluster's window).
+        # blocks do: one more tap each (no cluster read holds them all).
         taps = [f"fxh{i}" for i in range(sum(
             1 for sp in fx_juncs for key in ("a_src", "b_src")
             if sp.get(key)))]
@@ -5209,11 +5250,12 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                     src, key_input[1], bgs.get(ix), src_w or W, src_h or H,
                     tag=f"ck{ix}_")
                 parts.extend(kparts)
-            if len(segs) == 1:
-                parts.append(f"[{src}]null[vin{segs[0]}]")
+            outs = [f"vin{i}" for i in segs] + handle_taps.get(ix, [])
+            if len(outs) == 1:
+                parts.append(f"[{src}]null[{outs[0]}]")
             else:
-                parts.append(f"[{src}]split={len(segs)}"
-                             + "".join(f"[vin{i}]" for i in segs))
+                parts.append(f"[{src}]split={len(outs)}"
+                             + "".join(f"[{o}]" for o in outs))
 
     if speed and n >= 1:
         # Speed path: every segment needs its own video AND audio tap.
@@ -8644,6 +8686,13 @@ def _cluster_input_cap(width, height):
     return max(1, min(int(config.KEEP_CLUSTER_MAX_INPUTS), afford))
 
 
+def _has_junction_fx(edl):
+    """True when the EDL holds a junction fx item (a dissolve, a wipe ...)
+    whose handles read source frames past the kept spans."""
+    return any(isinstance(it, dict) and it.get("stage") == "junction"
+               for it in (edl.get("fx") or []))
+
+
 def _keep_clusters(keep, gap_s, max_clusters):
     """Group keep spans (source seconds) into clusters separated by at least
     `gap_s` of unused source, as sorted (start, end) windows. Spans may be in
@@ -9238,8 +9287,19 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     if seek_main_source and not patch_inputs and src_pad <= 0 \
             and not audio_only and (key_input is None or
                                     chroma_key.per_input_ok(key_input[1])):
+        # Junction handles (a dissolve's frames past a span's out-point or
+        # before its in-point) are read from the cluster that holds their
+        # span, so each window reaches JUNCTION_HANDLE_PAD_S past its spans
+        # when the edit has junctions (#93, p6743: 30 dissolves on a 70 s cut
+        # of an 86-minute source turned the bounded reads off and every
+        # draft decoded all 86 minutes, 7-14 min a preview).
+        pad = (max(0.0, float(config.KEEP_CLUSTER_HANDLE_PAD_S))
+               if _has_junction_fx(edl) else 0.0)
+        cluster_keep = ([[max(0.0, float(a) - pad),
+                          min(float(src_dur), float(b) + pad)]
+                         for a, b in edl["keep"]] if pad else edl["keep"])
         clusters = _keep_clusters(
-            edl["keep"], config.KEEP_CLUSTER_GAP_S,
+            cluster_keep, config.KEEP_CLUSTER_GAP_S,
             _cluster_input_cap(info.get("width"), info.get("height")))
         if len(clusters) > 1:
             main_video_inputs = []

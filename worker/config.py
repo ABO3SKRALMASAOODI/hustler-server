@@ -2530,6 +2530,10 @@ PROGRAM_EDGE_FADE_S = float(os.getenv("PROGRAM_EDGE_FADE_S", "0.005"))
 # in one read. 0 disables; MAX bounds the extra demuxer/decoder pairs.
 KEEP_CLUSTER_GAP_S = float(os.getenv("KEEP_CLUSTER_GAP_S", "20"))
 KEEP_CLUSTER_MAX_INPUTS = int(os.getenv("KEEP_CLUSTER_MAX_INPUTS", "8"))
+# How far past its kept spans a cluster read reaches when the edit has junction
+# fx, so a dissolve's source handles come from the bounded read too (#93). A
+# handle outside every window keeps the whole-source read for that render.
+KEEP_CLUSTER_HANDLE_PAD_S = float(os.getenv("KEEP_CLUSTER_HANDLE_PAD_S", "2.0"))
 # Decoder threads per cluster input (0 = ffmpeg's auto). Every input's decoder
 # starts at launch and holds its own frame-thread buffers, so with auto
 # threads peak RSS grew with the cluster count (4K, 8 clusters: +66%). The
