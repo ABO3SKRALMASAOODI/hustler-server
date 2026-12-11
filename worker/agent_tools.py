@@ -2670,8 +2670,11 @@ def _activity_track(ctx, cached_only=False):
         return None, f"the video's proxy is not available ({str(exc)[:120]})"
     _touch_job_heartbeat(ctx, progress=18)
     try:
-        track = activity.measure(
-            proxy, budget_s=ACTIVITY_TOOL_BUDGET_S,
+        dur = float(getattr(ctx, "duration", 0) or 0)
+        # P0 #2931: a long take is measured in parallel windows, and the
+        # budget grows with the take (the heartbeat keeps the turn alive).
+        track = activity.measure_long(
+            proxy, dur, budget_s=max(ACTIVITY_TOOL_BUDGET_S, dur * 0.3),
             progress=lambda _t: _touch_job_heartbeat(ctx))
     except Exception as exc:  # noqa: BLE001
         return None, f"measuring failed ({type(exc).__name__}: {str(exc)[:140]})"
