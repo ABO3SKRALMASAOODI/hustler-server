@@ -130,6 +130,16 @@ def _say(ctx, step, label):
     happened, or as it starts for the render)."""
     if not getattr(ctx, "first_cut_q1", False):
         return
+    if getattr(ctx, "first_film_comparison", False):
+        # p6728 (#2887): the never-below comparison builds a second cut the
+        # customer may never get; its lines wait for the decision
+        # (first_cut_floor.choose posts them only when that cut wins)
+        held = getattr(ctx, "first_cut_held_says", None)
+        if held is None:
+            held = []
+            ctx.first_cut_held_says = held
+        held.append((step, label))
+        return
     import first_cut_speed
     first_cut_speed.progress(ctx, getattr(ctx, "first_cut_db", None),
                              getattr(ctx, "first_cut_session", None),
