@@ -963,18 +963,18 @@ def set_speed_ramp(ctx, start=None, end=None, low=0.5, hold=0.3,
         return "REJECTED: start, end and low are numbers."
     if curve not in ramps.CURVES:
         return f"REJECTED: curve is one of {ramps.CURVES}."
-    if not allow_speech:
-        # A speed span retimes the sound with the picture: under speech the
-        # voice drags and the pitch-kept pieces join audibly (W2 review).
-        # The same rule as Wave 4's time ramp (add_time_effect).
-        talk = [w for w in _program_words(ctx, edl)
-                if w["t1"] > s + 0.02 and w["t0"] < e - 0.02]
-        if len(talk) >= 2:
-            return (f"REJECTED: the ramp covers {len(talk)} spoken words; a "
-                    "speed ramp slows the voice with the picture and its "
-                    "joins are audible. Ramp B-roll (insert=id), a gesture, "
-                    "a walk or a pause — or pass allow_speech true if the "
-                    "user wants it there.")
+    # p6727 (#2879): slow-mo asked on gameplay impacts under voice chat was
+    # REJECTED twice ("the ramp covers 2 spoken words") and the turn stopped
+    # short of the brief. A speed span retimes the sound with the picture,
+    # pitch kept (atempo) and every internal join de-clicked (renderer, W2
+    # review), so the ramp is made and the reply says what the voice does.
+    talk = [w for w in _program_words(ctx, edl)
+            if w["t1"] > s + 0.02 and w["t0"] < e - 0.02]
+    speech_note = ""
+    if len(talk) >= 2 and not allow_speech:
+        speech_note = (f"{len(talk)} spoken words sit under the ramp "
+                       f"({talk[0]['t0']:.2f}-{talk[-1]['t1']:.2f}s): they "
+                       "slow with the picture, pitch kept, joins smoothed.")
     # The window lands on the footage it means (p6238, 24 Nov: "window is not
     # on kept footage" refused the ramp and the turn ended partial): over a
     # spliced insert it ramps that insert; across a cut or past the end it is
@@ -1057,6 +1057,8 @@ def set_speed_ramp(ctx, start=None, end=None, low=0.5, hold=0.3,
         tail += f"; {rep['dup_frames']} output frames repeat"
     if snapped_note:
         tail += "\n" + snapped_note
+    if speech_note:
+        tail += "\n" + speech_note
     return res + tail
 
 
@@ -1206,8 +1208,9 @@ TOOL_SPECS = {
         "contiguous speed spans; or over a whole video insert (insert=id) "
         "as constant-rate pieces. The low is held where the source still "
         "shows a fresh frame each output frame (a 60p clip in a 30p program "
-        "reaches 0.5x) unless allow_duplicates. Refused over speech "
-        "unless allow_speech. keep_duration: slow motion then a catch-up, "
+        "reaches 0.5x) unless allow_duplicates. Over speech the voice slows "
+        "with the picture, pitch kept (the result says how many words). "
+        "keep_duration: slow motion then a catch-up, "
         "the window keeps its length.",
         {"start": {"type": "number"}, "end": {"type": "number"},
          "low": {"type": "number", "minimum": 0.25, "maximum": 0.95},
