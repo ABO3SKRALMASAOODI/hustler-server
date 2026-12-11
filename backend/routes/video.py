@@ -5944,7 +5944,7 @@ def _text_backing_ids(edl, removed_id):
 
 
 def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
-                  speech_spans=None):
+                  speech_spans=None, src_wh=None):
     """Apply one UI operation to an EDL dict. Returns (new_edl, desc) or
     raises ValueError with a user-facing message. Mirrors the agent tools'
     snapping semantics (worker/agent_tools.py).
@@ -5956,9 +5956,17 @@ def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
     if op == "set_frame":
         ratio = str(args.get("ratio") or "source")
         mode = str(args.get("mode") or "crop")
+        old_frame = edl.get("frame")
+        # p6728 (#2886): zooms made for the old frame's aspect follow it, so
+        # a wider frame never crops the heads the old frame showed
+        refit = (wschemas.reframe_zooms(edl, old_frame,
+                                        {"ratio": ratio, "mode": mode},
+                                        *src_wh) if src_wh else 0)
+        refit_note = (f"; {refit} zoom(s) refitted to the new frame"
+                      if refit else "")
         if ratio == "source":
             edl["frame"] = None
-            return edl, "output frame back to source"
+            return edl, "output frame back to source" + refit_note
         frame = {"ratio": ratio, "mode": mode}
         # Subject-aware crop focus (round 36) — same field the agent's
         # auto_reframe writes. Round 54 gave the STUDIO a way to send one too:
@@ -5973,7 +5981,7 @@ def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
         if mode == "crop" and ("focus_x" in frame or "focus_y" in frame):
             aim = (f", aimed at {round(frame.get('focus_x', 0.5) * 100)}%"
                    f"/{round(frame.get('focus_y', 0.5) * 100)}%")
-        return edl, f"output frame {ratio} ({mode}{aim})"
+        return edl, f"output frame {ratio} ({mode}{aim}){refit_note}"
 
     if op == "split_keep":
         # Split the take under the playhead into two clips — the CapCut
@@ -7236,7 +7244,9 @@ def user_edl_write(user_id, project_id):
             new_edl, desc = _apply_edl_op(edl_row["json"], op, args,
                                           assets_by_id,
                                           src_dur=source_duration,
-                                          speech_spans=speech_spans)
+                                          speech_spans=speech_spans,
+                                          src_wh=((original or {}).get("width"),
+                                                  (original or {}).get("height")))
             if op != "split_keep":
                 new_edl, desc = _reanchor_after_op(edl_row["json"], new_edl, desc)
             normalized = wschemas.validate_edl(
