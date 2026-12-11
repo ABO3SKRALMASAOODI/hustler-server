@@ -404,6 +404,16 @@ def _recover_missing_dialogue(wav_path, words, lang, warnings):
               f"{windows} window(s), {len(additions)} word(s), "
               f"{time.monotonic() - began:.0f}s", flush=True)
     if additions:
+        # p6726 (#2905): whisper over music in the gaps loops one phrase;
+        # recovered words that are mostly a measured loop are not dialogue
+        import transcript_noise
+        if transcript_noise.unusable(additions):
+            print(f"[transcribe] missing-dialogue recovery: {len(additions)} "
+                  "word(s) are a decoder loop over non-speech; not added",
+                  flush=True)
+            return words, lang
+        additions = transcript_noise.speech_words(additions)
+    if additions:
         if warnings is not None:
             warnings.append(f"Recovered {len(additions)} words from speech in gaps in the original transcript.")
         return sorted([*words, *additions], key=lambda w: w.t0), lang
@@ -451,7 +461,15 @@ def _primary_transcription(wav_path, warnings, progress_cb):
                       "keeping the deepgram result", flush=True)
                 _report_progress(progress_cb, 1.0)
                 return words, lang
-            if len(w_words) > len(words):
+            # p6726 (#2905): the count compares SPEECH, not tokens. Whisper
+            # over a wedding song looped one phrase 6733 times and beat
+            # deepgram's 23 real words on raw count.
+            # An engine whose output is mostly a measured loop is not heard
+            # speech anywhere: its remainder is the same hallucination.
+            import transcript_noise
+            if not transcript_noise.unusable(w_words) and \
+                    len(transcript_noise.speech_words(w_words)) > \
+                    len(transcript_noise.speech_words(words)):
                 if warnings is not None and not any(
                         w.startswith(_SPARSE_PREFIX) for w in warnings):
                     warnings.append(
