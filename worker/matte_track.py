@@ -557,10 +557,17 @@ class ProgramMatte:
             ok = (r["status"] == "ready"
                   and (f is None or float(f) <= QA_FLICKER_OK)
                   and (c is None or float(c) <= QA_CHATTER_OK))
+            # the chunk's coverage curve (share of the frame the person
+            # fills, frame by frame): its peak says whether there is a
+            # person at all (p6730 #2897: a screen recording has none)
+            curve = qa.get("coverage")
+            cov = (round(max(float(v) for v in curve), 4)
+                   if isinstance(curve, list) and curve else None)
             for p0, p1 in self.tl.span_to_out(a, b) if self.tl else []:
                 windows.append({"t0": round(p0, 3), "t1": round(p1, 3),
                                 "status": r["status"], "source": src,
-                                "flicker": f, "edge_chatter": c, "ok": ok})
+                                "flicker": f, "edge_chatter": c, "ok": ok,
+                                "coverage": cov})
         windows.sort(key=lambda w: w["t0"])
         n_ready = sum(1 for _k, r in rows if r["status"] == "ready")
         status = ("ready" if n_ready == len(rows) else
