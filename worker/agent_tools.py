@@ -5969,6 +5969,39 @@ def _auto_caption_emphasis(ctx, edl, limit=25):
     return out[:limit]
 
 
+def _repair_caption_span(ctx, items, i, start, end, text):
+    """Readable span for a manual caption whose end is not after its start.
+
+    A reversed pair is swapped. A zero-length one gets about 0.32 s a word
+    (at least 0.6 s, at most 4 s), stopping at the next item's start when
+    that leaves room, and moved back when it sits at the source's end."""
+    duration = float(getattr(ctx, "duration", 0) or 0)
+    if end < start:
+        start, end = end, start
+        if end - start >= 0.05:
+            return round(start, 3), round(end, 3)
+    words = max(1, len(text.split()))
+    want = min(4.0, max(0.6, 0.32 * words))
+    limit = start + want
+    for nxt in items[i + 1:]:
+        if not isinstance(nxt, dict):
+            continue
+        try:
+            ns = float(ctx.clamp(nxt.get("start", 0)))
+        except (TypeError, ValueError):
+            continue
+        if ns > start + 0.2:
+            limit = min(limit, ns)
+            break
+    if duration > 0 and limit > duration:
+        limit = duration
+        if limit - start < 0.2:
+            start = max(0.0, limit - want)
+    if limit <= start:
+        limit = start + 0.2
+    return round(start, 3), round(limit, 3)
+
+
 def add_captions(ctx, mode=None, items=None, style=None,
                  max_words_per_caption=None, emphasis_words=None,
                  motion_motif=None, min_words_per_caption=None):
@@ -5999,6 +6032,7 @@ def add_captions(ctx, mode=None, items=None, style=None,
             return "REJECTED: items must be an array of {text,start,end}."
         norm = []
         clock_repairs = []
+        span_repairs = []
         tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [],
                       edl.get("speed") or [])
         for i, it in enumerate(items):
@@ -6015,8 +6049,15 @@ def add_captions(ctx, mode=None, items=None, style=None,
                         "end": raw_end,
                         "style": item_style}
                 if raw_end <= raw_start:
-                    return (f"REJECTED: items[{i}] end must be after start "
-                            f"({raw_start:g}-{raw_end:g}s).")
+                    # A zero-length or reversed span (43.1-43.1s) is a
+                    # slip in the caller's timing, not an impossible
+                    # caption: give the line a readable span that stays
+                    # clear of the next item and inside the source.
+                    raw_start, raw_end = _repair_caption_span(
+                        ctx, items, i, raw_start, raw_end, str(it["text"]))
+                    item["start"], item["end"] = raw_start, raw_end
+                    span_repairs.append(
+                        f"item {i} -> {raw_start:g}-{raw_end:g}s")
                 # Manual captions are stored on the SOURCE clock. A common
                 # model error is to pass output seconds after a cut; those
                 # values validate numerically but compile to zero ASS events,
@@ -6060,7 +6101,18 @@ def add_captions(ctx, mode=None, items=None, style=None,
             if clock_repairs:
                 result += ("\nAUTO-CORRECTED CAPTION CLOCK: "
                            + "; ".join(clock_repairs) + ".")
+            if span_repairs:
+                result += ("\nAUTO-CORRECTED CAPTION SPANS (end was not "
+                           "after start): " + "; ".join(span_repairs) + ".")
         return result
+    mode_note = ""
+    if mode not in (None, "", "from_transcript", "off"):
+        # e.g. mode="items" sent without items: the caller wants captions
+        # and gave nothing to set by hand, so build them from the speech.
+        mode_note = (f"\nAPPLIED: mode {str(mode)[:40]!r} came with no "
+                     "items, so captions were built from the transcript "
+                     "(pass items=[{text,start,end}] to set lines by hand).")
+        mode = "from_transcript"
     if mode in (None, "", "from_transcript"):
         mw = None
         if max_words_per_caption is not None:
@@ -6368,7 +6420,7 @@ def add_captions(ctx, mode=None, items=None, style=None,
                     {key:w.get(key) for key in ("w","t0","t1","confidence")}
                     for w in low[:40]]) + " — inspect the surrounding sentence/audio and correct before rendering."
         return (result + karaoke_note + directed_style_note
-                + "".join(spatial_notes))
+                + "".join(spatial_notes) + mode_note)
     if mode == "off":
         if motif:
             return ("REJECTED: motion_motif cannot be attached while "
