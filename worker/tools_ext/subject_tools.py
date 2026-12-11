@@ -740,7 +740,31 @@ def set_background(ctx, kind, start, end, colour=None, colour2=None,
         note = _ensure_matte(ctx, ctx.latest_edl()['json'], tl, [(a, b)])
         if note:
             notes.append(note)
+        else:
+            empty = _empty_matte_note(ctx, ctx.latest_edl()['json'], a, b)
+            if empty:
+                notes.append(empty)
     return out + ("\n" + "\n".join(notes) if notes else "")
+
+
+def _empty_matte_note(ctx, edl, a, b):
+    """p6730 (#2897): the matte is measured and holds no person (a screen
+    recording): say what the render draws, the picture as a screen inside
+    the asked background, never a silent swap of the whole frame."""
+    try:
+        import agent_tools
+        import subject_fx
+        got = agent_tools._program_matte_request(ctx, edl, a, b)
+        cov = got.get("coverage_peak")
+        if got.get("status") != "ready" or cov is None \
+                or float(cov) >= subject_fx.EMPTY_MATTE_COVERAGE:
+            return ""
+        return ("No person in this window (the measured person matte is "
+                "empty), so there is no cut-out to put in a new world: the "
+                "picture itself is composed as a screen inside this "
+                "background (centred, 80% of the frame).")
+    except Exception:  # noqa: BLE001 — a note never fails the write
+        return ""
 
 
 def remove_subject_effect(ctx, ids):

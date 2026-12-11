@@ -114,6 +114,12 @@ DECAY_TAU_F = 1.4
 # Substitute draws (devices.BUILTIN_SUBSTITUTES).
 FLASH_SUB_INTENSITY = 0.6          # fill -> full-frame flash at 0.6
 CARD_SCALE = 0.84                  # poster -> colour-field card
+# p6730 (#2897): a background swap over a window whose matte holds no
+# person (a screen recording) would turn the whole film into the new world.
+# Below this peak coverage the picture itself is the subject: it sits as a
+# screen inside the asked background, INSET_SCALE of the frame.
+EMPTY_MATTE_COVERAGE = 0.004
+INSET_SCALE = 0.8
 CARD_RADIUS = 0.045                # card corner radius, share of width
 HALATION_KNEE = (0.62, 0.95)       # glow -> halation: luma knee
 # The "accent" colour when neither the captions nor their preset name one
@@ -552,6 +558,21 @@ def _partial(info, item):
             if w.get("status") not in (None, "ready")]
 
 
+def _empty_matte(info, item):
+    """Does the measured person matte hold no person over the item's window?
+    True only when every overlapping window is measured with a coverage
+    curve and none of them peaks above EMPTY_MATTE_COVERAGE."""
+    t0, t1 = float(item["start"]), float(item["end"])
+    wins = _overlapping((info or {}).get("windows"), t0, t1)
+    if not wins:
+        return False
+    covs = [w.get("coverage") for w in wins
+            if w.get("status") in (None, "ready")]
+    if not covs or any(c is None for c in covs):
+        return False
+    return max(float(c) for c in covs) < EMPTY_MATTE_COVERAGE
+
+
 class _Compiler:
     """fxgraph compiler for the ``subject`` and ``background`` types."""
 
@@ -590,6 +611,12 @@ class _Compiler:
         got = self._prepare_region(plan, item, st)
         if got:
             return got
+        inset = None
+        if item.get("type") == "background" and _empty_matte(info, item):
+            st["inset"] = True
+            inset = ("reduced", "no person in this window (the person "
+                     "matte is empty): the picture is composed as a screen "
+                     "inside the asked background")
         try:
             got = (self._prepare_background(plan, item, st)
                    if item.get("type") == "background"
@@ -599,7 +626,7 @@ class _Compiler:
                     f"{str(e)[:120]})")
         if got and got[0] == "omit":
             return got
-        rung = got
+        rung = got or inset
         missing = _partial(info, item)
         if missing and not rung:
             rung = ("reduced", "the person matte is missing for part of "
@@ -1448,6 +1475,8 @@ class _Emit:
             sp = sp_split[0]
             pw = sp_split[1] if len(sp_split) > 1 else None
             sa = self.mask_window(masks[0], firm=FIRM_CRISP, region=False)
+        if st.get("inset"):
+            sp, sa = self.inset_subject(sp, sa)
         bg = self.background_layer(kind, pw, masks[1] if len(masks) > 1
                                    else None, pics)
         # The subject picture is the overlay's MAIN input and the new world
@@ -1460,6 +1489,23 @@ class _Emit:
         self.p.append(f"[{bl}x][{inv}]alphamerge[{bl}]")
         self.p.append(f"[{sp}][{bl}]overlay=eof_action=pass[{res}]")
         return self.lay(main, res, self.region_alpha())
+
+    def inset_subject(self, sp, sa):
+        """No person in the window (#2897): the whole picture is the
+        subject, scaled to INSET_SCALE and centred, its alpha the screen's
+        rectangle. The (empty) matte alpha is consumed and dropped."""
+        self.p.append(f"[{sa}]nullsink")
+        iw = max(2, int(round(self.W * INSET_SCALE / 2)) * 2)
+        ih = max(2, int(round(self.H * INSET_SCALE / 2)) * 2)
+        x, y = (self.W - iw) // 2, (self.H - ih) // 2
+        pic, alpha = self.lab("ip"), self.lab("ia")
+        self.p.append(f"[{sp}]scale={iw}:{ih},pad={self.W}:{self.H}:{x}:{y}"
+                      f":color=black,setsar=1,{self.restamp}[{pic}]")
+        self.p.append(f"color=c=black:s={self.W}x{self.H}:r={self.F:.3f},"
+                      f"trim=end_frame={self.n},format=gray,"
+                      f"drawbox=x={x}:y={y}:w={iw}:h={ih}:color=white:t=fill,"
+                      f"{self.restamp}[{alpha}]")
+        return pic, alpha
 
     def background_layer(self, kind, pw, mask2, pics):
         it, st = self.it, self.st
