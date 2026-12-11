@@ -2099,6 +2099,28 @@ def get_or_enqueue_preview_check_job(conn, project_id, user_id, payload):
         row = cur.fetchone()
         if row:
             return row["id"], False
+        # A FINISHED proof of the same immutable EDL, ranges and renderer is
+        # the answer itself: adopt it instead of rendering it again. Ticket
+        # #1991 (5 customers, 28 Nov - 11 Dec): on long programs the batch
+        # outlives one call's wait, the slice ends, and the next slice's
+        # render_preview enqueued an identical batch because only queued or
+        # running jobs were joined (p6743: v74 rendered 3x, ~10 min each;
+        # p6607: v18 4x), so the proof never reached the editor.
+        cur.execute("""SELECT id FROM video_jobs
+                       WHERE project_id = %s AND type = 'preview_check'
+                         AND state = 'done'
+                         AND payload->>'edl_version' = %s
+                         AND payload->'check_ranges' = %s::jsonb
+                         AND COALESCE(payload->>'render_signature', '') = %s
+                         AND result ? 'render_asset_id'
+                         AND NOT (result ? 'superseded_by')
+                         AND updated_at > NOW() - INTERVAL '6 hours'
+                       ORDER BY id DESC LIMIT 1""",
+                    (project_id, str(version), Json(ranges),
+                     str(body.get("render_signature") or "")))
+        row = cur.fetchone()
+        if row:
+            return row["id"], False
         failed = _failed_render_for_request(cur, project_id, 'preview_check', body)
         if failed is not None:
             return failed, False
