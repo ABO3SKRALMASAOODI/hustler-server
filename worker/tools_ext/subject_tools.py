@@ -474,8 +474,32 @@ def add_subject_effect(ctx, kind, start=None, end=None, on=None, count=None,
             note = _solve_hue(ctx, it)
             if note and note not in notes:
                 notes.append(note)
+    extra = []
+    dropped = base.get("_dropped") or []
+    exposure = base.get("_exposure") or {}
+    if exposure:
+        xids = _next_ids(dict(edl, fx=(edl.get("fx") or []) + items), "sx",
+                         len(items))
+        for xid, it in zip(xids, items):
+            x = {"type": "subject", "stage": it.get("stage", "world"),
+                 "kind": "exposure", "device": SUBJECT_CARDS["exposure"],
+                 "scope": "subject", "id": xid, "start": it["start"],
+                 "end": it["end"], **exposure}
+            if it.get("bind"):
+                x["bind"] = it["bind"]
+            if it.get("region") is not None:
+                x["region"] = it["region"]
+            extra.append(x)
+        notes.append(f"{', '.join(sorted(exposure))} drawn as an exposure "
+                     f"effect on the subject over the same window "
+                     f"({', '.join(x['id'] for x in extra)}).")
+    if dropped:
+        notes.append(f"Dropped {', '.join(dropped)}: a {kind} does not draw "
+                     "them.")
+    items += extra
     for it in items:
-        it.pop("_strength", None)
+        for k in ("_strength", "_dropped", "_exposure"):
+            it.pop(k, None)
     flash = _flash_note(ctx, items, edl)
     if flash:
         notes.append(flash)
@@ -514,30 +538,56 @@ def _subject_fields(kind, colour, scope, intensity, region, hue, echo,
         it["colour"] = colour
     elif kind in ("fill", "glow", "outline"):
         it["colour"] = "white"
+    # p6707 (#2854): a poster asked with ev/saturation was REJECTED ("ev and
+    # saturation belong to kind exposure"). Fields another kind draws are
+    # never a refusal: ev/saturation become an exposure effect on the same
+    # window (_exposure), anything else is dropped and named (_dropped).
+    dropped = []
     if kind == "isolate" and hue is not None:
         h = str(hue).strip().lower()
         it["hue"] = h
         if style.get("hue_op"):
             it["hue_op"] = style.pop("hue_op")
     elif hue is not None:
-        raise ValueError("hue belongs to kind isolate")
+        dropped.append("hue")
     if kind == "echo":
         e = dict(echo or {})
         e.setdefault("mode", "clone")
         e.setdefault("offsets_f", [4, 8])
         it["echo"] = e
     elif echo is not None:
-        raise ValueError("echo belongs to kind echo")
+        dropped.append("echo")
+    owner = {"radius": ("glow",), "width_px": ("outline",),
+             "decay_f": ("fill",), "field": ("poster",),
+             "keep_footage": ("poster",), "hue_op": ("isolate",)}
+    exposure = {}
     for k in ("radius", "width_px", "ev", "saturation", "decay_f",
-              "field", "keep_footage", "colour"):
-        if k in style:
-            it[k] = style.pop(k)
+              "field", "keep_footage", "colour", "hue_op"):
+        if k not in style:
+            continue
+        v = style.pop(k)
+        if k in ("ev", "saturation") and kind != "exposure":
+            exposure[k] = v
+        elif k in owner and kind not in owner[k]:
+            dropped.append(k)
+        else:
+            it[k] = v
     if "match" in style:
         if kind != "exposure":
-            raise ValueError("match belongs to kind exposure")
-        it["_match"] = _match_box(style.pop("match"))
+            style.pop("match")
+            dropped.append("match")
+        else:
+            it["_match"] = _match_box(style.pop("match"))
+    if kind in ("fill", "poster", "glow", "outline", "echo") and \
+            it.get("scope") not in (None, "subject"):
+        dropped.append(f"scope {it.pop('scope')}")
     if style:
-        raise ValueError("unknown style key(s): " + ", ".join(sorted(style)))
+        dropped += sorted(style)
+        style.clear()
+    if exposure:
+        it["_exposure"] = exposure
+    if dropped:
+        it["_dropped"] = dropped
     return it
 
 

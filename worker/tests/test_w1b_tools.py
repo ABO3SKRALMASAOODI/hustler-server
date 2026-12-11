@@ -264,15 +264,27 @@ def test_hue_auto_without_track_1e_keeps_the_subject_only():
 
 
 def test_authoring_rules_come_from_the_schema():
+    # #2854: a field another kind draws is dropped and named, never refused
     ctx = Ctx()
     out = st.add_subject_effect(ctx, kind="glow", start=1.0, end=2.0,
                                 scope="background")
-    assert out.startswith("REJECTED") and "draws the subject" in out
-    assert st.add_subject_effect(ctx, kind="fill", hue="#ff0000",
-                                 start=1.0).startswith("REJECTED")
+    assert out.startswith("EDL ") and "Dropped scope background" in out
+    out = st.add_subject_effect(ctx, kind="fill", hue="#ff0000", start=1.0)
+    assert out.startswith("EDL ") and "Dropped hue" in out
+    writes = len(ctx.writes)
     assert st.add_subject_effect(ctx, kind="sparkle").startswith("REJECTED")
     assert st.add_subject_effect(ctx, kind="fill").startswith("REJECTED")
-    assert ctx.writes == []
+    assert len(ctx.writes) == writes
+
+
+def test_a_poster_with_ev_gets_an_exposure_companion():
+    # p6707 (#2854): "ev and saturation belong to kind exposure" refused
+    ctx = Ctx()
+    out = st.add_subject_effect(ctx, kind="poster", colour="#ff5a36",
+                                start=1.0, end=2.0,
+                                style={"ev": 0.6, "saturation": 1.4})
+    assert out.startswith("EDL "), out
+    assert "exposure effect" in out
 
 
 def test_a_canvas_or_an_older_executor_refuses(monkeypatch):
@@ -389,3 +401,14 @@ def test_the_matte_is_asked_through_track_1as_helpers_when_present(
     out = st.add_subject_effect(Ctx(), kind="glow", start=6.0, end=7.0)
     assert out.startswith("EDL v1 -> v2") and "Measuring" not in out
     assert seen == []
+
+
+def test_the_exposure_companion_validates():
+    ctx = Ctx()
+    st.add_subject_effect(ctx, kind="poster", colour="#ff5a36", start=1.0,
+                          end=2.0, style={"ev": 0.6})
+    fx = ctx.edl["fx"] if hasattr(ctx, "edl") else ctx.latest_edl()["json"]["fx"]
+    kinds = sorted(i["kind"] for i in fx if i.get("type") == "subject")
+    assert kinds == ["exposure", "poster"]
+    import schemas
+    schemas.validate_edl(ctx.latest_edl()["json"], 60.0)
