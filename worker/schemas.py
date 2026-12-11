@@ -5075,6 +5075,34 @@ class VideoInfo(BaseModel):
     height: int
     has_audio: bool
     vfr_normalized: bool = False
+    # p6737 (#2908): where the upload's own dark ending starts (a fade to
+    # black, a platform's logo outro), measured; None when it ends on
+    # picture. The first EDL ends there so no film carries it.
+    dark_tail_s: Optional[float] = None
+
+
+def first_edl(index, duration):
+    """EDL v1 of a fresh upload: the whole video, ending on its last picture
+    when the index measured a dark tail with no words in it."""
+    edl = default_edl(duration)
+    try:
+        video = (index.get("video") if isinstance(index, dict)
+                 else getattr(index, "video", None)) or {}
+        t = (video.get("dark_tail_s") if isinstance(video, dict)
+             else getattr(video, "dark_tail_s", None))
+        words = (index.get("words") if isinstance(index, dict)
+                 else getattr(index, "words", None)) or []
+        if t is None or float(t) < 1.0 or float(t) >= float(duration) - 0.2:
+            return edl
+        t = float(t)
+        for w in words:
+            w1 = w.get("t1") if isinstance(w, dict) else getattr(w, "t1", 0)
+            if float(w1 or 0) > t + 0.05:
+                return edl
+        edl["keep"] = [[0.0, _r(t)]]
+    except Exception:  # noqa: BLE001 — the whole video is always a v1
+        return default_edl(duration)
+    return edl
 
 
 class VideoIndex(BaseModel):

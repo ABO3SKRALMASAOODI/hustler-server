@@ -1101,6 +1101,43 @@ def black_seconds(path, duration=None):
     return round(total, 2)
 
 
+DARK_TAIL_SCAN_S = 6.0
+DARK_TAIL_MAX_Y = 40.0       # mean luma (0-255) that is a dark frame
+DARK_TAIL_BLACK_Y = 24.0     # ... and a black one (a night scene is not)
+DARK_TAIL_MIN_S = 0.5
+
+
+def dark_tail_start(path, duration):
+    """p6737 (#2908): the second where the video's own dark ending starts
+    (every frame from there to the end dark, at least DARK_TAIL_MIN_S of it
+    black), or None when it ends on picture. Measured on mean luma at 10 fps
+    over the last DARK_TAIL_SCAN_S. Best-effort: any failure is None."""
+    try:
+        dur = float(duration)
+        start = max(0.0, dur - DARK_TAIL_SCAN_S)
+        p = subprocess.run(
+            ["ffmpeg", "-v", "info", "-ss", f"{start:.3f}", "-i", path,
+             "-vf", "fps=10,scale=64:-2,signalstats,"
+             "metadata=print:key=lavfi.signalstats.YAVG", "-an", "-f",
+             "null", "-"], capture_output=True, text=True, errors="replace",
+            timeout=config.FFMPEG_TIMEOUT_S)
+        ys = [float(m.group(1)) for m in re.finditer(
+            r"lavfi\.signalstats\.YAVG=(\d+(?:\.\d+)?)", p.stderr or "")]
+    except Exception:  # noqa: BLE001
+        return None
+    if not ys:
+        return None
+    k = len(ys)
+    while k > 0 and ys[k - 1] <= DARK_TAIL_MAX_Y:
+        k -= 1
+    if k == 0 or k == len(ys):
+        return None
+    dark = ys[k:]
+    if sum(1 for y in dark if y <= DARK_TAIL_BLACK_Y) / 10.0 < DARK_TAIL_MIN_S:
+        return None
+    return round(start + k / 10.0, 2)
+
+
 def detect_silences(wav_path, duration):
     """ffmpeg silencedetect -> [[t0, t1], ...] (seconds). Raises MediaError on
     a nonzero ffmpeg exit so a failed detection is distinguishable from a
