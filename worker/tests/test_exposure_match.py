@@ -76,7 +76,7 @@ def test_match_belongs_to_exposure():
     out = st.add_subject_effect(ctx, "negate", start=0, end=1,
                                 scope="background",
                                 style={"match": [0, 0, 1, 1]})
-    assert out.startswith("REJECTED") and "match" in out
+    assert out.startswith("EDL ") and "Dropped match" in out   # #2854
 
 
 def _dancer_at(k):
