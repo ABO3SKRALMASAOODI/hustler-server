@@ -391,10 +391,10 @@ def test_an_insert_ramp_is_contiguous_pieces_of_whole_frames():
 
 def test_set_speed_ramp_writes_spans_and_moves_the_program(monkeypatch):
     ctx = S.Ctx(S.edl())
-    # over speech a ramp drags the voice and its joins are audible: refused
-    # unless the user wants it there (integration: Wave 4's time-ramp rule)
+    # over speech the ramp is made (#2879) and the clean-slow-mo answer
+    # still holds: a 25 fps source in a 25 fps program has none
     out = MT.set_speed_ramp(ctx, 3.0, 7.0, low=0.6)
-    assert out.startswith("REJECTED") and "spoken words" in out, out
+    assert out.startswith("NO CHANGE"), out
     # in a pause it needs no permission (a 25 fps source in a 25 fps
     # program has no clean slow motion: said)
     assert MT.set_speed_ramp(ctx, 15.0, 19.0, low=0.6).startswith(
