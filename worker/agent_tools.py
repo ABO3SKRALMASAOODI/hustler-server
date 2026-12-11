@@ -6070,6 +6070,28 @@ def _auto_caption_emphasis(ctx, edl, limit=25):
     return out[:limit]
 
 
+def _program_spans(edl, src_spans):
+    """SOURCE spans -> merged PROGRAM spans of the kept footage."""
+    try:
+        tl = Timeline(edl["keep"], edl.get("inserts") or [],
+                      edl.get("speed") or [])
+        out = []
+        for a, b in src_spans:
+            for p0, p1 in tl.span_to_out(a, b):
+                if p1 - p0 > 0.05:
+                    out.append((round(p0, 2), round(p1, 2)))
+        out.sort()
+        merged = []
+        for a, b in out:
+            if merged and a <= merged[-1][1] + 0.05:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+            else:
+                merged.append((a, b))
+        return merged
+    except Exception:  # noqa: BLE001 — placement help, never a stop
+        return []
+
+
 def add_captions(ctx, mode=None, items=None, style=None,
                  max_words_per_caption=None, emphasis_words=None,
                  motion_motif=None, min_words_per_caption=None):
@@ -6282,6 +6304,7 @@ def add_captions(ctx, mode=None, items=None, style=None,
         # transcript layer is burned over it.
         placement = []
         spatial_notes = []
+        kept_own_lines = None
         # Spatial analysis improves placement but never withholds the tool.
         if isinstance(ctx, ToolContext) or getattr(ctx, "enforce_spatial", False):
             try:
@@ -6296,12 +6319,20 @@ def add_captions(ctx, mode=None, items=None, style=None,
             if spatial_track is not None:
                 burned_score = spatial.burned_caption_score(
                     spatial_track, ctx.index.get("words") or [])
-                if burned_score >= spatial.BURNED_CAPTION_BLOCK_SCORE:
-                    spatial_notes.append(
-                        "\nQUALITY ADVISORY: the source appears to carry "
-                        "burned-in captions during "
-                        f"{int(round(burned_score * 100))}% of sampled "
-                        "speaking moments; the new layer may stack words.")
+                erased = bool((edl.get("source_clean") or {}).get("regions")
+                              or any(p.get("regions") for p in
+                                     edl.get("patches") or []))
+                if burned_score >= spatial.BURNED_CAPTION_BLOCK_SCORE \
+                        and not erased:
+                    # p6714 (#2751): a second subtitle track was drawn on the
+                    # film's own, at the same place. Where the film already
+                    # shows the speech as a subtitle line, its own line is
+                    # kept and the new track is muted there.
+                    film_lines = _program_spans(
+                        edl, spatial.burned_caption_windows(
+                            spatial_track, ctx.index.get("words") or []))
+                    if film_lines:
+                        kept_own_lines = film_lines
                 if placement_locked:
                     # #904 (p6538): a typed turn's captions with an explicit
                     # seat ran over the upload's printed poster text at
@@ -6465,6 +6496,25 @@ def add_captions(ctx, mode=None, items=None, style=None,
                         "animated preset or an entrance animation.")
             cfg["motion_motif"] = motif
         edl["captions"] = cfg
+        if kept_own_lines:
+            mutes = [list(m) for m in edl.get("caption_mutes") or []]
+            mutes += [[round(a, 2), round(b, 2)] for a, b in kept_own_lines]
+            mutes.sort()
+            merged = []
+            for a, b in mutes:
+                if merged and a <= merged[-1][1]:
+                    merged[-1][1] = max(merged[-1][1], b)
+                else:
+                    merged.append([a, b])
+            edl["caption_mutes"] = merged
+            shown = sum(b - a for a, b in kept_own_lines)
+            spatial_notes.append(
+                "\nKEPT the film's own burned-in subtitles: it already shows "
+                f"the speech as a subtitle line for {shown:.1f}s ("
+                + ", ".join(f"{a:g}-{b:g}s" for a, b in kept_own_lines[:6])
+                + "), so the new captions are muted there and run only where "
+                "the film has none. To replace the film's own, "
+                "erase_burned_text first, then add_captions.")
         desc = "captions from transcript enabled"
         if premium:
             desc += f", preset {preset}"

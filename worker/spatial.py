@@ -406,6 +406,34 @@ def _during_speech(t, words):
                float(w.get("t1", 0)) + 1.0 for w in words)
 
 
+def _subtitle_line(box):
+    """A measured text box that is a burned subtitle line (see below)."""
+    x0, y0, x1, y1 = box
+    width, height = x1 - x0, y1 - y0
+    return (x1 >= 0.18 and x0 <= 0.82 and y1 >= 0.48 and y0 <= 0.93 and
+            width >= 0.13 and 0.018 <= height <= 0.13 and
+            width / max(height, 1e-6) >= 2.0 and y1 < 0.97)
+
+
+def burned_caption_windows(sidecar, words, gap=1.6):
+    """p6714 (#2751): the SOURCE spans [(t0, t1)] where the film shows its
+    own subtitle line while someone speaks, merged across samples at most
+    ``gap`` seconds apart."""
+    hits = sorted(float(s.get("t", 0)) for s in
+                  (sidecar or {}).get("samples") or []
+                  if not s.get("dense_ui")
+                  and _during_speech(float(s.get("t", 0)), words or [])
+                  and any(_subtitle_line(b) for b in s.get("text") or []))
+    spans = []
+    for t in hits:
+        if spans and t - spans[-1][1] <= gap:
+            spans[-1][1] = t
+        else:
+            spans.append([t, t])
+    half = gap / 2.0
+    return [(max(0.0, a - half), b + half) for a, b in spans]
+
+
 def burned_caption_score(sidecar, words):
     """0..1 evidence that transcript-like text is already burned in."""
     candidates = [s for s in (sidecar or {}).get("samples") or []
