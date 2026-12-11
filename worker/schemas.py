@@ -5137,3 +5137,95 @@ class VideoIndex(BaseModel):
     source_screen: Optional[dict] = None
     # Identical Director signal measurements prepared beside transcription.
     director_preparation: Optional[dict] = None
+
+
+# ── Zooms follow an output-frame change (p6728, #2886) ───────────────────
+# A zoom's magnification (1 + strength) is relative to how the picture is
+# fitted to the frame. The first cut reframes a landscape upload in a 9:16
+# pad frame with a path zoom of 1 + 2.16 = 3.16, which is exactly the cover
+# zoom of 16:9 in 9:16. The user then chose 1:1 and 16:9 (pad_blur) in the
+# Studio: the same 3.16 cropped the picture to 56% and 32% of its height and
+# cut the subjects' heads. Changing the frame re-solves every zoom for the
+# new frame so it keeps the share of the cover it had.
+
+_PAD_MODES = ("pad", "pad_blur")
+
+
+def _frame_ar(frame, src_ar):
+    ratio = str((frame or {}).get("ratio") or "source")
+    if ratio == "source" or ":" not in ratio:
+        return src_ar
+    a, b = (float(x) for x in ratio.split(":", 1))
+    return a / b if a > 0 and b > 0 else src_ar
+
+
+def _pad_rect(src_ar, out_ar):
+    """The output-frame rect a contained (pad) picture lands in."""
+    if src_ar >= out_ar:
+        fh = out_ar / src_ar
+        return 0.0, (1.0 - fh) / 2.0, 1.0, (1.0 + fh) / 2.0
+    fw = src_ar / out_ar
+    return (1.0 - fw) / 2.0, 0.0, (1.0 + fw) / 2.0, 1.0
+
+
+def reframe_zooms(edl, old_frame, new_frame, src_w, src_h):
+    """Re-solve ``edl``'s zooms (in place) after its output frame changed
+    from ``old_frame`` to ``new_frame``; returns how many were changed.
+
+    Only a frame whose picture was CONTAINED (pad / pad_blur, an explicit
+    ratio) carries zooms tied to its aspect. The rule: a zoom never shows
+    less of the picture across its short side (the height of a landscape
+    upload: the heads) than it did before the change. A taller frame never
+    crops more, so its zooms stay; a wider one lowers each zoom just enough.
+    Into another pad frame the aim stays on the same point of the picture."""
+    try:
+        sw, sh = float(src_w or 0), float(src_h or 0)
+    except (TypeError, ValueError):
+        return 0
+    old_frame, new_frame = old_frame or {}, new_frame or {}
+    if sw <= 0 or sh <= 0 or old_frame.get("mode") not in _PAD_MODES \
+            or str(old_frame.get("ratio") or "source") == "source":
+        return 0
+    src_ar = sw / sh
+    o_ar = _frame_ar(old_frame, src_ar)
+    n_ar = _frame_ar(new_frame, src_ar)
+    new_pad = new_frame.get("mode") in _PAD_MODES or \
+        str(new_frame.get("ratio") or "source") == "source"
+    if new_pad and abs(o_ar - n_ar) < 1e-3:
+        return 0
+    # the cover zoom of each frame, relative to how its picture is fitted
+    o_cover = max(src_ar / o_ar, o_ar / src_ar)
+    n_cover = max(src_ar / n_ar, n_ar / src_ar) if new_pad else 1.0
+    orect, nrect = _pad_rect(src_ar, o_ar), _pad_rect(src_ar, n_ar)
+
+    def mag(s, floor):
+        m_old = 1.0 + float(s)
+        shown = min(1.0, o_cover / m_old)    # share of the short side shown
+        m = min(m_old, max(1.0, n_cover / shown))
+        return round(min(max(m - 1.0, floor), ZOOM_STRENGTH_MAX), 3)
+
+    def aim(v, axis):
+        if v is None or not new_pad:
+            return v
+        a0, a1 = (orect[0], orect[2]) if axis == "x" else (orect[1], orect[3])
+        b0, b1 = (nrect[0], nrect[2]) if axis == "x" else (nrect[1], nrect[3])
+        pf = (float(v) - a0) / max(1e-6, a1 - a0)
+        return round(min(max(b0 + pf * (b1 - b0), 0.0), 1.0), 3)
+
+    import json as _json
+    changed = 0
+    for z in ((edl.get("effects") or {}).get("zooms") or []):
+        if not isinstance(z, dict) or z.get("mode") == "shake":
+            continue
+        before = _json.dumps(z, sort_keys=True)
+        if z.get("strength") is not None:
+            z["strength"] = mag(z["strength"], ZOOM_STRENGTH_MIN)
+        for d in [z] + [p for p in z.get("path") or []
+                        if isinstance(p, dict)]:
+            if d is not z and d.get("s") is not None:
+                d["s"] = mag(d["s"], 0.0)
+            for key, axis in (("cx", "x"), ("cy", "y")):
+                if d.get(key) is not None:
+                    d[key] = aim(d[key], axis)
+        changed += _json.dumps(z, sort_keys=True) != before
+    return changed

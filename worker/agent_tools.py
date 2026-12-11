@@ -155,6 +155,7 @@ from schemas import (CANVAS_DIMS, CaptionStyle, clean_fingerprint,
 from schemas import ANIM_MAX_KEYFRAMES, CAPTION_LEADING_RANGE
 from schemas import master_loudness
 from schemas import FOLLOW_MAX_SPANS
+from schemas import reframe_zooms
 from schemas import PICTURE_CARD_MAX_PANELS, PICTURE_CARD_MAX_TRACK, _source_rectangle
 from timeline import Timeline, card_text_window, insert_windows
 
@@ -9859,14 +9860,26 @@ def _set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
             except Exception:
                 track_notes = []
     edl = dict(ctx.latest_edl()["json"])
+    # p6728 (#2886): zooms made for the old frame's aspect follow it, so a
+    # wider frame never crops the heads the old frame showed
+    vid = (getattr(ctx, "index", None) or {}).get("video") or {}
+    refit = 0
+    if (edl.get("effects") or {}).get("zooms"):
+        edl["effects"] = copy.deepcopy(edl["effects"])
+        refit = reframe_zooms(edl, edl.get("frame"),
+                              {"ratio": frame.ratio, "mode": frame.mode},
+                              vid.get("width"), vid.get("height"))
+    refit_note = (f"; {refit} zoom(s) refitted to the new frame"
+                  if refit else "")
     if frame.ratio == "source" and frame.picture is None:
         edl["frame"] = None
-        return ctx.write_edl(edl, "output frame back to the source ratio")
+        return ctx.write_edl(edl, "output frame back to the source ratio"
+                             + refit_note)
     edl["frame"] = frame.model_dump()
-    aimed = ""
+    aimed = refit_note
     if frame.mode == "crop" and (frame.focus_x is not None or
                                  frame.focus_y is not None):
-        aimed = (f", crop centered on ({frame.focus_x if frame.focus_x is not None else 0.5:g}, "
+        aimed += (f", crop centered on ({frame.focus_x if frame.focus_x is not None else 0.5:g}, "
                  f"{frame.focus_y if frame.focus_y is not None else 0.5:g}) "
                  "of the source frame")
     follow_note = ""
