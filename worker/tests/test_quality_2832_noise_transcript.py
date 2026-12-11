@@ -94,3 +94,66 @@ def test_removing_a_zoom_named_under_effects_removes_it():
     ops = [{"action": "remove", "layer": "effects", "id": "zm1"}]
     out = edit_batch.apply_batch(edl, ops, 20.0, set(), notes=notes)
     assert [z["id"] for z in out["effects"]["zooms"]] == ["zm2"]
+
+
+def test_a_loop_alternating_spellings_of_one_syllable_is_noise():
+    # q1209 p6699 replay: "විස්" and "විස" (with and without the virama)
+    # alternated, so no identical run reached 8 and the captions burned it
+    import transcript_noise as tn
+    words, t = [], 0.0
+    for k in range(20):
+        w = "විස්" if k % 3 else "විස"
+        words.append({"w": w, "t0": t, "t1": t + 1.1})
+        t += 1.1
+    assert tn.unusable(words)
+    assert tn.speech_words(words) == []
+
+
+def test_a_phrase_loop_over_a_song_is_noise_and_leaves_no_captions():
+    # p6726 (#2905): whisper looped "子供たちの" over a Bengali wedding
+    import transcript_noise as tn
+    words, t = [], 0.0
+    for k in range(30):
+        for ch in "子供たちの":
+            words.append({"w": ch, "t0": t, "t1": t + 0.1})
+            t += 0.1
+    words += [{"w": w, "t0": t + i, "t1": t + i + 0.3}
+              for i, w in enumerate("They are not far down there".split())]
+    assert tn.unusable(words)
+    assert tn.speech_words(words) == []
+
+
+def test_real_speech_with_a_short_chant_stays():
+    import transcript_noise as tn
+    text = ("so we went down to the river and everyone was shouting "
+            "go go go go go go go go go go and then the boat came round "
+            "the bend and we all cheered for the crew who had rowed").split()
+    words = [{"w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.25}
+             for i, w in enumerate(text)]
+    assert tn.speech_words(words) == words
+
+
+def test_the_fallback_engine_is_not_chosen_for_a_loop(monkeypatch):
+    import transcribe
+    from schemas import Word
+    loop = [Word(w=ch, t0=i * 0.1, t1=i * 0.1 + 0.1)
+            for i, ch in enumerate("子供たちの" * 60)]
+    real = [Word(w=w, t0=i, t1=i + 0.4) for i, w in enumerate("ami tomake bhalobashi".split())]
+    monkeypatch.setattr(transcribe.config, "TRANSCRIBER", "deepgram")
+    monkeypatch.setattr(transcribe, "_transcribe_deepgram", lambda p: (real, "id"))
+    monkeypatch.setattr(transcribe, "_wav_duration_s", lambda p: 600.0)
+    monkeypatch.setattr(transcribe, "_transcribe_whisper", lambda p, **k: (loop, "ja"))
+    words, lang = transcribe._primary_transcription("x.wav", [], None)
+    assert lang == "id" and words == real
+
+
+def test_gap_recovery_decodes_in_the_transcript_language(monkeypatch):
+    # p6709 (#2392): 24 Arabic words recovered over an English gameplay video
+    import transcribe
+    seen = []
+    monkeypatch.setattr(transcribe, "_transcribe_whisper",
+                        lambda src, **k: (seen.append(k.get("language")) or ([], "ar")))
+    import numpy as np
+    transcribe._decode_window([(np.zeros(1600, "float32"), 0.0, 0.0, 0.1)],
+                              language="en")
+    assert seen == ["en"]

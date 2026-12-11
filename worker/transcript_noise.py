@@ -27,6 +27,18 @@ LOOP_RATIO = 0.35            # compressed / raw at or under this is a loop
 LOOP_RUN = 8                 # the same token this many times in a row
 LOOP_WORD_S = 0.9            # ... of "words" this long on average
 UNUSABLE_SHARE = 0.5         # noise over this share of the words: no speech
+# p6726 (#2905): whisper over a wedding song looped "子供たちの" (five tokens)
+# thousands of times. A cycle of 2..CYCLE_MAX tokens repeated CYCLE_RUN
+# times in a row is a decoder loop; a chanted phrase repeats a few times.
+CYCLE_MAX = 20
+CYCLE_RUN = 12
+LONG_CYCLE = 7               # a phrase this many tokens long or more ...
+LONG_CYCLE_RUN = 6           # ... said this many times in a row is a loop
+# ... and, whatever the cycle: DIVERSITY_WINDOW tokens in a row with at most
+# DIVERSITY_MAX distinct base forms ("いいいい", a 9-token chorus looping).
+# Speech, a ten-"Oh" chant inside a sentence included, stays above it.
+DIVERSITY_WINDOW = 40
+DIVERSITY_MAX = 8
 
 
 def _get(w, k):
@@ -43,6 +55,15 @@ def _letters(text):
 def _norm(text):
     return "".join(ch for ch in str(text or "").lower()
                    if unicodedata.category(ch)[0] in ("L", "M", "N"))
+
+
+def _base(text):
+    """The token's base letters (combining marks dropped): a decoder loop
+    alternating "විස්" and "විස" (the same syllable with and without its
+    virama, q1209 p6699 replay) is one token repeating."""
+    return "".join(ch for ch in unicodedata.normalize("NFD", str(text or "")
+                                                      .lower())
+                   if unicodedata.category(ch)[0] in ("L", "N"))
 
 
 def token_noise(w):
@@ -83,9 +104,9 @@ def noise_words(words):
             out[i] = why
     i = 0
     while i < len(words):
-        key = _norm(_get(words[i], "w"))
+        key = _base(_get(words[i], "w"))
         j = i
-        while j + 1 < len(words) and key and _norm(_get(words[j + 1], "w")) == key:
+        while j + 1 < len(words) and key and _base(_get(words[j + 1], "w")) == key:
             j += 1
         n = j - i + 1
         if key and n >= LOOP_RUN and (2 * n >= len(words) or
@@ -93,6 +114,44 @@ def noise_words(words):
             for k in range(i, j + 1):
                 out.setdefault(k, f"the same token {j - i + 1} times in a row")
         i = j + 1
+    keys = [_base(_get(w, "w")) for w in words]
+    i = 0
+    while i < len(words):
+        hit = None
+        for p in range(2, CYCLE_MAX + 1):
+            cyc = keys[i:i + p]
+            if len(cyc) < p or not all(cyc) or len(set(cyc)) < 2:
+                continue
+            j = i + p
+            while j + p <= len(words) and keys[j:j + p] == cyc:
+                j += p
+            if (j - i) // p >= (LONG_CYCLE_RUN if p >= LONG_CYCLE
+                                else CYCLE_RUN):
+                hit = (p, j)
+                break
+        if hit:
+            p, j = hit
+            for k in range(i, j):
+                out.setdefault(k, f"a {p}-token phrase looping "
+                                  f"{(j - i) // p} times")
+            i = j
+        else:
+            i += 1
+    from collections import Counter
+    W = DIVERSITY_WINDOW
+    if len(keys) >= W:
+        c = Counter(keys[:W])
+        for i in range(len(keys) - W + 1):
+            if i:
+                old_k, new_k = keys[i - 1], keys[i + W - 1]
+                c[old_k] -= 1
+                if not c[old_k]:
+                    del c[old_k]
+                c[new_k] += 1
+            if len(c) <= DIVERSITY_MAX:
+                for k in range(i, i + W):
+                    out.setdefault(k, f"{W} tokens with {len(c)} distinct "
+                                      "forms (a decoder loop)")
     return sorted(out.items())
 
 
@@ -119,6 +178,10 @@ def speech_words(words):
     bad = {i for i, _ in noise_words(words)}
     if not bad:
         return words
+    if len(bad) > UNUSABLE_SHARE * len(words):
+        # mostly a decoder loop: what is left is the same hallucination
+        # (p6726: fragments of the loop and stray English between them)
+        return []
     return [w for i, w in enumerate(words) if i not in bad]
 
 
