@@ -349,7 +349,7 @@ def _packed_windows(spans, rate=16000):
         yield batch
 
 
-def _decode_window(batch, rate=16000):
+def _decode_window(batch, rate=16000, language=None):
     """One whisper pass over packed spans -> [(word, offset, start, end, clip_end)]."""
     import numpy as np
     gap = np.zeros(int(RECOVERY_PAUSE_S * rate), dtype="float32")
@@ -363,7 +363,11 @@ def _decode_window(batch, rate=16000):
         parts.append(np.asarray(audio, dtype="float32"))
         at += clip
     source = parts[0] if len(parts) == 1 else np.concatenate(parts)
-    recovered, lang = _transcribe_whisper(source, presegmented=True)
+    if language:
+        recovered, lang = _transcribe_whisper(source, presegmented=True,
+                                              language=language)
+    else:
+        recovered, lang = _transcribe_whisper(source, presegmented=True)
     half = RECOVERY_PAUSE_S / 2
     out = []
     for word in recovered:
@@ -389,7 +393,12 @@ def _recover_missing_dialogue(wav_path, words, lang, warnings):
             for batch in _packed_windows(_voiced_gaps(wav, words)):
                 spans += len(batch)
                 windows += 1
-                recovered, recovered_lang = _decode_window(batch)
+                # p6709 (#2392): each gap window detected its own language
+                # and game noise in an English video came back as Arabic
+                # words; gaps are decoded in the transcript's language
+                recovered, recovered_lang = (
+                    _decode_window(batch, language=lang) if words and lang
+                    else _decode_window(batch))
                 for word, offset, start, end, clip_end in recovered:
                     t0 = round(offset + max(0.0, word.t0), 3)
                     t1 = round(offset + min(clip_end, word.t1), 3)
@@ -497,8 +506,10 @@ def _primary_transcription(wav_path, warnings, progress_cb):
     return transcribe_local()
 
 
-def _transcribe_whisper(wav_path, progress_cb=None, *, presegmented=False):
-    """Returns (words: [Word], language: str)."""
+def _transcribe_whisper(wav_path, progress_cb=None, *, presegmented=False,
+                        language=None):
+    """Returns (words: [Word], language: str). ``language``: decode in it
+    instead of detecting one per pass."""
     global _supports_hotwords
     model = get_model()
     # speech_pad_ms keeps VAD from shaving word tails (especially the very
@@ -525,6 +536,8 @@ def _transcribe_whisper(wav_path, progress_cb=None, *, presegmented=False):
         condition_on_previous_text=False,
         vad_parameters={"min_silence_duration_ms": 500,
                         "speech_pad_ms": 400})
+    if language:
+        kwargs["language"] = str(language).split("-")[0].lower()
     if config.WHISPER_INITIAL_PROMPT.strip():
         kwargs["initial_prompt"] = config.WHISPER_INITIAL_PROMPT.strip()
     # 'hotwords' biases every window toward domain vocab (brand names). Guarded

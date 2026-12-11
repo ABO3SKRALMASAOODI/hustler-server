@@ -145,3 +145,15 @@ def test_the_fallback_engine_is_not_chosen_for_a_loop(monkeypatch):
     monkeypatch.setattr(transcribe, "_transcribe_whisper", lambda p, **k: (loop, "ja"))
     words, lang = transcribe._primary_transcription("x.wav", [], None)
     assert lang == "id" and words == real
+
+
+def test_gap_recovery_decodes_in_the_transcript_language(monkeypatch):
+    # p6709 (#2392): 24 Arabic words recovered over an English gameplay video
+    import transcribe
+    seen = []
+    monkeypatch.setattr(transcribe, "_transcribe_whisper",
+                        lambda src, **k: (seen.append(k.get("language")) or ([], "ar")))
+    import numpy as np
+    transcribe._decode_window([(np.zeros(1600, "float32"), 0.0, 0.0, 0.1)],
+                              language="en")
+    assert seen == ["en"]
