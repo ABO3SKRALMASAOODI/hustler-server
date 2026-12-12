@@ -209,15 +209,19 @@ def _upload_payload(wav_path):
         return f.read(), "audio/wav"
 
 
-def _transcribe_deepgram(wav_path):
+def _transcribe_deepgram(wav_path, language=None, model=None):
     params = {
-        "model": config.DEEPGRAM_MODEL,
+        "model": model or config.DEEPGRAM_MODEL,
         # punctuation + capitalisation: group_sentences splits on terminal
         # punctuation, so an unpunctuated transcript would be one long run-on.
         "smart_format": "true",
         "punctuate": "true",
-        "detect_language": "true",
     }
+    # A known language is sent as such; otherwise Deepgram guesses it.
+    if language:
+        params["language"] = language
+    else:
+        params["detect_language"] = "true"
     # Round 69. Both are included in nova-3's per-minute price and both were
     # off, which cost far more than it looks:
     #   diarize      — without it the index knows what was said and never who
@@ -421,6 +425,43 @@ def transcribe(wav_path, warnings=None, progress_cb=None):
             _release_model()
 
 
+def _detect_spoken_language(wav_path):
+    """Whisper's guess at the language spoken in the file, or None.
+
+    Only the language-identification step runs: VAD finds the speech and
+    whisper reads a few 30 s windows of it. Nothing is decoded into words, so
+    this costs a minute on a two-hour file where a full local transcription
+    costs hours (#555: a 1.9 h Japanese wedding Deepgram heard as 'id' spent
+    5.5 h in local whisper)."""
+    try:
+        _segments, info = get_model().transcribe(
+            wav_path, vad_filter=True, language_detection_segments=4)
+        lang = str(getattr(info, "language", "") or "").strip().lower()
+        return lang or None
+    except Exception as e:
+        print(f"[transcribe] language detection failed ({str(e)[:160]})",
+              flush=True)
+        return None
+
+
+def _deepgram_in_language(wav_path, lang, dur):
+    """Deepgram again with the language named, on the configured model and
+    then on nova-2 (which covers more languages). (words, lang) or None."""
+    for model in dict.fromkeys((config.DEEPGRAM_MODEL, "nova-2")):
+        try:
+            words, _ = _transcribe_deepgram(wav_path, language=lang,
+                                            model=model)
+        except Exception as e:
+            print(f"[transcribe] deepgram {model} in '{lang}' failed "
+                  f"({str(e)[:160]})", flush=True)
+            continue
+        if not _too_sparse(words, dur):
+            print(f"[transcribe] deepgram {model} in '{lang}' heard "
+                  f"{len(words)} word(s)", flush=True)
+            return words, lang
+    return None
+
+
 def _primary_transcription(wav_path, warnings, progress_cb):
     def transcribe_local():
         # Preserve the historical one-argument call when progress is unused;
@@ -442,8 +483,24 @@ def _primary_transcription(wav_path, warnings, progress_cb):
             # engine actually heard the speech.
             print(f"[transcribe] deepgram returned {len(words)} word(s) for "
                   f"{dur:.0f}s of audio (detected '{lang}') — likely an "
-                  "unsupported language; re-running on local whisper",
-                  flush=True)
+                  "unsupported language", flush=True)
+            # Usually the guess was wrong, not the engine: ask whisper which
+            # language is spoken and give Deepgram that language. A full
+            # local transcription of a long file takes hours on the CPU, so
+            # it stays the last resort.
+            heard = _detect_spoken_language(wav_path)
+            if heard and heard != str(lang).lower():
+                found = _deepgram_in_language(wav_path, heard, dur)
+                if found is not None:
+                    if warnings is not None:
+                        warnings.append(
+                            f"speech recognition re-ran with the language "
+                            f"named: the hosted engine guessed '{lang}' and "
+                            f"heard {len(words)} words; told the language is "
+                            f"'{heard}', it transcribed {len(found[0])} words")
+                    _report_progress(progress_cb, 1.0)
+                    return found
+            print("[transcribe] re-running on local whisper", flush=True)
             try:
                 w_words, w_lang = transcribe_local()
             except Exception as e:
