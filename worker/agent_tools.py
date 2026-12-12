@@ -10886,6 +10886,15 @@ def _follow_frame(ctx, edl, frame):
     if groups:
         bits.append(f"{groups} shot{'s' if groups != 1 else ''} with two or more "
                     "people keep their aim")
+    try:
+        import first_cut
+        spans, moved_keys = first_cut.clamp_follow_to_columns(
+            spans, first_cut.picture_columns(ctx), ww)
+    except Exception:  # noqa: BLE001 - unmeasured: the path as planned
+        moved_keys = 0
+    if moved_keys:
+        bits.append(f"{moved_keys} aim(s) kept inside the picture, clear of the "
+                    "upload's own black side bars")
     return spans, ("FOLLOW: " + "; ".join(bits) + f" — measured on {len(samples)} "
                    f"face samples ({'index' if how == 'index' else 'proxy'}). "
                    "auto_reframe(follow=false) holds one aim per shot.")
