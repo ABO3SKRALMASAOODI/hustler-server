@@ -8880,7 +8880,8 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     """
     if program_edges is None:
         program_edges = (not render_fragment, not render_fragment)
-    edl_dict = render_plan.canonical_program(edl_dict)
+    edl_dict = render_plan.join_contiguous_keeps(
+        render_plan.canonical_program(edl_dict))
     if is_canvas_program(edl_dict):
         # No main video: the program is built on the canvas from inserts alone.
         return _render_canvas_edl(edl_dict, out_path, workdir, preview,

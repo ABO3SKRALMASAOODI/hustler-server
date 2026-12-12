@@ -103,6 +103,77 @@ def canonical_program(edl):
     return result
 
 
+def join_contiguous_keeps(edl):
+    """The render's program with every seamless join made one block.
+
+    A join where the next kept span starts exactly where the previous one
+    ended, with nothing placed between them, is one continuous take: the
+    renderer already plays it without a cut (no crossfade, continuous sound,
+    renderer.join_fades) and the block clock is cumulative, so one block ends
+    on the same frame as the pieces did. Each piece still cost a branch of a
+    split/asplit over the WHOLE source: p6777 (12 Dec 2026, #2494/#419) was a
+    74-minute podcast kept whole as 525 contiguous pieces, and its draft
+    preview ran split=525 at 0.49x realtime for 1 h 51 min while every agent
+    turn waited on it.
+
+    Kept apart: a join with a source gap, an insert at its program time, a
+    join between pieces aimed by different focus spans (the renderer reads a
+    segment's crop from the span under its midpoint, so a joined run stays
+    inside one span), and every join of a program whose transition or
+    junction devices name cuts by index or time. Follow, card and span
+    edges re-split blocks inside a joined segment as they do inside any
+    long take. The EDL saved for the customer is never changed."""
+    keep = edl.get("keep") or []
+    if len(keep) < 2:
+        return edl
+    if (edl.get("effects") or {}).get("transition"):
+        return edl
+    if any(isinstance(it, dict) and it.get("stage") == "junction"
+           for it in edl.get("fx") or []):
+        return edl
+    try:
+        from schemas import speed_pieces
+    except ImportError:
+        from worker_schemas import speed_pieces
+    frame = edl.get("frame") if isinstance(edl.get("frame"), dict) else {}
+    focus = []
+    for span in frame.get("focus_track") or []:
+        try:
+            focus.append((float(span["t0"]), float(span["t1"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+
+    def aim(a, b):
+        # the focus span the renderer reads for a segment: the one under
+        # its midpoint (schemas.FocusSpan), on the source clock
+        m = (a + b) / 2.0
+        return next((k for k, (t0, t1) in enumerate(focus) if t0 <= m < t1),
+                    None)
+    # at_output_s is on the pre-insert clock (the keep list alone), and the
+    # validator places an insert on a boundary within 0.02 s.
+    insert_at = [float(i.get("at_output_s") or 0.0)
+                 for i in edl.get("inserts") or []]
+    speed = edl.get("speed") or []
+    joined, pre = [], 0.0
+    for start, end in keep:
+        start, end = float(start), float(end)
+        seamless = (joined and abs(joined[-1][1] - start) < 1e-6
+                    and not any(abs(at - pre) < 0.021 for at in insert_at)
+                    and (not focus or aim(*joined[-1]) == aim(start, end)
+                         == aim(joined[-1][0], end)))
+        if seamless:
+            joined[-1][1] = end
+        else:
+            joined.append([start, end])
+        pre += sum((b - a) / rate for a, b, rate in
+                   speed_pieces(start, end, speed))
+    if len(joined) == len(keep):
+        return edl
+    result = dict(edl)
+    result["keep"] = joined
+    return result
+
+
 def insert_input(item, path, fps, *, copy_timestamps=False):
     """Input options and graph item for a bounded, accurate source read.
 

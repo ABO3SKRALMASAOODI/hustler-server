@@ -168,3 +168,90 @@ def test_audio_change_reuses_identical_encoded_video(monkeypatch, tmp_path):
         return array.array("h", run(["-i", path, "-map", "0:a:0", "-f", "s16le", "-"]))
     assert max(audio_samples(before)) > 100
     assert max(audio_samples(after)) < 2
+
+
+def _pieces(total, n):
+    step = round(total / n, 2)
+    edges = [round(i * step, 2) for i in range(n)] + [float(total)]
+    return [[a, b] for a, b in zip(edges, edges[1:])]
+
+
+def test_contiguous_keep_pieces_render_as_one_block():
+    # #2494/#419 (p6777, 12 Dec 2026): a 74-min take kept whole as 525
+    # contiguous pieces became split=525 over the whole source; the draft
+    # preview ran at 0.49x realtime for 1 h 51 min.
+    edl = default_edl(4476.69)
+    edl["keep"] = _pieces(4476.69, 525)
+    saved = copy.deepcopy(edl)
+    joined = render_plan.join_contiguous_keeps(edl)
+    assert joined["keep"] == [[0.0, 4476.69]]
+    assert edl == saved                      # the customer's EDL is untouched
+
+
+def test_contiguous_join_keeps_every_real_cut():
+    edl = default_edl(60)
+    # a source gap at 20-22 stays a cut; 10 and 40 are seamless
+    edl["keep"] = [[0, 10], [10, 20], [22, 40], [40, 60]]
+    assert render_plan.join_contiguous_keeps(edl)["keep"] == [[0, 20], [22, 60]]
+    # an insert spliced at program 10 (pre-insert clock) keeps that join
+    ins = copy.deepcopy(edl)
+    ins["inserts"] = [dict(id="i1", asset_key="b.mp4", kind="video",
+                           at_output_s=10.0, duration_s=2)]
+    assert render_plan.join_contiguous_keeps(ins)["keep"] == \
+        [[0, 10], [10, 20], [22, 60]]
+    # a focus edge on a join switches the crop there: the join stays
+    foc = copy.deepcopy(edl)
+    foc["frame"] = {"focus_track": [{"t0": 0, "t1": 40}, {"t0": 40, "t1": 60}]}
+    assert render_plan.join_contiguous_keeps(foc)["keep"] == \
+        [[0, 20], [22, 40], [40, 60]]
+    # pieces under one focus span still join
+    one = copy.deepcopy(foc)
+    one["keep"] = [[0, 10], [10, 20], [20, 40], [40, 50], [50, 60]]
+    assert render_plan.join_contiguous_keeps(one)["keep"] == [[0, 40], [40, 60]]
+
+
+def test_block_indexed_devices_keep_every_join():
+    edl = default_edl(30)
+    edl["keep"] = [[0, 10], [10, 20], [20, 30]]
+    tr = copy.deepcopy(edl)
+    tr["effects"] = {"transition": {"style": "dip_black", "scope": "every_cut"}}
+    assert render_plan.join_contiguous_keeps(tr)["keep"] == edl["keep"]
+    jx = copy.deepcopy(edl)
+    jx["fx"] = [{"id": "j1", "stage": "junction", "at": 10.0}]
+    assert render_plan.join_contiguous_keeps(jx)["keep"] == edl["keep"]
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
+                    reason="FFmpeg tools required")
+def test_contiguous_pieces_render_the_same_film_as_one_take(tmp_path):
+    src = str(tmp_path / "src.mp4")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=s=160x90:r=30:d=12", "-f", "lavfi", "-i",
+                    "sine=f=440:r=48000:d=12", "-c:v", "libx264", "-preset",
+                    "ultrafast", "-c:a", "aac", "-shortest", src], check=True)
+
+    def render(keep, name):
+        edl = default_edl(12)
+        edl["keep"] = keep
+        out = str(tmp_path / name)
+        d = renderer.render_edl(edl, {}, src, out, str(tmp_path), True)
+        md5 = [subprocess.run(["ffmpeg", "-v", "error", "-i", out, "-map",
+                               f"0:{s}:0", "-f", "md5", "-"], check=True,
+                              capture_output=True, text=True).stdout
+               for s in ("v", "a")]
+        return round(d, 2), md5
+    graphs = []
+    real = renderer.build_filtergraph
+
+    def spy(edl, *a, **k):
+        graphs.append(len(edl.get("keep") or []))
+        return real(edl, *a, **k)
+    renderer.build_filtergraph = spy
+    try:
+        whole = render([[0.0, 11.5]], "whole.mp4")
+        pieces = render(_pieces(11.5, 40), "pieces.mp4")
+    finally:
+        renderer.build_filtergraph = real
+    assert pieces == whole
+    # the graph reads one block, never a split into 40 branches
+    assert graphs and max(graphs) == 1
