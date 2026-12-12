@@ -2471,6 +2471,10 @@ PREVIEW_MAX_FPS = float(os.getenv("PREVIEW_MAX_FPS", "30"))
 # the approval render and the final export keep their sizes.
 PREVIEW_LONG_PROGRAM_S = float(os.getenv("PREVIEW_LONG_PROGRAM_S", "1200"))
 PREVIEW_LONG_MAX_HEIGHT = int(os.getenv("PREVIEW_LONG_MAX_HEIGHT", "360"))
+# From this rendered length a render runs its picture and its sound as two
+# ffmpeg processes at once from the same graph (renderer._split_av_render,
+# ticket #419: one filtergraph thread carried both). 0 turns it off.
+SPLIT_AV_RENDER_S = float(os.getenv("SPLIT_AV_RENDER_S", "600"))
 # The approval render: what a First cut and a Studio request's complete preview
 # are, read from the original. A trial account only ever sees a preview, because
 # export is the paywall, and previews carry no mark, so for an account that has
