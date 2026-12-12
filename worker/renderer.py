@@ -161,7 +161,175 @@ def _graph_thread_args(graph, max_threads=None):
             str(max(1, GRAPH_THREAD_BUDGET // scalers))]
 
 
+# A long programme cut into many pieces of ONE source is built as
+# `[src]split=N` with a `trim` on every output. Every frame then visits all N
+# trims, and FFmpeg's graph scheduler scans every filter of the graph on each
+# step: the cost per frame grows with N times the graph size. A 74 min podcast
+# with 525 shot pieces (p6777, job 145105, 12 Dec) ran its draft preview at
+# 0.49x realtime, one graph thread at 90% for over two hours, while the agent
+# waited on it turn after turn. `segment` / `asegment` route each frame to the
+# ONE output whose window holds it; the trims stay in place, so every output
+# receives exactly the frames its trim kept before (same pts, same samples).
+# Only splits whose outputs all lead straight into ordered, non-overlapping
+# trims are rewritten; anything else is left as written.
+SPLIT_ROUTE_MIN_OUTPUTS = 16
+
+
+def _graph_chains(graph):
+    """Split a filtergraph on the ';' between chains, never inside a
+    quoted expression (a posterize lut carries ';' in its quotes)."""
+    chains, cur, quoted, i = [], [], False, 0
+    while i < len(graph):
+        ch = graph[i]
+        if ch == "\\" and i + 1 < len(graph):
+            cur.append(graph[i:i + 2])
+            i += 2
+            continue
+        if ch == "'":
+            quoted = not quoted
+        if ch == ";" and not quoted:
+            chains.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    chains.append("".join(cur))
+    return chains
+
+
+_LABEL_HEAD = re.compile(r"^\s*\[([^\]]+)\]")
+_LABEL_TAIL = re.compile(r"\[([^\]]+)\]\s*$")
+_SPLIT_BODY = re.compile(r"^(a?)split(?:=(\d+))?$")
+_TRIM_HEAD = re.compile(r"^(a?)trim(?:=([^,]*))?(,.*)?$", re.S)
+
+
+def _chain_labels(chain):
+    s, ins, outs = chain, [], []
+    while True:
+        m = _LABEL_HEAD.match(s)
+        if not m:
+            break
+        ins.append(m.group(1))
+        s = s[m.end():]
+    while True:
+        m = _LABEL_TAIL.search(s)
+        if not m:
+            break
+        outs.append(m.group(1))
+        s = s[:m.start()]
+    return ins, list(reversed(outs)), s.strip()
+
+
+def _route_splits(graph):
+    """`split=N`+trims -> `segment`+trims where that is exact (see above)."""
+    if "split=" not in graph:
+        return graph
+    chains = _graph_chains(graph)
+    parsed = [_chain_labels(c) for c in chains]
+    uses = {}
+    for k, (ins, _o, _b) in enumerate(parsed):
+        for pos, lab in enumerate(ins):
+            uses.setdefault(lab, []).append((k, pos))
+    changed = False
+    for k, (ins, outs, body) in enumerate(parsed):
+        m = _SPLIT_BODY.match(body)
+        if not m or len(ins) != 1 or len(outs) < SPLIT_ROUTE_MIN_OUTPUTS:
+            continue
+        audio = bool(m.group(1))
+        wins, ok, mode = [], True, None
+        for lab in outs:
+            u = uses.get(lab) or []
+            if len(u) != 1 or u[0][1] != 0 or len(parsed[u[0][0]][0]) != 1:
+                ok = False
+                break
+            ck = u[0][0]
+            t = _TRIM_HEAD.match(parsed[ck][2])
+            if not t or bool(t.group(1)) != audio:
+                ok = False
+                break
+            args = {}
+            for kv in (t.group(2) or "").split(":"):
+                if not kv:
+                    continue
+                if "=" not in kv:
+                    ok = False
+                    break
+                a, b = kv.split("=", 1)
+                args[a] = b
+            if not ok:
+                break
+            if set(args) <= {"start", "end"}:
+                m_ = "t"
+            elif not audio and set(args) <= {"start_frame", "end_frame"}:
+                m_ = "f"
+            else:
+                ok = False
+                break
+            if mode not in (None, m_):
+                ok = False
+                break
+            mode = m_
+            ks, ke = ("start", "end") if m_ == "t" else ("start_frame",
+                                                         "end_frame")
+            try:
+                s_raw = args.get(ks, "0")
+                s_v = float(s_raw)
+                e_raw = args.get(ke)
+                e_v = float(e_raw) if e_raw is not None else math.inf
+            except ValueError:
+                ok = False
+                break
+            if s_v < 0 or not e_v > s_v:
+                ok = False
+                break
+            wins.append((s_v, e_v, s_raw, e_raw, lab, ck, t.group(3) or ""))
+        if not ok or mode is None:
+            continue
+        wins.sort(key=lambda w: w[0])
+        if any(b[0] < a[1] for a, b in zip(wins, wins[1:])):
+            continue                        # overlapping windows: keep split
+        if any(w[1] == math.inf for w in wins[:-1]):
+            continue
+        labels, points, sinks, prev_end, prev_raw = [], [], [], 0.0, None
+        g_n = 0
+        for i, (s_v, e_v, s_raw, e_raw, lab, ck, rest) in enumerate(wins):
+            if s_v > prev_end:
+                if i > 0:
+                    points.append(prev_raw)     # the gap starts here
+                gap = f"rsplit{k}g{g_n}"
+                g_n += 1
+                labels.append(gap)
+                sinks.append(gap)
+                points.append(s_raw)
+            elif i > 0:
+                points.append(s_raw)
+            labels.append(lab)
+            prev_end, prev_raw = e_v, e_raw
+            if mode == "f":
+                n_f = None if e_raw is None else int(e_v - s_v)
+                head = (f"trim=end_frame={n_f}" if n_f is not None
+                        else "null")
+                chains[ck] = f"[{lab}]{head}{rest}" + "".join(
+                    f"[{o}]" for o in parsed[ck][1])
+        last = wins[-1]
+        if last[1] != math.inf:
+            gap = f"rsplit{k}g{g_n}"
+            labels.append(gap)
+            sinks.append(gap)
+            points.append(last[3])
+        if len(labels) < 2:
+            continue
+        key = "timestamps" if mode == "t" else "frames"
+        chains[k] = (f"[{ins[0]}]{'a' if audio else ''}segment={key}="
+                     + "|".join(points) + "".join(f"[{x}]" for x in labels))
+        for gap in sinks:
+            chains.append(f"[{gap}]{'anullsink' if audio else 'nullsink'}")
+        changed = True
+    return ";".join(chains) if changed else graph
+
+
 def _graph_args(graph, workdir, max_threads=None):
+    graph = _route_splits(graph)
     threads = _graph_thread_args(graph, max_threads=max_threads)
     if len(graph.encode("utf-8")) <= GRAPH_ARG_MAX_BYTES:
         return [*threads, "-filter_complex", graph]
