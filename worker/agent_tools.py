@@ -4144,7 +4144,7 @@ def _cold_open_split(segs):
     return None
 
 
-def _plan_keep_repeats(segments):
+def _plan_keep_repeats(segments, as_listed=False):
     """(base, replays) for a keep list in the order the editor listed it.
 
     base: the forward pieces (touching ones merged), the keep list proper.
@@ -4158,9 +4158,12 @@ def _plan_keep_repeats(segments):
     def overlaps(x, pieces):
         return any(x[0] < p[1] - 0.01 and x[1] > p[0] + 0.01 for p in pieces)
 
-    if not any(overlaps(x, segs[:i]) for i, x in enumerate(segs)):
+    if not as_listed and not any(overlaps(x, segs[:i]) for i, x in enumerate(segs)):
         return _merge_touching(segs), []
-    cold = _cold_open_split(segs)
+    # as_listed (#2947): a recreated edit plays its shots in the reference's
+    # order, backwards in the source as often as forwards; sorting them
+    # would silently rebuild a different film.
+    cold = None if as_listed else _cold_open_split(segs)
     if cold:
         head, run = cold
         return _merge_touching(run), [(COLD_OPEN_AT, x) for x in head]
@@ -4528,7 +4531,7 @@ def _part_check_line(ctx, base, replays):
     return ("\n" + "\n".join(lines)) if lines else ""
 
 
-def keep_segments(ctx, segments, snap_to_words=None):
+def keep_segments(ctx, segments, snap_to_words=None, play_as_listed=False):
     if not isinstance(segments, list) or not segments:
         return "REJECTED: segments must be a non-empty array of [start, end]."
     cleaned = []
@@ -4540,7 +4543,7 @@ def keep_segments(ctx, segments, snap_to_words=None):
         except ValueError as err:
             return f"REJECTED: segments[{i}]: {err}"
         cleaned.append([s, e])
-    merged, replays = _plan_keep_repeats(cleaned)
+    merged, replays = _plan_keep_repeats(cleaned, as_listed=bool(play_as_listed))
     merged, replays, shot_note = _replays_in_one_shot(ctx, merged, replays)
     kept = output_duration(merged)
     loops = [(a, r) for a, r in replays if a != COLD_OPEN_AT]
@@ -33310,9 +33313,12 @@ TOOLS = {
                       "part) on the same framing. A length the user gives "
                       "for a PART ('the first 8.2 s ..., then ...') is that "
                       "part's length, not the total; the result's PART CHECK "
-                      "measures it.",
+                      "measures it. play_as_listed=true plays every range "
+                      "in the listed order even when it runs backwards in "
+                      "the source (a recreated reference edit).",
                       {"segments": _seg_schema(),
-                       "snap_to_words": {"type": "boolean"}}),
+                       "snap_to_words": {"type": "boolean"},
+                       "play_as_listed": {"type": "boolean"}}),
     "cut_range": (cut_range, "Remove ONE source-time range from the current "
                   "keep set (a local edit — the rest of the edit is "
                   "untouched). Creates a new EDL version. "

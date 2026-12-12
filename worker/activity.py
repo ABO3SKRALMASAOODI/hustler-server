@@ -239,7 +239,7 @@ def chunks_for(duration, start=0.0, end=None, chunk_s=None):
 
 def measure_chunks(path, duration, indices, budget_s, fps=ACTIVITY_FPS,
                    chunk_s=None, workers=CHUNK_WORKERS, on_chunk=None,
-                   progress=None):
+                   progress=None, measure_fn=None):
     """Measure windows ``indices`` of the file, up to ``workers`` at once,
     within ``budget_s`` overall. Returns {index: track}; a window the budget
     cut short is simply absent (the next call measures it). on_chunk(i, t)
@@ -257,8 +257,10 @@ def measure_chunks(path, duration, indices, budget_s, fps=ACTIVITY_FPS,
         left = budget_s - (time.monotonic() - started)
         if left <= 5 or cancel.is_set():
             return i, None
-        return i, measure(path, fps=fps, budget_s=left, cancel=cancel,
-                          progress=progress, start=a, length=max(0.5, length))
+        fn = measure_fn or measure
+        kwargs = {} if measure_fn else {"fps": fps}
+        return i, fn(path, budget_s=left, cancel=cancel, progress=progress,
+                     start=a, length=max(0.5, length), **kwargs)
 
     pool = ThreadPoolExecutor(max_workers=max(1, int(workers)),
                               thread_name_prefix="activity-chunk")
