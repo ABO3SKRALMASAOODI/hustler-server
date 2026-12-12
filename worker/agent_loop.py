@@ -2963,7 +2963,16 @@ def _typed_asks_start(ctx, worker_db, job, session_id, user_message, cont):
         ctx.ask_verdict = cont.get("ask_verdict")
         ctx.ask_model = (ctx.ask_ledger.get("cfg") or {}).get("model")
         ctx.ask_check_required = (ctx.ask_ledger.get("cfg") or {}).get("check", True)
-        return ""
+        # A slice starts a fresh conversation: the first slice's checklist is not in it. p6740
+        # (#2071): slices 2-4 of a 13-ask brief worked without it, polished titles and junctions,
+        # and voice-over and subtitles were never attempted. Each slice reads the ledger again,
+        # with what the last check saw on the film.
+        try:
+            from score import asks
+            return asks.slice_note(ctx.ask_ledger, ctx.ask_verdict) if ctx.ask_ledger.get("asks") else ""
+        except Exception as exc:  # noqa: BLE001 - the slice runs without it, as before
+            print(f"[asks] slice note skipped: {type(exc).__name__}: {str(exc)[:160]}", flush=True)
+            return ""
     if cont:
         return ""
     try:
@@ -5494,7 +5503,16 @@ def _semantic_progress_marker(ctx):
         None: 0, "pending": 0, "repair_required": 1,
         "justified": 2, "passed": 3,
     }.get(verification.get("status"), 0)
+    # p6740 (#2071, 11 Dec): asks closing on the rendered film are the
+    # request's own completion evidence. Without them a slice that added the
+    # voice-over the check then saw counted as "no progress" while the editor
+    # was repairing, and three slices of polish on other asks ended the turn.
+    verdict_rows = (getattr(ctx, "ask_verdict", None) or {}).get("asks") or []
+    asks_done = frozenset(
+        str(row.get("id")) for row in verdict_rows
+        if isinstance(row, dict) and row.get("state") == "done")
     return {
+        "asks_done": asks_done,
         "has_write": bool(getattr(ctx, "versions_written", None)),
         "write_tools": frozenset(getattr(ctx, "write_calls", None) or []),
         "has_render": bool(getattr(ctx, "rendered_versions", None)),
@@ -5536,8 +5554,9 @@ def _semantic_progressed(before, after):
     # criteria or improving measured evidence. Trying another setter, making
     # another decision or collecting another asset isn't completion progress.
     repairing = int(before.get("verification_rank") or 0) > 0
-    keys = (("resolved_steps", "resolved_checks") if repairing else
-            ("write_tools", "resolved_steps", "resolved_checks", "decisions", "inspected_assets"))
+    keys = (("asks_done", "resolved_steps", "resolved_checks") if repairing else
+            ("asks_done", "write_tools", "resolved_steps", "resolved_checks", "decisions",
+             "inspected_assets"))
     for key in keys:
         old, new = _hashable_rows(before.get(key)), \
             _hashable_rows(after.get(key))
@@ -5683,7 +5702,8 @@ def _merge_progress_frontier(before, after):
     out = dict(before or {})
     for key, value in (after or {}).items():
         old = out.get(key)
-        if key in {"write_tools", "resolved_steps", "resolved_checks", "decisions", "inspected_assets"}:
+        if key in {"asks_done", "write_tools", "resolved_steps", "resolved_checks", "decisions",
+                   "inspected_assets"}:
             rows = list(old or []) + list(value or [])
             out[key] = list({json.dumps(row, sort_keys=True): row for row in rows}.values())
         elif key in {"assets", "review_verdicts", "review_findings"}:

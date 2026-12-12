@@ -343,8 +343,10 @@ def test_a_resumed_slice_carries_its_ledger_and_calls_nothing(monkeypatch):
     monkeypatch.setattr(asks, "build", lambda *a, **k: pytest.fail("the ledger is read once per request"))
     ctx = _seam_ctx()
     led = _ledger()
-    assert agent_loop._typed_asks_start(ctx, _Db('{"mode": "on"}'), {"id": 2, "user_id": 5}, 9, {},
-                                        {"ask_ledger": led, "ask_verdict": None}) == ""
+    # #2071 p6740: the slice is a fresh conversation, so it gets the checklist again (no model call)
+    note = agent_loop._typed_asks_start(ctx, _Db('{"mode": "on"}'), {"id": 2, "user_id": 5}, 9, {},
+                                        {"ask_ledger": led, "ask_verdict": None})
+    assert "continues the same request" in note and "a1" in note
     assert ctx.ask_ledger is led
     assert agent_loop._asks_checkpoint(ctx)["ask_ledger"] is led
 
