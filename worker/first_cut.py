@@ -1088,6 +1088,63 @@ def static_bands(frames):
     return [round(t, 4), round(b, 4)]
 
 
+def picture_columns(ctx):
+    """[left, right] (fractions of the width) of the picture between the
+    source's own static side bars (a pillarboxed upload), or None. Measured
+    once per context with static_bands on the columns."""
+    cached = getattr(ctx, "_picture_columns", "unset")
+    if cached != "unset":
+        return cached
+    cols = None
+    try:
+        frames = _band_frames(ctx)
+        if frames:
+            import numpy as np
+            cols = static_bands(np.transpose(np.asarray(frames), (0, 2, 1)))
+    except Exception:  # noqa: BLE001 - unmeasured: the crop is as before
+        cols = None
+    try:
+        ctx._picture_columns = cols
+    except Exception:  # noqa: BLE001
+        pass
+    return cols
+
+
+def clamp_follow_to_columns(spans, cols, ww):
+    """#1903 p6744: a 9:16 crop following the action slid into the upload's
+    own black side bars (x 0.18 from 3.7 s to 10 s). Every follow key's
+    window (width ``ww``, a fraction of the source width) is kept inside the
+    picture columns; a window wider than the picture is centred on it.
+    Returns (spans, keys moved)."""
+    import math
+    if not cols or not spans or not ww:
+        return spans, 0
+    left, right = float(cols[0]), float(cols[1])
+    lo, hi = left + ww / 2.0, right - ww / 2.0
+    if lo > hi:
+        lo = hi = (left + right) / 2.0
+    moved = 0
+    out = []
+    for sp in spans:
+        if not isinstance(sp, dict) or not isinstance(sp.get("k"), list):
+            out.append(sp)
+            continue
+        keys = []
+        for key in sp["k"]:
+            if isinstance(key, (list, tuple)) and len(key) >= 2 and key[1] is not None:
+                x = float(key[1])
+                nx = min(max(x, lo), hi)
+                # rounded toward the picture, never back over the bar's edge
+                nx = (math.ceil(nx * 1e4) if nx <= lo + 1e-9 else
+                      math.floor(nx * 1e4) if nx >= hi - 1e-9 else round(nx * 1e4)) / 1e4
+                if abs(nx - x) > 1e-4:
+                    moved += 1
+                key = [key[0], nx, *key[2:]]
+            keys.append(key)
+        out.append(dict(sp, k=keys))
+    return out, moved
+
+
 def _band_frames(ctx, n=12, width=96):
     """Grey frames sampled across the proxy for static_bands, or None."""
     import subprocess
