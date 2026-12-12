@@ -53,8 +53,22 @@
   const BASE_RAW = Number(P.base_size) > 0 ? Number(P.base_size) : 0;
   const LS = Math.min(BASE_RAW || P.size, 1.6);
   const GAIN = BASE_RAW ? P.size / BASE_RAW : 1;
-  const maxW = MG.W - 140, base = 150 * LS;
-  const capFor = n => (n === 1 ? 210 : n === 2 ? 170 : 140) * LS;
+  // #2927 p6744 (11 Dec): every size here was in pixels of a 1080-px-short-side
+  // frame, and nothing held the block to the frame's height: a 852x480
+  // preview of the same title broke into two 250 px lines (510 px on a 480 px
+  // frame) and ran off the top. U scales them to this frame; fitAll keeps the
+  // block inside the frame's safe band around y.
+  const U = Math.min(MG.W, MG.H) / 1080;
+  const maxW = MG.W - 140 * U, base = 150 * LS * U;
+  const capFor = n => (n === 1 ? 210 : n === 2 ? 170 : 140) * LS * U;
+  wrap.style.left = wrap.style.right = (70 * U) + 'px';
+  wrap.style.gap = (6 * U) + 'px';
+  const SAFE_LO = MG.H * (MG.H > MG.W ? 0.08 : 0.06), SAFE_HI = MG.H * (MG.H > MG.W ? 0.86 : 0.92);
+  const baseRoom = () => {
+    const c = MG.H * P.y, b = Number(P.band_bottom), t = Number(P.band_top);
+    if (b > t && b > 0) return Math.max(MG.H * (b - t), 2 * Math.min(c - SAFE_LO, SAFE_HI - c));
+    return Math.max(MG.H * 0.2, 2 * Math.min(c - SAFE_LO, SAFE_HI - c));
+  };
   const words = [];
   // the accent as it reads on the plate (MG.accentInk): unchanged on a dark
   // plate; lifted toward white, and a thin serif accent set heavier, where
@@ -89,8 +103,13 @@
     // text width scales linearly with font size: measure once at 100px
     els.forEach(el => { el.style.fontSize = '100px'; });
     const wmax = Math.max(...els.map(el => el.scrollWidth), 1);
-    const f = Math.max(40, Math.min(cap, maxW * 100 / wmax));
+    let f = Math.max(40 * U, Math.min(cap, maxW * 100 / wmax));
     els.forEach(el => { el.style.fontSize = f + 'px'; });
+    const h = wrap.getBoundingClientRect().height, room = baseRoom();
+    if (h > room) {
+      f = f * room / h;
+      els.forEach(el => { el.style.fontSize = f + 'px'; });
+    }
     return f;
   };
   // One unbroken sentence reads small: balance it into 2-3 lines when that is clearly bigger.
@@ -185,7 +204,7 @@
     const anchor = banded ? 'band' : P.y >= 0.55 ? 'top' : P.y <= 0.45 ? 'bottom' : 'centre';
     const room = Math.max(h0, anchor === 'band' ? hi - lo : anchor === 'top' ? hi - t0
       : anchor === 'bottom' ? b0 - lo : 2 * Math.min(c0 - lo, hi - c0));
-    const gapPx = 6;
+    const gapPx = 6 * U;
     // the block's height at font f, from its measured shape at f0
     const lineH = (h0 - gapPx * (ls0.length - 1)) / ls0.length / f0;
     const fitH = n => (room - gapPx * (n - 1)) / (n * lineH);
