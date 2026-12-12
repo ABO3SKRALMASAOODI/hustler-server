@@ -394,6 +394,25 @@ def _stopped_uploads(cur, since, now, p):
                       ce.created_at DESC) last
          WHERE last.at <= %(silent_to)s
            AND EXISTS (SELECT 1 FROM projects pr WHERE pr.id = last.project_id)
+           -- The page started the same file again in this project at another
+           -- size: iOS rewrites a screen recording or a Photos export while it
+           -- is read, so the first read fails (NotFoundError) and the page
+           -- re-reads it whole a few bytes shorter. That is the same upload
+           -- carried on; the later transfer is judged on its own row (#401,
+           -- 12 Dec: 13,555,381 bytes stopped at 0 sent, the page re-read
+           -- 13,553,260 bytes 1.4 s later and it landed 6 s after that;
+           -- 24 Nov: IMG_2720.mov, 375,819,828 then 375,261,727, landed).
+           AND NOT EXISTS (
+                 SELECT 1 FROM client_events again
+                  WHERE again.user_id = last.user_id
+                    AND again.project_id = last.project_id
+                    AND again.kind IN ('upload_started', 'upload_resumed')
+                    AND again.detail->>'filename' IS NOT NULL
+                    AND again.detail->>'filename' = last.detail->>'filename'
+                    AND again.detail->>'bytes' <> last.detail->>'bytes'
+                    AND COALESCE(again.detail->>'kind', 'original') <> 'proxy'
+                    AND again.created_at >= last.at
+                    AND again.created_at <= last.at + interval '30 minutes')
            AND NOT EXISTS (
                  SELECT 1 FROM client_events done
                   WHERE done.user_id = last.user_id

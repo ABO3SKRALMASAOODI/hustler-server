@@ -218,3 +218,30 @@ def test_another_customer_or_a_failure_elsewhere_does_not_end_it(cur):
     event(cur, "upload_failed", GONE, bytes_=900, project=5501)
     event(cur, "upload_landed", GONE, bytes_=901, project=5501)
     assert [f["ref"] for f in stopped(cur)] == [f"stopped:{eid}"]
+
+
+def test_the_same_file_re_read_at_another_size_carries_the_upload_on(cur):
+    """#401, 12 Dec: user 3864's iOS screen recording (13,555,381 bytes) could
+    not be read (NotFoundError, 0 sent); the page re-read the same file at
+    13,553,260 bytes 1.4 s later and it landed 6 s after that. The customer got
+    the film; the watch paged a P0 for the first read."""
+    name = "ScreenRecording_12-12-2026 19-13-03_1.mov"
+    event(cur, "upload_started", GONE + JUST + timedelta(seconds=30),
+          bytes_=13_555_381, kind="original", filename=name)
+    eid = event(cur, "upload_progress", GONE + JUST, bytes_=13_555_381,
+                kind="original", filename=name, sent_bytes=0)
+    assert [f["ref"] for f in stopped(cur)] == [f"stopped:{eid}"]
+    event(cur, "upload_started", GONE + JUST - timedelta(seconds=2),
+          bytes_=13_553_260, kind="original", filename=name)
+    event(cur, "upload_landed", GONE + JUST - timedelta(seconds=8),
+          bytes_=13_553_260, kind="original")
+    assert stopped(cur) == []
+
+
+def test_another_file_started_after_a_stop_does_not_end_it(cur):
+    eid = event(cur, "upload_started", GONE + JUST, bytes_=500,
+                filename="a.mov")
+    event(cur, "upload_started", GONE, bytes_=600, filename="b.mov")
+    event(cur, "upload_started", GONE, bytes_=500 + 1, filename="a.mov",
+          project=5501)
+    assert f"stopped:{eid}" in [f["ref"] for f in stopped(cur)]
