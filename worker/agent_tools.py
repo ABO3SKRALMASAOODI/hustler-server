@@ -2632,7 +2632,97 @@ _ACTIVITY_TRACKS = {}
 _ACTIVITY_LOCK = threading.Lock()
 
 
-def _activity_track(ctx, cached_only=False):
+def _activity_source_duration(ctx):
+    index = getattr(ctx, "index", None) or {}
+    for value in ((index.get("video") or {}).get("duration"),
+                  getattr(ctx, "duration", None)):
+        try:
+            if value and float(value) > 0:
+                return float(value)
+        except (TypeError, ValueError):
+            continue
+    return 0.0
+
+
+_ACTIVITY_CHUNKS = {}
+
+
+def _activity_track_chunked(ctx, proxy, dur, skey, start=0.0, end=None):
+    """(track, None) over the asked range of a long source, or the measured
+    part of it with track["partial"] set when the budget ended first (the next
+    call resumes: finished windows are kept in storage and in this process)."""
+    import activity
+    n = activity.chunk_count(dur)
+    want = activity.chunks_for(dur, start, end)
+    with _ACTIVITY_LOCK:
+        have = dict(_ACTIVITY_CHUNKS.get(skey) or {}) if skey else {}
+
+    def _ckey(i):
+        return f"{skey[:-5]}.c{int(activity.CHUNK_S)}.{i}.json" if skey else None
+
+    for i in want:
+        if i in have or not skey:
+            continue
+        local = os.path.join(ctx.workdir, f"activity_c{i}_{uuid.uuid4().hex[:6]}.json")
+        try:
+            if storage.exists(_ckey(i)):
+                storage.download_to(_ckey(i), local, check_capacity=False)
+                with open(local) as fh:
+                    got = json.load(fh)
+                if int(got.get("version") or 0) == activity.ACTIVITY_VERSION:
+                    have[i] = got
+        except Exception as exc:  # noqa: BLE001 - measured again below
+            print(f"[activity] window {i} unreadable: {str(exc)[:120]}", flush=True)
+
+    def _keep(i, track):
+        have[i] = track
+        with _ACTIVITY_LOCK:
+            if skey:
+                _ACTIVITY_CHUNKS.setdefault(skey, {})[i] = track
+        if skey:
+            path = os.path.join(ctx.workdir, f"activity_c{i}.json")
+            with open(path, "w") as fh:
+                json.dump(track, fh)
+            storage.upload_file(path, _ckey(i), "application/json")
+
+    missing = [i for i in want if i not in have]
+    if missing:
+        workers = max(1, min(activity.CHUNK_WORKERS, (os.cpu_count() or 2) // 2))
+        activity.measure_chunks(
+            proxy, dur, missing, ACTIVITY_TOOL_BUDGET_S, workers=workers,
+            on_chunk=_keep, progress=lambda _t: _touch_job_heartbeat(ctx))
+    with _ACTIVITY_LOCK:
+        if skey:
+            _ACTIVITY_CHUNKS.setdefault(skey, {}).update(have)
+    run = []
+    for i in want:              # the measured stretch from the range's start
+        if i not in have:
+            break
+        run.append(i)
+    if not run:
+        return None, (f"the first {activity.CHUNK_S / 60:.0f} minutes of the asked range did not "
+                      "finish measuring in this call; call find_activity again with the same "
+                      "range and it continues from what is measured")
+    track = activity.join_chunks(have, run)
+    if len(run) < len(want):
+        track["partial"] = {"measured_to": round(min(dur, (run[-1] + 1) * activity.CHUNK_S), 1),
+                            "asked_to": round(dur if end is None else min(dur, float(end)), 1)}
+    elif len(have) >= n and skey and all(i in have for i in range(n)):
+        whole = activity.join_chunks(have, list(range(n)))
+        with _ACTIVITY_LOCK:
+            _ACTIVITY_TRACKS[skey] = whole
+        try:
+            path = os.path.join(ctx.workdir, "activity_track.json")
+            with open(path, "w") as fh:
+                json.dump(whole, fh)
+            storage.upload_file(path, skey, "application/json")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[activity] track not stored: {str(exc)[:120]}", flush=True)
+    _metric(ctx, "activity_measured_s", track.get("elapsed_s"))
+    return track, None
+
+
+def _activity_track(ctx, cached_only=False, start=0.0, end=None):
     """(track, None) or (None, why). Cached per proxy in this process and as
     a JSON sidecar in storage, so it is measured once per footage.
     cached_only: never measure here (a cheap read for the project state)."""
@@ -2667,6 +2757,11 @@ def _activity_track(ctx, cached_only=False):
     except Exception as exc:  # noqa: BLE001
         return None, f"the video's proxy is not available ({str(exc)[:120]})"
     _touch_job_heartbeat(ctx, progress=18)
+    src_dur = _activity_source_duration(ctx)
+    if src_dur > activity.CHUNK_S * 1.5:
+        # #2931: a long source is measured window by window, the windows the
+        # asked range needs first, each kept as it finishes (resumable).
+        return _activity_track_chunked(ctx, proxy, src_dur, skey, start, end)
     try:
         track = activity.measure(
             proxy, budget_s=ACTIVITY_TOOL_BUDGET_S,
@@ -2706,11 +2801,14 @@ def find_activity(ctx, start=0.0, end=None, min_active_s=2.0, min_idle_s=1.5,
                 "and the pads must be numbers.")
     if hi is not None and hi <= lo:
         return "REJECTED: end must be after start."
-    track, why = _activity_track(ctx)
+    track, why = _activity_track(ctx, start=lo, end=hi)
     if track is None:
         return (f"Activity could not be measured: {why}. Use "
                 "find_visual_moments or look_at on chosen times instead.")
-    dur = float(track.get("duration") or 0.0)
+    dur = float(track.get("t0") or 0.0) + float(track.get("duration") or 0.0)
+    partial = track.get("partial") or None
+    if partial:
+        hi = dur if hi is None else min(hi, dur)
     seg = activity.segment(track, start=lo, end=hi, min_active_s=min_act,
                            min_idle_s=min_idle, sensitivity=sens)
     act, idle = seg["active"], seg["idle"]
@@ -2749,6 +2847,10 @@ def find_activity(ctx, start=0.0, end=None, min_active_s=2.0, min_idle_s=1.5,
         + f"\nKEEP LIST (active stretches with {pb:g}s before and {pa:g}s "
           f"after, joined where they touch; {keep_s:.0f}s of "
           f"{span_hi - lo:.0f}s): {json.dumps(keep)}"
+        + (f"\nMEASURED SO FAR: {lo:.0f}-{partial['measured_to']:.0f}s of the asked "
+           f"{lo:.0f}-{partial['asked_to']:.0f}s; the rest is still being measured and every "
+           "finished window is kept: call find_activity again (start="
+           f"{partial['measured_to']:.0f}) for the next part." if partial else "")
         + "\nThese are measurements, not meanings: verify what the active "
           "stretches are with ONE batched look_at at a few stretch starts "
           "(e.g. is each one a rally/play?), adjust sensitivity or "

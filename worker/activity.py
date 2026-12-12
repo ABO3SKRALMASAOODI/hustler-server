@@ -210,6 +210,115 @@ def measure(path, fps=ACTIVITY_FPS, budget_s=MEASURE_BUDGET_S, cancel=None,
             "elapsed_s": round(time.monotonic() - started, 2)}
 
 
+# ------------------------------------------------------------ long sources
+# #2931 p6743 (11 Dec): an 86-minute recording was decoded in one pass; the
+# 420 s budget ran out at 3000 s of source, the 3000 s measured were thrown
+# away, and the second call did the same. A long file is measured in fixed
+# windows, several at once, and every finished window is kept (the caller
+# stores it), so a call measures what the asked range needs and a later call
+# resumes where the last one stopped.
+CHUNK_S = 600.0
+CHUNK_WORKERS = 4
+
+
+def chunk_count(duration, chunk_s=None):
+    chunk_s = chunk_s or CHUNK_S
+    return max(1, int(math.ceil(max(0.0, float(duration)) / chunk_s - 1e-9)))
+
+
+def chunks_for(duration, start=0.0, end=None, chunk_s=None):
+    """Indices of the windows that cover [start, end) of a file."""
+    chunk_s = chunk_s or CHUNK_S
+    n = chunk_count(duration, chunk_s)
+    lo = max(0.0, float(start or 0.0))
+    hi = float(duration) if end is None else min(float(duration), float(end))
+    first = min(n - 1, int(math.floor(lo / chunk_s)))
+    last = min(n - 1, max(first, int(math.ceil(hi / chunk_s)) - 1))
+    return list(range(first, last + 1))
+
+
+def measure_chunks(path, duration, indices, budget_s, fps=ACTIVITY_FPS,
+                   chunk_s=None, workers=CHUNK_WORKERS, on_chunk=None,
+                   progress=None):
+    """Measure windows ``indices`` of the file, up to ``workers`` at once,
+    within ``budget_s`` overall. Returns {index: track}; a window the budget
+    cut short is simply absent (the next call measures it). on_chunk(i, t)
+    is called as each window finishes, so it can be stored at once."""
+    chunk_s = chunk_s or CHUNK_S
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    started = time.monotonic()
+    cancel = threading.Event()
+    done = {}
+    n = chunk_count(duration, chunk_s)
+
+    def one(i):
+        a = i * chunk_s
+        length = min(chunk_s, float(duration) - a) if i == n - 1 else chunk_s
+        left = budget_s - (time.monotonic() - started)
+        if left <= 5 or cancel.is_set():
+            return i, None
+        return i, measure(path, fps=fps, budget_s=left, cancel=cancel,
+                          progress=progress, start=a, length=max(0.5, length))
+
+    pool = ThreadPoolExecutor(max_workers=max(1, int(workers)),
+                              thread_name_prefix="activity-chunk")
+    try:
+        futures = [pool.submit(one, i) for i in indices]
+        try:
+            for fut in as_completed(futures, timeout=max(1.0, budget_s)):
+                try:
+                    i, track = fut.result()
+                except Exception:  # noqa: BLE001 - this window comes next call
+                    continue
+                if track is None or len(track.get("motion") or []) < 2:
+                    continue
+                done[i] = track
+                if on_chunk is not None:
+                    try:
+                        on_chunk(i, track)
+                    except Exception:  # noqa: BLE001 - kept in memory anyway
+                        pass
+        except Exception:  # noqa: BLE001 - budget over: keep what finished
+            pass
+    finally:
+        cancel.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+    return done
+
+
+def join_chunks(chunks, indices, fps=ACTIVITY_FPS, chunk_s=None):
+    """One track over consecutive windows ``indices`` (all present in
+    ``chunks``), starting at t0 = the first window's start. Each window but
+    the last is fitted to exactly chunk_s * fps samples so times stay on the
+    file's clock."""
+    chunk_s = chunk_s or CHUNK_S
+    per = int(round(chunk_s * fps))
+    motion, audio, level = [], [], []
+    any_audio = any((chunks[i].get("audio") is not None) for i in indices)
+    any_level = any((chunks[i].get("level") is not None) for i in indices)
+    elapsed = 0.0
+    for k, i in enumerate(indices):
+        t = chunks[i]
+        m = list(t.get("motion") or [])
+        want = per if k < len(indices) - 1 else len(m)
+        fill = m[-1] if m else 0.0
+        m = (m + [fill] * want)[:want]
+        motion += m
+        a = t.get("audio")
+        audio += ((list(a) + [0.0] * want)[:want] if a is not None
+                  else [0.0] * want)
+        lv = t.get("level")
+        level += ((list(lv) + [-120.0] * want)[:want] if lv is not None
+                  else [-120.0] * want)
+        elapsed += float(t.get("elapsed_s") or 0.0)
+    return {"version": ACTIVITY_VERSION, "fps": float(fps),
+            "motion": motion, "audio": audio if any_audio else None,
+            "level": level if any_level else None,
+            "duration": round(len(motion) / float(fps), 2),
+            "t0": round(indices[0] * chunk_s, 3),
+            "elapsed_s": round(elapsed, 2)}
+
+
 def _smooth(x, n):
     if n <= 1 or x.size == 0:
         return x
@@ -278,9 +387,12 @@ def segment(track, start=0.0, end=None, min_active_s=2.0, min_idle_s=1.5,
     if s.size == 0:
         return {"active": [], "idle": [], "threshold": None, "basis": used,
                 "fps": fps}
-    lo_i = max(0, int(math.floor(float(start or 0.0) * fps)))
-    hi_i = s.size if end is None else min(s.size,
-                                           int(math.ceil(float(end) * fps)))
+    # A track measured from one window of the file (chunked, #2931) starts at
+    # t0; its stretches are returned in source seconds all the same.
+    t0 = float(track.get("t0") or 0.0)
+    lo_i = max(0, int(math.floor((float(start or 0.0) - t0) * fps)))
+    hi_i = s.size if end is None else max(0, min(
+        s.size, int(math.ceil((float(end) - t0) * fps))))
     split = _otsu(s[lo_i:hi_i] if hi_i > lo_i else s)
     sens = min(1.0, max(0.0, float(sensitivity)))
     # A play rises over the take's LOCAL midline (the pauses between serves
@@ -329,12 +441,12 @@ def segment(track, start=0.0, end=None, min_active_s=2.0, min_idle_s=1.5,
     active, idle = [], []
     for st, a, b in merged:
         seg = s[a:b]
-        t0, t1 = round(a / fps, 2), round(b / fps, 2)
+        t0s, t1 = round(t0 + a / fps, 2), round(t0 + b / fps, 2)
         if st:
-            active.append([t0, t1, round(float(seg.max()), 2),
+            active.append([t0s, t1, round(float(seg.max()), 2),
                            round(float(seg.mean()), 2)])
         else:
-            idle.append([t0, t1, round(float(seg.mean()), 2)])
+            idle.append([t0s, t1, round(float(seg.mean()), 2)])
     return {"active": active, "idle": idle,
             "threshold": round(float(split * FLOOR_SHARE * (1.5 - sens)), 3),
             "basis": used, "fps": fps}
