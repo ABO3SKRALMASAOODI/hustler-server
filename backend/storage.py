@@ -129,11 +129,18 @@ ALLOWED_IMAGE_EXT = {
 MUSIC_MAX_BYTES = int(float(os.getenv("MUSIC_MAX_MB", "500")) * 1024 * 1024)
 IMAGE_MAX_BYTES = 50 * 1024 * 1024
 
-# A browser-built 540p proxy. Our own proxies average 0.70 Mbps across 202
-# production files, so the 3-hour maximum lands near 950 MB even at the
-# browser encoder's less efficient fixed bitrate. 2 GB is the abuse guard, not
-# a working limit — a proxy anywhere near it is not a proxy.
-PROXY_MAX_BYTES = 2 * 1024 * 1024 * 1024
+# A browser-built 540p proxy is held to the same ceiling as the original it
+# stands in for, never a tighter one. It used to be capped at 2 GiB as an
+# "abuse guard" on the theory that a 540p proxy never gets near it, but the
+# browser's encoder does not hold its target bitrate on every source: ticket
+# #2938 (11 Dec 2026, user 3855, project 6750), an 8.66 GB 4K HEVC film of
+# about two hours came out as a 2.45 GB proxy after the browser had already
+# spent the transcode. The presign refused it, the slow original (2.26 MB/s)
+# went on alone for another 20 minutes, and the work was thrown away. The
+# proxy is only built when it at least halves the transfer, so the original's
+# own allowance already bounds it; a second, smaller cap only refuses work
+# that is finished.
+# The cap is therefore max_upload_bytes(), read where it is used.
 
 # PROXY-FIRST UPLOADS SHIP OFF, AND THE REASON IS THE DEPLOY ORDER.
 #
@@ -621,7 +628,7 @@ def upload_limits():
         "clip_max_bytes": CLIP_MAX_BYTES,
         "music_max_bytes": MUSIC_MAX_BYTES,
         "image_max_bytes": IMAGE_MAX_BYTES,
-        "proxy_max_bytes": PROXY_MAX_BYTES,
+        "proxy_max_bytes": max_upload_bytes(),
         # Advertises that this server understands a browser-built proxy and a
         # deferred original. The studio checks it before spending the user's
         # CPU on a transcode this API would then have no way to accept.
@@ -639,7 +646,7 @@ def validate_upload(filename, nbytes, kind):
         "music": (ALLOWED_MUSIC_EXT, MUSIC_MAX_BYTES),
         "image": (ALLOWED_IMAGE_EXT, IMAGE_MAX_BYTES),
         "clip": (ALLOWED_VIDEO_EXT, CLIP_MAX_BYTES),
-        "proxy": (ALLOWED_VIDEO_EXT, PROXY_MAX_BYTES),
+        "proxy": (ALLOWED_VIDEO_EXT, max_upload_bytes()),
     }.get(kind, (ALLOWED_VIDEO_EXT, max_upload_bytes()))
     if ext not in allowed:
         # Say where the file DOES go (R2 journeys, 30 Oct 2026: an audio-only
