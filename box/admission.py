@@ -163,6 +163,15 @@ CPU_SHARES = {"customer": 8192, "trial": 4096, "owner": 1024}
 # after the user had left. Customers and trial users keep the full weight
 # per container: each is a different person waiting.
 POOLED_CLASSES = ("owner",)
+# A person's upload analysis is what they sit and watch (#555, 10 Dec 2026):
+# job 144716's 428 s source spent 596 s in its proxy decode on batch2 while
+# two other calls on batch4/batch5 (same cpuset 4-7) held equal customer
+# weight, so it got ~1.5 of its 4 CPUs and overran the 642 s deadline. Under
+# contention an index of a customer or trial user weighs this many times its
+# class weight (cgroup v2 weight), so it gets most of its CPU set while
+# background calls of the same class still run. The pooled owner factory is
+# never boosted. box.json "cpu_boost_by_type" overrides it.
+CPU_BOOST_BY_TYPE = {"index": 4.0}
 
 
 def cgroup_v2_weight(shares):
@@ -250,6 +259,9 @@ class Config:
         self.cpu_shares = dict(CPU_SHARES)
         self.cpu_shares.update({str(k): int(v) for k, v in (
             raw.get("cpu_shares") or {}).items()})
+        self.cpu_boost_by_type = dict(CPU_BOOST_BY_TYPE)
+        self.cpu_boost_by_type.update({str(k): max(1.0, float(v)) for k, v in (
+            raw.get("cpu_boost_by_type") or {}).items()})
         self.strict_source = bool(raw.get("strict_source", True))
         self.disk_min_free_gib = float(raw.get("disk_min_free_gib", 20))
         self.rate_per_s = float(raw.get("rate_per_s", 40))
@@ -772,6 +784,7 @@ class Box:
                       "mem_headroom_gib": self.cfg.owner_mem_headroom_gib,
                       "light_gib": self.cfg.light_gib},
             "cpu_shares": self.cfg.cpu_shares,
+            "cpu_boost_by_type": self.cfg.cpu_boost_by_type,
             "queue": {"depth": sum(queue.values()), "by_class": dict(queue),
                       "by_lane": dict(queue_lanes),
                       "oldest_wait_s": (round(now() - oldest, 1)
@@ -818,11 +831,15 @@ class Box:
         pooled = collections.Counter(prio for _s, prio, _t, _c in occupying
                                      if prio in POOLED_CLASSES)
         out = {}
-        for slot, prio, _t, _c in occupying:
+        boost = self.cfg.cpu_boost_by_type
+        for slot, prio, jtype, _c in occupying:
             base = shares.get(prio or "", shares["customer"])
             if prio in POOLED_CLASSES and pooled[prio] > 1:
                 base = shares_for_weight(
                     cgroup_v2_weight(base) / pooled[prio])
+            elif prio not in POOLED_CLASSES and boost.get(jtype, 1.0) > 1.0:
+                base = shares_for_weight(
+                    cgroup_v2_weight(base) * boost[jtype])
             out[slot.name] = base
         return out
 

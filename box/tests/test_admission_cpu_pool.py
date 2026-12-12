@@ -101,7 +101,9 @@ def test_a_new_users_index_outweighs_the_whole_factory(adm):
     owner_total = sum(adm.cgroup_v2_weight(v) for n, v in shares.items()
                       if n != "batch1")
     assert owner_total <= 110
-    assert shares["batch1"] == adm.CPU_SHARES["trial"]
+    # An index is boosted over its class weight (#555, 13 Dec 2026).
+    assert adm.cgroup_v2_weight(shares["batch1"]) >= 4 * adm.cgroup_v2_weight(
+        adm.CPU_SHARES["trial"])
 
 
 def test_a_lone_factory_call_and_customers_keep_their_class_weight(adm):
@@ -127,3 +129,46 @@ def test_apply_resplits_the_pool_on_every_start_and_end(adm):
         box.terminalize(box.get("c-2"), "done", {"ok": True})
     box._apply_shares()
     assert adm.applied["vbox-interactive1"] == 1024
+
+
+def _the_144716_window(box):
+    """10 Dec 20:28 UTC (#555): a customer's index on batch2 beside two other
+    customer calls on batch4/batch5, all three on cpuset 4-7."""
+    _running(box, "batch2", "customer", 3841, "index", 144716)
+    _running(box, "batch4", "customer", 3835, "sidecar", 144700)
+    _running(box, "batch5", "customer", 3835, "sidecar", 144701)
+
+
+def _box_4_7(adm):
+    slots = [{"name": n, "lane": "batch", "port": 9300 + i, "cpus": 4,
+              "cpuset": "4-7"} for i, n in enumerate(
+                  ("batch2", "batch4", "batch5"))]
+    raw = {"owner_user_ids": [60], "trial_user_ids": [2703],
+           "disk_min_free_gib": 0, "slots": slots}
+    return adm.Box(adm.Config(raw), adm.EnvSecret("/nonexistent"), "tok")
+
+
+def test_a_customers_index_outweighs_other_customer_calls_on_its_cpus(adm):
+    box = _box_4_7(adm)
+    _the_144716_window(box)
+    shares = box.target_shares()
+    # Equal class weights gave the index 1/3 of cpuset 4-7: 1.3 of its 4
+    # CPUs, and its 428 s source overran the deadline. Boosted, it gets
+    # two thirds while the other calls keep running.
+    assert _weight_share(adm, shares, "batch2") >= 0.66
+    assert shares["batch4"] == shares["batch5"] == adm.CPU_SHARES["customer"]
+    assert adm.cgroup_v2_weight(shares["batch2"]) >= 4 * 532
+
+
+def test_the_factorys_index_is_never_boosted(adm):
+    box = _box(adm)
+    _running(box, "batch1", "owner", 60, "index", 1)
+    assert box.target_shares() == {"batch1": 1024}
+
+
+def test_the_boost_is_configurable(adm):
+    raw = {"owner_user_ids": [60], "disk_min_free_gib": 0, "slots": SLOTS,
+           "cpu_boost_by_type": {"index": 1}}
+    box = adm.Box(adm.Config(raw), adm.EnvSecret("/nonexistent"), "tok")
+    _running(box, "batch1", "customer", 7, "index", 1)
+    assert box.target_shares() == {"batch1": 8192}
