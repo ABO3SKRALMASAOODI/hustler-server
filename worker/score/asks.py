@@ -448,6 +448,24 @@ def _tail_re(keys):
     return re.compile(r"""(?:\s*['"]\s*,\s*['"]?)+\s*(?:(?:\\n|\s)*|(?:""" + names + r""")\s*['"]?\s*:.*)$""", re.S)
 
 
+def _strip_closers(text):
+    """#2753 (p6742 '...is silent.]', p6751 '...not found.## '): the end of a
+    model's string carrying a bracket its own text never opened, or a bare
+    heading mark after the last sentence. Cut; text that opens what it closes
+    keeps it."""
+    out = text
+    while True:
+        t = out.rstrip()
+        if t.endswith("]") and t.count("[") < t.count("]"):
+            out = t[:-1]
+        elif t.endswith("}") and t.count("{") < t.count("}"):
+            out = t[:-1]
+        elif t.endswith("#") and len(t.rstrip("#")) < len(t) and t.rstrip("#")[-1:] in (".", "!", "?", " ", ""):
+            out = t.rstrip("#")
+        else:
+            return t if t != text.rstrip() else text
+
+
 def repair_strings(value, keys):
     """``value`` with each string's serialisation tail cut; (value, how many were cut)."""
     rx = _tail_re(keys)
@@ -456,10 +474,11 @@ def repair_strings(value, keys):
     def fix(v):
         if isinstance(v, str):
             m = rx.search(v)
-            if m and m.start() > 0:
+            out = v[:m.start()].rstrip() if m and m.start() > 0 else v
+            out = _strip_closers(out)
+            if out != v:
                 cut[0] += 1
-                return v[:m.start()].rstrip()
-            return v
+            return out
         if isinstance(v, dict):
             return {k: fix(x) for k, x in v.items()}
         if isinstance(v, list):
