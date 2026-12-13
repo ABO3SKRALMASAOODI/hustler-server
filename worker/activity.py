@@ -377,6 +377,35 @@ def score(track):
     return pic, fps, used
 
 
+def peaks(track, min_gap_s=0.3, floor_pct=60.0):
+    """Source seconds where the picture's movement peaks: local maxima of the
+    measured motion, lightly smoothed, above the take's own floor_pct
+    percentile and at least min_gap_s apart (the strongest wins). A cut placed
+    on one lands on the hit of a move: a step, a kick, a turn (p6766 #2978:
+    "cut spot on to the movement" was answered from the music's beats and the
+    legs were never located)."""
+    fps = float(track.get("fps") or 0.0)
+    motion = np.asarray(track.get("motion") or [], dtype=np.float32)
+    if fps <= 0 or motion.size < 3:
+        return []
+    x = _smooth(motion, max(1, int(round(0.12 * fps))))
+    lo, hi = float(x.min()), float(x.max())
+    if hi - lo < 1e-6:
+        return []
+    # above the take's own busy level and clearly off its quiet floor: relative to this footage, never a fixed number
+    floor = max(float(np.percentile(x, floor_pct)), lo + 0.2 * (hi - lo))
+    cand = [i for i in range(1, x.size - 1)
+            if x[i] >= x[i - 1] and x[i] > x[i + 1] and x[i] > floor]
+    cand.sort(key=lambda i: -float(x[i]))
+    gap = max(1, int(round(min_gap_s * fps)))
+    taken = []
+    for i in cand:
+        if all(abs(i - j) >= gap for j in taken):
+            taken.append(i)
+    t0 = float(track.get("t0") or 0.0)
+    return sorted(round(t0 + i / fps, 3) for i in taken)
+
+
 def segment(track, start=0.0, end=None, min_active_s=2.0, min_idle_s=1.5,
             sensitivity=0.5):
     """Active and idle stretches of a measured track, in SOURCE seconds.

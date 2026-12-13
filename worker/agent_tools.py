@@ -30766,23 +30766,44 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
         return "REJECTED: tolerance_s must be a number of seconds."
     edl = ctx.latest_edl()["json"]
     want = (source or "").strip().lower() or None
-    if want not in (None, "music", "video"):
-        return ("REJECTED: source must be 'music' (the song the viewer hears) "
-                "or 'video' (the footage's own audio).")
+    if want in ("activity", "movement", "picture"):
+        want = "motion"
+    if want not in (None, "music", "video", "motion"):
+        return ("REJECTED: source must be 'music' (the song the viewer hears), "
+                "'video' (the footage's own audio) or 'motion' (the peaks of "
+                "the movement in the picture).")
     # Auto: if a song is playing, THAT is the beat the user means.
-    if want == "music" or bpm or every_s or (
-            want is None and (edl.get("music") or [])):
+    if want != "motion" and (want == "music" or bpm or every_s or (
+            want is None and (edl.get("music") or []))):
         beats, label, err = _music_program_beats(ctx, edl, bpm, every_s)
         if err:
             return err
         return _beat_align_to_music(ctx, edl, beats, label, tol)
-    try:
-        p = _get_perception(ctx)
-    except Exception as e:
-        return f"Audio analysis unavailable ({str(e)[:160]})."
-    bpm, conf = p.get("bpm"), float(p.get("bpm_conf") or 0.0)
-    beats = p.get("beats") or _tempo_grid(p)
-    if not bpm or not beats:
+    motion = want == "motion"
+    if motion:
+        # p6766 (#2978): "cut spot on to the movement" — the cuts land on the
+        # measured peaks of the picture's own movement (find_activity's signal)
+        import activity
+        cur_keep = edl.get("keep") or []
+        lo = max(0.0, min((k[0] for k in cur_keep), default=0.0) - 1.0)
+        hi = max((k[1] for k in cur_keep), default=None)
+        track, why = _activity_track(ctx, start=lo, end=None if hi is None else hi + 1.0)
+        if track is None:
+            return (f"Movement could not be measured: {why}. Use look_at on "
+                    "the moments around each cut, then move them with keep_segments.")
+        beats = activity.peaks(track)
+        bpm, conf = None, 1.0
+        if not beats:
+            return ("NO CHANGE: the picture's movement has no clear peaks (it is "
+                    "even throughout). Do NOT tell the user the cuts follow the movement.")
+    else:
+        try:
+            p = _get_perception(ctx)
+        except Exception as e:
+            return f"Audio analysis unavailable ({str(e)[:160]})."
+        bpm, conf = p.get("bpm"), float(p.get("bpm_conf") or 0.0)
+        beats = p.get("beats") or _tempo_grid(p)
+    if not motion and (not bpm or not beats):
         return ("REJECTED: the footage's own audio has no pulse clear enough "
                 f"to cut to (bpm {bpm or 'none'}, confidence {conf:.2f}; "
                 "no beat grid was detected). Two real routes: add the "
@@ -30838,18 +30859,23 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
                 f"move would collide with a neighbouring span), "
                 f"{skipped_word} would land inside a word. Do NOT tell the "
                 "user the cuts were beat-aligned.")
+    grid = (f"{len(beats)} measured movement peaks" if motion
+            else f"the {bpm:g} BPM grid")
     res = _write_keep(
         ctx, new_keep,
         f"beat-aligned {moved} internal cut boundar"
-        f"{'y' if moved == 1 else 'ies'} to the {bpm:g} BPM grid "
+        f"{'y' if moved == 1 else 'ies'} to {grid} "
         f"(tolerance {tol}s)",
         snap_to_words=False)
     if res.startswith("EDL v"):
         res += (f"\nMoved {moved}; skipped {skipped_word} (would land "
-                f"inside a word) and {skipped_tol} (no beat within {tol}s "
-                f"/ neighbour collision); {already} already on the beat. "
-                f"BPM {bpm:g}, confidence {conf:.2f}.")
-        if conf < 0.5:
+                f"inside a word) and {skipped_tol} (no {'peak' if motion else 'beat'} "
+                f"within {tol}s / neighbour collision); {already} already on "
+                f"{'a peak' if motion else 'the beat'}. "
+                + (f"Cuts now land on the picture's movement peaks (source s): "
+                   f"{', '.join(f'{t:.2f}' for t in sorted({k for sp in new_keep for k in sp})[:12])}."
+                   if motion else f"BPM {bpm:g}, confidence {conf:.2f}."))
+        if not motion and conf < 0.5:
             res += ("\nQUALITY ADVISORY: the detected pulse has low "
                     "confidence; the alignment was still committed for the "
                     "editor to judge in preview.")
@@ -35669,7 +35695,11 @@ TOOLS = {
                         "has music it uses the SONG the viewer hears, in "
                         "program time — that is what 'the beat' means; "
                         "source='video' forces the footage's own audio "
-                        "instead. If the USER tells you the tempo ('there's "
+                        "instead. source='motion' lands the cuts on the "
+                        "measured peaks of the picture's own movement (a "
+                        "step, a kick, a turn): use it for 'cut on the "
+                        "movement / on the moves / to the action', whatever "
+                        "music plays. If the USER tells you the tempo ('there's "
                         "a beat every second', 'it's 120 BPM'), pass "
                         "every_s=1 or bpm=120 — their tempo is data and "
                         "skips the confidence gate. With no music, no stated "
@@ -35683,7 +35713,7 @@ TOOLS = {
                         "version; reports moved/skipped counts.",
                         {"tolerance_s": {"type": "number"},
                          "source": {"type": "string",
-                                    "enum": ["music", "video"]},
+                                    "enum": ["music", "video", "motion"]},
                          "bpm": {"type": "number"},
                          "every_s": {"type": "number"}}),
     "suggest_emphasis": (suggest_emphasis, "READ: candidate emphasis words "
