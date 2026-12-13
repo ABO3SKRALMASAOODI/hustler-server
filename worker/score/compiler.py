@@ -3388,6 +3388,29 @@ def solve_seat(ctx, seat, block_w, block_h, a, z):
     return [x, y]
 
 
+def off_print_seat(ctx, seat, block_w, block_h, a, z, chunk=None):
+    """The film's caption seat, moved for this chunk only when the upload's own printed line (its burned-in
+    caption, a sign) is measured under it on these frames (p6768 #904: our line drawn on the upload's glowing caption,
+    both unreadable). The nearest clear height; a head still outranks print. Otherwise the seat is the film's."""
+    x, y = seat
+    marks = mark_rects(ctx, a, z)
+    if not marks:
+        return seat
+    margin = 0.012
+    if not clear_of(x, y, block_w, block_h, marks, margin, probe=True):
+        return seat
+    heads = []
+    for f in (a, (a + z) // 2, max(a, z - 1)):
+        heads += head_rects(ctx, shot_at(ctx, f))
+    y2 = clear_of(x, y, block_w, block_h, marks + heads, margin)
+    if clear_of(x, y2, block_w, block_h, marks + heads, margin, probe=True):
+        if chunk is not None:               # no height is clear of the print: the line stands on a dark pool that reads
+            chunk["_print_pool"] = True
+        return seat
+    ctx.cap_moved_off_print = getattr(ctx, "cap_moved_off_print", 0) + 1
+    return [x, y2]
+
+
 def clear_of(x, y, block_w, block_h, obstacles, margin, probe=False):
     """The nearest height, down first, where a block touches none of the obstacles. With probe, is
     the block at y touching one?"""
@@ -3585,6 +3608,7 @@ def place_chunk(ctx, c, layout, auto_pool):
     if ctx.governed and seat0 == [0.5, ctx.cap_y]:
         # the film's seat. It changes only onto the edge of a card that is on screen
         seat = card_edge_seat(ctx, [0.5, ctx.cap_y], block_h, c["on"], c["off"]) or [0.5, ctx.cap_y]
+        seat = off_print_seat(ctx, seat, block_w, block_h, c["on"], c["off"], c)
     else:
         seat = solve_seat(ctx, [float(seat0[0]), float(seat0[1])], block_w, block_h, c["on"], c["off"])
     seat[0] = clamp(seat[0], SAFE_X + block_w / 2, 1 - SAFE_X - block_w / 2)
@@ -3602,6 +3626,8 @@ def place_chunk(ctx, c, layout, auto_pool):
     if pool is None:
         bright = under_bright(ctx, c["on"], c["off"])
         pool = 0.45 if bright else 0
+    if c.get("_print_pool"):
+        pool = max(float(pool or 0), 0.6)
     mid = (c["on"] + c["off"]) // 2
     q = under_rect(ctx, shot_at(ctx, mid), mid, block)
     if not pool and q and 1.0 - q[1] < 0.22 and q[0] - 0.07 < 0.22:      # half on white tile, half on dark jeans: no ink reads there
