@@ -2453,7 +2453,20 @@ def _t_upload_start(tok, args):
         out = storage.presign_upload(key, nbytes, content_type,
                                      max_parts=storage.MCP_MAX_PARTS)
     except Exception as e:
-        return _session_error(f"Could not prepare the upload: {e}")
+        body, _status = storage.upload_error(e, "Could not prepare the upload")
+        if body.get("storage_down"):
+            # The failover is moving uploads to the other store (#1063).
+            return {"content": [{"type": "text", "text":
+                        "Valmera's video storage is switching over, which "
+                        "takes a minute or two. Nothing is wrong with the "
+                        "file. Call upload_start again with the same "
+                        "arguments in about 60 seconds."}],
+                    "structuredContent": {
+                        "code": "storage_switching", "retry_after_s": 60,
+                        "tool_outcome": {"status": "temporary_failure",
+                                         "retryable": True}},
+                    "isError": True}
+        return _session_error(body["error"])
 
     finish_call, finish_args = _upload_finish_call(
         project_id, key, filename, kind, role, duration_s,

@@ -2415,7 +2415,8 @@ def create_upload(user_id, project_id):
                 always_multipart=upload_handoff.enabled())
     except Exception as e:
         current_app.logger.exception("presign failed")
-        return jsonify({"error": f"Could not prepare upload: {e}"}), 502
+        body, status = storage.upload_error(e, "Could not prepare upload")
+        return jsonify(body), status
     out["kind"] = kind
     # How big a file we could take through our own servers if this browser
     # turns out not to be able to reach storage directly. Carried on the
@@ -2662,7 +2663,8 @@ def resume_upload(user_id, project_id):
                                  "starting it again.", "gone": True}), 410
     except Exception as e:
         current_app.logger.exception("resume failed")
-        return jsonify({"error": f"Could not resume the upload: {e}"}), 502
+        body, status = storage.upload_error(e, "Could not resume the upload")
+        return jsonify(body), status
     out["kind"] = kind
     out["relay_max_bytes"] = storage.RELAY_MAX_BYTES
     upload_handoff.attach(out, user_id, project_id, kind, nbytes)

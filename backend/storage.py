@@ -427,6 +427,26 @@ def store_health():
     return _prober.status()
 
 
+STORE_DOWN_TEXT = ("Our video storage is switching over. Your upload starts "
+                   "by itself in a minute or two.")
+
+
+def upload_error(exc, text):
+    """(body, status) for an upload control call that storage failed.
+
+    ``storage_down``: the store refuses our account or does not answer, which
+    the dispatcher's failover (storage_health.Failover) is about to repair by
+    moving uploads to the other store. The Studio keeps the picked file and
+    asks again until it lands (P0 #1063: it used to give up after 15 s with
+    the provider's own words, 54 s before the switch). Any other failure
+    reads as it always did."""
+    code, kind = _health.classify(exc)
+    if kind in ("account", "timeout"):
+        return {"error": STORE_DOWN_TEXT, "storage_down": True,
+                "storage_code": code}, 503
+    return {"error": f"{text}: {exc}"}, 502
+
+
 def routing_status():
     st = _router.status()
     try:
