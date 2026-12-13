@@ -2736,6 +2736,9 @@ class Master(BaseModel):
 # file themselves. Bounds are what a file can physically be, not policy.
 EXPORT_MIN_SIZE_MB = 1.0
 EXPORT_MIN_VIDEO_KBPS = 50
+# The output frame rates an export may ask for (p6786 #3009: "export 60 fps 4K" answered NO CHANGE).
+EXPORT_MIN_FPS = 12.0
+EXPORT_MAX_FPS = 60.0
 
 
 def export_number(value):
@@ -2783,6 +2786,11 @@ def export_input(data):
         out["video_kbps"] = int(round(kbps))
     elif "video_kbps" in data:
         out["video_kbps"] = None
+    fps = export_number(data.get("fps", data.get("frame_rate")))
+    if fps:
+        out["fps"] = fps
+    elif "fps" in data or "frame_rate" in data:
+        out["fps"] = None
     return out
 
 
@@ -2798,6 +2806,9 @@ class Export(BaseModel):
     model_config = {"allow_inf_nan": False}
     max_size_mb: Optional[float] = Field(default=None, gt=0)
     video_kbps: Optional[int] = Field(default=None, gt=0)
+    # The delivered frame rate (finals and previews): a slower source gets motion-interpolated frames, a faster
+    # one is decimated (renderer.conform_frame_rate). None keeps the source's own rate.
+    fps: Optional[float] = Field(default=None, gt=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -2818,6 +2829,11 @@ class Export(BaseModel):
     def _rate_floor(cls, value):
         return None if value is None else max(int(value),
                                               EXPORT_MIN_VIDEO_KBPS)
+
+    @field_validator("fps")
+    @classmethod
+    def _fps_range(cls, value):
+        return None if value is None else round(min(max(float(value), EXPORT_MIN_FPS), EXPORT_MAX_FPS), 3)
 
 
 # Output ratios that are social-feed formats. An EDL that leaves
@@ -3198,6 +3214,8 @@ class EDL(BaseModel):
         # stores and compares) byte-identically: an unset export is absent.
         data = handler(self)
         ex = data.get("export") if isinstance(data, dict) else None
+        if isinstance(ex, dict) and ex.get("fps") is None:
+            ex.pop("fps", None)         # an export written before fps existed dumps as it did
         if isinstance(data, dict) and (ex is None or (
                 isinstance(ex, dict) and not any(ex.values()))):
             # an export that names no target is no export
