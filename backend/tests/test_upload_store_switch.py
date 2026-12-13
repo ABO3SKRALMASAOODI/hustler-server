@@ -105,3 +105,20 @@ def test_an_assistant_is_told_when_to_ask_again(down):
         "size_bytes": 82192438})
     assert out["structuredContent"]["retry_after_s"] == 60
     assert "Cloudflare" not in out["content"][0]["text"]
+
+
+def test_a_completion_reads_the_current_mode_before_it_looks_for_the_bytes(
+        down, monkeypatch):
+    class Stop(Exception):
+        pass
+    order = []
+    monkeypatch.setattr(storage, "ensure_mode", lambda: order.append("mode"))
+
+    def look(*a, **k):
+        order.append("store")
+        raise Stop
+    monkeypatch.setattr(storage, "head_bytes", look)
+    with pytest.raises(Stop):
+        video.complete_upload_core(2971, 5655, {
+            "storage_key": "originals/5655/a.mp4", "filename": "a.mp4"})
+    assert order == ["mode", "store"]

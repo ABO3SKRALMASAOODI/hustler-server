@@ -3296,6 +3296,7 @@ def complete_upload_core(user_id, project_id, data, studio=False):
     """
     if not storage.is_configured():
         return {"error": "Video storage is not configured yet"}, 503
+    storage.ensure_mode()
 
     key = data.get("storage_key") or ""
     kind = data.get("kind") or "original"
@@ -4049,6 +4050,7 @@ def _original_ready(user_id, project_id, data):
     adopted, because a project whose export would die is better described as
     still missing its video than as ready.
     """
+    storage.ensure_mode()
     asset_id = data.get("asset_id")
     upload_id = data.get("upload_id")
     parts = data.get("parts") or []

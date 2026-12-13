@@ -407,6 +407,16 @@ import storage_health as _health  # noqa: E402
 _prober = _health.Prober(env=creds.ENV, mode=lambda: _router.mode())
 
 
+def ensure_mode():
+    """The routing mode as the database has it now, read once at the start
+    of a job or of an upload's completion. P0 #1063 replay (13 Dec 2026): an
+    upload landed on the second store seconds after the failover, and the
+    worker, up to STORAGE_ROUTING_TTL_S behind, spent both index attempts
+    asking the dead store for it. Never raises; the last mode stands when
+    the database does not answer."""
+    _mode_feed.ensure_fresh()
+
+
 def store_prober():
     return _prober
 
