@@ -287,3 +287,20 @@ def test_a_signed_in_page_relay_is_never_skipped(routes, s3, monkeypatch):
             method="POST", data=b"x" * ps):
         r = video.relay_upload_part(60, 7)
     assert asked == [] and (r[1] if isinstance(r, tuple) else r.status_code) == 200
+
+
+def test_the_beat_says_what_storage_holds_not_the_last_parts_place(routes, s3, monkeypatch):
+    """P0 #1355 (13 Dec 2026, p6777): parts arrive out of order. Part 972 of
+    991 was reported as 98% sent while storage held 88%."""
+    call, _, *_ = routes
+    nbytes, ps = 100 * MIB, 8 * MIB
+    s3(_S3(nbytes, ps, stored=[1, 2]))
+    beats = []
+    monkeypatch.setattr(video, "record_client_event",
+                        lambda *a, detail=None, **k: beats.append((a[2], detail)))
+    tok = _token(nbytes, ps)
+    q = f"?key={KEY}&kind=original&upload_id=u1&part_number=12&ht={tok}"
+    assert call(video.relay_upload_part_route, q, data=b"x" * ps)[0] == 200
+    (kind, detail), = [b for b in beats if b[0] == "upload_progress"]
+    assert detail["via"] == "handoff"
+    assert detail["sent_bytes"] in (2 * ps, 3 * ps)      # never 12 parts' worth

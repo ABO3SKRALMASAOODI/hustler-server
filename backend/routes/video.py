@@ -2723,12 +2723,12 @@ def relay_upload_part_route(project_id):
         if status == 200 and not already and part.isdigit() and int(part) % \
                 upload_handoff.BEAT_EVERY_PARTS == 0:
             # Its sign of life for the intake, as a page's beat is.
+            beat = {"bytes": claims["n"], "kind": claims["t"], "via": "handoff"}
+            held = upload_handoff.stored_bytes(storage, claims)
+            if held is not None:
+                beat["sent_bytes"] = held
             record_client_event(claims["u"], project_id, "upload_progress",
-                                detail={"bytes": claims["n"], "kind": claims["t"],
-                                        "via": "handoff",
-                                        "sent_bytes": min(claims["n"], int(part)
-                                                          * claims["s"])},
-                                origin="server")
+                                detail=beat, origin="server")
         return out
     return _relay_upload_part_signed_in(project_id=project_id)
 
