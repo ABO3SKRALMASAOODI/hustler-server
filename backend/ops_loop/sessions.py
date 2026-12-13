@@ -56,6 +56,13 @@ NEXT_KINDS = ("export_clicked", "download_triggered", "mcp_export_delivered",
               "subscription_cards_dismissed", "player_error", "upload_failed",
               "upload_rejected")
 SOURCE_KINDS = ("original", "proxy", "video_clip", "image_ref", "music")
+
+
+def fetched_by_us(storage_key):
+    """True for media our own tools fetched (stock, b-roll, a downloaded page): the worker stores every such file
+    under fetched/<project>/, never the user's upload (p6786 #3011: four Pexels river clips counted as the upload
+    and the film with none of the user's picture measured "97% unchanged source")."""
+    return str(storage_key or "").startswith("fetched/")
 ADMIN_URL = "https://valmera.io/admin"
 TIMELINE_CAP = 600
 
@@ -624,6 +631,7 @@ def context(s, cur=None, presign=None):
                             "width": a.get("width"), "height": a.get("height"),
                             "bytes": a.get("bytes"),
                             "storage_key": a["storage_key"],
+                            "fetched": fetched_by_us(a["storage_key"]),
                             "purged": bool(a.get("purged_at")),
                             "created_at": _iso(a["created_at"]), "url": None})
     sources = sources[-40:]

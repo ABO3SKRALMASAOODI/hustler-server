@@ -343,7 +343,8 @@ def _pick_source(ctx, want=None):
     main = by_id.get(want) if want else None
     if main is None:
         root = ctx["project"]["id"]
-        originals = [x for x in srcs if x["kind"] in ("original", "video_clip")]
+        originals = [x for x in srcs if x["kind"] in ("original", "video_clip")
+                     and not S.fetched_by_us(x.get("storage_key"))]
         main = (next((x for x in originals if x["project_id"] == root), None)
                 or (originals[0] if originals else srcs[0]))
     # Play the browser-friendly proxy of the same project when there is one
