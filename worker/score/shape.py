@@ -123,16 +123,59 @@ class Face:
         self.glyphs = {}
 
     def shape(self, text):
+        """Glyphs in visual order as (face, gid, x, y), and the advance. A letter this font has no glyph for (a
+        separator dot in an Arabic face) is drawn from the first fallback face that holds it, never as a box; one
+        no face holds, or an invisible mark, takes no ink."""
         hb = self.hb
+        text = str(text)
         buf = hb.Buffer()
         buf.add_str(text)
         buf.guess_segment_properties()
         hb.shape(self.font, buf, {"kern": True, "liga": True, "clig": True})
-        out, x = [], 0.0
-        for g, p in zip(buf.glyph_infos, buf.glyph_positions):
-            out.append((g.codepoint, x + p.x_offset, p.y_offset))
-            x += p.x_advance
+        infos, pos = buf.glyph_infos, buf.glyph_positions
+        starts = sorted({g.cluster for g in infos})
+        nxt = {a: (starts[i + 1] if i + 1 < len(starts) else len(text)) for i, a in enumerate(starts)}
+        out, x, done = [], 0.0, set()
+        for g, p in zip(infos, pos):
+            if g.codepoint:
+                out.append((self, g.codepoint, x + p.x_offset, p.y_offset))
+                x += p.x_advance
+                continue
+            if g.cluster in done:
+                continue
+            done.add(g.cluster)
+            chunk = text[g.cluster:nxt[g.cluster]]
+            sub = self.fallback(chunk)
+            if sub is None:
+                if chunk.isspace():
+                    x += p.x_advance
+                continue
+            k = self.upem / sub.upem
+            sg, sadv = sub.shape(chunk)
+            for f, gid, gx, gy in sg:
+                out.append((f, gid, x + gx * k, gy * k))
+            x += sadv * k
         return out, x
+
+    def fallback(self, chunk):
+        """The first face that holds every letter of chunk, from the engine's fallback list; None when none does or
+        the chunk is only marks nobody draws."""
+        import unicodedata
+        pts = [ord(c) for c in chunk if unicodedata.category(c)[0] not in "CZM"]
+        if not pts:
+            return None
+        from scene.type import FALLBACK
+        for name in FALLBACK:
+            path = compiler.font_path(name)
+            if not path:
+                continue
+            try:
+                f = Face.get(name)
+            except Exception:  # noqa: BLE001 - an unreadable face is skipped, the next one is tried
+                continue
+            if f is not self and all(f.font.get_nominal_glyph(cp) for cp in pts):
+                return f
+        return None
 
     def lines(self, gid, px):
         k = (gid, round(px, 2))
@@ -148,8 +191,8 @@ class Face:
         glyphs, adv = self.shape(text)
         s = px / self.upem
         parts = []
-        for gid, x, y in glyphs:
-            ln = self.lines(gid, px)
+        for face, gid, x, y in glyphs:
+            ln = face.lines(gid, px)
             if len(ln):
                 ln = ln.copy()
                 ln[:, [0, 2]] += x * s
