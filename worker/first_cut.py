@@ -1282,6 +1282,9 @@ _TAIL_STOP = frozenset((
     "this", "it", "if", "so", "but", "or", "at", "as", "from"))
 
 
+SENTENCE_ENDS = (".", "!", "?", "。", "؟", "…")
+
+
 def spoken_opening(ctx, most_s=2.6, most_words=7):
     """(text, end_s) of the words heard first in the PROGRAM, as the hook:
     the references set the opening line itself in poster type (R02, R13,
@@ -1315,7 +1318,16 @@ def spoken_opening(ctx, most_s=2.6, most_words=7):
             continue
         if a >= most_s + 0.8 or len(picked) >= 10:
             break
-        picked.append((str(w["w"]).strip(), a, b))
+        picked.append((str(w["w"]).strip(), a, b, w))
+    # p6771 (#2985): the program can open on the tail of a sentence that began before it ("crimes. For one
+    # thing"): the words up to that sentence's end are not the opening line, the next sentence is.
+    if picked:
+        before = [w for w in words if _wt(w, "t1") <= _wt(picked[0][3], "t0")]
+        if before and not str(before[-1]["w"]).strip().endswith(SENTENCE_ENDS):
+            tail = next((k for k, p in enumerate(picked[:4]) if p[0].endswith(SENTENCE_ENDS)), None)
+            if tail is not None and len(picked) - tail - 1 >= 2:
+                picked = picked[tail + 1:]
+    picked = [p[:3] for p in picked]
     while picked and _norm(picked[0][0]) in LEAD_WORDS and len(picked) > 2:
         picked.pop(0)
     if getattr(ctx, "first_cut_q1", False):
@@ -2727,7 +2739,9 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
     # rule keeps it a self-contained claim.)
     if talking and not burned:
         opening = spoken_opening(ctx)
-        if q1 and _talk_source(ctx):
+        # p6771 (#2985): every talking cut takes the spoken line only when it is a whole clause that reads on its
+        # own; otherwise the hook the scout's model wrote from the moment's point, never a fragment
+        if q1:
             import talk_craft
             opening = talk_craft.title_choice(
                 opening, getattr(ctx, "first_cut_opening_clause", False),
