@@ -290,26 +290,28 @@ def place_broll(ctx, steps, started, run, moments, hook_end, spend=None,
     if spend is not None:
         import first_cut
         with first_cut._timed(ctx, "broll_check"):
-            if visual:
-                deadline = time.monotonic() + BROLL_CHECK_S
-                rejected = []
-                placed = verify_broll(ctx, steps, started, run, spend, visual=True,
-                                      deadline=deadline, rejected=rejected)
-                retry = []
-                for item in rejected:
-                    url = (item.get("credit") or {}).get("page_url")
-                    spec = next((s for s in specs if s["purpose"][:160] == item.get("moment")), None)
-                    if url and spec:
-                        retry.append(dict(spec, kind="any" if keyed else kind, exclude_url=url))
-                if retry and time.monotonic() < deadline:
-                    retained = {it.get("id") for it in ctx.latest_edl()["json"].get("fx") or []}
-                    for offset in range(0, len(retry), MAX_MOMENTS):
-                        batch = retry[offset:offset + MAX_MOMENTS]
-                        run(ctx, steps, "source_broll", dict(first, moments=batch, max=len(batch)), started)
-                    placed = verify_broll(ctx, steps, started, run, spend, visual=True,
-                                          deadline=deadline, retained=retained)
-                return placed
-            return verify_broll(ctx, steps, started, run, spend)
+            # A picture the check turns down is replaced by the next one found for the same moment and checked
+            # again, for a talking film as for a wordless one (p6756 #2116: the one cutaway of a talking head was
+            # dropped and nothing took its place, so the film had no picture of what was said).
+            deadline = time.monotonic() + BROLL_CHECK_S
+            rejected = []
+            placed = verify_broll(ctx, steps, started, run, spend, visual=visual,
+                                  deadline=deadline if visual else None, rejected=rejected)
+            retry = []
+            for item in rejected:
+                url = (item.get("credit") or {}).get("page_url")
+                spec = next((s for s in specs if s["purpose"][:160] == item.get("moment")), None)
+                if url and spec:
+                    retry.append(dict(spec, kind="any" if keyed else kind, exclude_url=url))
+            if retry and time.monotonic() < deadline + (0 if visual else BROLL_CHECK_S):
+                retained = {it.get("id") for it in ctx.latest_edl()["json"].get("fx") or []}
+                for offset in range(0, len(retry), MAX_MOMENTS):
+                    batch = retry[offset:offset + MAX_MOMENTS]
+                    run(ctx, steps, "source_broll", dict(first, moments=batch, max=len(batch)), started)
+                placed = verify_broll(ctx, steps, started, run, spend, visual=visual,
+                                      deadline=(deadline if visual else time.monotonic() + BROLL_CHECK_S),
+                                      retained=retained)
+            return placed
     return covered(ctx, ("broll",))
 
 
