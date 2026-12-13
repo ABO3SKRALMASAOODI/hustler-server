@@ -317,14 +317,18 @@ def last_look(ctx, worker_db, job, started, spend, trial_scope, proof=None):
             fb = st["footage"]
             rec["footage"] = {"clips": 0, "why": fb.get("error") or ("not there yet" if "offers" not in fb else "none found, or no still of its subject in the film"),
                               "report": [r for r in fb.get("report") or [] if isinstance(r, dict) and any(k.startswith("footage") for k in r)][:3]}
-        if what == "film" and full is None:
+        # p6770 (#2983): a film that stands still has its named type mended. The look read 'GHOSTYCRAFT' in #111111
+        # on the dark arena as unreadable, the verdict was "film", nothing was repaired, and the reply announced a
+        # title nobody could see. Mends keep every word and only add the contrasting edge or a clear seat.
+        film_mends = look_repairs(comp, v, what)[0] if what == "film" else {}
+        if what == "film" and full is None and not film_mends:
             return None
         # What the look named is repaired, never a reason to lose the film (26 Nov, #1151 #1817 #1818 #1820): type
         # it found unreadable or covering the subject keeps its words and gets the contrasting edge or a clear seat
         # (compiler.mend_type); what nothing explains goes. A verdict that names nothing leaves the film as rendered:
         # it is never taken back for the upload-level chain, and there is no plain floor film.
         comp2, text = None, st["text"]
-        mends, cuts = taste.split_named(comp, v) if what != "film" else ({}, [])
+        mends, cuts = look_repairs(comp, v, what)
         if mends or cuts:
             text = taste.mend_text(taste.cut_text(st["text"], cuts), mends) if cuts else taste.mend_text(st["text"], mends)
             comp2 = compiler.compile_score(text, work_dir=work)
@@ -384,6 +388,14 @@ def last_look(ctx, worker_db, job, started, spend, trial_scope, proof=None):
         phases["director"] = dict(phases.get("director") or {}, look=rec)
         ctx.first_cut_phases = phases
         close(ctx)
+
+
+def look_repairs(comp, v, what):
+    """(mends, cuts) the last look asks for. A film that stands ("film") keeps every device and has only its named
+    type mended; a film the look cuts also loses what nothing explains."""
+    from . import taste
+    mends, cuts = taste.split_named(comp, v or {})
+    return (mends, []) if what == "film" else (mends, cuts)
 
 
 def restore_first(ctx):
