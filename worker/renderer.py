@@ -8280,7 +8280,7 @@ def _prune_graph_to_audio(graph, target="aout"):
 
     def _parse(g):
         out = []
-        for chain in g.split(";"):
+        for chain in _graph_chains(g):
             s = chain.strip()
             if not s:
                 continue
@@ -8351,7 +8351,7 @@ def _prune_graph_to_audio(graph, target="aout"):
     keep, need = _reach(parsed)
     kept = [p for i, p in enumerate(parsed) if keep[i]]
     if not kept:
-        raise media.MediaError(f"audio-only prune found no [{target}]")
+        raise media.MediaError(f"prune found no [{target}]")
     consumed = set()
     for _c, ins, _outs, _f in kept:
         consumed.update(ins)
@@ -8361,6 +8361,126 @@ def _prune_graph_to_audio(graph, target="aout"):
                 raise media.MediaError(
                     f"audio-only prune left [{o}] dangling")
     return ";".join(c for c, _i, _o, _f in kept)
+
+
+def _graph_chains(graph):
+    """The chains of a filter_complex. A filter argument may hold ';'
+    inside quotes (lutrgb's grade expressions): only a top-level ';' ends a
+    chain."""
+    parts, cur, quoted = [], [], False
+    for ch in graph:
+        if ch == "'":
+            quoted = not quoted
+        if ch == ";" and not quoted:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def _chain_labels(chain):
+    """(input labels, output labels, filter body) of one chain."""
+    s = chain.strip()
+    ins, outs = [], []
+    while True:
+        m = re.match(r"^\[([^\]]+)\]", s)
+        if not m:
+            break
+        ins.append(m.group(1))
+        s = s[m.end():]
+    while True:
+        m = re.search(r"\[([^\]]+)\]$", s)
+        if not m:
+            break
+        outs.append(m.group(1))
+        s = s[:m.start()].rstrip()
+    return ins, list(reversed(outs)), s
+
+
+def _prune_graph_to_video(graph, fps, target="vout"):
+    """The picture side of a render's graph, for a picture pass that runs
+    beside the sound pass (_split_av_render).
+
+    The programme concat interleaves each keep's picture and sound and
+    starts every keep at the later of the two ends, so the sound's sample
+    rounding places the picture's frames: dropping the sound side moved
+    frames by a tick and lost 2-4 of them at the cfr output. Feeding the
+    concat each keep's sound side as generated silence of the keep's own
+    length (its frame count at ``fps``, in samples at the sound's rate)
+    keeps that clock exactly (3,505 of 3,505 frames and timestamps equal on
+    the replayed graph of ticket #419) without decoding, splitting and
+    crossfading the sound, which made the combined render 2.6x slower.
+
+    Everything else the picture does not need is removed. Raises
+    media.MediaError when a keep's length or its sound's format cannot be
+    read: the caller then renders the combined graph, as before."""
+    chains = [c.strip() for c in _graph_chains(graph) if c.strip()]
+    parsed = [(c, *_chain_labels(c)) for c in chains]
+    producer = {}
+    for c, ins, outs, body in parsed:
+        for o in outs:
+            producer[o] = body
+    fps = float(fps or 0)
+    if fps <= 0:
+        raise media.MediaError("video-only prune needs the frame rate")
+    rewritten, sinks, n_sil = [], [], 0
+    for c, ins, outs, body in parsed:
+        m = re.match(r"^concat=([^\s,]*)$", body)
+        args = dict(kv.split("=", 1) for kv in (m.group(1) if m else "").split(
+            ":") if "=" in kv)
+        nv, na = int(args.get("v", 1)), int(args.get("a", 0))
+        if not m or nv != 1 or na != 1:
+            rewritten.append(c)
+            continue
+        n = int(args.get("n", 2))
+        if len(ins) != 2 * n or len(outs) != 2:
+            raise media.MediaError(f"video-only prune: concat inputs {len(ins)}")
+        new_ins = []
+        for seg in range(n):
+            v, a = ins[2 * seg], ins[2 * seg + 1]
+            fm = re.search(r"trim=start_frame=(\d+):end_frame=(\d+)",
+                           producer.get(v, ""))
+            abody = producer.get(a, "")
+            rm = re.findall(r"aresample=(\d+)", abody)
+            lm = re.findall(r"channel_layouts=(\w+)", abody)
+            if not fm or not rm or not lm:
+                raise media.MediaError(
+                    f"video-only prune: keep [{v}][{a}] length unread")
+            frames = int(fm.group(2)) - int(fm.group(1))
+            rate, layout = int(rm[-1]), lm[-1]
+            label = f"vsil{n_sil}"
+            n_sil += 1
+            rewritten.append(
+                f"anullsrc=r={rate}:cl={layout},"
+                f"atrim=end_sample={round(frames / fps * rate)},"
+                f"aformat=sample_fmts=fltp:channel_layouts={layout}[{label}]")
+            new_ins += [v, label]
+        rewritten.append("".join(f"[{x}]" for x in new_ins) + body
+                         + "".join(f"[{x}]" for x in outs))
+        sinks.append(outs[1])
+    parsed = [(c, *_chain_labels(c)) for c in rewritten]
+    need = {target} | set(sinks)
+    keep = [False] * len(parsed)
+    changed = True
+    while changed:
+        changed = False
+        for i, (_c, ins, outs, _b) in enumerate(parsed):
+            if not keep[i] and any(o in need for o in outs):
+                keep[i] = True
+                need.update(ins)
+                changed = True
+    kept = [p for i, p in enumerate(parsed) if keep[i]]
+    if not any(target in outs for _c, _i, outs, _b in kept):
+        raise media.MediaError(f"video-only prune found no [{target}]")
+    consumed = {x for _c, ins, _o, _b in kept for x in ins}
+    for _c, _i, outs, _b in kept:
+        for o in outs:
+            if o != target and o not in consumed and o not in sinks:
+                raise media.MediaError(f"video-only prune left [{o}] dangling")
+    return ";".join([c for c, _i, _o, _b in kept]
+                    + [f"[{o}]anullsink" for o in sinks])
 
 
 def _resolve_asset_local(key, asset_locals, fallback):
@@ -9708,17 +9828,18 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
                 progress_cb=progress_cb, expected_out_s=expected_out_s)
         return media.probe_audio_duration(out_path)
 
+    audio_encode = ["-c:a", "aac", "-b:a", "128k" if preview else "192k"]
     if preview:
-        encode = [*preview_video_encode(), "-c:a", "aac", "-b:a", "128k"]
+        video_encode = preview_video_encode()
     else:
         # veryfast keeps export wall time low (the graph, not x264, is the
         # cost); config.FINAL_CRF sets the delivered quality (see config),
         # under the export's rate ceiling (final_video_encode).
         # An export size or bitrate target (EDL export) lowers the ceiling.
-        encode = [*final_video_encode(W, H, fps, export_video_kbps(
-                      edl, program_render_s(tl, fps)
-                      + music_tail_ext(edl, tl.out_duration) + outro_s)),
-                  "-c:a", "aac", "-b:a", "192k"]
+        video_encode = final_video_encode(W, H, fps, export_video_kbps(
+            edl, program_render_s(tl, fps)
+            + music_tail_ext(edl, tl.out_duration) + outro_s))
+    encode = [*video_encode, *audio_encode]
 
     expected_out_s = (program_render_s(tl, fps)
                       + music_tail_ext(edl, tl.out_duration) + outro_s)
@@ -9744,11 +9865,18 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     # at the programme duration the bar hits 99.9% at programme end and then
     # flatlines through the whole end card.
     try:
-        _fx_run(_video_cmd(graph), fx_box,
-                lambda: _video_cmd(_graph(dialogue_gain=dialogue_gain, ambient_bed=ambient_bed)),
-                cancelled_cb,
-                timeout=_render_ffmpeg_timeout(preview, expected_out_s),
-                progress_cb=progress_cb, expected_out_s=expected_out_s)
+        split_done = False
+        if expected_out_s >= config.SPLIT_AV_RENDER_S > 0:
+            split_done = _split_av_render(
+                graph, main_input_args + extra_inputs, workdir, out_path,
+                fps, expected_out_s, video_encode, audio_encode,
+                bounded_threads, preview, progress_cb, cancelled_cb)
+        if not split_done:
+            _fx_run(_video_cmd(graph), fx_box,
+                    lambda: _video_cmd(_graph(dialogue_gain=dialogue_gain, ambient_bed=ambient_bed)),
+                    cancelled_cb,
+                    timeout=_render_ffmpeg_timeout(preview, expected_out_s),
+                    progress_cb=progress_cb, expected_out_s=expected_out_s)
     finally:
         if overlay_folder:
             shutil.rmtree(overlay_folder)
@@ -9756,6 +9884,95 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     if mark_img and not preview:
         adaptive_ink_pass(out_path, workdir, W, H, fps, tl.out_duration, wm_anchor_y)
     return media.duration_of(out_path)
+
+
+def _split_av_render(graph, inputs, workdir, out_path, fps, expected_out_s,
+                     video_encode, audio_encode, video_threads, preview,
+                     progress_cb, cancelled_cb):
+    """Render a long programme's picture and sound as two ffmpeg processes
+    at once, from the SAME graph pruned to each side, and mux the streams.
+
+    One ffmpeg runs a filter_complex on one filtergraph thread: the picture
+    chains and the sound chains (an asplit per keep, a crossfade per joint,
+    the music duck, loudnorm) took turns on it, and the segment concat
+    interleaved them. Ticket #419, job 145105: a 75-minute draft with 525
+    keeps encoded for 6,320 s on a 2-core box slot that used 1.2 of its cores,
+    past its deadline. Apart, the two graphs ran 2.5x faster in wall time on
+    the replayed graph, for less CPU in total. Same filters, same order, same
+    inputs: the muxed file is the combined render's picture and track.
+
+    Returns True when the file is written; False sends the caller to the
+    combined render (a graph whose sides cannot be separated, or a pass that
+    failed for a reason the combined render's own retry may handle).
+    Cancellation and timeouts propagate: their budget is spent either way."""
+    try:
+        vgraph = _prune_graph_to_video(graph, fps)
+        agraph = _prune_graph_to_audio(graph)
+    except media.MediaError as e:
+        print(f"[render] split render not possible ({str(e)[:160]}) — "
+              "combined render", flush=True)
+        return False
+    vpath = f"{out_path}.picture.mp4"
+    apath = f"{out_path}.sound.m4a"
+    timeout = _render_ffmpeg_timeout(preview, expected_out_s)
+    t = f"{expected_out_s:.3f}"
+    vcmd = ["ffmpeg", "-y", *_filter_thread_args(vgraph),
+            *_stable_video_inputs(inputs, decoder_threads=video_threads),
+            *_graph_args(vgraph, workdir, max_threads=video_threads),
+            "-map", "[vout]", *video_encode, *_output_clock(fps), "-t", t,
+            "-progress", "pipe:1", "-nostats", vpath]
+    acmd = ["ffmpeg", "-y", *inputs, *_graph_args(agraph, workdir),
+            "-map", "[aout]", *audio_encode, "-t", t,
+            "-progress", "pipe:1", "-nostats", apath]
+    sound_error = []
+    picture_failed = [False]
+
+    def _sound_cancelled():
+        return picture_failed[0] or bool(cancelled_cb and cancelled_cb())
+
+    def _sound():
+        try:
+            _render_media_run(acmd, cancelled_cb=_sound_cancelled,
+                              timeout=timeout, expected_out_s=expected_out_s)
+        except BaseException as e:  # noqa: BLE001 — joined below
+            sound_error.append(e)
+
+    import contextvars
+    worker = threading.Thread(target=contextvars.copy_context().run,
+                              args=(_sound,), daemon=True,
+                              name="render-sound")
+    worker.start()
+    try:
+        try:
+            _render_media_run(vcmd, cancelled_cb=cancelled_cb,
+                              timeout=timeout, progress_cb=progress_cb,
+                              expected_out_s=expected_out_s)
+        except BaseException:
+            picture_failed[0] = True       # the sound pass stops with it
+            raise
+        finally:
+            worker.join()
+        for e in sound_error:
+            raise e
+        # both files already end at the programme's length (-t above)
+        _render_media_run(["ffmpeg", "-y", "-i", vpath, "-i", apath,
+                           "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                           "-movflags", "+faststart", out_path],
+                          cancelled_cb=cancelled_cb, timeout=timeout)
+        return True
+    except media.MediaError as e:
+        if (cancelled_cb and cancelled_cb()) or "timed out" in str(e) \
+                or "cancelled" in str(e):
+            raise
+        print(f"[render] split render failed ({str(e).splitlines()[-1][:200] if str(e) else e!r})"
+              " — combined render", flush=True)
+        return False
+    finally:
+        for p in (vpath, apath):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 # ------------------------------------------------------------------ #
