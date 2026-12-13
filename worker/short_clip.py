@@ -34,7 +34,8 @@ MAX_DZ = 0.45               # the push changes by at most this per keyframe
 END_PUSH = 0.1              # the last keyframe pushes a little further: live
 LOOKS = 6                   # frames the model boxes
 TAKE_STEPS = 6              # a long take's push: this many keyframes end to end
-TAKE_LEAST_Z = 1.2          # ... and never less than this, whatever fills the frame
+TAKE_LEAST_Z = 1.2          # ... and never less than this, unless the subject would leave the window
+WHOLE_PAD = 0.035           # the room kept round the subject's box inside the window (head, feet, hands)
 
 SYSTEM = (
     "You direct the camera on a short silent clip. Each numbered image is one "
@@ -172,12 +173,51 @@ def _at(samples, t):
     return samples[-1][1]
 
 
-def _window(cx, cy, z):
+WHOLE_EDGE = 0.02           # a box edge this near the frame's edge is the source's own crop, not the subject's end
+
+
+def _free(box):
+    """Which of the box's edges (left, top, right, bottom) lie inside the
+    frame: those are the subject's own ends, which the window must keep. An
+    edge on the frame's edge is cut by the source already (a bench filling
+    the frame, p5374) and the push may pass it."""
+    return (box[0] > WHOLE_EDGE, box[1] > WHOLE_EDGE,
+            box[2] < 1 - WHOLE_EDGE, box[3] < 1 - WHOLE_EDGE)
+
+
+def _window(cx, cy, z, box=None):
     half = 0.5 / z
-    x0 = min(max(cx - half, 0.0), 1.0 - 2 * half)
-    y0 = min(max(cy - half, 0.0), 1.0 - 2 * half)
+    x0, y0 = cx - half, cy - half
+    if box is not None:
+        # the subject stays whole: the window slides until the box's own ends
+        # (with room) are inside it (p6782: the follow punched in and cut the
+        # dancer's head while the source showed the whole body at every second)
+        left, top, right, bottom = _free(box)
+        if right:
+            x0 = max(x0, box[2] + WHOLE_PAD - 2 * half)
+        if left:
+            x0 = min(x0, box[0] - WHOLE_PAD)
+        if bottom:
+            y0 = max(y0, box[3] + WHOLE_PAD - 2 * half)
+        if top:
+            y0 = min(y0, box[1] - WHOLE_PAD)
+    x0 = min(max(x0, 0.0), 1.0 - 2 * half)
+    y0 = min(max(y0, 0.0), 1.0 - 2 * half)
     return [round(x0, 4), round(y0, 4), round(x0 + 2 * half, 4),
             round(y0 + 2 * half, 4)]
+
+
+def whole_z(box):
+    """The deepest push that keeps the subject's own ends (and their room)
+    inside the window. Only an axis whose both ends lie inside the frame
+    limits it: one end on the frame's edge is placed for by _window."""
+    left, top, right, bottom = _free(box)
+    need = [1e-6]
+    if top and bottom:
+        need.append(min(1.0, box[3] - box[1] + 2 * WHOLE_PAD))
+    if left and right:
+        need.append(min(1.0, box[2] - box[0] + 2 * WHOLE_PAD))
+    return max(1.0, 1.0 / max(need)) if len(need) > 1 else Z_MAX + 0.15
 
 
 def keyframes(samples, prog, start_s=START_S, step_s=STEP_S, max_dz=MAX_DZ,
@@ -204,21 +244,25 @@ def keyframes(samples, prog, start_s=START_S, step_s=STEP_S, max_dz=MAX_DZ,
         bh, bw = max(MIN_H, b[3] - b[1]), max(0.05, b[2] - b[0])
         z = max(least_z, min(Z_MAX, FILL / bh, 0.9 / bw))
         z = min(max(z, z_prev - max_dz), z_prev + max_dz)
-        pts.append((t, cx, cy, z))
+        z = min(z, whole_z(b))
+        pts.append((t, cx, cy, z, b))
         z_prev = z
-    _t1, cx1, cy1, z1 = pts[0]
-    first = _window(cx1, cy1, max(z1, 1.15))
+    _t1, cx1, cy1, z1, b1 = pts[0]
+    z_first = min(max(z1, 1.15), whole_z(b1))
+    first = _window(cx1, cy1, z_first, b1)
     keys = [{"t": 0.0, "rect": first, "strength": 0.0},
             {"t": round(start_s, 2), "rect": first, "strength": 0.0}]
-    for t, cx, cy, z in pts:
-        keys.append({"t": round(min(t, prog), 2), "rect": _window(cx, cy, z),
-                     "strength": round(z - 1.0, 3)})
+    for t, cx, cy, z, b in pts:
+        keys.append({"t": round(min(t, prog), 2), "rect": _window(cx, cy, z, b),
+                     "strength": round(z - 1.0, 3), "_box": b})
     if prog - keys[-1]["t"] > 0.2:
         keys.append(dict(keys[-1], t=round(prog, 2)))
-    # the ending keeps moving: a little deeper than the last framing
+    # the ending keeps moving: a little deeper than the last framing, as far
+    # as the whole subject still fits
     end = keys[-1]
-    z_end = min(Z_MAX + 0.15, 1.0 + end["strength"] + END_PUSH)
-    keys[-1] = dict(end, strength=round(z_end - 1.0, 3))
+    z_end = min(Z_MAX + 0.15, 1.0 + end["strength"] + END_PUSH, whole_z(end["_box"]))
+    keys[-1] = dict(end, strength=round(max(z_end - 1.0, 0.0), 3))
+    keys = [{k: v for k, v in key.items() if k != "_box"} for key in keys]
     return keys if any(k["strength"] > 0.12 for k in keys) else []
 
 
