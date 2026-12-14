@@ -53,6 +53,26 @@ def test_preset_and_custom_share_one_yuv_pass():
     assert _apart("cinematic", CUSTOM).count("lutyuv=") == 2
 
 
+@needs_ffmpeg
+def test_only_an_unresized_final_is_graded_on_planar_frames():
+    """A resize folds into the RGB conversion, where planar and packed frames
+    round chroma differently: those graphs keep the frames they had, so a
+    stitched piece and a whole render stay the same picture."""
+    from timeline import Timeline
+
+    def graph(preview=False, W=640, H=360, frame=None):
+        edl = {"keep": [[0.0, 4.0]], "effects": {"grade": "cinematic"},
+               "frame": frame}
+        return str(renderer.build_filtergraph(
+            edl, 4.0, False, Timeline(edl["keep"], [], None), None, [],
+            {"words": [], "silences": [], "sentences": []}, preview, W=W, H=H, fps=30.0, src_w=640, src_h=360))
+    assert "gbrp" in graph()
+    assert "gbrp" not in graph(preview=True)
+    assert "gbrp" not in graph(preview=True, W=320, H=180)
+    assert "gbrp" not in graph(W=360, H=640,
+                               frame={"ratio": "9:16", "mode": "crop"})
+
+
 def test_no_grade_is_no_filter():
     assert renderer.global_grade_chain(None, None) == ""
     assert renderer.global_grade_chain("unknown", {}) == ""

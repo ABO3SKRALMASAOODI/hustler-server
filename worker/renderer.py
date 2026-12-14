@@ -553,8 +553,10 @@ def gain_curves(gain):
 
 
 # The footage's RGB frames, for the grade. Left to itself ffmpeg gives lutrgb
-# packed rgb24, whose conversions are slower than the planar ones; the values
-# are the same bit for bit. Measured on the box on 4K footage with the merged
+# packed rgb24, whose conversions are slower than the planar ones; at the
+# source's own size the values are the same bit for bit. (A graph that resizes
+# folds the resize into the conversion, and there the two round chroma
+# differently: it keeps the packed frames.) Measured on the box on 4K footage with the merged
 # table (#787): 9.1 s against 10.9 s. Every depth, so 10-bit stays 10-bit.
 GRADE_PLANAR = ("format=gbrp|gbrp10le|gbrp12le|gbrp14le|gbrp16le|"
                 "gbrap|gbrap10le|gbrap12le|gbrap16le")
@@ -566,8 +568,8 @@ def global_grade_chain(grade, gc, footage=False):
     Preset and custom are baked together: the preset ends and the custom
     starts with YUV controls, which become one table instead of two passes
     over every pixel (#787, a graded 549 s 4K export). Same values.
-    ``footage``: the main picture, graded on planar frames (GRADE_PLANAR). An
-    overlay may carry alpha and keeps the format ffmpeg gives it."""
+    ``footage``: the main picture of a final that is never resized, graded on
+    planar frames (GRADE_PLANAR)."""
     chain = ",".join(c for c in (GRADE_FILTERS.get(grade or "", ""),
                                  grade_custom_chain(gc) if gc else "") if c)
     fast = gradelut.fast_chain(chain) if chain else ""
@@ -4661,7 +4663,10 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
     # whips over black) or noise, which the old order graded and the new
     # would not. Those keep the post-concat grade; zoom_punch is pure
     # geometry and allowed.
-    _grade = global_grade_chain(fx.get("grade"), grade_custom, footage=True)
+    _grade = global_grade_chain(
+        fx.get("grade"), grade_custom,
+        footage=bool(not preview and not do_norm and W and H
+                     and (src_w, src_h) == (W, H)))
     if fx_plan is not None:
         # A picture stage that brings in its own frames grades them alike.
         fx_plan.grade_chain = global_grade_chain(
