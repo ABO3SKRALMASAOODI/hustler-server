@@ -26,15 +26,14 @@ is a hint used to route, never to decide.
 SECURITY. The direct path is hardened in net_fetch (resolve-then-verify-peer,
 per-hop redirect checks, byte and time caps) — read that module's docstring.
 The extractor path is a genuinely weaker boundary and it is worth being
-explicit about why: yt-dlp does its own networking, so our address checks
-cover only the URL the user handed us, not the CDN URLs an extractor derives
-from the page it fetched. A malicious page could in principle steer it at an
-internal address. What we do about it: validate the user's URL up front,
-refuse non-HTTP schemes (which also kills `file://` reads), pass
---ignore-config so no on-disk yt-dlp config can inject --exec or a proxy, and
-bound the whole thing with a subprocess timeout and a byte cap. That is
-mitigation, not elimination. The real fix is egress policy on the worker, which
-does not exist today.
+explicit about why: yt-dlp does its own networking, so the address check we
+make up front covers only the URL the user handed us, not a second lookup of
+that name or the CDN URLs an extractor derives from the page. So yt-dlp is
+given egress_guard as its proxy (#3088): every connection it makes goes to an
+address that was resolved once and checked. We also refuse non-HTTP schemes
+(which kills `file://` reads), pass --ignore-config so no on-disk yt-dlp config
+can inject --exec or a proxy, and bound the whole thing with a subprocess
+timeout and a byte cap.
 """
 
 import contextlib
@@ -54,6 +53,7 @@ from urllib.parse import urlparse, unquote, urljoin as requests_urljoin
 import html.parser as _html_parser
 
 import config
+import egress_guard
 import io_telemetry
 import media
 import motion_judge
@@ -153,6 +153,84 @@ def _ffprobe(path):
     out = media.run(["ffprobe", "-v", "error", "-print_format", "json",
                      "-show_format", "-show_streams", path], timeout=120)
     return json.loads(out)
+
+
+def _boxes_run_past_the_end(path):
+    """An MP4/MOV whose own top-level boxes are longer than the file."""
+    size = os.path.getsize(path)
+    at = 0
+    with open(path, "rb") as f:
+        while at + 8 <= size:
+            f.seek(at)
+            head = f.read(16)
+            length, name = int.from_bytes(head[:4], "big"), head[4:8]
+            if at == 0 and name not in (b"ftyp", b"moov", b"mdat", b"free",
+                                        b"skip", b"wide", b"styp"):
+                return False            # not this family of container
+            if length == 1 and len(head) == 16:
+                length = int.from_bytes(head[8:16], "big")
+            elif length == 0:
+                return False            # "to the end of the file"
+            if length < 8:
+                return False            # trailing junk, not a box
+            at += length
+    return at > size
+
+
+def cut_off(path, duration_s=None):
+    """Did only the first part of this file arrive?
+
+    Duration and size come from the header, so a faststart MP4 cut at 2 MiB
+    of 17 probed as a healthy 59 s clip and was saved as "Downloaded" with
+    not one playable frame (p6798, ticket #3020). Two measurements must
+    agree: the container says it is longer than the file, and nothing in the
+    last tenth can be read."""
+    try:
+        if not _boxes_run_past_the_end(path):
+            return False
+        size = os.path.getsize(path)
+        start = max(0.0, float(duration_s or 0.0) * 0.9)
+        out = media.run(["ffprobe", "-v", "error", "-print_format", "json",
+                         "-read_intervals", f"{start:.3f}%",
+                         "-show_entries", "packet=pts_time,pos,size", path],
+                        timeout=120)
+        for packet in json.loads(out).get("packets") or []:
+            # A seek it cannot make starts over at the beginning: only what
+            # is really in the tail says the tail arrived.
+            if float(packet.get("pts_time") or 0.0) < start:
+                continue
+            pos = int(packet.get("pos") or -1)
+            if 0 <= pos and pos + int(packet.get("size") or 0) <= size:
+                return False
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    except Exception as exc:  # noqa: BLE001 - ffprobe could not read the tail
+        print(f"[fetch_url] the end of the file does not read: "
+              f"{str(exc)[:160]}", flush=True)
+        return True
+
+
+# Waits before asking again for a file that arrived cut off. A CDN edge still
+# filling its copy serves the whole file moments later.
+CUT_OFF_WAITS_S = (0.0, 3.0, 10.0)
+
+
+def _whole_file(path, kind, probed, info, again):
+    """The fetched media, asked for again while it is cut off.
+    `again()` fetches it once more: (path, info)."""
+    for wait in CUT_OFF_WAITS_S + (None,):
+        if kind == KIND_IMAGE or not cut_off(path, probed.get("duration_s")):
+            return path, kind, probed, info
+        if wait is None:
+            break
+        print(f"[fetch_url] only {os.path.getsize(path)} bytes of the file "
+              "arrived; fetching it again", flush=True)
+        time.sleep(wait)
+        path, info = again()
+        kind, probed = classify(path)
+    raise FetchMediaError("the site sent only the first part of that file "
+                          "each time we asked for it")
 
 
 def classify(path):
@@ -363,8 +441,14 @@ def _extract(url, workdir, prefer=None, client_override=None,
     # for SoundCloud, Vimeo, TikTok, or the generic extractor.
     # ``proxy`` overrides it for one fallback route (_extract_with_fallback).
     route = config.YTDLP_PROXY if proxy is None else proxy
-    if route and ytaccess.is_youtube_url(url):
-        cmd += ["--proxy", route]
+    if ytaccess.is_youtube_url(url):
+        if route:
+            cmd += ["--proxy", route]
+    else:
+        # yt-dlp resolves names itself, after our address check: a rebinding
+        # host steered it at an internal address (#3088). Through the guard
+        # it can only reach the address that was checked.
+        cmd += ["--proxy", egress_guard.url()]
     # The EJS challenge solver (see config.YTDLP_REMOTE_COMPONENTS): without
     # it, the cookie-mode client path resolves NO formats.
     if config.YTDLP_REMOTE_COMPONENTS:
@@ -942,6 +1026,14 @@ def fetch(url, workdir, prefer=None):
             kind, probed = classify(path)
         else:
             raise
+
+    def again():
+        _clear_partials(workdir)
+        if extractor is None:
+            return _download_direct(url, workdir)[0], info
+        return _extract_with_fallback(url, workdir, prefer=prefer)
+
+    path, kind, probed, info = _whole_file(path, kind, probed, info, again)
 
     nbytes = os.path.getsize(path)
     limit = KIND_MAX_BYTES.get(kind, config.FETCH_MAX_BYTES)

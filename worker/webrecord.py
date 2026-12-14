@@ -58,9 +58,9 @@ per request. Driving the page adds a second exposure the pan never had: a
 click can NAVIGATE. Navigation goes through the same interceptor (it is just
 another request), and pop-ups/new tabs are closed on sight rather than
 followed, so the capture cannot wander into a window nothing is guarding.
-That still leaves DNS-rebinding style gaps (verdict cached, connection made
-later); egress policy on the worker remains the real fix, same caveat as
-url_media's extractor path.
+The verdict is cached and Chromium connects later on its own lookup, so every
+connection also goes through egress_guard, which dials only the address it
+checked: a rebinding host has no second lookup to answer (#3088).
 
 RESOURCES. Chromium on this ~1 vCPU box is heavy but bounded: one page, no
 GPU, --disable-dev-shm-usage (Render's /dev/shm is tiny), a hard wall-clock
@@ -81,6 +81,7 @@ from urllib.parse import urlparse
 
 import brief_tour
 import config
+import egress_guard
 import net_fetch
 
 
@@ -144,6 +145,13 @@ _TOUR_VIEWPORTS = {"portrait": (360, 640, 3.0), "landscape": (1280, 720, 1.5)}
 # main's viewport exactly: the frame size in CSS pixels, density 1. The
 # caller says which with phone_layout (agent_tools.engine_on).
 _DESKTOP_VIEWPORTS = {}
+
+
+def _browser_proxy():
+    """Chromium's way out: the proxy that pins every connection to the
+    address it checked (egress_guard, #3088). "<-loopback>" sends loopback
+    names through it too, where they are refused."""
+    return {"server": egress_guard.url(), "bypass": "<-loopback>"}
 
 
 def _guard_router(cache):
@@ -3050,7 +3058,7 @@ def _record(url, workdir, orientation, wall_s, cursor, body, css=None):
     list_path, cast_len = None, 0.0
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(args=[
+            browser = p.chromium.launch(proxy=_browser_proxy(), args=[
                 "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--mute-audio", "--hide-scrollbars",
             ] + ([f"--force-device-scale-factor={DPR:g}"] if DPR != 1.0

@@ -2072,6 +2072,27 @@ def index_lease_s(duration_s=0.0, total_bytes=0):
     return int(min(max(base, INDEX_LEASE_MAX_S), max(base, scaled)))
 
 
+# A proof job renders every window the agent asked to verify in one call, and
+# the flat 900 s lease did not follow them: a 75-minute film's 3,881 s of
+# windows was ended at the lease at 44% twice on 13 Dec 2026 and every page
+# already drawn was lost (tickets #423, #3085). Measured: 1,650 s of windows
+# take 582-659 s, 1,006 s take 610 s. Never below the flat lease.
+CHECK_LEASE_S_PER_WINDOW_S = float(os.getenv("CHECK_LEASE_S_PER_WINDOW_S",
+                                             "1.2"))
+
+
+def preview_check_lease_s(check_ranges=None):
+    base = cloudflare_timeout_for("preview_check")
+    try:
+        window_s = sum(max(0.0, float(r[1]) - float(r[0]))
+                       for r in check_ranges or [])
+    except (TypeError, ValueError, IndexError, KeyError):
+        window_s = 0.0
+    ceiling = max(base, cloudflare_timeout_for("preview"))
+    return int(min(ceiling,
+                   max(base, window_s * CHECK_LEASE_S_PER_WINDOW_S + 300)))
+
+
 # Port the executor's HTTP server binds (Cloud Run injects $PORT, default 8080).
 EXECUTOR_PORT = int(os.getenv("PORT", "8080"))
 # How many index artifacts (proxy, wav, thumbnails, contact sheets) are PUT to

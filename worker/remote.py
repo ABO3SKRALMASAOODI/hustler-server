@@ -3690,7 +3690,11 @@ def frames_available():
 
 
 def _call_lease_s(job):
-    """The execution lease of one call: an index's follows its source (#555)."""
+    """The execution lease of one call: an index's follows its source (#555),
+    a proof job's the windows it has to render (#423)."""
+    if job.get("type") == "preview_check":
+        return config.preview_check_lease_s(
+            (job.get("payload") or {}).get("check_ranges"))
     if job.get("type") != "index":
         return config.cloudflare_timeout_for(job.get("type"))
     payload = job.get("payload") or {}
