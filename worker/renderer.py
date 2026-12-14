@@ -9131,7 +9131,7 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
             progress_cb=progress_cb, want_wm=want_wm, wm_settings=wm_settings,
             cancelled_cb=cancelled_cb, patch_locals=patch_locals,
             cap_ass_override=cap_ass_override, suppress_outro=suppress_outro,
-            asset_locals=asset_locals)
+            asset_locals=asset_locals, info=info)
         if bounded is not None:
             return bounded
     # A stitched piece suppresses the card entirely. Otherwise resolve the
@@ -9863,6 +9863,13 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
 
     expected_out_s = (program_render_s(tl, fps)
                       + music_tail_ext(edl, tl.out_duration) + outro_s)
+
+    if render_fragment and discard_audio and program_edges \
+            and not program_edges[1]:
+        # A window another follows holds its whole frames and no more. Its
+        # length in milliseconds can pass the next frame's time by a hair,
+        # and that extra frame put every later window one frame late.
+        expected_out_s = (round(tl.out_duration * fps) - 0.5) / fps
 
     # Every reused source window opens a decoder. A Director first film
     # with 20 windows of one 4K upload otherwise gives each read and each
@@ -10625,14 +10632,105 @@ def _main_video_reads(edl, tl):
     return spans
 
 
+def _render_at_once(tasks, stopped, report):
+    """Run render tasks side by side and return their results in order. The
+    first failure sets ``stopped``, which ends the others, and is raised."""
+    from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+    from contextvars import copy_context
+    with ThreadPoolExecutor(max_workers=len(tasks),
+                            thread_name_prefix="render-section") as pool:
+        futures = [pool.submit(copy_context().run, t) for t in tasks]
+        try:
+            pending = set(futures)
+            while pending:
+                finished, pending = wait(pending, timeout=1.0,
+                                         return_when=FIRST_EXCEPTION)
+                for f in finished:
+                    f.result()
+                report()
+        except BaseException:
+            stopped.set()
+            raise
+        return [f.result() for f in futures]
+
+
+def _parallel_sections():
+    """How many picture sections this machine's memory holds at once."""
+    import resource_usage
+    sections = max(1, int(config.PARALLEL_FINAL_SECTIONS))
+    limit = resource_usage.snapshot().get("container_memory_limit_mib")
+    if limit:
+        sections = min(sections, max(1, int(
+            float(limit) // max(1, config.PARALLEL_FINAL_SECTION_MIB))))
+    return sections
+
+
+def _parallel_windows(edl, tl, geometry, info, reads, blocked):
+    """Output windows of a long, large final to render at once, or None.
+
+    Only programmes a window reproduces exactly: nothing whose look runs on
+    the whole programme's clock or reads another moment's frames. The rest
+    keep the single graph."""
+    W, H, fps = geometry
+    fx = edl.get("effects") or {}
+    if (float(W) * float(H) < config.FINAL_LARGE_PIXELS
+            or tl.out_duration < config.PARALLEL_FINAL_MIN_S):
+        return None
+    origin = (None if info.get("vfr") or info.get("video_start") is None
+              else float(info["video_start"])
+              - float(info.get("format_start") or 0.0))
+    if (origin is None or media.picture_lead(info)
+            or abs(float(info.get("fps") or 0.0) - fps) > 0.01
+            or not edl.get("keep") or edl.get("canvas")
+            or edl.get("patches") or edl.get("fx")
+            or any(fx.get(k) for k in ("key", "stylize", "custom",
+                                       "frame_shifts", "screen_frame"))
+            or any(t.get("behind") for t in edl.get("texts") or [])
+            or any(o.get("screen") for o in edl.get("overlays") or [])
+            or stitch._behind_motion(edl) or stitch._footage_composite(edl)):
+        return None
+    sections = min(_parallel_sections(),
+                   max(1, config.BOUNDED_MAIN_WINDOW_READS - len(reads)))
+
+    def first(t):
+        # the first source frame a trim starting at t shows
+        return math.ceil((t - origin) * fps - 1e-3)
+
+    def seamless(frame):
+        # Both windows write this cut as one source time in milliseconds
+        # (stitch.window_edl). It must fall on or just before the frame the
+        # whole programme shows there: past it, the second window would open
+        # a frame late and every frame after it would run one early.
+        t = frame / fps
+        src = tl.out_to_src(t)
+        if src is None or any(a - 0.5 / fps < t < b + 0.5 / fps
+                              for a, b in reads):
+            return False
+        for (s, e), pieces, off, length in zip(
+                tl.segs, tl.pieces, tl.offsets, tl.seg_out_len):
+            if off + 1.0 < t < off + length - 1.0:
+                shown = first(s) + frame - round(off * fps)
+                early = src - round(src, 3)
+                return (len(pieces) == 1 and abs(pieces[0][2] - 1.0) < 1e-9
+                        and (abs(early) < 1e-6 or early > 2e-5)
+                        and first(round(src, 3)) == shown)
+        return False
+
+    return render_plan.parallel_windows(
+        tl.out_duration, fps, sections, blocked, seamless)
+
+
 def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
                           workdir, geometry, progress_cb=None, want_wm=False,
                           wm_settings=None, cancelled_cb=None,
                           patch_locals=None, cap_ass_override=None,
-                          suppress_outro=False, asset_locals=None):
+                          suppress_outro=False, asset_locals=None, info=None):
     """Render a final with many video reads picture-window by window, the
     audio once over the whole program, and join them. Returns the output
     duration, or None to render the ordinary single graph.
+
+    A long, large final with few reads renders a few windows at the same
+    time instead (_parallel_windows): one graph leaves cores idle.
 
     Every piece is the same EDL cut by stitch.window_edl (the stitched
     previews' and changed-section proofs' windowing), rendered at final
@@ -10640,7 +10738,9 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     the audio is the identical graph pruned to sound (audio_only), so the
     mix, the leveler and the mastering are the whole programme's."""
     reads = _main_video_reads(edl, tl)
-    if len(reads) + 1 <= config.BOUNDED_MAIN_MAX_READS:
+    parallel = len(reads) + 1 <= config.BOUNDED_MAIN_MAX_READS
+    if parallel and (info is None
+                     or tl.out_duration < config.PARALLEL_FINAL_MIN_S):
         return None
     dur = tl.out_duration
     if motion_captions.look_of(edl) or music_tail_ext(edl, dur):
@@ -10661,11 +10761,14 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
         blocked.append((0.0, fi + 0.3))
     if fo > 0:
         blocked.append((dur - fo - 0.3, dur))
-    windows = render_plan.bounded_windows(
-        dur, fps, reads, blocked, config.BOUNDED_MAIN_WINDOW_READS)
+    windows = (_parallel_windows(edl, tl, geometry, info, reads, blocked)
+               if parallel else render_plan.bounded_windows(
+                   dur, fps, reads, blocked, config.BOUNDED_MAIN_WINDOW_READS))
     if not windows:
         return None
-    print(f"[render] bounded final: {len(reads) + 1} video reads in "
+    print(f"[render] large final: {len(windows)} picture sections at once"
+          if parallel else
+          f"[render] bounded final: {len(reads) + 1} video reads in "
           f"{len(windows)} windows of at most "
           f"{config.BOUNDED_MAIN_WINDOW_READS}", flush=True)
     if cap_ass_override is not None:
@@ -10683,10 +10786,24 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     kbps = export_video_kbps(edl, program_render_s(tl, fps) + outro_total)
     stage = os.path.join(workdir, "bounded_" + uuid.uuid4().hex[:12])
     os.makedirs(stage)
-    pieces, last = [], len(windows) - 1
-    for i, (a, b) in enumerate(windows):
-        if cancelled_cb and cancelled_cb():
+    last = len(windows) - 1
+    done = [0.0] * len(windows)          # seconds each window has rendered
+    stopped = threading.Event()
+
+    def ended():
+        return stopped.is_set() or bool(cancelled_cb and cancelled_cb())
+
+    def report():
+        if progress_cb:
+            progress_cb(0.9 * sum(done) / max(dur, 1e-6))
+
+    def picture(i):
+        a, b = windows[i]
+        if ended():
             raise dbx.JobLeaseLost("Bounded final execution lease ended")
+        # windows rendered at once never share a scratch file
+        room = os.path.join(stage, f"window_{i}") if parallel else stage
+        os.makedirs(room, exist_ok=True)
         window = stitch.window_edl(edl, tl, a, b, fps=fps,
                                    render_fragment=True)
         if not window.get("keep") and window.get("inserts") \
@@ -10708,12 +10825,13 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
             window["export"] = {"video_kbps": int(kbps), "max_size_mb": None}
         piece = os.path.join(stage, f"piece_{i}.mp4")
 
-        def progress(f, a=a, b=b):
-            if progress_cb:
-                progress_cb(0.9 * (a + f * (b - a)) / max(dur, 1e-6))
-        got = render_edl(window, index, src_path, piece, stage, False,
+        def progress(f):
+            done[i] = f * (b - a)
+            if not parallel:             # the job's own thread reports
+                report()
+        got = render_edl(window, index, src_path, piece, room, False,
                          progress_cb=progress, want_wm=want_wm,
-                         wm_settings=wm_settings, cancelled_cb=cancelled_cb,
+                         wm_settings=wm_settings, cancelled_cb=ended,
                          patch_locals=patch_locals, cap_ass_override=cap,
                          cap_burn_offset=(a if cap else None),
                          suppress_outro=(suppress_outro or i != last),
@@ -10725,13 +10843,34 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
             raise RenderVerificationError(
                 f"bounded final piece {i} rendered {got:.2f}s, expected "
                 f"{want:.2f}s")
-        pieces.append(piece)
+        done[i] = b - a
+        return piece
+
     audio = os.path.join(stage, "audio.m4a")
-    render_edl(edl_dict, index, src_path, audio, stage, False,
-               want_wm=False, cancelled_cb=cancelled_cb,
-               patch_locals=patch_locals, cap_ass_override="",
-               suppress_outro=suppress_outro, audio_only=True,
-               asset_locals=asset_locals)
+
+    def sound():
+        render_edl(edl_dict, index, src_path, audio, stage, False,
+                   want_wm=False, cancelled_cb=ended,
+                   patch_locals=patch_locals, cap_ass_override="",
+                   suppress_outro=suppress_outro, audio_only=True,
+                   asset_locals=asset_locals)
+
+    if parallel:
+        try:
+            pieces = _render_at_once(
+                [lambda i=i: picture(i) for i in range(len(windows))]
+                + [sound], stopped, report)[:-1]
+        except Exception as exc:  # noqa: BLE001 - the single graph follows
+            shutil.rmtree(stage, ignore_errors=True)
+            if isinstance(exc, dbx.JobLeaseLost) or (
+                    cancelled_cb and cancelled_cb()):
+                raise
+            print(f"[render] sections failed ({str(exc)[-300:]}) - "
+                  "one graph instead", flush=True)
+            return None
+    else:
+        pieces = [picture(i) for i in range(len(windows))]
+        sound()
     joined = os.path.join(stage, "picture.mp4")
     listing = os.path.join(stage, "pieces.txt")
     with open(listing, "w", encoding="utf-8") as fh:

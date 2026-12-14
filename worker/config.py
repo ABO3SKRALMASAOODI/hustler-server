@@ -2601,6 +2601,14 @@ KEEP_CLUSTER_AUTO_THREADS_MAX_MPIX = float(os.getenv("KEEP_CLUSTER_AUTO_THREADS_
 # ~17 GB and were OOM-killed on the 12 GiB batch lane (job 144027, 7 Dec).
 BOUNDED_MAIN_MAX_READS = int(os.getenv("BOUNDED_MAIN_MAX_READS", "16"))
 BOUNDED_MAIN_WINDOW_READS = int(os.getenv("BOUNDED_MAIN_WINDOW_READS", "8"))
+# A long final of 2560x1440 or more renders its picture in this many sections
+# at once (renderer._parallel_windows). One ffmpeg runs its picture chain on
+# one thread: a graded 549 s 4K final used 5 of the box's 8 cores and landed
+# 282 s past its deadline (#787). In three sections the whole job took 859 s
+# there instead of 1,482 s, at 5.8 GB of memory. 1 turns it off.
+PARALLEL_FINAL_SECTIONS = int(os.getenv("PARALLEL_FINAL_SECTIONS", "3"))
+PARALLEL_FINAL_MIN_S = float(os.getenv("PARALLEL_FINAL_MIN_S", "120"))
+PARALLEL_FINAL_SECTION_MIB = int(os.getenv("PARALLEL_FINAL_SECTION_MIB", "3584"))
 
 SILENCE_NOISE_DB = "-35dB"
 SILENCE_MIN_S = 0.6

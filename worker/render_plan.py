@@ -266,6 +266,42 @@ def bounded_windows(duration, fps, reads, blocked, max_reads):
     return windows if len(windows) > 1 else None
 
 
+def parallel_windows(duration, fps, sections, blocked, seamless):
+    """Near-equal output windows [(a, b)] to render at the same time, or None.
+
+    One ffmpeg runs its picture chain on one filtergraph thread, so a long 4K
+    final left cores idle (#787). blocked: [(a, b)] spans no cut may fall
+    strictly inside. seamless(frame) -> True when cutting the programme at
+    that output frame gives both sides exactly the frames the whole render
+    shows. Each cut takes the nearest such frame within a quarter section."""
+    fps = float(fps)
+    eps = 0.5 / fps
+    total = int(round(float(duration) * fps))
+    sections = int(sections)
+    if sections < 2 or total < sections * 2:
+        return None
+    reach = max(1, total // (sections * 4))
+
+    def fits(frame):
+        t = frame / fps
+        return (not any(a + eps < t < b - eps for a, b in blocked)
+                and seamless(frame))
+
+    cuts = []
+    for n in range(1, sections):
+        target = round(total * n / sections)
+        cut = next((f for d in range(reach + 1)
+                    for f in ((target - d, target + d) if d else (target,))
+                    if fits(f)), None)
+        if cut is not None:
+            cuts.append(cut)
+    if not cuts:
+        return None
+    edges = [0.0] + [round(f / fps, 6) for f in cuts] + [
+        round(total / fps, 6)]
+    return list(zip(edges, edges[1:]))
+
+
 def fold_subframe_clips(inserts, fps):
     """A canvas window's clips with every piece at least one frame long.
 
