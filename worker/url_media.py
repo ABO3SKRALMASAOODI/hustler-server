@@ -65,6 +65,71 @@ class FetchMediaError(Exception):
     pass
 
 
+class IncompleteTransfer(FetchMediaError):
+    """The file arrived cut off: its header promises media its bytes do not
+    hold. Ticket 3020 (p6798, 14 Dec 2026): Euronews' CDN closed a plain
+    client's transfer after 2 MiB of a 16 MiB clip; yt-dlp exited 1, its
+    ``--no-part`` file stayed behind, and the header alone (59 s, 720x404)
+    passed for a download with 0 playable frames. A cut-off file is a reason
+    to fetch again another way, never a result."""
+
+
+# Seconds decoded at each end of a fetched file to prove it plays through.
+_DECODE_PROBE_S = 1.0
+_DECODE_TAIL_S = 3.0
+
+
+def _decoded_frames(path, tail):
+    """Frames (audio and video) ffmpeg decodes from the head of ``path`` or
+    from its last seconds; None when ffmpeg could not be run at all."""
+    cmd = ["ffmpeg", "-nostdin", "-v", "error"]
+    if tail:
+        cmd += ["-sseof", f"-{_DECODE_TAIL_S:g}"]
+    cmd += ["-i", path, "-map", "0:v:0?", "-map", "0:a:0?",
+            "-t", f"{_DECODE_PROBE_S:g}", "-f", "framecrc", "-"]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True,
+                              errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError,
+            AttributeError):
+        return None
+    out = proc.stdout if isinstance(proc.stdout, str) else ""
+    return sum(1 for ln in out.splitlines() if ln and not ln.startswith("#"))
+
+
+def decode_gap(path):
+    """A sentence when ``path`` declares audio or video it cannot play
+    through (its head or its last seconds decode no frame), else None.
+
+    Measured by decoding, never by the header: a cut-off MP4 whose index sits
+    at the front reports its full duration and size to ffprobe. None also
+    means "could not tell" (no ffprobe, not a media container at all); the
+    caller's classify() handles a file that is not media."""
+    try:
+        data = _ffprobe(path)
+    except Exception:  # noqa: BLE001 — not media, or no ffprobe: not ours
+        return None
+    streams = [s for s in (data.get("streams") or [])
+               if s.get("codec_type") in ("audio", "video")
+               and not (s.get("disposition") or {}).get("attached_pic")]
+    if not streams:
+        return None
+    head = _decoded_frames(path, tail=False)
+    tail = _decoded_frames(path, tail=True)
+    if head is None or tail is None:
+        return None
+    if head and tail:
+        return None
+    try:
+        nbytes = os.path.getsize(path)
+    except OSError:
+        nbytes = 0
+    where = "anything" if not head else "its end"
+    return (f"the file arrived cut off ({nbytes / (1 << 20):.1f} MB, and "
+            f"{where} does not decode)")
+
+
 # Extensions that mean "the URL IS the file". Used only to skip the probe
 # request on the common case — never to decide what the file is.
 DIRECT_EXT = {
@@ -290,7 +355,7 @@ _bot_walled = ytaccess.bot_walled
 
 def _extract(url, workdir, prefer=None, client_override=None,
              use_cookies=True, format_mode="adaptive", proxy=None,
-             impersonate=False):
+             impersonate=False, save_page=False):
     """Pull media out of a page with yt-dlp. Returns (path, info dict).
 
     Runs as a subprocess rather than through the python API so a hung or
@@ -304,10 +369,17 @@ def _extract(url, workdir, prefer=None, client_override=None,
     attempt earns ONE retry with alternate clients (see fetch below). This
     is best-effort — when YouTube blocks both, the honest error stands.
 
-    impersonate: browser impersonation for the generic extractor (curl-cffi,
-    pinned in requirements.txt). Off by default, as in yt-dlp itself: some
-    sites break under it (yt-dlp issue 11335). Only the retry for a
-    Cloudflare challenge turns it on (_extract_with_fallback)."""
+    impersonate: browser impersonation (curl-cffi, pinned in
+    requirements.txt) for EVERY request of the run, the page and the media
+    download alike (``--impersonate chrome``). Off on the first attempt, as
+    in yt-dlp itself: some sites break under it (yt-dlp issue 11335). The
+    retry after any failure of a non-YouTube link turns it on
+    (_extract_with_fallback): news CDNs answer a plain client 403/406 or cut
+    its transfer short (Guardian, Euronews; ticket 3020).
+
+    save_page: keep the pages yt-dlp downloaded (``--write-pages``, into
+    ``workdir``) so a page with no extractable media can still be read for
+    the player it embeds (_page_embedded_media)."""
     max_bytes = _limit("max_bytes", config.FETCH_MAX_BYTES)
     timeout_s = _limit("timeout_s", config.FETCH_TIMEOUT_S)
     # Choose the project delivery height for video inserts and the configured
@@ -350,7 +422,9 @@ def _extract(url, workdir, prefer=None, client_override=None,
     if client_override:
         cmd += ["--extractor-args", f"youtube:player_client={client_override}"]
     if impersonate:
-        cmd += ["--extractor-args", "generic:impersonate"]
+        cmd += ["--impersonate", "chrome"]
+    if save_page:
+        cmd += ["--write-pages"]
     # Operator cookies, resolved and normalized by ytaccess (five delivery
     # doors, one normalizer) — always a WRITABLE per-run copy that dies
     # with the workdir, never a mounted or shared file.
@@ -394,7 +468,8 @@ def _extract(url, workdir, prefer=None, client_override=None,
         # invisible, because nothing is waiting on it any more.
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True,
-                                errors="replace", start_new_session=True)
+                                errors="replace", start_new_session=True,
+                                **({"cwd": workdir} if save_page else {}))
     except FileNotFoundError:
         raise FetchMediaError("the link extractor is not installed")
     try:
@@ -451,6 +526,19 @@ def _extract(url, workdir, prefer=None, client_override=None,
     if os.path.getsize(path) > max_bytes:
         raise FetchMediaError(
             f"that media is over the {max_bytes >> 20} MB limit")
+    # yt-dlp failed AFTER writing: with --no-part its file is whatever
+    # arrived before the transfer broke (ticket 3020: 2 MiB of 16, kept and
+    # reported as downloaded). The file is believed only if it decodes
+    # through to its end; otherwise this attempt failed and the caller
+    # fetches again another way.
+    if getattr(proc, "returncode", 0):
+        gap = decode_gap(path)
+        if gap:
+            _clear_partials(workdir)
+            detail = [ln for ln in (err or "").strip().splitlines()
+                      if ln.strip()]
+            why = f" ({_safe_detail(detail[-1])[:160]})" if detail else ""
+            raise IncompleteTransfer(gap + why)
     return path, info
 
 
@@ -542,7 +630,7 @@ def _drive_refusal(url, error_text):
             else None)
 
 
-def _extract_with_fallback(url, workdir, prefer=None):
+def _extract_with_fallback(url, workdir, prefer=None, _depth=0):
     """_extract, walking alternate player clients on YouTube's bot wall.
 
     Real user impact before this: a pasted youtu.be link failed with 'Sign
@@ -584,15 +672,41 @@ def _extract_with_fallback(url, workdir, prefer=None):
             refusal = _drive_refusal(url, str(err))
             if refusal:
                 raise FetchMediaError(refusal)
-            if not _cloudflare_challenged(str(err)):
-                raise
-        # 30 Oct, ticket 10: a customer's link died on "[generic] Got HTTP
-        # Error 403 caused by Cloudflare anti-bot challenge; try again with
-        # --extractor-args generic:impersonate". curl-cffi was installed for
-        # exactly this, but nothing ever asked for it. One retry, only on
-        # that signature, so every other site keeps its proven call.
+            first_err = err
+        # Every failure of a non-YouTube link earns ONE retry as a browser
+        # (page and media download both impersonated). 30 Oct, ticket 10: a
+        # Cloudflare challenge. 14 Dec, ticket 3020 (paying customer, p6798):
+        # the Guardian answered a plain 403, Euronews a 406, and Euronews'
+        # CDN cut a plain client's MP4 after 2 MiB; a Chrome-fingerprinted
+        # client gets every one of them whole. The first call is unchanged,
+        # so every site that worked keeps its proven call.
         _clear_partials(workdir)
-        return _extract(url, workdir, prefer=prefer, impersonate=True)
+        try:
+            return _extract(url, workdir, prefer=prefer, impersonate=True,
+                            save_page=_depth == 0)
+        except FetchMediaError as retry_err:
+            # The page opened as a browser but held no media yt-dlp knows:
+            # the video sits in a player the page names in its own markup
+            # (the Guardian's YouTube atom). Fetch that player's video.
+            embedded = (_page_embedded_media(workdir, url)
+                        if _depth == 0 else [])
+            _clear_pages(workdir)
+            for alt in embedded[:3]:
+                try:
+                    net_fetch.check_url(alt)
+                except net_fetch.FetchError:
+                    continue
+                _clear_partials(workdir)
+                print("[fetch_url] page embeds its video; fetching the "
+                      "embedded player", flush=True)
+                try:
+                    return _extract_with_fallback(alt, workdir, prefer=prefer,
+                                                  _depth=_depth + 1)
+                except FetchMediaError as alt_err:
+                    retry_err = alt_err
+            # The more telling of the two errors: a cut-off file or a page
+            # with no media beats the plain refusal that preceded it.
+            raise retry_err from first_err
 
     # Routes: the primary egress (YTDLP_PROXY, or direct), then each
     # config.YTDLP_PROXY_FALLBACK proxy, each with the whole client ladder
@@ -600,6 +714,7 @@ def _extract_with_fallback(url, workdir, prefer=None):
     # ended walled; with no fallback configured this is the single
     # original loop, call for call.
     last_wall = None
+    last_cut = None
     for route in (None,) + tuple(config.YTDLP_PROXY_FALLBACK):
         deadline = time.monotonic() + config.FETCH_RETRY_BUDGET_S
         walled = None
@@ -614,6 +729,11 @@ def _extract_with_fallback(url, workdir, prefer=None):
                                 use_cookies=attempt.get("cookies", False),
                                 format_mode=attempt.get("format", "adaptive"),
                                 **via)
+            except IncompleteTransfer as cut:
+                # The transfer broke mid-file: the next client or route is
+                # a fresh download, so keep walking (ticket 3020).
+                last_cut = cut
+                continue
             except FetchMediaError as retry_err:
                 # A DIFFERENT failure means this client got past the wall and
                 # hit something real (private, region-locked, removed). That
@@ -621,9 +741,10 @@ def _extract_with_fallback(url, workdir, prefer=None):
                 if not ytaccess.access_blocked(str(retry_err)):
                     raise
                 walled = retry_err
-        if walled is None:
+        if walled is None and last_cut is None:
             break
-        last_wall = walled
+        if walled is not None:
+            last_wall = walled
     if last_wall is not None:
         _clear_partials(workdir)
         # The wall is PER-UPLOAD, not per-song: Aug 9, the same box that
@@ -643,6 +764,8 @@ def _extract_with_fallback(url, workdir, prefer=None):
             "tell the user: the link plays fine in a browser, so they can "
             "download the file and attach it with the paperclip in chat "
             "(mp3/wav/m4a for audio, mp4/mov for video).")
+    if last_cut is not None:
+        raise last_cut
     raise FetchMediaError("YouTube extraction ran out of retry budget")
 
 
@@ -742,6 +865,102 @@ class _PageImages(_html_parser.HTMLParser):
             # A sized-small <img> is an icon or a tracking pixel.
             if src and not src.startswith("data:") and (w == 0 or w >= 300):
                 self.body.append(src)
+
+
+class _PageVideos(_html_parser.HTMLParser):
+    """The video players a page names in its own markup: schema.org
+    VideoObject (JSON-LD contentUrl / embedUrl), og:video, and YouTube
+    players a page renders client-side from a component's props (the
+    Guardian's ``YoutubeBlockComponent``, ``assetId`` = the YouTube id).
+    yt-dlp's generic extractor finds players written into the HTML; these
+    are the ones it misses (ticket 3020)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.main, self.other = [], []
+        self._ld = None
+
+    def handle_starttag(self, tag, attrs):
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "script" and "ld+json" in a.get("type", "").lower():
+            self._ld = []
+        elif tag == "meta":
+            name = (a.get("property") or a.get("name") or "").lower()
+            if name in ("og:video", "og:video:url", "og:video:secure_url"):
+                self.other.append(a.get("content", ""))
+        props = a.get("props")
+        if props and "youtube" in (a.get("name") or "").lower():
+            try:
+                data = json.loads(props)
+            except ValueError:
+                return
+            vid = str(data.get("assetId") or "").strip()
+            if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid):
+                (self.main if data.get("isMainMedia") else self.other).append(
+                    f"https://www.youtube.com/watch?v={vid}")
+
+    def handle_data(self, data):
+        if self._ld is not None:
+            self._ld.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "script" and self._ld is not None:
+            text, self._ld = "".join(self._ld), None
+            try:
+                self._walk(json.loads(text))
+            except ValueError:
+                pass
+
+    def _walk(self, node):
+        if isinstance(node, list):
+            for x in node:
+                self._walk(x)
+        elif isinstance(node, dict):
+            kind = node.get("@type")
+            kinds = kind if isinstance(kind, list) else [kind]
+            if "VideoObject" in kinds:
+                for key in ("contentUrl", "embedUrl"):
+                    if isinstance(node.get(key), str):
+                        self.main.append(node[key])
+            for value in node.values():
+                if isinstance(value, (list, dict)):
+                    self._walk(value)
+
+
+def _page_embedded_media(workdir, page_url):
+    """Absolute player/media URLs named by the pages yt-dlp saved in
+    ``workdir`` (``--write-pages``), the page's main video first, never the
+    page itself."""
+    found = []
+    for dump in sorted(glob.glob(os.path.join(workdir, "*.dump"))):
+        try:
+            with open(dump, "rb") as fh:
+                text = fh.read(PAGE_MAX_BYTES * 2).decode("utf-8", "replace")
+        except OSError:
+            continue
+        parser = _PageVideos()
+        try:
+            parser.feed(text)
+        except Exception:  # noqa: BLE001 — malformed markup: keep what parsed
+            pass
+        found += parser.main + parser.other
+    own = page_url.rstrip("/").split("#")[0]
+    out = []
+    for src in found:
+        full = requests_urljoin(page_url, (src or "").strip())
+        if (urlparse(full).scheme in ("http", "https")
+                and full.rstrip("/").split("#")[0] != own
+                and full not in out):
+            out.append(full)
+    return out
+
+
+def _clear_pages(workdir):
+    for p in glob.glob(os.path.join(workdir, "*.dump")):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
 
 
 def page_images(url, *, html_path=None, timeout_s=20):
@@ -942,6 +1161,32 @@ def fetch(url, workdir, prefer=None):
             kind, probed = classify(path)
         else:
             raise
+
+    # Proven by decoding, never by the header (ticket 3020: a 2 MiB piece of
+    # a 16 MiB MP4 reported "59s, 720x404" and was stored as downloaded with
+    # 0 playable frames). A file that does not play through is fetched again
+    # as a browser, which is how the cutting CDNs serve it whole.
+    if kind in (KIND_VIDEO, KIND_AUDIO):
+        gap = decode_gap(path)
+        if gap:
+            print(f"[fetch_url] {gap}; fetching again as a browser",
+                  flush=True)
+            _clear_partials(workdir)
+            if ytaccess.is_youtube_url(url):
+                path, info = _extract_with_fallback(url, workdir,
+                                                    prefer=prefer)
+            else:
+                path, info = _extract(url, workdir, prefer=prefer,
+                                      impersonate=True)
+            extractor = (info or {}).get("extractor_key") or "yt-dlp"
+            kind, probed = classify(path)
+            gap = decode_gap(path) if kind in (KIND_VIDEO,
+                                               KIND_AUDIO) else None
+            if gap:
+                _clear_partials(workdir)
+                raise IncompleteTransfer(
+                    f"{gap}, twice: the site stops sending the file part "
+                    "way through")
 
     nbytes = os.path.getsize(path)
     limit = KIND_MAX_BYTES.get(kind, config.FETCH_MAX_BYTES)
