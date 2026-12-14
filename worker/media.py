@@ -1130,10 +1130,11 @@ _SIL_START = re.compile(r"silence_start:\s*([0-9.]+)")
 _SIL_END = re.compile(r"silence_end:\s*([0-9.]+)")
 
 
-BLACK_KEYFRAMES_ONLY_S = 600.0
+BLACK_KEYFRAMES_ONLY_S = 600.0    # seconds of a 1080p-sized picture
+BLACK_KEYFRAMES_MIN_S = 120.0
 
 
-def black_seconds(path, duration=None):
+def black_seconds(path, duration=None, pixels=None):
     """Total seconds of (near-)black video via ffmpeg blackdetect on a cheap
     downscaled/low-fps pass (fast even on a full-res final). Best-effort: any
     failure returns 0.0 so render verification can never itself fail a good
@@ -1150,7 +1151,11 @@ def black_seconds(path, duration=None):
     # whole spent 55-65 s of every p5857 preview job on this check. Previews carry a keyframe
     # every 48 frames (renderer.preview_video_encode), so the black share is measured every ~1.6 s;
     # the check fails only on a mostly-black programme, far coarser than that.
-    sparse = bool(duration and duration >= BLACK_KEYFRAMES_ONLY_S)
+    # ``pixels`` (W x H) weighs the length by what a frame costs to decode: a 549 s 4K export
+    # (four 1080p frames each) spent 126 s here at full rate (#787).
+    weight = max(1.0, float(pixels or 0) / (1920.0 * 1080.0))
+    sparse = bool(duration and duration * weight >= BLACK_KEYFRAMES_ONLY_S
+                  and duration >= BLACK_KEYFRAMES_MIN_S)
     cmd = ["ffmpeg"] + (["-skip_frame", "nokey"] if sparse else []) + ["-i", path]
     if duration and duration > 0:
         cmd += ["-t", f"{float(duration):.3f}"]

@@ -1471,10 +1471,19 @@ def final_video_encode(W, H, fps, target_kbps=None):
     is cheap, and VBV holds every second at or under the target, so the
     file's video can never exceed target x length (constrained VBR). Its
     buffer is one second of the target, so the bound is tight."""
-    enc = ["-c:v", "libx264", "-preset", config.FINAL_PRESET,
-           "-crf", str(config.FINAL_CRF), "-g", "120"]
     cap = final_rate_cap_kbps(W, H, fps)
-    if target_kbps and (not cap or int(target_kbps) < cap):
+    tight = bool(target_kbps and (not cap or int(target_kbps) < cap))
+    # A large export whose owner asked for a bitrate at or above the ceiling
+    # wants bits, not a small file: config.FINAL_PRESET_LARGE spends them and
+    # encodes sooner. Every other export keeps its preset and its size. Both
+    # presets write the same SPS/PPS, so stitched pieces join.
+    rich = bool(target_kbps and cap and int(target_kbps) >= cap)
+    large = float(W) * float(H) >= config.FINAL_LARGE_PIXELS
+    preset = (config.FINAL_PRESET_LARGE if large and rich
+              else config.FINAL_PRESET)
+    enc = ["-c:v", "libx264", "-preset", preset,
+           "-crf", str(config.FINAL_CRF), "-g", "120"]
+    if tight:
         cap = max(int(target_kbps), 1)
         enc += ["-maxrate", f"{cap}k", "-bufsize", f"{cap}k"]
     elif cap:
@@ -10162,6 +10171,15 @@ def picture_qc(edl_json, index, out_path, out_info, variant, want_wm,
         return None
 
 
+def _picture_pixels(path):
+    """Width x height of a file's picture, or None when it cannot be read."""
+    try:
+        info = media.probe(path)
+        return int(info["width"]) * int(info["height"])
+    except Exception:  # noqa: BLE001 — only picks how the check reads it
+        return None
+
+
 def _verify_render(edl_json, out_path, out_dur, job_id, variant,
                    src_path=None, src_dur=None):
     """Fail a render whose output is the wrong length or newly-black. The EDL
@@ -10227,7 +10245,9 @@ def _verify_render(edl_json, out_path, out_dur, job_id, variant,
         # unmatched numerator in the out_black - src_black comparison below.
         prog_dur = max(0.1, out_dur - outro - tail)
         out_black = min(1.0, max(
-            0.0, media.black_seconds(out_path, prog_dur) / prog_dur))
+            0.0, media.black_seconds(out_path, prog_dur,
+                                     pixels=_picture_pixels(out_path))
+            / prog_dur))
         if out_black > config.RENDER_BLACK_MAX_RATIO:
             # The output is mostly black — but that's only a DEFECT if the
             # source wasn't. Probe the source (once, only in this rare case).

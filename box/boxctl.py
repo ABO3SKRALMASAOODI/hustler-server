@@ -423,7 +423,13 @@ def _bytes(size):
 
 def sync_limits():
     """Apply box.json's per-slot CPU and memory limits to running slots in
-    place (docker update): a limit change needs no drain or restart."""
+    place (docker update): a limit change needs no drain or restart.
+
+    A running export may hold idle cores beyond its plan (admission's
+    _apply_cpus, #787): its CPU set is admission's until the call ends."""
+    borrowing = {s.get("name") for s in
+                 (admission_state() or {}).get("slot_detail") or []
+                 if s.get("borrowed_cpuset")}
     for slot in config().get("slots", []):
         name = container_name(slot)
         out = sh(["docker", "inspect", "-f",
@@ -436,6 +442,8 @@ def sync_limits():
         want_nano = int(float(slot.get("cpus", 1)) * 1e9)
         want_mem = _bytes(slot.get("memory", "2g"))
         want_set = str(slot.get("cpuset") or "")
+        if slot.get("name") in borrowing:
+            continue
         if nano == want_nano and mem == want_mem and cpuset == want_set:
             continue
         args = ["docker", "update", "--cpus", str(slot.get("cpus", 1)),

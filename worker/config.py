@@ -2546,6 +2546,13 @@ FINAL_CRF = int(os.getenv("FINAL_CRF", "18"))
 # it. Bufsize is FINAL_BUFSIZE_S seconds of the ceiling. 0 = uncapped.
 FINAL_MAXRATE_KBPS = int(os.getenv("FINAL_MAXRATE_KBPS", "12000"))
 FINAL_BUFSIZE_S = float(os.getenv("FINAL_BUFSIZE_S", "2.0"))
+# An export of 2560x1440 or more whose customer asked for a bitrate at or
+# above that ceiling (#787, job 144434: "at least 50 Mbps", 549 s of 4K, 30
+# minutes). Measured on the box on that footage at the same CRF 18: superfast
+# takes 18% less time than veryfast and writes ~1.7x the bitrate (SSIM 0.9866
+# against 0.9855), which is what was asked. Nobody else's file grows.
+FINAL_PRESET_LARGE = os.getenv("FINAL_PRESET_LARGE", "superfast")
+FINAL_LARGE_PIXELS = int(os.getenv("FINAL_LARGE_PIXELS", str(2560 * 1440)))
 # Programme edges (renderer.edge_fades): a few-ms fade from zero at the TRUE
 # programme start and at an end with no card, so a first kept span that
 # starts mid-sound does not open on a click (Thiel's first sample was -0.64).
