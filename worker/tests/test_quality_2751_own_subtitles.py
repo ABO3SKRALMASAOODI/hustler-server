@@ -106,3 +106,66 @@ def test_an_erased_film_gets_the_new_captions_everywhere(monkeypatch):
     assert "KEPT" not in out
     assert not ctx.edl.get("caption_mutes")
     assert not ctx.edl["captions"].get("own_print")
+
+
+# ── p6714 measured: the film's own line read on its caption band ──────────
+import glob as _glob
+import shutil as _shutil
+import subprocess as _subprocess
+
+import pytest as _pytest
+
+_FONT = next(iter(_glob.glob("/System/Library/Fonts/Supplemental/Arial.ttf")
+                  + _glob.glob("/usr/share/fonts/**/DejaVuSans.ttf",
+                               recursive=True)), None)
+
+
+def _has_drawtext():
+    if not _shutil.which("ffmpeg") or not _FONT:
+        return False
+    out = _subprocess.run(["ffmpeg", "-hide_banner", "-filters"],
+                          capture_output=True, text=True).stdout
+    return "drawtext" in out
+
+
+@_pytest.mark.skipif(not _has_drawtext(), reason="ffmpeg drawtext/font")
+def test_the_band_read_finds_the_film_s_own_lines(tmp_path):
+    """A busy picture with burned white-outlined subtitles at 1-3 s and
+    5-7 s, speech 0.5-7.5 s: the film's own lines are measured where they
+    show, not where they do not, with no gate on a sampled score."""
+    clip = tmp_path / "subbed.mp4"
+    draw = ",".join(
+        f"drawtext=fontfile={_FONT}:text='{txt}':fontsize=34:"
+        "fontcolor=white:borderw=3:bordercolor=black:x=(w-text_w)/2:"
+        f"y=h*0.70:enable='between(t,{a},{b})'"
+        for txt, a, b in (("Vinte e dois anos", 1, 3),
+                          ("Voces tem coragem", 5, 7)))
+    _subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+                     "-i", "testsrc2=s=360x640:r=25:d=8", "-vf", draw,
+                     "-c:v", "libx264", "-preset", "ultrafast",
+                     str(clip)], check=True)
+
+    class _C:
+        index = {"words": [{"w": f"w{i}", "t0": 0.5 + i * 0.5,
+                            "t1": 0.9 + i * 0.5} for i in range(14)]}
+
+        def proxy_path(self):
+            return str(clip)
+
+    spans = agent_tools._film_own_lines(_C())
+    assert spans, "the caption band was not found"
+    covered = lambda t: any(a <= t <= b for a, b in spans)  # noqa: E731
+    assert covered(2.0) and covered(6.0)
+    assert not covered(4.0)
+
+
+def test_a_connector_never_stands_alone_on_two_word_cards():
+    """p6728: 2-word captions left 'y' and 'de' alone between full cards."""
+    words = [{"w": w, "t0": i * 0.3, "t1": i * 0.3 + 0.25}
+             for i, w in enumerate(["abundancia", "salud", "y",
+                                    "prosperidad", "este", "año"])]
+    words[2]["t0"], words[2]["t1"] = 0.62, 0.70   # 'y' after a short gap
+    chunks = captions._merge_orphans([words[:2], words[2:3], words[3:5],
+                                      words[5:]], 2)
+    assert not any(len(c) == 1 and c[0]["w"] == "y" for c in chunks)
+    assert max(len(c) for c in chunks) <= 3
