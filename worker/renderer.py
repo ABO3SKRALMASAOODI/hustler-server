@@ -426,14 +426,9 @@ def cutaway_look_chain(edl, o_start, o_dur, aspect=None):
     are laid. [] when the edit has no look to share."""
     fx = (edl or {}).get("effects") or {}
     out = []
-    grade = fx.get("grade")
-    if grade and grade in GRADE_FILTERS:
-        out.append(gradelut.fast_chain(GRADE_FILTERS[grade]))
-    gc = fx.get("grade_custom")
-    if gc:
-        chain = grade_custom_chain(gc)
-        if chain:
-            out.append(gradelut.fast_chain(chain))
+    chain = global_grade_chain(fx.get("grade"), fx.get("grade_custom"))
+    if chain:
+        out.append(chain)
     a0, a1 = float(o_start), float(o_start) + float(o_dur)
     try:
         import gradewin
@@ -555,6 +550,29 @@ def gain_curves(gain):
         last = y
         pts.append(f"{x:.4f}/{min(1.0, y):.4f}")
     return "curves=master='" + " ".join(pts) + "'"
+
+
+# The footage's RGB frames, for the grade. Left to itself ffmpeg gives lutrgb
+# packed rgb24, whose conversions are slower than the planar ones; the values
+# are the same bit for bit. Measured on the box on 4K footage with the merged
+# table (#787): 9.1 s against 10.9 s. Every depth, so 10-bit stays 10-bit.
+GRADE_PLANAR = ("format=gbrp|gbrp10le|gbrp12le|gbrp14le|gbrp16le|"
+                "gbrap|gbrap10le|gbrap12le|gbrap16le")
+
+
+def global_grade_chain(grade, gc, footage=False):
+    """The whole global grade as one fast filter chain, "" when there is none.
+
+    Preset and custom are baked together: the preset ends and the custom
+    starts with YUV controls, which become one table instead of two passes
+    over every pixel (#787, a graded 549 s 4K export). Same values.
+    ``footage``: the main picture, graded on planar frames (GRADE_PLANAR). An
+    overlay may carry alpha and keeps the format ffmpeg gives it."""
+    chain = ",".join(c for c in (GRADE_FILTERS.get(grade or "", ""),
+                                 grade_custom_chain(gc) if gc else "") if c)
+    fast = gradelut.fast_chain(chain) if chain else ""
+    return (fast.replace("lutrgb=", f"{GRADE_PLANAR},lutrgb=") if footage
+            else fast)
 
 
 def grade_custom_chain(gc):
@@ -4643,18 +4661,13 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
     # whips over black) or noise, which the old order graded and the new
     # would not. Those keep the post-concat grade; zoom_punch is pure
     # geometry and allowed.
-    _grade_parts = []
-    if fx.get("grade") and fx["grade"] in GRADE_FILTERS:
-        _grade_parts.append(gradelut.fast_chain(GRADE_FILTERS[fx["grade"]]))
-    if grade_custom:
-        _gc = grade_custom_chain(grade_custom)
-        if _gc:
-            _grade_parts.append(gradelut.fast_chain(_gc))
+    _grade = global_grade_chain(fx.get("grade"), grade_custom, footage=True)
     if fx_plan is not None:
         # A picture stage that brings in its own frames grades them alike.
-        fx_plan.grade_chain = ",".join(_grade_parts) or None
-    block_grade = (",".join(_grade_parts)
-                   if _grade_parts and do_norm
+        fx_plan.grade_chain = global_grade_chain(
+            fx.get("grade"), grade_custom) or None
+    block_grade = (_grade
+                   if _grade and do_norm
                    and (not transition or tstyle == "zoom_punch")
                    and os.getenv("BLOCK_GRADE_DISABLE", "").strip() != "1"
                    else None)
@@ -6327,19 +6340,12 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
     # entering it are exact CFR WxH so on/fps is program time. Overlays sit
     # ABOVE zooms deliberately (a corner PIP must not scale when the footage
     # punches) and BELOW both text layers (words always win).
-    grade = None if block_grade else fx.get("grade")
-    if grade and grade in GRADE_FILTERS:
+    if _grade and not block_grade:
         # gradelut turns the per-pixel grade math into baked table filters —
         # same values, several times cheaper — or returns the chain untouched
         # when it can't (see worker/gradelut.py).
-        parts.append(f"[{vlabel}]{gradelut.fast_chain(GRADE_FILTERS[grade])}"
-                     "[vgrade]")
+        parts.append(f"[{vlabel}]{_grade}[vgrade]")
         vlabel = "vgrade"
-    if grade_custom and not block_grade:
-        chain = grade_custom_chain(grade_custom)
-        if chain:
-            parts.append(f"[{vlabel}]{gradelut.fast_chain(chain)}[vgcust]")
-            vlabel = "vgcust"
     for si, styl in enumerate(stylize):
         kind = styl.get("kind")
         i_ = float(styl.get("intensity") or 0.5)

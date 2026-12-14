@@ -1154,6 +1154,14 @@ STORAGE_MULTIPART_CHUNK_MB = max(5, int(os.getenv(
 STORAGE_MULTIPART_THRESHOLD_MB = max(
     STORAGE_MULTIPART_CHUNK_MB, int(os.getenv(
         "STORAGE_MULTIPART_THRESHOLD_MB", "16")))
+# A file this big is staged only on a media worker (the dispatchers never
+# hold one), and two streams are its floor there: job 144434's 3.4 GB original
+# took 93 s before the render could start (#787). On the box it lands at 35
+# MB/s over 2 streams and 72 MB/s over 16.
+STORAGE_LARGE_DOWNLOAD_MB = max(1, int(os.getenv(
+    "STORAGE_LARGE_DOWNLOAD_MB", "512")))
+STORAGE_LARGE_DOWNLOAD_CONCURRENCY = max(1, int(os.getenv(
+    "STORAGE_LARGE_DOWNLOAD_CONCURRENCY", "12")))
 # Artifact uploads run on the media workers. Four bounded 8-MiB parts keep
 # one slow B2 connection from serialising the whole preview. Downloads retain
 # their existing memory/concurrency budget above.
