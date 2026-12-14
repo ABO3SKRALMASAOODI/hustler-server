@@ -6176,6 +6176,53 @@ def _auto_caption_emphasis(ctx, edl, limit=25):
     return out[:limit]
 
 
+def _film_own_lines(ctx):
+    """SOURCE spans where the film shows its own burned subtitle line while
+    someone speaks, measured: inpaint.detect_text_regions finds the film's
+    caption band (wide, centred, its words changing between samples), then
+    inpaint.band_activity reads that band through the source. None when the
+    film has no caption band or it cannot be read (the caller falls back to
+    the spatial sidecar); [] when it has one that never shows during speech.
+    Cached for the turn: every add_captions call reads the same source."""
+    cached = getattr(ctx, "_own_lines", "unset")
+    if cached != "unset":
+        return cached
+    result = None
+    try:
+        try:
+            path = ctx.proxy_path()
+        except Exception:  # noqa: BLE001
+            path = _original_local(ctx)
+        bands = [r for r in inpaint.detect_text_regions(
+                    path, samples=config.CLEAN_DETECT_SAMPLES)
+                 if r.get("kind") == "captions"]
+        if bands:
+            words = [w for w in (ctx.index.get("words") or [])
+                     if not w.get("filler")]
+            showing = []
+            for band in bands[:2]:
+                showing += [t for t, on in inpaint.band_activity(
+                    path, band["box_px"]) if on]
+            showing = sorted(t for t in set(showing)
+                             if spatial._during_speech(t, words))
+            spans = []
+            for t in showing:
+                if spans and t - spans[-1][1] <= 1.0:
+                    spans[-1][1] = t
+                else:
+                    spans.append([t, t])
+            result = [(max(0.0, a - 0.35), b + 0.35) for a, b in spans]
+    except Exception as exc:  # noqa: BLE001 — placement help, never a stop
+        print(f"[add_captions] caption band unreadable: {str(exc)[:120]}",
+              flush=True)
+        result = None
+    try:
+        ctx._own_lines = result
+    except Exception:  # noqa: BLE001
+        pass
+    return result
+
+
 def _program_spans(edl, src_spans):
     """SOURCE spans -> merged PROGRAM spans of the kept footage."""
     try:
@@ -6411,6 +6458,7 @@ def add_captions(ctx, mode=None, items=None, style=None,
         placement = []
         spatial_notes = []
         kept_own_lines = None
+        own_print_src = None
         # Spatial analysis improves placement but never withholds the tool.
         if isinstance(ctx, ToolContext) or getattr(ctx, "enforce_spatial", False):
             try:
@@ -6428,17 +6476,24 @@ def add_captions(ctx, mode=None, items=None, style=None,
                 erased = bool((edl.get("source_clean") or {}).get("regions")
                               or any(p.get("regions") for p in
                                      edl.get("patches") or []))
-                if burned_score >= spatial.BURNED_CAPTION_BLOCK_SCORE \
-                        and not erased:
-                    # p6714 (#2751): a second subtitle track was drawn on the
-                    # film's own, at the same place. Where the film already
-                    # shows the speech as a subtitle line, its own line is
-                    # kept and the new track is muted there.
-                    film_lines = _program_spans(
-                        edl, spatial.burned_caption_windows(
-                            spatial_track, ctx.index.get("words") or []))
+                # p6714 (#2751): a second subtitle track was drawn on the
+                # film's own, at the same place. Where the film already shows
+                # the speech as a subtitle line, its own line is kept and the
+                # new track is muted there. Measured on the film's caption
+                # band through the source; the sparse sidecar is the fallback
+                # (it saw the line on 43% of p6714's speech, under its 60%
+                # gate, so nothing was kept).
+                own_src = None if erased else _film_own_lines(ctx)
+                if own_src is None and not erased and burned_score >= \
+                        spatial.BURNED_CAPTION_BLOCK_SCORE:
+                    own_src = spatial.burned_caption_windows(
+                        spatial_track, ctx.index.get("words") or [])
+                if own_src:
+                    film_lines = _program_spans(edl, own_src)
                     if film_lines:
                         kept_own_lines = film_lines
+                        own_print_src = [[round(a, 3), round(b, 3)]
+                                         for a, b in own_src]
                 if placement_locked:
                     # #904 (p6538): a typed turn's captions with an explicit
                     # seat ran over the upload's printed poster text at
@@ -6601,25 +6656,20 @@ def add_captions(ctx, mode=None, items=None, style=None,
                         "caption treatment. Choose dynamic captions, an "
                         "animated preset or an entrance animation.")
             cfg["motion_motif"] = motif
+        if own_print_src:
+            # On the SOURCE clock: the film's own line keeps its place
+            # through every later cut, trim and speed change (p6714).
+            cfg["own_print"] = own_print_src
         edl["captions"] = cfg
         if kept_own_lines:
-            mutes = [list(m) for m in edl.get("caption_mutes") or []]
-            mutes += [[round(a, 2), round(b, 2)] for a, b in kept_own_lines]
-            mutes.sort()
-            merged = []
-            for a, b in mutes:
-                if merged and a <= merged[-1][1]:
-                    merged[-1][1] = max(merged[-1][1], b)
-                else:
-                    merged.append([a, b])
-            edl["caption_mutes"] = merged
             shown = sum(b - a for a, b in kept_own_lines)
             spatial_notes.append(
                 "\nKEPT the film's own burned-in subtitles: it already shows "
                 f"the speech as a subtitle line for {shown:.1f}s ("
                 + ", ".join(f"{a:g}-{b:g}s" for a, b in kept_own_lines[:6])
                 + "), so the new captions are muted there and run only where "
-                "the film has none. To replace the film's own, "
+                "the film has none; this follows the footage through any "
+                "later cut or speed change. To replace the film's own, "
                 "erase_burned_text first, then add_captions.")
         desc = "captions from transcript enabled"
         if premium:
