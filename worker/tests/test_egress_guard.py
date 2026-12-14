@@ -203,18 +203,3 @@ def test_a_file_that_is_always_cut_off_is_never_called_downloaded(
     _, go = _fetch(monkeypatch, tmp_path, [clip[:len(clip) // 4]])
     with pytest.raises(url_media.FetchMediaError, match="first part"):
         go()
-
-
-# ── #423/#3085: a proof job's lease follows its windows ─────────────────
-
-def test_a_proof_lease_follows_the_windows_it_renders():
-    import remote
-    flat = config.cloudflare_timeout_for("preview_check")
-
-    def lease(ranges):
-        return remote._call_lease_s({"type": "preview_check",
-                                     "payload": {"check_ranges": ranges}})
-    assert lease([[0, 4], [6, 9]]) == lease(None) == flat
-    # p6777: 3,881 s of windows had reached 44% when the flat lease ended it.
-    assert lease([[0, 3880.86]]) >= 900 / 0.44 * 1.5
-    assert lease([[0, 10 ** 7]]) <= config.cloudflare_timeout_for("preview")

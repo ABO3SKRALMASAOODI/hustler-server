@@ -2072,25 +2072,27 @@ def index_lease_s(duration_s=0.0, total_bytes=0):
     return int(min(max(base, INDEX_LEASE_MAX_S), max(base, scaled)))
 
 
-# A proof job renders every window the agent asked to verify in one call, and
-# the flat 900 s lease did not follow them: a 75-minute film's 3,881 s of
-# windows was ended at the lease at 44% twice on 13 Dec 2026 and every page
-# already drawn was lost (tickets #423, #3085). Measured: 1,650 s of windows
-# take 582-659 s, 1,006 s take 610 s. Never below the flat lease.
-CHECK_LEASE_S_PER_WINDOW_S = float(os.getenv("CHECK_LEASE_S_PER_WINDOW_S",
-                                             "1.2"))
+
+# A proof renders every changed window, so its work scales with their summed
+# length, not with a fixed reel. Measured over 30 proofs (2-14 Dec 2026): 0.4 to
+# 0.65 s of work per second of proof. A 75-minute vlog's 167 pages (3,881 s)
+# were ended at the flat 900 s twice for a customer who had just paid, and the
+# agent told them our renderer was broken (job 145264, project 6777, #1355).
+PROOF_LEASE_S_PER_PROOF_S = float(os.getenv("PROOF_LEASE_S_PER_PROOF_S", "2"))
 
 
-def preview_check_lease_s(check_ranges=None):
+def proof_lease_s(ranges=None):
+    """The lease of one preview_check, following the seconds it renders.
+    Never below the flat lease, never above a complete preview's."""
     base = cloudflare_timeout_for("preview_check")
-    try:
-        window_s = sum(max(0.0, float(r[1]) - float(r[0]))
-                       for r in check_ranges or [])
-    except (TypeError, ValueError, IndexError, KeyError):
-        window_s = 0.0
-    ceiling = max(base, cloudflare_timeout_for("preview"))
-    return int(min(ceiling,
-                   max(base, window_s * CHECK_LEASE_S_PER_WINDOW_S + 300)))
+    seconds = 0.0
+    for pair in ranges or []:
+        try:
+            seconds += max(0.0, float(pair[1]) - float(pair[0]))
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+    return int(min(max(base, cloudflare_timeout_for("preview")),
+                   base + seconds * PROOF_LEASE_S_PER_PROOF_S))
 
 
 # Port the executor's HTTP server binds (Cloud Run injects $PORT, default 8080).
