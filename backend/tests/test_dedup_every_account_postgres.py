@@ -144,3 +144,19 @@ def test_other_bytes_and_other_accounts_never_match(world, monkeypatch):
     assert ask(quickhash="cd" * 32) == {"dedup": False}
     assert ask(user=9, project=70) == {"dedup": False}
     assert jobs == []
+
+
+def test_the_second_project_plays_the_earlier_upload_until_it_has_its_own(world, monkeypatch):
+    """The replay of p6836: on the wall no index copies the file, and the
+    player said "Loading player" for good."""
+    ask, jobs, cur = world
+    monkeypatch.setattr(v, "_upload_wall", lambda *a, **k: True)
+    ask()
+    (row,) = _second(cur)
+    cur.execute("SELECT * FROM assets WHERE id = %s", (row["id"],))
+    asset = dict(cur.fetchone())
+    assert v._playable_key(asset) == "originals/6834/a.mp4"
+    asset["meta"] = {**asset["meta"], "upload_state": "ready"}
+    assert v._playable_key(asset) == asset["storage_key"]
+    # A transfer still in the customer's browser has no earlier upload.
+    assert v._playable_key({"storage_key": "k", "meta": {"upload_state": "pending"}}) == "k"

@@ -9738,6 +9738,17 @@ def filmstrip(user_id, project_id):
                    else {"available": False, "state": "building"})
 
 
+def _playable_key(asset):
+    """Where this asset's bytes are now. A video recognised as one the account
+    already landed has its own object only once its index copied it (P0 #401,
+    14 Dec 2026: an account on the wall has no index, and its player waited
+    forever); until then the earlier upload is the same file."""
+    meta = asset.get("meta") or {}
+    if meta.get("upload_state") == "pending" and meta.get("dedup_src"):
+        return meta["dedup_src"]
+    return asset["storage_key"]
+
+
 @video_bp.route("/assets/<int:asset_id>/url", methods=["GET"])
 @token_required
 def asset_url(user_id, asset_id):
@@ -9770,7 +9781,7 @@ def asset_url(user_id, asset_id):
             "relay_path": (f"/assets/{asset_id}/stream?t="
                            f"{_stream_token(user_id, asset_id)}"),
             "expires_in": STREAM_TOKEN_TTL_S})
-    url = storage.presign_get(a["storage_key"], download_name=name)
+    url = storage.presign_get(_playable_key(a), download_name=name)
     if download:
         record_client_event(
             user_id, a["project_id"], "download_url_ready", asset_id=asset_id,
@@ -9858,7 +9869,7 @@ def asset_stream(asset_id):
                         "code": "media_purged"}), 410
     first, last, suffix = _byte_range(request.headers.get("Range"))
     if suffix is not None:
-        total = a.get("bytes") or storage.head_bytes(a["storage_key"])
+        total = a.get("bytes") or storage.head_bytes(_playable_key(a))
         if not total:
             return jsonify({"error": "Could not read the video"}), 502
         first, last = max(0, int(total) - suffix), int(total) - 1
@@ -9866,7 +9877,7 @@ def asset_stream(asset_id):
     last = cap if last is None else min(last, cap)
     if last < first:
         return Response(status=416, headers={"Accept-Ranges": "bytes"})
-    got = storage.open_range(a["storage_key"], first, last)
+    got = storage.open_range(_playable_key(a), first, last)
     if got is None:
         return jsonify({"error": "Could not read the video"}), 502
     if got.get("unsatisfiable"):
