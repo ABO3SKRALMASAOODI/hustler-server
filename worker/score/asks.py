@@ -958,7 +958,7 @@ CHECK_SCHEMA = {
         }}},
         "asks": {"type": "array", "items": {
         "type": "object", "additionalProperties": False,
-        "required": ["id", "seen", "rests_on", "state", "said_why_not", "made_against", "full_length", "line", "fulfilled_by"],
+        "required": ["id", "seen", "rests_on", "state", "said_why_not", "made_against", "full_length", "line", "line_unchecked", "fulfilled_by"],
         "properties": {
             "id": {"type": "string"},
             "fulfilled_by": {"type": "array", "items": {"type": "string"},
@@ -974,6 +974,7 @@ CHECK_SCHEMA = {
             "made_against": {"type": "boolean",
                              "description": "This request made something for this ask that the customer said not to make, or called not enough, in its place."},
             "line": {"type": "string", "description": "One short honest line for the customer, in their language: what was done, or what was not and why."},
+            "line_unchecked": {"type": "string", "description": "The same ask in one short line in the customer's language for when the change could not be seen on the preview's frames: that it was made but could not be checked on the preview."},
         }}}},
 }
 
@@ -1704,7 +1705,11 @@ def check(ctx, ledger, reply_text, edl, preview=None, changes="", fixed=None):
             state = "cannot_tell"
         if state == "done" and a.get("how") == "look" and a["kind"] in EDIT_KINDS and (not pages or "frames" not in proof):
             state, seen = "cannot_tell", "The visual change has no rendered-frame evidence."
-            r = dict(r, line="I couldn't verify this visual change in the rendered preview.")
+            # In the customer's language (p6727: one English line in a French reply).
+            unchecked = str(r.get("line_unchecked") or "").strip()
+            if not unchecked and str(ledger.get("lang") or "en").lower().startswith("en"):
+                unchecked = "I couldn't verify this visual change in the rendered preview."
+            r = dict(r, line=unchecked)
         if state != "done" and a.get("otherwise") and r.get("said_why_not") is True and r.get("made_against") is False:
             # The customer said what to do when it can't be done (say why, make nothing in its place),
             # and the check saw exactly that: two facts, combined here, never one free answer.
