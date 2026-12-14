@@ -2729,10 +2729,31 @@ def relay_upload_part_route(project_id):
             held = upload_handoff.stored_bytes(storage, claims)
             if held is not None:
                 beat["sent_bytes"] = held
+                _note_original_progress(project_id, claims["k"],
+                                        held / max(1, int(claims["n"])))
             record_client_event(claims["u"], project_id, "upload_progress",
                                 detail=beat, origin="server")
         return out
     return _relay_upload_part_signed_in(project_id=project_id)
+
+
+def _note_original_progress(project_id, key, frac):
+    """The share of a pending original that storage holds, on its asset: the
+    Studio's notice and the export answer read it there. Without it a transfer
+    the browser carried from 88% to 93% still read 88% (project 6777)."""
+    try:
+        with vdb() as conn:
+            conn.cursor().execute(
+                """UPDATE assets SET meta = meta || %s
+                   WHERE project_id = %s AND kind = 'original'
+                     AND storage_key = %s
+                     AND meta->>'upload_state' = 'pending'
+                     AND COALESCE((meta->>'upload_progress')::float, 0) < %s""",
+                (Json({"upload_progress": round(min(0.999, frac), 4)}),
+                 project_id, key, round(min(0.999, frac), 4)))
+    except Exception as e:  # noqa: BLE001 (display only, never the part)
+        print(f"[uploads] project {project_id}: progress note failed: {e}",
+              flush=True)
 
 
 @token_required
@@ -2858,7 +2879,8 @@ def handoff_complete(project_id):
         "kind": claims.get("t"), "bytes": claims.get("n"), "to": to,
         "parts": len(parts)}, origin="server")
     if to == "original-ready":
-        return _original_ready(user_id, project_id, payload)
+        return _start_waiting_export(
+            user_id, project_id, _original_ready(user_id, project_id, payload))
     payload["storage_key"] = claims["k"]
     payload.setdefault("kind", claims.get("t") or "original")
     out, status = complete_upload_core(user_id, project_id, payload,
@@ -4037,7 +4059,69 @@ def original_upload_progress(user_id, project_id):
                 methods=["POST"])
 @token_required
 def original_upload_ready(user_id, project_id):
-    return _original_ready(user_id, project_id, request.get_json() or {})
+    return _start_waiting_export(
+        user_id, project_id,
+        _original_ready(user_id, project_id, request.get_json() or {}))
+
+
+WAITING_EXPORT_DAYS = 7
+
+
+def _waiting_export(cur, project_id):
+    """The version of the export that asked for this project's original before
+    it had landed and has not started since, or None. The newest saved
+    version: an edit made while waiting is what the customer wants now."""
+    cur.execute("""
+        SELECT b.created_at,
+               (SELECT MAX(version) FROM edls WHERE project_id = %s) AS version
+          FROM client_events b
+         WHERE b.project_id = %s AND b.kind = 'export_blocked'
+           AND b.detail->>'code' = 'original_uploading'
+           AND b.detail->>'origin' = 'server'
+           AND b.created_at > now() - make_interval(days => %s)
+           AND NOT EXISTS (SELECT 1 FROM client_events s
+                            WHERE s.project_id = b.project_id
+                              AND s.kind IN ('export_job_started',
+                                             'export_waiting_resumed')
+                              AND s.created_at >= b.created_at)
+         ORDER BY b.id DESC LIMIT 1""",
+                (project_id, project_id, WAITING_EXPORT_DAYS))
+    row = cur.fetchone()
+    return int(row["version"]) if row and row.get("version") else None
+
+
+def _start_waiting_export(user_id, project_id, ready=None):
+    """Start the export that was waiting for this original. Returns `ready`.
+
+    P0 #1355 (13 Dec 2026, project 6777): a customer paid, pressed Download and
+    was told the original had to finish uploading first. Nothing remembered the
+    request, so landing the file would still have left them without a video."""
+    status = ready[1] if isinstance(ready, tuple) else 200
+    if status != 200:
+        return ready
+    try:
+        with vdb() as conn:
+            cur = conn.cursor()
+            version = _waiting_export(cur, project_id)
+            if version is not None and not _subscribe_gate_applies(cur, user_id):
+                out = _request_final(cur, user_id, project_id, version,
+                                     reuse_existing=True)
+                body, code = out if isinstance(out, tuple) else (out, 200)
+                # An edit running now holds it back; /exports/ready asks again
+                # when that edit is done. Any other answer settles the wait.
+                if (body.get_json(silent=True) or {}).get("code") != \
+                        "edit_in_progress":
+                    record_client_event(
+                        user_id, project_id, "export_waiting_resumed",
+                        detail={"version": version, "status": code},
+                        origin="server")
+                print(f"[uploads] project {project_id}: the original landed, "
+                      f"waiting export of v{version} answered {code}",
+                      flush=True)
+    except Exception as e:  # noqa: BLE001 (the upload itself has landed)
+        print(f"[uploads] project {project_id}: waiting export did not start: "
+              f"{type(e).__name__}: {e}", flush=True)
+    return ready
 
 
 def _original_ready(user_id, project_id, data):
@@ -8014,12 +8098,44 @@ def _ready_exports(cur, user_id, limit=5):
     return out
 
 
+def _landed_waiting_exports(cur, user_id):
+    """Projects whose original has landed while the export that waited for it
+    has not started: an edit was running at that moment. The Studio asks for
+    ready exports every minute, so it starts once the edit is done."""
+    cur.execute("""
+        SELECT DISTINCT b.project_id
+          FROM client_events b
+         WHERE b.user_id = %s AND b.kind = 'export_blocked'
+           AND b.detail->>'code' = 'original_uploading'
+           AND b.detail->>'origin' = 'server'
+           AND b.created_at > now() - make_interval(days => %s)
+           AND EXISTS (SELECT 1 FROM client_events r
+                        WHERE r.project_id = b.project_id
+                          AND r.kind = 'upload_original_ready'
+                          AND r.created_at >= b.created_at)
+           AND NOT EXISTS (SELECT 1 FROM client_events s
+                            WHERE s.project_id = b.project_id
+                              AND s.kind IN ('export_job_started',
+                                             'export_waiting_resumed')
+                              AND s.created_at >= b.created_at)
+           AND NOT EXISTS (SELECT 1 FROM video_jobs j
+                            WHERE j.project_id = b.project_id
+                              AND j.type IN ('agent_turn', 'final')
+                              AND j.state IN ('queued', 'running'))
+         LIMIT 3""", (int(user_id), WAITING_EXPORT_DAYS))
+    return [r["project_id"] for r in cur.fetchall()]
+
+
 @video_bp.route("/exports/ready", methods=["GET"])
 @token_required
 def ready_exports(user_id):
     with vdb() as conn:
         cur = conn.cursor()
-        return jsonify({"exports": _ready_exports(cur, user_id)})
+        exports = _ready_exports(cur, user_id)
+        landed = _landed_waiting_exports(cur, user_id)
+    for project_id in landed:
+        _start_waiting_export(user_id, project_id)
+    return jsonify({"exports": exports})
 
 
 @video_bp.route("/projects/<int:project_id>/edls/<int:version>", methods=["GET"])
@@ -8081,6 +8197,22 @@ def _adopt_landed_original(user_id, project_id, original):
         print(f"[uploads] project {project_id}: original was already in "
               f"storage — adopted at export", flush=True)
     return status == 200
+
+
+# A page beats every 30-60 s while it sends; a hand-off every 16 parts.
+ORIGINAL_SENDING_WINDOW_MIN = 10
+
+
+def _original_is_sending(cur, project_id):
+    """Whether anything sent bytes of this project's uploads lately."""
+    cur.execute("""SELECT 1 FROM client_events
+                   WHERE project_id = %s
+                     AND kind IN ('upload_progress', 'upload_resumed',
+                                  'upload_started')
+                     AND COALESCE(detail->>'kind', 'original') = 'original'
+                     AND created_at > now() - make_interval(mins => %s)
+                   LIMIT 1""", (project_id, ORIGINAL_SENDING_WINDOW_MIN))
+    return cur.fetchone() is not None
 
 
 def _request_final(cur, user_id, project_id, version, render_group=None,
@@ -8213,16 +8345,26 @@ def _request_final(cur, user_id, project_id, version, render_group=None,
         meta = {**meta, "upload_state": "ready"}
     if meta.get("upload_state") == "pending":
         pct = int(round(float(meta.get("upload_progress") or 0) * 100))
+        sending = _original_is_sending(cur, project_id)
         record_client_event(
             user_id, project_id, "export_blocked",
             detail={"code": "original_uploading", "version": version,
-                    "upload_progress": pct}, origin="server")
+                    "upload_progress": pct, "sending": sending},
+            origin="server")
+        name = str(meta.get("filename") or "").strip()[:120]
         return jsonify({
-            "error": "Your original video is still uploading in the "
-                     f"background ({pct}% done). Exports render from the "
-                     "full-resolution file, so this needs to finish "
-                     "first — your edit is saved and nothing is lost.",
+            "error": (f"Your original video is still uploading ({pct}% done). "
+                      "The full-quality export starts by itself when it "
+                      "finishes. Your edit is saved."
+                      if sending else
+                      f"{pct}% of your original video has arrived and the "
+                      "upload has stopped. Select "
+                      f"{name or 'the same file'} again: only the rest is "
+                      "sent, and the full-quality export then starts by "
+                      "itself. Your edit is saved."),
             "code": "original_uploading",
+            "sending": sending,
+            "filename": name or None,
             "upload_progress": pct}), 409
     cur.execute("""SELECT id, meta FROM assets WHERE project_id=%s AND kind='render'
                    AND meta->>'variant'='final' AND meta->>'edl_version'=%s
@@ -8479,7 +8621,7 @@ def render_preview_endpoint(user_id, project_id):
 #               fires before a project even exists, so those users were
 #               indistinguishable from someone who signed up and walked away —
 #               65 of 214 accounts sit in that bucket.
-CLIENT_EVENT_KINDS = {"player_error", "player_error_probe", "player_composition_fallback", "player_composition_ready",
+CLIENT_EVENT_KINDS = {"export_waiting_resumed", "player_error", "player_error_probe", "player_composition_fallback", "player_composition_ready",
                       "player_recovered", "attach_failed",
                       "upload_started", "upload_rejected", "upload_failed",
                       "upload_deduped",
