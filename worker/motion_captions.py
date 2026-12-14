@@ -261,7 +261,11 @@ def cues(edl, index, tl, canvas=None):
     max_w = max(1, min(stored, cfg["max_words"])) if stored > 0 else cfg["max_words"]
     p = {"mode": cfg["mode"], "max_words": max_w,
          "target_words": min(max_w, cfg["target_words"]),
-         "max_chunk_s": cfg["max_chunk_s"]}
+         "max_chunk_s": cfg["max_chunk_s"],
+         # The look's own word cap is its grammar: no orphan headroom there.
+         # A cap the caller narrowed below it (the first cut's 2) may take a
+         # lone connector rather than flash it alone (p6728: 'y', 'de').
+         "strict_cap": max_w >= cfg["max_words"]}
     if caps.get("min_words_per_caption"):
         p["min_words"] = min(int(caps["min_words_per_caption"]), max_w)
     W, H = caption_carry.frame_wh(edl, index, canvas)

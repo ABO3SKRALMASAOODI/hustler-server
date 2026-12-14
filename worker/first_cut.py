@@ -3712,6 +3712,25 @@ def brief_reply(facts, duration_s):
     return " ".join(out)
 
 
+def _captions_render(ctx, edl):
+    """Does the delivered EDL show any caption word? Measured with the
+    renderer's own word plan (captions.caption_words: fillers, noise, mutes
+    and graphics' words already removed). True when it cannot tell."""
+    if not isinstance(edl, dict) or not edl.get("captions"):
+        return False
+    caps = edl.get("captions")
+    if isinstance(caps, list):
+        return bool(caps)
+    try:
+        import captions as caplib
+        from timeline import Timeline
+        tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [],
+                      edl.get("speed") or [])
+        return bool(caplib.caption_words(edl, ctx.index, tl))
+    except Exception:  # noqa: BLE001 — a claim check, never a stop
+        return True
+
+
 def _summary(applied, duration_s, url=None):
     length = f"{int(round(duration_s))}-second " if duration_s else ""
     secs = int(round(duration_s)) if duration_s else 0
@@ -3984,6 +4003,12 @@ def run(worker_db, job, project, index_row):
                 (start_edl or {}).get("json"), (latest or {}).get("json"))
             if added:
                 applied = list(applied) + [added]
+        if "captions" in applied and not _captions_render(
+                ctx, (latest or {}).get("json")):
+            # p6726 (#2751 follow-up): the reply said "captions" while every
+            # word was hidden (noise words, mutes); it names what the
+            # delivered version shows.
+            applied = [a for a in applied if a != "captions"]
         summary = _summary(applied, duration, url)
         admission = project_admission_safe(worker_db, project["id"])
         trial = bool(admission and admission.get("kind") == "trial")
