@@ -6200,7 +6200,9 @@ def _film_own_lines(ctx):
             words = [w for w in (ctx.index.get("words") or [])
                      if not w.get("filler")]
             showing = []
-            for band in bands[:2]:
+            # The strongest band only (area x coverage, detect_text_regions'
+            # order): p6709's top captions, not its churning gameplay HUD.
+            for band in bands[:1]:
                 showing += [t for t, on in inpaint.band_activity(
                     path, band["box_px"]) if on]
             showing = sorted(t for t in set(showing)
