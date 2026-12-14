@@ -5075,8 +5075,10 @@ try:
     _tried.clear()
 
     def _404(url, workdir, prefer=None, client_override=None,
-             use_cookies=True, format_mode="adaptive"):
-        _tried.append((client_override, use_cookies, format_mode))
+             use_cookies=True, format_mode="adaptive", impersonate=False,
+             save_page=False):
+        _tried.append((client_override, use_cookies, format_mode,
+                       impersonate))
         raise url_media.FetchMediaError("HTTP Error 404")
 
     url_media._extract = _404
@@ -5084,8 +5086,11 @@ try:
         url_media._extract_with_fallback("https://x.com/y", "/tmp")
     except url_media.FetchMediaError:
         pass
+    # Its original call, then one browser retry (ticket 3020), no client
+    # ladder.
     check("a non-YouTube failure keeps the original extraction path",
-          _tried == [(None, True, "adaptive")])
+          _tried == [(None, True, "adaptive", False),
+                     (None, True, "adaptive", True)])
 
     # And a client that gets through returns immediately.
     _tried.clear()
@@ -5202,7 +5207,7 @@ try:
     url_media._download_direct = _boom
     _calls = []
 
-    def _fake_extract(url, workdir, prefer=None):
+    def _fake_extract(url, workdir, prefer=None, **_kw):
         _calls.append(url)
         raise url_media.FetchMediaError("Private video")
 
@@ -5212,8 +5217,9 @@ try:
         _err = None
     except url_media.FetchMediaError as e:
         _err = str(e)
+    # (the extractor's own call, then its one browser retry: ticket 3020)
     check("a direct URL that 404s still falls through to the extractor",
-          _calls == ["https://site.example/page/thing.webm"])
+          _calls == ["https://site.example/page/thing.webm"] * 2)
     # ...and when BOTH fail, the HTTP error is the one the user can act on.
     check("both routes failing reports the actionable HTTP error",
           _err == "HTTP 404")
