@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import psycopg2
 from psycopg2.extras import RealDictCursor, Json
@@ -4671,6 +4671,9 @@ def project_state(user_id, project_id):
                          {"edl_version": edl["version"],
                           "source": "user_edit", "self_heal": True})
 
+        if not account_walled and not source_purged:
+            _resume_failed_export(cur, user_id, project_id, edl, original)
+
         # A proxy-only job (upload_proxy.py) is an index row but not an
         # analysis: the Studio sees it as "upload_proxy", never as "index"
         # (its progress bar and "Analyzing" copy belong to a real analysis).
@@ -8241,6 +8244,68 @@ def _original_is_sending(cur, project_id):
                      AND created_at > now() - make_interval(mins => %s)
                    LIMIT 1""", (project_id, ORIGINAL_SENDING_WINDOW_MIN))
     return cur.fetchone() is not None
+
+
+# An export that failed is rendered again when its project is open (#1932).
+EXPORT_RESUME_AFTER = timedelta(hours=1)
+EXPORT_RESUME_EVERY = timedelta(hours=24)
+
+
+def _resume_failed_export(cur, user_id, project_id, edl, original):
+    """Queue the export the customer asked for again after it failed.
+
+    p6604's v84 failed on 7 and 8 Dec on two renderer faults. Both were fixed
+    and live within hours, but nothing rendered the film again: for a week
+    the customer opened the project, read "render failed", and on 14 Dec
+    deleted it and started over. Analysis and previews already resume when a
+    project is open; the export now does too, while its version is still the
+    current edit. An hour after the failure and at most once a day, so a
+    release has time to land and a lasting fault never loops. Returns the
+    new job id, or None."""
+    if not edl:
+        return None
+    cur.execute("""SELECT id, state, payload, updated_at < NOW() - %s AS settled
+                   FROM video_jobs
+                   WHERE project_id = %s AND type = 'final'
+                   ORDER BY id DESC LIMIT 1""",
+                (EXPORT_RESUME_AFTER, project_id))
+    last = cur.fetchone()
+    payload = (last or {}).get("payload") or {}
+    if (not last or last["state"] != "failed" or not last["settled"]
+            or str(payload.get("edl_version")) != str(edl["version"])):
+        return None
+    if ((original or {}).get("meta") or {}).get("upload_state") == "pending":
+        return None      # the landing upload starts its own export (#1355)
+    if _export_edl_error(edl["json"], (original or {}).get("duration_s")):
+        return None
+    # Two tabs poll at once: decide under the lock _request_final takes.
+    cur.execute("SELECT pg_advisory_xact_lock(%s)", (project_id,))
+    cur.execute("""SELECT 1 FROM video_jobs
+                   WHERE project_id = %s
+                     AND (id > %s AND type = 'final'
+                          OR type = 'agent_turn'
+                             AND state IN ('queued', 'running')
+                          OR type = 'final' AND payload ? 'resumes_job'
+                             AND created_at > NOW() - %s)
+                   LIMIT 1""", (project_id, last["id"], EXPORT_RESUME_EVERY))
+    if cur.fetchone():
+        return None
+    cur.execute("""SELECT 1 FROM assets
+                   WHERE project_id = %s AND kind = 'render'
+                     AND meta->>'variant' = 'final'
+                     AND meta->>'edl_version' = %s LIMIT 1""",
+                (project_id, str(edl["version"])))
+    if cur.fetchone():
+        return None
+    job_id = _enqueue(cur, project_id, user_id, "final",
+                      {"edl_version": edl["version"],
+                       **_flash_flag(edl["json"]),
+                       "resumes_job": last["id"]})
+    # No client event: export_job_started reads as the customer's own step
+    # forward (ops_loop/recovery.py), and nobody has the film yet.
+    print(f"[state] project {project_id}: export of v{edl['version']} "
+          f"(failed job {last['id']}) resumed as job {job_id}", flush=True)
+    return job_id
 
 
 def _request_final(cur, user_id, project_id, version, render_group=None,
