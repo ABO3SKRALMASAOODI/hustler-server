@@ -2952,10 +2952,19 @@ def dedup_upload(user_id, project_id):
             cur = conn.cursor()
             if not _project_for_user(cur, project_id, user_id):
                 return jsonify({"error": "Project not found"}), 404
-            # A dedup hit relies on the index worker to copy the old object to
-            # the new key. Free accounts intentionally start no worker jobs,
-            # so they must take the ordinary upload path and land real bytes.
-            if _subscribe_gate_applies(cur, user_id):
+            # Every account (P0 #401, 14 Dec 2026). Accounts without a plan
+            # used to be told "not known" here, from before the free trial
+            # analysed their videos: user 3907 picked the 1.65 GB file they had
+            # landed two hours earlier and sent it all again, and that second
+            # transfer died in a background tab at 283 MB. The wall below is
+            # the one a finished upload meets, so only the transfer is saved.
+            # A project that already holds its video answers as create_upload
+            # does, so that route keeps saying it.
+            cur.execute("""SELECT 1 FROM assets
+                           WHERE project_id = %s AND kind = 'original'
+                           LIMIT 1""", (project_id,))
+            if cur.fetchone() and _more_uploads_walled(cur, user_id,
+                                                       project_id):
                 return jsonify({"dedup": False})
             cur.execute("""SELECT a.id, a.storage_key, a.bytes, a.duration_s,
                                   a.width, a.height, a.fps, a.meta
@@ -2994,6 +3003,9 @@ def dedup_upload(user_id, project_id):
         new_key = storage.new_original_key(project_id, ext, "original")
         with vdb() as conn:
             cur = conn.cursor()
+            cur.execute("SELECT id, chat_session_id FROM projects "
+                        "WHERE id = %s FOR UPDATE", (project_id,))
+            project = cur.fetchone()
             cur.execute("""INSERT INTO assets (project_id, kind, storage_key,
                                                bytes, duration_s, width,
                                                height, fps, meta)
@@ -3007,14 +3019,30 @@ def dedup_upload(user_id, project_id):
                                "dedup_src": match["storage_key"],
                                "declared_bytes": nbytes})))
             asset_id = cur.fetchone()["id"]
-            job_id = _enqueue(cur, project_id, user_id, "index",
-                              {"asset_id": asset_id,
-                               "dedup_src": match["storage_key"]})
+            # Exactly what complete_upload_core does with a finished upload:
+            # the trial admission or the wall. A walled asset keeps its source
+            # in meta.dedup_src; the index that checkout starts copies it.
+            wall_why = {}
+            job_id = message_id = None
+            if _upload_wall(cur, user_id, project_id, nbytes, why=wall_why):
+                message_id = _record_upload_subscription_lock(
+                    cur, project["chat_session_id"], asset_id)
+            else:
+                job_id = _enqueue(cur, project_id, user_id, "index",
+                                  {"asset_id": asset_id,
+                                   "dedup_src": match["storage_key"]})
         record_client_event(user_id, project_id, "upload_deduped", detail={
             "filename": filename, "bytes": nbytes,
             "src_asset_id": match["id"]}, origin="server")
-        return jsonify({"dedup": True, "asset_id": asset_id,
-                        "index_job_id": job_id, "kind": "original"})
+        result = {"dedup": True, "asset_id": asset_id,
+                  "index_job_id": job_id, "kind": "original"}
+        if message_id is not None:
+            result.update(_upload_subscription_payload(asset_id, message_id))
+            record_client_event(
+                user_id, project_id, "subscription_upload_locked",
+                detail={"asset_id": asset_id, "surface": "upload",
+                        "deduped": True, **wall_why}, origin="server")
+        return jsonify(result)
     except Exception:
         current_app.logger.exception("dedup check failed")
         return jsonify({"dedup": False})
@@ -9710,6 +9738,17 @@ def filmstrip(user_id, project_id):
                    else {"available": False, "state": "building"})
 
 
+def _playable_key(asset):
+    """Where this asset's bytes are now. A video recognised as one the account
+    already landed has its own object only once its index copied it (P0 #401,
+    14 Dec 2026: an account on the wall has no index, and its player waited
+    forever); until then the earlier upload is the same file."""
+    meta = asset.get("meta") or {}
+    if meta.get("upload_state") == "pending" and meta.get("dedup_src"):
+        return meta["dedup_src"]
+    return asset["storage_key"]
+
+
 @video_bp.route("/assets/<int:asset_id>/url", methods=["GET"])
 @token_required
 def asset_url(user_id, asset_id):
@@ -9742,7 +9781,7 @@ def asset_url(user_id, asset_id):
             "relay_path": (f"/assets/{asset_id}/stream?t="
                            f"{_stream_token(user_id, asset_id)}"),
             "expires_in": STREAM_TOKEN_TTL_S})
-    url = storage.presign_get(a["storage_key"], download_name=name)
+    url = storage.presign_get(_playable_key(a), download_name=name)
     if download:
         record_client_event(
             user_id, a["project_id"], "download_url_ready", asset_id=asset_id,
@@ -9830,7 +9869,7 @@ def asset_stream(asset_id):
                         "code": "media_purged"}), 410
     first, last, suffix = _byte_range(request.headers.get("Range"))
     if suffix is not None:
-        total = a.get("bytes") or storage.head_bytes(a["storage_key"])
+        total = a.get("bytes") or storage.head_bytes(_playable_key(a))
         if not total:
             return jsonify({"error": "Could not read the video"}), 502
         first, last = max(0, int(total) - suffix), int(total) - 1
@@ -9838,7 +9877,7 @@ def asset_stream(asset_id):
     last = cap if last is None else min(last, cap)
     if last < first:
         return Response(status=416, headers={"Accept-Ranges": "bytes"})
-    got = storage.open_range(a["storage_key"], first, last)
+    got = storage.open_range(_playable_key(a), first, last)
     if got is None:
         return jsonify({"error": "Could not read the video"}), 502
     if got.get("unsatisfiable"):
