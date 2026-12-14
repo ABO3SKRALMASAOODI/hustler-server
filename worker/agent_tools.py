@@ -6411,6 +6411,7 @@ def add_captions(ctx, mode=None, items=None, style=None,
         placement = []
         spatial_notes = []
         kept_own_lines = None
+        own_print_src = None
         # Spatial analysis improves placement but never withholds the tool.
         if isinstance(ctx, ToolContext) or getattr(ctx, "enforce_spatial", False):
             try:
@@ -6434,11 +6435,13 @@ def add_captions(ctx, mode=None, items=None, style=None,
                     # film's own, at the same place. Where the film already
                     # shows the speech as a subtitle line, its own line is
                     # kept and the new track is muted there.
-                    film_lines = _program_spans(
-                        edl, spatial.burned_caption_windows(
-                            spatial_track, ctx.index.get("words") or []))
+                    own_src = spatial.burned_caption_windows(
+                        spatial_track, ctx.index.get("words") or [])
+                    film_lines = _program_spans(edl, own_src)
                     if film_lines:
                         kept_own_lines = film_lines
+                        own_print_src = [[round(a, 3), round(b, 3)]
+                                         for a, b in own_src]
                 if placement_locked:
                     # #904 (p6538): a typed turn's captions with an explicit
                     # seat ran over the upload's printed poster text at
@@ -6601,25 +6604,20 @@ def add_captions(ctx, mode=None, items=None, style=None,
                         "caption treatment. Choose dynamic captions, an "
                         "animated preset or an entrance animation.")
             cfg["motion_motif"] = motif
+        if own_print_src:
+            # On the SOURCE clock: the film's own line keeps its place
+            # through every later cut, trim and speed change (p6714).
+            cfg["own_print"] = own_print_src
         edl["captions"] = cfg
         if kept_own_lines:
-            mutes = [list(m) for m in edl.get("caption_mutes") or []]
-            mutes += [[round(a, 2), round(b, 2)] for a, b in kept_own_lines]
-            mutes.sort()
-            merged = []
-            for a, b in mutes:
-                if merged and a <= merged[-1][1]:
-                    merged[-1][1] = max(merged[-1][1], b)
-                else:
-                    merged.append([a, b])
-            edl["caption_mutes"] = merged
             shown = sum(b - a for a, b in kept_own_lines)
             spatial_notes.append(
                 "\nKEPT the film's own burned-in subtitles: it already shows "
                 f"the speech as a subtitle line for {shown:.1f}s ("
                 + ", ".join(f"{a:g}-{b:g}s" for a, b in kept_own_lines[:6])
                 + "), so the new captions are muted there and run only where "
-                "the film has none. To replace the film's own, "
+                "the film has none; this follows the footage through any "
+                "later cut or speed change. To replace the film's own, "
                 "erase_burned_text first, then add_captions.")
         desc = "captions from transcript enabled"
         if premium:
