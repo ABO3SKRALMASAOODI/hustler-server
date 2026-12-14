@@ -2,6 +2,7 @@
 already burns in its own subtitles, at the same place. The film's own line
 is kept where it shows the speech; the new captions run only elsewhere."""
 import agent_tools
+import captions
 import spatial
 from schemas import default_edl
 
@@ -50,8 +51,48 @@ def test_add_captions_keeps_the_film_s_own_subtitles(monkeypatch):
                                    style={"preset": "clean"})
     assert out.startswith("EDL v1 -> v2"), out
     assert "KEPT the film's own burned-in subtitles" in out
-    mutes = ctx.edl["caption_mutes"]
+    # The film's own line is stored on the SOURCE clock, on the captions.
+    own = ctx.edl["captions"]["own_print"]
+    assert own and own[0][0] < 0.6 and own[-1][1] < 8.0
+    assert not ctx.edl.get("caption_mutes")
+    mutes = captions.effective_caption_mutes(ctx.edl)
     assert mutes and mutes[0][0] < 0.6 and mutes[-1][1] < 8.0
+
+
+def test_the_film_s_own_line_follows_later_cuts_and_speed(monkeypatch):
+    """p6714: captions were added, then cut_range / keep_segments / set_speed
+    moved the footage; program-time mutes stayed put and the new captions
+    landed on the burned lines. The source-clock spans move with it."""
+    monkeypatch.setattr(agent_tools, "_get_spatial",
+                        lambda _c: _sidecar(lambda t: t >= 1.2))
+    ctx = Ctx()
+    agent_tools.add_captions(ctx, mode="from_transcript",
+                             style={"preset": "clean"})
+    own = ctx.edl["captions"]["own_print"]
+    assert own[-1][0] > 6.5                  # source ~7.4-9.0 s
+    # Later the agent cuts 2-6 s out and doubles the speed of the rest.
+    edl = dict(ctx.edl)
+    edl["keep"] = [[0.0, 2.0], [6.0, 10.0]]
+    edl["speed"] = [{"id": "sp1", "start": 6.0, "end": 10.0, "factor": 2.0}]
+    after = captions.effective_caption_mutes(edl)
+    # source 7.4 s now plays at 2 + (7.4 - 6) / 2 = 2.7 s
+    assert 2.6 < after[-1][0] < 2.8 and after[-1][1] <= 4.01
+    from timeline import Timeline
+    tl = Timeline(edl["keep"], [], edl["speed"])
+    later = tl.src_to_out(8.2)               # the burned line's sample
+    assert any(a <= later <= b for a, b in after)
+
+
+def test_a_batch_rewrite_of_the_captions_keeps_the_measured_line():
+    import edit_batch
+    before = default_edl(10.0)
+    before["captions"] = {"mode": "from_transcript",
+                          "own_print": [[0.1, 2.6]]}
+    ops = [{"layer": "captions", "action": "set",
+            "value": {"mode": "from_transcript",
+                      "style": {"preset": "clean"}}}]
+    after = edit_batch.apply_batch(before, ops, 10.0, {"captions"})
+    assert after["captions"]["own_print"] == [[0.1, 2.6]]
 
 
 def test_an_erased_film_gets_the_new_captions_everywhere(monkeypatch):
@@ -64,3 +105,4 @@ def test_an_erased_film_gets_the_new_captions_everywhere(monkeypatch):
                                    style={"preset": "clean"})
     assert "KEPT" not in out
     assert not ctx.edl.get("caption_mutes")
+    assert not ctx.edl["captions"].get("own_print")
