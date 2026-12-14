@@ -12852,6 +12852,11 @@ def set_transitions(ctx, style, duration_s=0.3, scope="scene",
                 "cut_silences — only right for a montage built from separate "
                 "clips. 'media' puts one only where B-roll, a still or a "
                 "card enters or leaves (camera changes stay hard cuts).")
+    if p in _pt.MATCHED_STYLES:
+        # p6732/p6737: per cut, from each cut's measured energy.
+        return _pt.set_junction(
+            ctx, "matched", cuts=("every" if sc == "every_cut" else None),
+            start=start, end=end)
     if p in JUNCTION_TRANSITIONS:
         # p5520: asked three times for cross-dissolves, the editor reached
         # for this tool, found dips only and told the customer it could not.
@@ -36565,7 +36570,11 @@ _COMPACT_CONTRACTS = {
         "phrases=[{text,start,end}] (program s)."),
     "set_transitions": (
         "One style at real scene changes (scope='scene' skips jump cuts); "
-        "report its count. start/end: only that stretch. Styles dissolve, "
+        "report its count. start/end: only that stretch. style='matched' "
+        "chooses PER CUT from each cut's measured energy: cuts on the beat or "
+        "in a fast run stay hard, the loud beats take a short whip/glitch/"
+        "zoom blur, mid-length shots a quick whip, only slow long shots a "
+        "dissolve; the fit for 'improve/elevate the transitions'. Styles dissolve, "
         "slide_left/right, dip_black, dip_white, whip_left/right, zoom_punch, "
         "glitch, flash (fast: 0.15-0.4s). Silent: a real turn may take one "
         "add_sfx sound:swish_1 at the cut unless a look placed one. "
