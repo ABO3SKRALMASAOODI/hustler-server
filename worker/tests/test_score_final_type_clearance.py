@@ -128,3 +128,18 @@ def test_compile_checks_type_against_late_crop_not_authored_picture(monkeypatch)
     assert calls==['crop','placement']
     assert not S.validate_l1(result.l1)
     assert result.meter['final_type_clearance'] is not None
+
+
+def test_a_moved_caption_takes_its_plate_with_it():
+    """p6843 #3170: the chunk moved clear of a title and its dark plate stayed on the character's mouth."""
+    ctx,l1=scene(False)
+    ctx.perc={'text':[{'t':[0,2],'box':[.2,.18,.8,.32]}]}
+    ctx.items=[]
+    for word in l1['items'][1:]:word.update(role='cap',chunk='sentence')
+    pool=dict(k='flash',id='sentence.pool',mode='pool',f=[0,60],a=.6,z=-1,rect=[.2,.2,.8,.36])
+    l1['items'].append(pool)
+    before_word=copy.deepcopy(l1['items'][1])
+    S.final_type_clearance(ctx,l1)
+    dy=l1['items'][1]['y']-before_word['y']
+    assert abs(dy)>1e-3
+    assert abs((pool['rect'][1]-.2)-dy)<1e-9 and abs((pool['rect'][3]-.36)-dy)<1e-9

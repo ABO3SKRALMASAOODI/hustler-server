@@ -3043,11 +3043,23 @@ def final_type_clearance(ctx, l1):
     final.shots = [it for it in l1["items"] if it.get("k") == "shot"]
     final.items = [it for it in l1["items"] if it.get("k") != "shot"]
     authored = {it["id"]: it for it in ctx.items}
+    by_id = {it["id"]: it for it in final.items}
     units = {}
-    for it in final.items:
+
+    def unit_of(it):
         original = authored.get(it["id"], {})
-        key = original.get("_type_layout") or original.get("_g") or it.get("chunk") or it["id"]
-        units.setdefault(key, []).append(it)
+        key = original.get("_type_layout") or original.get("_g") or it.get("chunk")
+        if key:
+            return key
+        iid = str(it["id"])
+        if iid.endswith((".pool", ".bar")):
+            # a caption's plate (chunk.pool) or a word's bar (word.bar) moves with the type it backs
+            # (p6843 #3170: the chunk moved clear of a title and its dark plate stayed on the mouth)
+            base = iid.rsplit(".", 1)[0]
+            return unit_of(by_id[base]) if base in by_id else base
+        return iid
+    for it in final.items:
+        units.setdefault(unit_of(it), []).append(it)
     # Authored behind-subject words are intentionally occluded by the matte;
     # their overlap with a face is not foreground ink covering that face.
     units = {k: ms for k, ms in units.items()
