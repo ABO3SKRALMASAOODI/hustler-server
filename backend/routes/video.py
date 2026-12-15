@@ -395,6 +395,7 @@ def _register_link_original(cur, project, project_id, user_id, url, text):
                                 SELECT 1 FROM video_jobs j
                                 WHERE j.project_id = a.project_id
                                   AND j.type = 'index'
+                     AND COALESCE(j.payload->>'proxy_only', '') <> 'true'
                                   AND j.state IN ('queued', 'running')
                                   AND j.payload->>'asset_id' = a.id::text))
                    LIMIT 1""", (project_id,))
