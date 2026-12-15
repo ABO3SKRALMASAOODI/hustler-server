@@ -6974,8 +6974,10 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             # Cover either the canvas or its authored picture rectangle.
             # Picture-only cutaways preserve the independent headline band
             # and keep the original dialogue playing underneath.
+            # A sized fit (15 Dec, p6833 #2331: "put the clip inside the TV") fills its own box, the
+            # rectangle the tool measured from the x/y/scale it was given, instead of the whole frame.
             rect = picture_pixels(W or 1280, H or 720,
-                (edl.get("frame") or {}).get("picture") if picture_cover else None)
+                item.get("box") or ((edl.get("frame") or {}).get("picture") if picture_cover else None))
             chain.append(f"scale={rect[2]}:{rect[3]}:"
                          f"force_original_aspect_ratio=increase,"
                          f"crop={rect[2]}:{rect[3]}")

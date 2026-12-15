@@ -2205,6 +2205,10 @@ class OverlayItem(BaseModel):
     # playing. None = the legacy width-fraction PIP and is dropped from
     # signatures, so stored EDLs render byte-identically.
     fit: Optional[Literal["cover", "picture"]] = None
+    # 15 Dec (p6833 #2331): the rectangle a fit fills, [left, top, right, bottom] fractions of the frame.
+    # Set by add_overlay/move_overlay when a cover is given a size and place (the clip inside a TV in the
+    # picture); None = the whole frame (cover) or frame.picture (picture), so stored EDLs are unchanged.
+    box: Optional[List[float]] = None
     opacity: Optional[AnimFloat] = None  # 0-1; None = fully opaque
     rotation: Optional[AnimFloat] = None # degrees; curves may cross 0/360
     source_start_s: Optional[float] = None   # video overlays: seek into clip
@@ -2240,6 +2244,11 @@ class OverlayItem(BaseModel):
     @field_validator("source_crop")
     @classmethod
     def _crop_source(cls, value):
+        return _source_rectangle(value)
+
+    @field_validator("box")
+    @classmethod
+    def _fit_box(cls, value):
         return _source_rectangle(value)
 
     @model_validator(mode="after")

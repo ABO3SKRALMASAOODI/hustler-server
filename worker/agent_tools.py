@@ -15284,10 +15284,64 @@ def _parse_text_motion(motion, allow_empty=False):
     return parsed, None
 
 
-def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
-                scale=0.4, opacity=None, entrance=None, exit=None,
+def _box_words(box):
+    l, t, r, b = box
+    return f"[{l:g}, {t:g}, {r:g}, {b:g}] of the frame"
+
+
+def _sized_fit_box(ctx, edl, asset, x, y, scale, box, source_crop=None):
+    """(box, error) for a fit given a size or a place (15 Dec, p6833 #2331).
+
+    A cover or picture fit fills the whole frame (or frame.picture) unless the caller placed it: an explicit
+    box [left, top, right, bottom], or a static x/y/scale that leaves the frame (a scale under 0.98, or a
+    centre off the middle with a scale). Before this the tool reported x, y and scale as applied and the
+    renderer drew the clip full frame. The box is scale of the frame's width wide at the centre (x, y), as tall
+    as the clip's own shape makes it, so the fill crops nothing it does not have to; a box that leaves the
+    frame is moved inside it."""
+    if box is not None:
+        try:   # a box given as corners in any order, or past the frame, is put in order and inside it
+            v = [min(max(float(b), 0.0), 1.0) for b in list(box)[:4]]
+            l, r = sorted((v[0], v[2]))
+            t, b = sorted((v[1], v[3]))
+            if r - l >= 0.04 and b - t >= 0.04:
+                return [round(l, 4), round(t, 4), round(r, 4), round(b, 4)], None
+        except (TypeError, ValueError, IndexError):
+            pass
+    static = [v for v in (x, y, scale) if v is not None]
+    if not static or any(isinstance(v, (list, dict)) for v in static):
+        return None, None
+    try:
+        sc = float(scale) if scale is not None else None
+        cx = float(x) if x is not None else 0.5
+        cy = float(y) if y is not None else 0.5
+    except (TypeError, ValueError):
+        return None, None
+    if sc is None or sc >= 0.98:
+        return None, None
+    if abs(sc - 0.4) < 1e-6 and abs(cx - 0.5) < 1e-6 and abs(cy - 0.5) < 1e-6:
+        # 0.4 at the centre is the schema's default, which every stored cutaway (the Director's included)
+        # carries without anyone having asked for a size: that stays the full-frame cutaway.
+        return None, None
+    sc = min(max(sc, OVERLAY_SCALE_MIN), 0.98)
+    out = _output_aspect(ctx, edl) or (9 / 16)
+    try:
+        clip = (_ensure_asset_dims(ctx, asset) if asset.get("kind") == "video_clip"
+                else _asset_aspect(ctx, asset))
+    except Exception:  # noqa: BLE001 - unmeasured: a 16:9 clip, the common case
+        clip = None
+    clip = float(clip or (16 / 9))
+    if source_crop:
+        clip *= (source_crop[2] - source_crop[0]) / max(1e-6, source_crop[3] - source_crop[1])
+    h = min(0.98, sc * out / clip)          # box height in frame-height fractions
+    left = min(max(cx - sc / 2, 0.0), 1.0 - sc)
+    top = min(max(cy - h / 2, 0.0), 1.0 - h)
+    return [round(left, 4), round(top, 4), round(left + sc, 4), round(top + h, 4)], None
+
+
+def add_overlay(ctx, asset_key, start, duration_s=None, x=None, y=None,
+                scale=None, opacity=None, entrance=None, exit=None,
                 source_start_s=None, fit=None, allow_repeat=False,
-                motion_motif=None, source_crop=None, z_index=None):
+                motion_motif=None, source_crop=None, z_index=None, box=None):
     """Draw an asset OVER the program picture for a program-time window —
     picture-in-picture, a corner logo, or (fit='cover') a full-frame B-ROLL
     cutaway while the program's audio keeps playing."""
@@ -15405,6 +15459,13 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
             "source_start_s": off if kind == "video" else None}
     if source_crop is not None:
         item["source_crop"] = source_crop
+    fit_box = None
+    if fitv in ("cover", "picture"):
+        fit_box, box_err = _sized_fit_box(ctx, edl, asset, x, y, scale, box, source_crop)
+        if box_err:
+            return box_err
+        if fit_box:
+            item["box"] = fit_box
     if z_index is not None:
         if type(z_index) is not int or not -1000 <= z_index <= 1000:
             return "REJECTED: z_index must be an integer from -1000 to 1000."
@@ -15424,7 +15485,8 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
     moving = isinstance(xv, list) or isinstance(yv, list)
     pos = ("a keyframed drift" if moving
            else f"center ({xv:g}, {yv:g})")
-    what = ("FULL-FRAME b-roll cover" if fitv == "cover"
+    what = (f"b-roll filling the box {_box_words(fit_box)}" if fit_box
+            else "FULL-FRAME b-roll cover" if fitv == "cover"
             else "PICTURE-RECTANGLE b-roll cover" if fitv == "picture"
             else f"{sc:g}x frame width at {pos}")
     extra = clamp_note
@@ -15435,7 +15497,10 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
              f"(program time), {what} [{item['id']}]{extra}")
     if res.startswith("EDL v"):
         notes = []
-        if fitv in ("cover", "picture"):
+        if fit_box:
+            notes.append("the clip fills that box at that size (cropped to the box's shape) and the "
+                         "footage stays visible around it, while the program's AUDIO keeps playing")
+        elif fitv in ("cover", "picture"):
             notes.append("the picture fully switches to this asset for the "
                          "window while the program's AUDIO (speech, music) "
                          "keeps playing — the b-roll cutaway")
@@ -16921,7 +16986,7 @@ def remove_screen_takeover(ctx, id, keep_clip=False):
     return written
 
 
-def move_overlay(ctx, id, start=None, x=None, y=None, scale=None):
+def move_overlay(ctx, id, start=None, x=None, y=None, scale=None, box=None):
     """Reposition/retime/resize an EXISTING overlay in place — only the
     fields passed change."""
     edl = dict(ctx.latest_edl()["json"])
@@ -16975,12 +17040,27 @@ def move_overlay(ctx, id, start=None, x=None, y=None, scale=None):
                                      OVERLAY_SCALE_MAX), 3)
         except (TypeError, ValueError):
             return "REJECTED: scale must be a number (0.05-1.0)."
+    if hit.get("fit") in ("cover", "picture") and (box is not None or any(
+            v is not None for v in (x, y, scale))):
+        # 15 Dec (p6833 #2331): a fit given a place and size fills that box; before, x/y/scale were written,
+        # reported as moved, and the renderer kept drawing the clip over the whole frame.
+        try:
+            asset = ctx.db.run(dbx.asset_by_key, ctx.project_id, hit.get("asset_key")) or {}
+        except Exception:  # noqa: BLE001 - unmeasured: the clip's shape is taken as 16:9
+            asset = {}
+        size = scale if scale is not None else (hit.get("scale") if hit.get("box") else None)
+        fit_box, _ = _sized_fit_box(ctx, edl, asset, hit.get("x"), hit.get("y"), size, box,
+                                    hit.get("source_crop"))
+        if fit_box:
+            hit["box"] = fit_box
+        elif scale is not None:
+            hit.pop("box", None)        # a scale of the whole frame: the fit fills the frame again
     if hit == before:
         return (f"NO CHANGE — overlay {id} already has those settings. Do "
                 "NOT tell the user you changed anything.")
     edl["overlays"] = items
     changed = ", ".join(f"{k}={hit.get(k)}"
-                        for k in ("start", "duration_s", "x", "y", "scale")
+                        for k in ("start", "duration_s", "x", "y", "scale", "box")
                         if hit.get(k) != before.get(k))
     res = ctx.write_edl(edl, f"overlay {id} moved: {changed}")
     if note and res.startswith("EDL v"):
@@ -31923,6 +32003,35 @@ def verify_tools_matte_person(ctx, edl):
         return None
 
 
+def _batch_fit_boxes(ctx, before, updated):
+    """A batch that gives a cover/picture overlay a size or place gets the box that size makes (15 Dec,
+    p6833 #2331: v10-v16 set x, y and scale on fit=cover overlays and every render drew them full frame).
+    Only items the batch added or whose x/y/scale/box it changed; returns the notes it reports."""
+    old = {o.get("id"): o for o in (before.get("overlays") or []) if isinstance(o, dict)}
+    notes = []
+    for item in updated.get("overlays") or []:
+        if not isinstance(item, dict) or item.get("fit") not in ("cover", "picture") or item.get("screen"):
+            continue
+        prev = old.get(item.get("id")) or {}
+        if prev and all(prev.get(k) == item.get(k) for k in ("x", "y", "scale", "box")):
+            continue
+        try:
+            asset = ctx.db.run(dbx.asset_by_key, ctx.project_id, item.get("asset_key")) or {}
+        except Exception:  # noqa: BLE001 - unmeasured: 16:9
+            asset = {}
+        explicit = item.get("box")
+        fit_box, _ = _sized_fit_box(ctx, updated, asset, item.get("x"), item.get("y"),
+                                    item.get("scale") if "scale" in item else None, explicit,
+                                    item.get("source_crop"))
+        if fit_box:
+            item["box"] = fit_box
+            notes.append(f"overlay {item.get('id')}: fit={item['fit']} fills the box "
+                         f"{_box_words(fit_box)} at the size and place given")
+        elif explicit is not None:
+            item.pop("box", None)
+    return notes
+
+
 def apply_edit_batch(ctx, base_version, operations, operation_id):
     """Validate all changes before the single fenced ToolContext write."""
     import edit_batch
@@ -31946,6 +32055,7 @@ def apply_edit_batch(ctx, base_version, operations, operation_id):
                                          notes=batch_notes)
     except (ValueError, TypeError) as exc:
         return f"REJECTED: no batch changes were saved: {exc}"
+    batch_notes += _batch_fit_boxes(ctx, row["json"], updated)
     result = ctx.write_edl(updated, f"applied {len(operations)} edits as one batch")
     if result.startswith("EDL v"):
         result += "".join("\n" + n for n in batch_notes)
@@ -34108,12 +34218,16 @@ TOOLS = {
                     "generated/fetched/recorded asset. duration_s defaults: "
                     "image 4s, video the clip's length (bounded by the "
                     "program end); b-roll reads best at 2-6s. x/y = the "
-                    "overlay's CENTER as fractions of the frame (ignored "
-                    "with fit='cover') — pass a keyframe list [{t,v}] (t = "
-                    "seconds from the overlay's own start) for a slow "
-                    "drift/slide. scale = overlay width as a fraction of "
-                    "the frame width (0.05-1.0, default 0.4; ignored with "
-                    "fit='cover'). opacity 0.05-1.0 (omit = opaque). "
+                    "overlay's CENTER as fractions of the frame — pass a "
+                    "keyframe list [{t,v}] (t = seconds from the overlay's "
+                    "own start) for a slow drift/slide. scale = overlay "
+                    "width as a fraction of the frame width (0.05-1.0, "
+                    "default 0.4). With fit='cover'/'picture' and no size "
+                    "the clip fills the whole frame (or picture); give a "
+                    "size (scale under 1, with x/y) or box=[left,top,right,"
+                    "bottom] fractions of the frame and the clip fills THAT "
+                    "box (e.g. the screen of a TV in the footage) while the "
+                    "footage stays visible around it. opacity 0.05-1.0 (omit = opaque). "
                     "entrance/exit: fade, slide_left, slide_right, "
                     "slide_up. source_start_s seeks into a video overlay. "
                     "Higher z_index draws above other overlays regardless of start time. source_crop=[left,top,right,bottom] selects a region of "
@@ -34147,16 +34261,22 @@ TOOLS = {
                      "z_index": {"type": "integer"},
                      "source_crop": {"type": "array", "minItems": 4, "maxItems": 4,
                                      "items": {"type": "number", "minimum": 0, "maximum": 1}},
+                     "box": {"type": "array", "minItems": 4, "maxItems": 4,
+                             "items": {"type": "number", "minimum": 0, "maximum": 1}},
                      "motion_motif": _MOTION_MOTIF_PROP}),
     "move_overlay": (move_overlay, "Reposition/retime/resize an EXISTING "
                      "overlay — 'move the logo to the other corner', 'make "
                      "the PIP smaller'. Only the fields you pass change. id "
-                     "from get_edl.",
+                     "from get_edl. On a fit='cover'/'picture' overlay a "
+                     "size (scale under 1) or box=[left,top,right,bottom] "
+                     "makes the clip fill that box instead of the frame.",
                      {"id": {"type": "string"},
                       "start": {"type": "number"},
                       "x": {"type": ["number", "array"]},
                       "y": {"type": ["number", "array"]},
-                      "scale": {"type": "number"}}),
+                      "scale": {"type": "number"},
+                      "box": {"type": "array", "minItems": 4, "maxItems": 4,
+                              "items": {"type": "number", "minimum": 0, "maximum": 1}}}),
     "set_overlay_motion": (
         set_overlay_motion,
         "Author or replace x/y/scale/rotation/opacity on an EXISTING visual "
