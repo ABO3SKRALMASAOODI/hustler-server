@@ -1597,6 +1597,66 @@ _MONTAGE_TITLE_SYSTEM = (
     "{\"title\": \"<1-3 words>\", \"end\": <n>, \"drop\": [<n>, ...]}.")
 
 
+def _sound_curve(ctx, fps=4.0, rate=4000):
+    """(times, loudness in dB) over the whole proxy at ``fps``, or None with no sound."""
+    import numpy as np
+    try:
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-nostdin", "-i", ctx.proxy_path(), "-vn", "-ac", "1",
+             "-ar", str(rate), "-f", "s16le", "-"], capture_output=True, timeout=180).stdout
+    except Exception:  # noqa: BLE001 - no sound read: the picture alone decides
+        return None
+    x = np.frombuffer(raw[:len(raw) // 2 * 2], np.int16).astype(np.float32) / 32768.0
+    hop = int(rate / fps)
+    n = x.size // hop
+    if n < 8:
+        return None
+    rms = np.sqrt((x[:n * hop].reshape(n, hop) ** 2).mean(axis=1) + 1e-12)
+    return np.arange(n, dtype=np.float32) / fps, 20 * np.log10(rms)
+
+
+def liveliest_span(ctx, curve, lo, hi, length):
+    """[start, end] of the ``length`` seconds inside [lo, hi] where the take is most alive: the picture's
+    frame change and the sound's loudness, each scaled to this take (its own quiet and busy levels), averaged
+    over the window. Measured, never guessed from words; the opening when nothing can be read. The start
+    steps back to the last quiet moment before the action so it opens on its first hit, not inside it."""
+    import numpy as np
+    span = [float(lo), min(float(hi), float(lo) + length)]
+    if hi - lo <= length + 0.5:
+        return span
+
+    def scaled(v):
+        a, b = np.percentile(v, 10), np.percentile(v, 90)
+        return np.zeros_like(v) if b - a < 1e-6 else np.clip((v - a) / (b - a), 0, 1.5)
+    fps = 4.0
+    parts = []
+    if curve is not None:
+        t, diff, _luma = curve
+        parts.append((np.asarray(t), scaled(np.asarray(diff, np.float32))))
+    snd = _sound_curve(ctx, fps)
+    if snd is not None:
+        parts.append((snd[0], scaled(snd[1])))
+    if not parts:
+        return span
+    n = int(min(p[0].size for p in parts))
+    score = np.mean([p[1][:n] for p in parts], axis=0)
+    i0, i1 = int(lo * fps), min(n, int(hi * fps))
+    w = int(length * fps)
+    if i1 - i0 <= w:
+        return span
+    sums = np.convolve(score[i0:i1], np.ones(w, np.float32), mode="valid")
+    # the earliest window as alive as the best (within 3%): a performance that holds its level is
+    # opened where it begins, not at a random equal stretch of it
+    best = i0 + int(np.argmax(sums >= 0.97 * float(sums.max())))
+    # open on the action's first hit: back to the last quiet sample within 3 s before it
+    quiet = float(np.percentile(score[i0:i1], 30))
+    back = best
+    while back > max(i0, best - int(3 * fps)) and score[back] > quiet:
+        back -= 1
+    start = round(back / fps, 2)
+    return [start, round(min(float(hi), start + length), 2)]
+
+
 def _motion_curve(ctx, fps=4.0, width=64):
     """(times, frame change, mean luma) over the whole proxy at ``fps``."""
     import subprocess
@@ -2503,15 +2563,22 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
             if long_silent and float(picked.get("s") or 0) > \
                     config.FIRST_CUT_SHORT_SOURCE_S:
                 # no plan could shorten it (no lane, or the plan kept it all):
-                # its opening stretch is the first film, the rest stays in
-                # the upload for the customer's own asks
+                # its liveliest 45 s is the first film, read from where the
+                # picture moves and the sound plays (p6841 #3164: the opening
+                # 45 s of a 5.8 min drum cover held no drumming, which starts
+                # at 55-60 s); the rest stays in the upload for later asks
                 first = (_keep(ctx) or [[0.0, duration]])[0]
-                span = [float(first[0]),
-                        min(float(first[1]), float(first[0]) + 45.0)]
+                span = liveliest_span(ctx, curve, float(first[0]), float(first[1]), 45.0)
                 if _ok(_run(ctx, steps, "keep_segments",
                             {"segments": [span], "snap_to_words": False},
                             started)):
                     picked["s"] = round(span[1] - span[0], 3)
+                    picked["span"] = span
+                    # the reply names what the film now is (it said "the
+                    # complete action" of a take it had just cut to 45 s)
+                    applied[:] = ["its liveliest continuous stretch, with its original sound"
+                                  if a == "the complete action and original sound preserved" else a
+                                  for a in applied]
         if windows and _ok(_run(ctx, steps, "keep_segments",
                                 {"segments": windows, "snap_to_words": False},
                                 started)):
@@ -2676,8 +2743,12 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
                     import first_cut_visual as fcv
                     if fcv.action_follow(ctx, steps, started, _run):
                         applied.append("the crop follows the action")
-    if speech and (q1 or not vertical_out):
-        # Q1: every speech cut is mastered (talk10best measured -15.6 LUFS)
+    if (speech and (q1 or not vertical_out)) or (
+            not speech and ((ctx.index or {}).get("video") or {}).get("has_audio", True)
+            and not (picked or {}).get("how") == "finished_piece"):
+        # Q1: every speech cut is mastered (talk10best measured -15.6 LUFS);
+        # a cut that plays its own sound is too (p6841: a drum cover's first
+        # cut sat at -36 LUFS against the references' -14)
         # 9:16 is mastered by default; a kept landscape/screen shape is not
         # (C2: the screen recording measured -17.1 LUFS; references -14)
         _run(ctx, steps, "set_master_loudness", {"enabled": True}, started)
