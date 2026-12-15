@@ -3388,6 +3388,22 @@ def solve_seat(ctx, seat, block_w, block_h, a, z):
     return [x, y]
 
 
+def printed_already(ctx, c):
+    """The chunk's own words are printed by the main picture under it (the storyboard's read text, token by token,
+    at the words' source seconds) and the main picture is on screen for it."""
+    if not (ctx.index or {}).get("visual_storyboard"):
+        return False
+    ws = [ctx.words[w] for w, _star in c.get("ws") or [] if 0 <= w < len(ctx.words) and word_text(ctx, w)]
+    if not ws:
+        return False
+    for f in sorted({c["on"], (c["on"] + c["off"]) // 2, max(c["on"], c["off"] - 1)}):
+        s = shot_at(ctx, f)
+        if not s or s.get("pic") != "main":
+            return False
+    from source_typography import printed_words
+    return printed_words(ctx.index, ws)
+
+
 def off_print_seat(ctx, seat, block_w, block_h, a, z, chunk=None):
     """The film's caption seat, moved for this chunk only when the upload's own printed line (its burned-in
     caption, a sign) is measured under it on these frames (p6768 #904: our line drawn on the upload's glowing caption,
@@ -3605,6 +3621,10 @@ def place_chunk(ctx, c, layout, auto_pool):
     if seat0 == "free":
         fr = free_seat(ctx, c["on"])
         seat0 = [(fr[0] + fr[2]) / 2, (fr[1] + fr[3]) / 2] if fr else [0.5, 0.62]
+    if ctx.governed and printed_already(ctx, c):
+        # the upload prints this very line on these frames: a second copy of it is noise, wherever it sits
+        ctx.cap_printed_skip = getattr(ctx, "cap_printed_skip", 0) + 1
+        return
     if ctx.governed and seat0 == [0.5, ctx.cap_y]:
         # the film's seat. It changes only onto the edge of a card that is on screen
         seat = card_edge_seat(ctx, [0.5, ctx.cap_y], block_h, c["on"], c["off"]) or [0.5, ctx.cap_y]

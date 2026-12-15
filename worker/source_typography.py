@@ -115,6 +115,27 @@ def printed_speech_share(index):
     return printed / seen
 
 
+def printed_words(index, words):
+    """True when every word given (dicts with "w" and "t0", source seconds) is printed by the frames the storyboard
+    read at that moment: the upload already shows that line (15 Dec, replay p6768: our caption moved clear of the
+    upload's printed line and printed the same words again under it). Read text against the words, token by token;
+    never what they mean. False when nothing was read near them."""
+    toks = [(float(w.get("t0", 0)), _tokens(w.get("w"))) for w in words or []]
+    toks = [(t, k) for t, k in toks if k]
+    if not toks:
+        return False
+    rows = [(r, set(_tokens(r.get("visible_text")))) for r in
+            ((index or {}).get("visual_storyboard") or {}).get("evidence") or []
+            if isinstance(r.get("representative_t"), (int, float)) and r.get("visible_text")]
+    for t, k in toks:
+        near = [text for r, text in rows
+                if any(a - 0.25 <= t <= b + 0.25 for a, b in r.get("covered_ranges") or [])
+                or abs(float(r["representative_t"]) - t) <= PRINT_WINDOW_S / 2]
+        if not near or not all(any(tok in text for text in near) for tok in k):
+            return False
+    return True
+
+
 def captioned(index):
     return ((index or {}).get("source_typography") or {}).get("caption_track") == "complete"
 
