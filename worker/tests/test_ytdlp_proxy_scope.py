@@ -13,6 +13,7 @@ import url_media  # noqa: E402
 
 
 class _ExtractProcess:
+    returncode = 0
     pid = 123
 
     def communicate(self, timeout=None):

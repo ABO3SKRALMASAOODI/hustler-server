@@ -115,6 +115,7 @@ def test_non_youtube_links_never_use_any_proxy_route(monkeypatch, calls):
 
 class _Proc:
     pid = 123
+    returncode = 0
 
     def communicate(self, timeout=None):
         return "", ""

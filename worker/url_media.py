@@ -366,6 +366,53 @@ def _ytdlp_available():
 _bot_walled = ytaccess.bot_walled
 
 
+def _run_ytdlp(cmd, timeout_s, stated_s):
+    """(exit code, stdout, stderr) of one yt-dlp run, killed at timeout_s.
+    stated_s is the whole fetch's limit, for the sentence a user reads."""
+    try:
+        # start_new_session puts yt-dlp in its OWN process group, so the
+        # timeout below can kill the ffmpeg it spawns for the merge/transcode
+        # too. Killing only yt-dlp orphans that ffmpeg, which then keeps
+        # burning the single vCPU and holding disk long after the turn ended —
+        # invisible, because nothing is waiting on it any more.
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True,
+                                errors="replace", start_new_session=True)
+    except FileNotFoundError:
+        raise FetchMediaError("the link extractor is not installed")
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            proc.kill()
+        try:
+            proc.communicate(timeout=10)
+        except Exception:
+            pass
+        raise FetchMediaError(
+            f"that link took longer than {stated_s:.0f}s to "
+            "download")
+    return proc.returncode, out, err
+
+
+def _fetched_bytes(workdir):
+    """Bytes of media yt-dlp has put in workdir so far."""
+    return sum(os.path.getsize(p)
+               for p in glob.glob(os.path.join(workdir, "dl.*"))
+               if not p.endswith(".info.json"))
+
+
+def _resume_cmd(cmd, meta):
+    """The same yt-dlp run, carrying on with the file it left unfinished."""
+    cmd = cmd[:cmd.index("--")]
+    cmd[cmd.index("--no-continue")] = "--continue"
+    # The site has shown it serves the file in pieces: allow it many.
+    cmd[cmd.index("--retries") + 1] = "30"
+    return cmd + ["--load-info-json", meta]
+
+
 def _extract(url, workdir, prefer=None, client_override=None,
              use_cookies=True, format_mode="adaptive", proxy=None,
              impersonate=False):
@@ -473,31 +520,26 @@ def _extract(url, workdir, prefer=None, client_override=None,
         cmd += ["-f", video_fmt, "--merge-output-format", "mp4"]
     cmd += ["--", url]
 
-    try:
-        # start_new_session puts yt-dlp in its OWN process group, so the
-        # timeout below can kill the ffmpeg it spawns for the merge/transcode
-        # too. Killing only yt-dlp orphans that ffmpeg, which then keeps
-        # burning the single vCPU and holding disk long after the turn ended —
-        # invisible, because nothing is waiting on it any more.
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True,
-                                errors="replace", start_new_session=True)
-    except FileNotFoundError:
-        raise FetchMediaError("the link extractor is not installed")
-    try:
-        out, err = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (OSError, ProcessLookupError):
-            proc.kill()
-        try:
-            proc.communicate(timeout=10)
-        except Exception:
-            pass
-        raise FetchMediaError(
-            f"that link took longer than {timeout_s:.0f}s to "
-            "download")
+    deadline = time.monotonic() + timeout_s
+    code, out, err = _run_ytdlp(cmd, timeout_s, timeout_s)
+    # A site that closes every connection after a few MB (Euronews' CDN, 13-15
+    # Dec 2026, tickets 10 and 3020) outlasts yt-dlp's two retries: it gives up
+    # and leaves the first part. While each run still adds to the file, the
+    # rest is asked for from where it stopped, on the same media URL, so the
+    # page is not asked again.
+    meta = os.path.join(workdir, "dl.info.json")
+    have = _fetched_bytes(workdir)
+    while code and have and os.path.exists(meta):
+        left = deadline - time.monotonic()
+        if left <= 1:
+            break
+        print(f"[fetch_url] the transfer stopped at {have} bytes; resuming",
+              flush=True)
+        code, out, err = _run_ytdlp(_resume_cmd(cmd, meta), left, timeout_s)
+        got = _fetched_bytes(workdir)
+        if got <= have:
+            break
+        have = got
 
     info = {}
     for meta_path in glob.glob(os.path.join(workdir, "*.info.json")):

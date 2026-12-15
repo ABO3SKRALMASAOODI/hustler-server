@@ -3,8 +3,10 @@
 answer, a short wall ended the fetch, news sites refused yt-dlp's client, and a
 Guardian page's YouTube player went unseen."""
 
+import http.server
 import os
 import sys
+import threading
 import types
 
 import pytest
@@ -128,6 +130,7 @@ def test_impersonation_covers_the_media_file_too(monkeypatch, tmp_path):
 
     class Proc:
         pid = 1
+        returncode = 0
 
         def communicate(self, timeout=None):
             return "", ""
@@ -169,3 +172,69 @@ def test_the_tool_names_the_age_limit_instead_of_a_retryable_failure(
     out = tool_outcome.from_legacy(agent_tools.fetch_url(ctx, YT))
     assert out.status == "prerequisite"
     assert "age-restricted" in out.message and "another upload" in out.message
+
+
+# A CDN that closes every connection after a few MB (Euronews, 13-15 Dec 2026):
+# yt-dlp's two retries made three connections, so each of the four fetches
+# stopped at the same byte and the customer got no clip.
+@pytest.fixture
+def capped_site():
+    """serve(body, cap): each connection carries at most cap bytes of body."""
+    servers = []
+
+    def serve(body, cap, ranges=True):
+        class Site(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                asked = self.headers.get("Range") if ranges else None
+                at = int(asked.split("=")[1].split("-")[0]) if asked else 0
+                srv.asked.append(asked)
+                self.send_response(206 if asked else 200)
+                self.send_header("Content-Type", "video/mp4")
+                if asked:
+                    self.send_header("Content-Range",
+                                     f"bytes {at}-{len(body) - 1}/{len(body)}")
+                self.send_header("Content-Length", str(len(body) - at))
+                self.end_headers()
+                try:
+                    self.wfile.write(body[at:at + cap])
+                except OSError:
+                    pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        srv.asked = []
+        servers.append(srv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{srv.server_port}/clip.mp4"
+    yield serve
+    for srv in servers:
+        srv.shutdown()
+
+
+@pytest.fixture
+def no_guard(monkeypatch):
+    # The guard refuses loopback, which is where the test site lives.
+    monkeypatch.setattr(url_media.egress_guard, "url", lambda: "")
+    monkeypatch.setattr(config, "YTDLP_REMOTE_COMPONENTS", "")
+
+
+@pytest.mark.parametrize("impersonate", [False, True])
+def test_a_site_that_cuts_every_connection_still_yields_the_whole_file(
+        capped_site, no_guard, tmp_path, impersonate):
+    body = os.urandom(3 << 20)
+    srv, link = capped_site(body, 256 << 10)
+    path, _ = url_media._extract(link, str(tmp_path), impersonate=impersonate)
+    with open(path, "rb") as f:
+        assert f.read() == body
+    assert len(srv.asked) > 10
+
+
+def test_a_site_that_cannot_resume_ends_after_one_try_more(
+        capped_site, no_guard, tmp_path):
+    body = os.urandom(1 << 20)
+    srv, link = capped_site(body, 256 << 10, ranges=False)
+    path, _ = url_media._extract(link, str(tmp_path))
+    assert os.path.getsize(path) < len(body)      # _whole_file judges it
+    assert len(srv.asked) < 40
