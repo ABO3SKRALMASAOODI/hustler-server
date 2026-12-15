@@ -88,6 +88,38 @@ PLATE_FRAME_DIFF = 8.0       # mean abs diff (0-255) of a frame's context from t
 MEMBRANE_PX = 60000          # the membrane is solved at most this many pixels
 
 
+
+# 15 Dec (p6833 #3137): swscale's default bgr24 -> yuv420p path rounds chroma down a level (U, V 128 -> 127)
+# and luma about two, so a patch over neutral black and white footage measured G-R +3.4 over the WHOLE frame
+# for its whole window. Exact rounding and full-resolution chroma in both conversions, and the source's own
+# matrix and range written on the patch, give the source's values back (Y 89.68/89.72, U 128.02/128.01).
+SWS_EXACT = "accurate_rnd+full_chroma_int+full_chroma_inp+bitexact"
+
+
+def _colour_of(src):
+    """(matrix, range) the source is coded in, for the encoder: bt709/tv when unknown."""
+    try:
+        out = subprocess.run(http_inputs.resilient(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=color_space,color_range", "-of", "default=nw=1", src]),
+            capture_output=True, text=True, timeout=60).stdout
+        kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    except Exception:  # noqa: BLE001 - an unprobed source is taken as HD video
+        kv = {}
+    matrix = kv.get("color_space") if kv.get("color_space") in (
+        "bt709", "bt470bg", "smpte170m", "bt2020nc", "fcc", "smpte240m") else "bt709"
+    rng = "pc" if kv.get("color_range") in ("pc", "jpeg") else "tv"
+    return matrix, rng
+
+
+def _exact_encode_args(matrix, rng):
+    """The encoder's colour conversion and tags for a bgr24 pipe of a source coded in (matrix, range)."""
+    sws_matrix = {"bt470bg": "bt601", "smpte170m": "bt601", "bt2020nc": "bt2020"}.get(matrix, matrix)
+    tag = {"bt470bg": "bt470bg", "smpte170m": "smpte170m"}.get(matrix, matrix)
+    prim = {"bt470bg": "bt470bg", "smpte170m": "smpte170m", "bt2020nc": "bt2020"}.get(matrix, "bt709")
+    return ["-vf", f"scale=out_color_matrix={sws_matrix}:out_range={rng}:flags=bicubic+{SWS_EXACT}",
+            "-colorspace", tag, "-color_primaries", prim, "-color_range", rng]
+
 def _odd(n, lo=3):
     n = int(round(n))
     if n < lo:
@@ -797,7 +829,7 @@ def clean_video(src, regions, out_full, out_proxy=None, *, progress_cb=None,
 
     dec = subprocess.Popen(http_inputs.resilient(
         ["ffmpeg", "-v", "error", "-i", src,
-         "-vf", f"scale={W}:{H},fps={fps:.5f}",
+         "-vf", f"scale={W}:{H}:flags=bicubic+{SWS_EXACT},fps={fps:.5f}",
          "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]),
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         # Capped, not proportional: `frame_bytes * 4` is 44 MB of Python-side
@@ -818,7 +850,7 @@ def clean_video(src, regions, out_full, out_proxy=None, *, progress_cb=None,
                "-map", "0:v:0", "-map", "1:a?",
                "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
                "-threads", str(config.CLEAN_X264_THREADS),
-               "-x264-params", x264p,
+               "-x264-params", x264p, *_exact_encode_args(*_colour_of(src)),
                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
                "-movflags", "+faststart", out_full]
     enc = subprocess.Popen(http_inputs.resilient(enc_cmd),
@@ -970,7 +1002,7 @@ def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
     dec = subprocess.Popen(http_inputs.resilient(
         ["ffmpeg", "-v", "error", "-ss", f"{ps:.6f}", "-i", src,
          "-t", f"{pe - ps:.6f}",
-         "-vf", f"scale={W}:{H},fps={fps:.5f}",
+         "-vf", f"scale={W}:{H}:flags=bicubic+{SWS_EXACT},fps={fps:.5f}",
          "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]),
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         bufsize=min(frame_bytes * 4, 8 << 20))
@@ -981,7 +1013,7 @@ def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
          "-r", f"{fps:.5f}", "-i", "pipe:0",
          "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
          "-threads", str(config.CLEAN_X264_THREADS),
-         "-x264-params", x264p, "-pix_fmt", "yuv420p",
+         "-x264-params", x264p, *_exact_encode_args(*_colour_of(src)), "-pix_fmt", "yuv420p",
          "-movflags", "+faststart", out_path],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE)
