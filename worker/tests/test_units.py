@@ -5029,6 +5029,8 @@ check("a private address is rejected even when allowlisted",
 # player clients is the best we can do without operator cookies, so the
 # control flow around it is pinned here.
 _real_extract = url_media._extract
+_real_pause = url_media.config.FETCH_WALL_PAUSE_S
+url_media.config.FETCH_WALL_PAUSE_S = 0      # the second walk has its own tests
 try:
     _tried = []
 
@@ -5103,6 +5105,7 @@ try:
           _p == "/tmp/dl.mp4"
           and _tried == _expected[:2])
 finally:
+    url_media.config.FETCH_WALL_PAUSE_S = _real_pause
     url_media._extract = _real_extract
 
 # URLs as models actually pass them.

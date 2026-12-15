@@ -384,8 +384,8 @@ def _extract(url, workdir, prefer=None, client_override=None,
 
     impersonate: browser impersonation for the generic extractor (curl-cffi,
     pinned in requirements.txt). Off by default, as in yt-dlp itself: some
-    sites break under it (yt-dlp issue 11335). Only the retry for a
-    Cloudflare challenge turns it on (_extract_with_fallback)."""
+    sites break under it (yt-dlp issue 11335). Only the retry after a site
+    refused yt-dlp's own client turns it on (_extract_with_fallback)."""
     max_bytes = _limit("max_bytes", config.FETCH_MAX_BYTES)
     timeout_s = _limit("timeout_s", config.FETCH_TIMEOUT_S)
     # Choose the project delivery height for video inserts and the configured
@@ -428,7 +428,10 @@ def _extract(url, workdir, prefer=None, client_override=None,
     if client_override:
         cmd += ["--extractor-args", f"youtube:player_client={client_override}"]
     if impersonate:
-        cmd += ["--extractor-args", "generic:impersonate"]
+        # Both: the first covers the page, the second every other request, the
+        # media file included (Euronews answers 406 on that too, 13 Dec).
+        cmd += ["--extractor-args", "generic:impersonate",
+                "--impersonate", "chrome"]
     # Operator cookies, resolved and normalized by ytaccess (five delivery
     # doors, one normalizer) — always a WRITABLE per-run copy that dies
     # with the workdir, never a mounted or shared file.
@@ -668,47 +671,54 @@ def _extract_with_fallback(url, workdir, prefer=None):
             refusal = _drive_refusal(url, str(err))
             if refusal:
                 raise FetchMediaError(refusal)
-            if not _cloudflare_challenged(str(err)):
-                raise
-        # 30 Oct, ticket 10: a customer's link died on "[generic] Got HTTP
-        # Error 403 caused by Cloudflare anti-bot challenge; try again with
-        # --extractor-args generic:impersonate". curl-cffi was installed for
-        # exactly this, but nothing ever asked for it. One retry, only on
-        # that signature, so every other site keeps its proven call.
-        _clear_partials(workdir)
-        return _extract(url, workdir, prefer=prefer, impersonate=True)
+            first = err
+        # 30 Oct, ticket 10: a customer's link died on Cloudflare's challenge
+        # although curl-cffi ships for exactly this. 13 Dec, same ticket: the
+        # Guardian (403) and Euronews (406) refuse yt-dlp's own client with no
+        # challenge page, and open for a browser's. One retry as a browser,
+        # only on such a refusal; every other site keeps its proven call.
+        if _refused_client(str(first)) and not drive_file_id(url):
+            _clear_partials(workdir)
+            try:
+                return _extract(url, workdir, prefer=prefer, impersonate=True)
+            except FetchMediaError as err:
+                first = err
+        # A news page often plays its film through a YouTube player yt-dlp's
+        # generic extractor does not know (the Guardian's "youtube-atom").
+        if _no_player_found(str(first)):
+            embedded = page_youtube_video(url)
+            if embedded:
+                _clear_partials(workdir)
+                print("[fetch_url] the page plays a YouTube video; fetching "
+                      "that", flush=True)
+                return _extract_with_fallback(embedded, workdir,
+                                              prefer=prefer)
+        raise first
 
     # Routes: the primary egress (YTDLP_PROXY, or direct), then each
     # config.YTDLP_PROXY_FALLBACK proxy, each with the whole client ladder
-    # and its own retry budget. A fallback is tried only after a route
-    # ended walled; with no fallback configured this is the single
-    # original loop, call for call.
-    last_wall = None
+    # and its own retry budget. A fallback is tried only after a route ended
+    # walled or down, and a route that is itself down says nothing about the
+    # video, so its error never replaces what YouTube answered.
+    wall = down = None
     for route in (None,) + tuple(config.YTDLP_PROXY_FALLBACK):
-        deadline = time.monotonic() + config.FETCH_RETRY_BUDGET_S
-        walled = None
-        via = {} if route is None else {"proxy": route}
-        for attempt in ytaccess.extraction_strategies():
-            if time.monotonic() >= deadline:
-                break
-            _clear_partials(workdir)
-            try:
-                return _extract(url, workdir, prefer=prefer,
-                                client_override=attempt.get("client"),
-                                use_cookies=attempt.get("cookies", False),
-                                format_mode=attempt.get("format", "adaptive"),
-                                **via)
-            except FetchMediaError as retry_err:
-                # A DIFFERENT failure means this client got past the wall and
-                # hit something real (private, region-locked, removed). That
-                # is the useful error — stop cycling and report it.
-                if not ytaccess.access_blocked(str(retry_err)):
-                    raise
-                walled = retry_err
-        if walled is None:
-            break
-        last_wall = walled
-    if last_wall is not None:
+        got, walled, broken = _walk_route(url, workdir, prefer, route)
+        if got:
+            return got
+        wall, down = walled or wall, broken or down
+        if walled is None and broken is None:
+            break                        # the retry budget ran out unasked
+    if wall is not None and config.FETCH_WALL_PAUSE_S > 0:
+        # 15 Dec 2026, ticket 10: after five downloads in a row YouTube walled
+        # the sixth, and the same link opened again later. The wall lifts by
+        # itself, so the link gets one more walk before it is given up.
+        print("[fetch_url] YouTube walled every route; one more walk after "
+              f"{config.FETCH_WALL_PAUSE_S:.0f}s", flush=True)
+        time.sleep(config.FETCH_WALL_PAUSE_S)
+        got, _walled, _broken = _walk_route(url, workdir, prefer, None)
+        if got:
+            return got
+    if wall is not None:
         _clear_partials(workdir)
         # The wall is PER-UPLOAD, not per-song: Aug 9, the same box that
         # fetched an official upload fine was challenged on two small
@@ -723,11 +733,130 @@ def _extract_with_fallback(url, workdir, prefer=None):
             "datacenter IP, not a problem with the link. If this link came "
             "from find_song, fetch the NEXT candidate now (different "
             "uploads are challenged at different rates; official/popular "
-            "ones usually pass). Only after the candidates are exhausted, "
+            "ones usually pass). The check usually lifts by itself, so the "
+            "same link is worth one more fetch_url later in this edit. Only "
+            "after the candidates are exhausted, "
             "tell the user: the link plays fine in a browser, so they can "
             "download the file and attach it with the paperclip in chat "
             "(mp3/wav/m4a for audio, mp4/mov for video).")
+    if down is not None:
+        raise down
     raise FetchMediaError("YouTube extraction ran out of retry budget")
+
+
+def _walk_route(url, workdir, prefer, route):
+    """One route's whole client ladder: (result, wall, route failure).
+
+    Exactly one of the three is set, or none when the budget ran out first.
+    A failure about the video itself (private, removed, region-locked) is the
+    useful answer, so it is raised and ends the fetch."""
+    deadline = time.monotonic() + config.FETCH_RETRY_BUDGET_S
+    walled, aged = None, False
+    via = {} if route is None else {"proxy": route}
+    for attempt in ytaccess.extraction_strategies():
+        if time.monotonic() >= deadline:
+            break
+        _clear_partials(workdir)
+        try:
+            return _extract(url, workdir, prefer=prefer,
+                            client_override=attempt.get("client"),
+                            use_cookies=attempt.get("cookies", False),
+                            format_mode=attempt.get("format", "adaptive"),
+                            **via), None, None
+        except FetchMediaError as err:
+            said = str(err)
+            if ytaccess.route_down(said):
+                print("[fetch_url] a YouTube route is down "
+                      f"({'primary' if route is None else 'fallback'}): "
+                      f"{said[:200]}", flush=True)
+                return None, None, err
+            if not ytaccess.access_blocked(said):
+                raise
+            aged = aged or ytaccess.age_restricted(said)
+            walled = err
+    if aged:
+        # The rest of the ladder still ran: its cookie rungs can open such a
+        # video when an account session is configured. Another egress cannot.
+        _clear_partials(workdir)
+        raise FetchMediaError(YOUTUBE_AGE)
+    return None, walled, None
+
+
+# An age-restricted YouTube video. It crosses the executor boundary as plain
+# text like the Drive sentences; agent_tools recognises it by these words.
+YOUTUBE_AGE = ("YouTube shows that video only to signed-in adults (it is "
+               "age-restricted), so it cannot be downloaded from its link")
+_CLIENT_REFUSED = re.compile(r"HTTP Error (403|406|429)\b")
+
+
+def _refused_client(text):
+    """Did the site refuse yt-dlp's client (and not the link)?"""
+    return (_cloudflare_challenged(text)
+            or bool(_CLIENT_REFUSED.search(text or "")))
+
+
+def _no_player_found(text):
+    """yt-dlp opened the page and recognised no video on it."""
+    return "unsupported url" in (text or "").lower()
+
+
+class _PageYouTube(_html_parser.HTMLParser):
+    """The first YouTube player element of a page, by its video id."""
+
+    _ID_ATTRS = ("data-video-id", "data-youtube-id", "data-videoid",
+                 "data-youtube-video-id", "videoid")
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.video_id = None
+
+    def handle_starttag(self, tag, attrs):
+        if self.video_id:
+            return
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if "youtube" not in " ".join([tag, *a.keys(), *a.values()]).lower():
+            return
+        for name in self._ID_ATTRS:
+            if re.fullmatch(r"[\w-]{11}", a.get(name, "")):
+                self.video_id = a[name]
+                return
+
+
+def _browser_page(url, timeout_s=20):
+    """A web page's HTML as a browser gets it, or "". Bounded, and only
+    through the egress guard, like every extractor request."""
+    try:
+        from curl_cffi import requests as browser
+        guard = egress_guard.url()
+        raw = b""
+        with browser.Session(impersonate="chrome") as session:
+            page = session.get(url, proxies={"http": guard, "https": guard},
+                               timeout=timeout_s, stream=True)
+            try:
+                if page.status_code != 200:
+                    return ""
+                for chunk in page.iter_content():
+                    raw += chunk
+                    if len(raw) >= PAGE_MAX_BYTES:
+                        break
+            finally:
+                page.close()
+        return raw.decode("utf-8", errors="replace")
+    except Exception as exc:  # noqa: BLE001 the page's own failure stands
+        print(f"[fetch_url] page read failed: {_safe_detail(str(exc))[:160]}",
+              flush=True)
+        return ""
+
+
+def page_youtube_video(url):
+    """The YouTube link a web page's own player plays, or None."""
+    parser = _PageYouTube()
+    try:
+        parser.feed(_browser_page(url))
+    except Exception:  # noqa: BLE001 malformed markup: keep what parsed
+        pass
+    return (f"https://www.youtube.com/watch?v={parser.video_id}"
+            if parser.video_id else None)
 
 
 def _download_direct(url, workdir):

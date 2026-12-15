@@ -98,6 +98,24 @@ def sabr_only(detail):
             or "requested format is not available" in d)
 
 
+def age_restricted(detail):
+    """YouTube serves this video only to a signed-in adult. It is a property
+    of the VIDEO: no player client and no other egress changes it, and only
+    an account session does (measured 15 Dec 2026, ticket 10: the same answer
+    from 12 clients). yt-dlp words it "Sign in to confirm your age ... Use
+    --cookies", which bot_walled also matches, so ask this one first."""
+    return "confirm your age" in (detail or "").lower()
+
+
+def route_down(detail):
+    """The proxy itself refused or could not be reached: nothing was learned
+    about the video. (15 Dec 2026: the spent fallback's "Tunnel connection
+    failed: 402 Payment Required" was reported as the link's own failure.)"""
+    d = (detail or "").lower()
+    return ("unable to connect to proxy" in d or "proxyerror" in d
+            or "tunnel connection failed" in d)
+
+
 def stale_cookies(detail):
     """yt-dlp's warning for a jar Google has rotated out from under us.
     This is a PAYLOAD failure, not a plumbing one — the answer is a fresh

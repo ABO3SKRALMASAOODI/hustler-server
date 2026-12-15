@@ -950,6 +950,10 @@ YTDLP_FALLBACK_CLIENTS = [
 # Ceiling on the whole bot-wall retry chain, so a pathological case cannot
 # stack full download timeouts and eat the agent turn.
 FETCH_RETRY_BUDGET_S = float(os.getenv("FETCH_RETRY_BUDGET_S", "75"))
+# YouTube walls the proxy's address for a short while after a burst of
+# downloads. When every route ended on that wall, wait this long and walk the
+# primary route once more before giving the link up. 0 = no second walk.
+FETCH_WALL_PAUSE_S = float(os.getenv("FETCH_WALL_PAUSE_S", "20"))
 FETCH_MAX_DURATION_S = float(os.getenv("FETCH_MAX_DURATION_S", "3600"))
 # A link pasted as the project's MAIN video (url_media.main_video_limits;
 # indexer._import_link_source). It downloads into the batch lane's scratch

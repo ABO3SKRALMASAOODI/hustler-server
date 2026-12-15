@@ -22608,6 +22608,15 @@ def fetch_url(ctx, url, as_kind=None):
                     "Do not call fetch_url on this link again until they say "
                     "it is done. Continue the current edit NOW with any "
                     "already-attached music or clips.")
+        # An age-restricted YouTube video: no repeat can open it, another
+        # upload of the same footage can.
+        if url_media.YOUTUBE_AGE in str(e):
+            return (f"PREREQUISITE: nothing was added, {e}. Fetch another "
+                    "upload of the same footage now if you can find one. "
+                    "Otherwise tell the user that plainly: if they have the "
+                    "file, they can upload it with the paperclip. Do not "
+                    "call fetch_url on this link again. Continue the current "
+                    "edit NOW with any already-attached music or clips.")
         # A bot-walled candidate is the one failure that is NOT final: the
         # wall is per-upload, so the error itself instructs the model to
         # try the next find_song link. Bolting the generic "tell the user /

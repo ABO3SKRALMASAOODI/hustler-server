@@ -32,6 +32,7 @@ def _strategies():
 def calls(monkeypatch):
     seen = []
     monkeypatch.setattr(url_media, "_clear_partials", lambda workdir: None)
+    monkeypatch.setattr(config, "FETCH_WALL_PAUSE_S", 0)
     return seen
 
 
