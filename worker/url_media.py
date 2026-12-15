@@ -441,8 +441,11 @@ def _resume(cmd, workdir, deadline, stated_s, code, out, err, patient):
         left = deadline - time.monotonic()
         if left <= 1:
             break
-        code, out, err = _run_ytdlp(_resume_cmd(cmd, meta, pieces), left,
-                                    stated_s)
+        try:
+            code, out, err = _run_ytdlp(_resume_cmd(cmd, meta, pieces), left,
+                                        stated_s)
+        except FetchMediaError:
+            break           # out of time: _whole_file judges what is here
         got = _fetched_bytes(workdir)
         if code and got <= have:
             if dry >= len(waits) or (

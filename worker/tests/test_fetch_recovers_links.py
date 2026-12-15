@@ -272,3 +272,18 @@ def test_a_file_is_finished_in_pieces(capped_site, no_guard, tmp_path):
     assert url_media._fetched_bytes(str(tmp_path)) > had
     first, last = srv.asked[asked].split("=")[1].split("-")
     assert int(first) == had and int(last) - had < 1 << 20
+
+
+def test_a_resume_that_runs_out_of_time_does_not_end_the_fetch(
+        monkeypatch, tmp_path):
+    (tmp_path / "dl.mp4").write_bytes(b"part")
+    (tmp_path / "dl.info.json").write_text("{}")
+
+    def slow(*a):
+        raise url_media.FetchMediaError("that link took longer than 180s")
+    monkeypatch.setattr(url_media, "_run_ytdlp", slow)
+    cmd = ["yt", "--no-continue", "--retries", "2", "--", "u"]
+    code, _, _ = url_media._resume(cmd, str(tmp_path),
+                                   url_media.time.monotonic() + 60, 180,
+                                   1, "", "cut", True)
+    assert code == 1 and (tmp_path / "dl.mp4").exists()
