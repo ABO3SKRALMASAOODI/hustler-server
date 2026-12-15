@@ -71,6 +71,13 @@ MAX_PHOTO_BYTES = int(os.getenv("STOCK_MAX_PHOTO_BYTES", str(15 * 1024 * 1024)))
 # the tool result becomes a wall of near-identical clips that costs tokens and
 # buys no better a choice.
 MAX_RESULTS = 8
+# The most one search returns when the caller asks for more (15 Dec, p6721 #1619: a request for 20 was
+# clamped to 8 and the reply never said so). Pexels pages hold 80 and Pixabay 200, so a library is never the
+# limit; past this a result list stops being something anyone reads.
+MAX_ASKED = int(os.getenv("STOCK_MAX_ASKED", "30"))
+# What a search could not find, by query (folded), for the tool's reply: a subject no checked picture showed,
+# a kind the named route had none of.
+LAST_NOTES = {}
 
 KIND_VIDEO = "video"
 KIND_PHOTO = "photo"
@@ -374,7 +381,8 @@ def search(query, kind=KIND_VIDEO, orientation=None, count=MAX_RESULTS):
     query = (query or "").strip()
     if not query:
         raise StockError("a search query is required")
-    count = max(1, min(int(count or MAX_RESULTS), MAX_RESULTS))
+    count = max(1, min(int(count or MAX_RESULTS), MAX_ASKED))
+    LAST_NOTES.pop(query.casefold(), None)
     if kind not in (KIND_VIDEO, KIND_PHOTO):
         raise StockError(f"unknown stock kind '{kind}'")
     if kind == KIND_VIDEO and not video_available():
@@ -411,7 +419,7 @@ def search(query, kind=KIND_VIDEO, orientation=None, count=MAX_RESULTS):
         try:
             return _named_hits(subjects, kind, count,
                                [h for name, _fn in lanes
-                                for h in got.get(name) or []])
+                                for h in got.get(name) or []], query=query)
         except NamedNotFound as e:
             made = _designed_for(query, orientation)
             if not made:
@@ -466,15 +474,24 @@ def _named_subjects(query):
         return []
 
 
-def _named_hits(subjects, kind, count, also):
-    """Checked pictures of every named subject, best first; NamedNotFound
-    with the honest sentence when none passed."""
+def _named_hits(subjects, kind, count, also, query=""):
+    """Checked pictures of every named subject, best first, of the kind asked; NamedNotFound
+    with the honest sentence when none passed. What one subject or the asked kind lacked while
+    others were found is kept in LAST_NOTES for the reply (15 Dec, p6798 #3139: kind='video'
+    returned photos, and a subject nobody found went unsaid)."""
     import broll_source
     out, says, unanswered = [], [], False
+    other_kind = 0
     for sub in subjects[:2]:
         kept, rep = broll_source.find_named(sub, kind, count, also=also)
         LAST_NAMED[sub["name"].casefold()] = rep
-        out.extend(kept)
+        same = [h for h in kept if (h.get("kind") or kind) == kind]
+        other_kind += len(kept) - len(same)
+        if kept and not same:
+            says.append(f"No checked {kind} of {sub['name']} was found; {len(kept)} checked "
+                        f"{'photo' if kind == KIND_VIDEO else 'video'}(s) of it exist "
+                        f"(search again with kind='{'photo' if kind == KIND_VIDEO else 'video'}').")
+        out.extend(same)
         if rep.get("say"):
             says.append(rep["say"])
         # a check that did not answer, or no candidate while a library
@@ -485,6 +502,8 @@ def _named_hits(subjects, kind, count, also):
     if not out:
         raise NamedNotFound(" ".join(says) or "no checked picture was found",
                             retryable=unanswered)
+    if says and query:
+        LAST_NOTES[query.casefold()] = " ".join(says)
     seen, uniq = set(), []
     for h in out:
         if h["id"] not in seen:

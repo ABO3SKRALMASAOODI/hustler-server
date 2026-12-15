@@ -10,18 +10,23 @@ LIBRARY_TITLE_BASIS = ("the library's own title for it (its creator's words); no
                        'its picture')
 
 
-def describe_missing(ctx, hits):
+def describe_missing(ctx, hits, query=None):
     """(hits, how many stay undescribed). Every real candidate is returned (#1278): one whose
     picture no model could describe keeps the library's own metadata, is marked
-    ``undescribed`` and ``unverified``, and never gets an invented description."""
+    ``undescribed`` and ``unverified``, and never gets an invented description.
+
+    With ``query`` (15 Dec, p6798 #1595: a mosquito search returned skin clips and never said no
+    mosquito was found) the same one look covers every candidate and also answers whether its frame
+    visibly shows what was searched for: ``shows_query`` True/False, absent when not looked at."""
     import llm
     import net_fetch
     missing = [h for h in hits if not str(h.get('description') or '').strip()]
-    if not missing:
+    look = list(hits) if query else missing
+    if not look:
         return hits, 0
     with tempfile.TemporaryDirectory(prefix='search_evidence_', dir=ctx.workdir) as work:
         paths, ids = [], []
-        for h in missing:
+        for h in look:
             if not h.get('_thumb'):
                 continue
             path = os.path.join(work, f'{len(paths)}.jpg')
@@ -37,9 +42,13 @@ def describe_missing(ctx, hits):
                       'A thumbnail proves one frame, not the whole clip. Return a JSON array of '
                       '{"id": exact id, "description": concise factual description}; use null '
                       'if unreadable.')
+            if query:
+                rubric += (' After describing, add to each object "shows": true when the frame visibly '
+                           'shows what was searched for, false when it shows something else. Searched for: '
+                           + json.dumps(str(query)[:200], ensure_ascii=False) + '.')
             prompt = 'Images in order: ' + json.dumps(ids)
             try:
-                reply = llm.ask_vision(prompt, paths, max_tokens=2000, system=rubric,
+                reply = llm.ask_vision(prompt, paths, max_tokens=2000 + 40 * len(paths), system=rubric,
                                        purpose='search_descriptions',
                                        image_names=ids, reasoning_effort='low')
                 rows = llm.extract_json_array(reply or '') or []
@@ -55,6 +64,11 @@ def describe_missing(ctx, hits):
                       f'({str(llm.last_error() or "empty reply")[:200]}); asking the turn lane',
                       flush=True)
                 rows = _second_look(rubric + " " + prompt, paths, ids)
+            shows = {r.get('id'): r.get('shows') for r in rows
+                     if isinstance(r, dict) and isinstance(r.get('shows'), bool)}
+            for h in look:
+                if h['id'] in shows:
+                    h['shows_query'] = shows[h['id']]
             descriptions = {r.get('id'): r.get('description') for r in rows
                             if isinstance(r, dict) and isinstance(r.get('description'), str)}
             for h in missing:

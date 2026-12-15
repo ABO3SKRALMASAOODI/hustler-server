@@ -22866,6 +22866,35 @@ def _project_frame(ctx):
     return "landscape", 1920, 1080
 
 
+def _stock_found_note(q, kind, count, hits):
+    """What the search could not find, said plainly (15 Dec, p6798/p6721: #1595 skin clips for a
+    mosquito search with no word that none showed one, #1619 20 asked and 8 returned in silence,
+    #3139 a subject lost when a place was named)."""
+    lines = []
+    try:
+        asked = int(count or 0)
+    except (TypeError, ValueError):
+        asked = 0
+    if asked > len(hits):
+        lines.append(f"{len(hits)} found of the {asked} asked for"
+                     + (f" (one search returns at most {stock.MAX_ASKED})" if asked > stock.MAX_ASKED
+                        else ": the libraries had no more for these words") + ".")
+    said = stock.LAST_NOTES.pop(q.casefold(), None)
+    if said:
+        lines.append(said)
+    seen = [h for h in hits if isinstance(h.get("shows_query"), bool)]
+    miss = [h for h in seen if not h["shows_query"]]
+    if seen and len(miss) == len(seen):
+        lines.append(f"NOT FOUND: none of these {len(seen)} visibly shows \"{q}\"; they show "
+                     + "; ".join(str(h.get("description") or "?")[:60] for h in miss[:4])
+                     + ". Tell the user plainly that no stock {kind} of it was found, and offer a "
+                       "different phrase, their own footage or a generated picture.".replace("{kind}", kind))
+    elif miss:
+        lines.append(f"{len(miss)} of these {len(hits)} do not visibly show \"{q}\" ("
+                     + ", ".join(str(h["id"]) for h in miss[:8]) + ").")
+    return ("\n\n" + "\n".join(lines)) if lines else ""
+
+
 def search_stock(ctx, query, kind="video", orientation=None, count=6):
     """Search the stock libraries. Returns candidates only — nothing is
     downloaded and nothing enters the edit until add_stock_media is called."""
@@ -22914,7 +22943,7 @@ def search_stock(ctx, query, kind="video", orientation=None, count=6):
     # Every real candidate comes back (#1278): one whose picture no model
     # could describe keeps only the library's own metadata, marked
     # undescribed and unverified; nothing is invented and nothing is dropped.
-    hits, undescribed = mcp_search.describe_missing(ctx, hits)
+    hits, undescribed = mcp_search.describe_missing(ctx, hits, query=q)
 
     if not hits:
         return (f"No stock {kind}s matched \"{q}\" ({orientation}). Try a "
@@ -22944,7 +22973,7 @@ def search_stock(ctx, query, kind="video", orientation=None, count=6):
         eye += ("\nFallback visual review of those candidate pixels: "
                 + str(ctx._last_candidate_review_text)[:1200])
     unverified = sum(1 for h in hits if h.get("unverified"))
-    honest = ""
+    honest = _stock_found_note(q, kind, count, hits)
     if unverified:
         honest = (
             f"\n\nNOTE: {unverified} of these {len(hits)} candidate(s) are "
