@@ -14,7 +14,35 @@ import sys
 CLASSES = {'same_upload': 0, 'trim_only': 1, 'light_touch': 2, 'edited': 3}
 
 
+# A film whose picture is this share or more from outside the upload (B-roll, cards, stills) holds pictures the
+# upload does not; one under REUSED_ONLY is the upload's own frames re-cut.
+OUTSIDE_PCT, REUSED_ONLY = 2.0, 0.5
+
+
 def prefer_floor(candidate, floor):
+    return prefer_floor_why(candidate, floor)[0]
+
+
+def prefer_floor_why(candidate, floor):
+    """(does the before-style floor win, why), measured. 15 Dec (p6842 #2116): a Director film that re-cut the
+    upload's own frames 25 times (0% of its picture from outside) beat a chain film with B-roll and cards (3.3%
+    from outside, 17% overlay) because each re-crop counted as a new picture, and the record never said why."""
+    def outside(m):
+        return float(m.get('unmatched_pct') or 0)
+    def sounds(m):
+        return len((m.get('taste') or {}).get('sound_times') or [])
+    if (floor.get('class') not in {'same_upload', 'trim_only'} and outside(floor) >= OUTSIDE_PCT
+            and outside(candidate) < REUSED_ONLY and float(candidate.get('shots_added') or 0) == 0
+            and sounds(floor) + 1 >= sounds(candidate)):
+        return True, (f"the before-style film shows pictures from outside the upload ({outside(floor):.1f}% of its "
+                      f"picture) and the Director film only re-cuts the upload's own frames "
+                      f"({outside(candidate):.1f}%)")
+    won = _prefer_floor_rates(candidate, floor)
+    return won, ("the before-style film is ahead on the measured departments" if won else
+                 "the Director film is not thinner than the before-style film on any measured department")
+
+
+def _prefer_floor_rates(candidate, floor):
     """A department floor: an extra crop or silent SFX item earns nothing."""
     if floor.get('class') in {'same_upload', 'trim_only'}:
         return False  # A raw/trim-only comparison is never a publishable first film.
@@ -151,6 +179,7 @@ def choose(ctx, worker_db, started, start_edl, steps, applied, picked, render, b
         rec['candidate'] = candidate
         if not needs_floor(candidate):
             rec['decision'] = 'candidate'
+            rec['why'] = 'the Director film adds pictures of its own: no comparison needed'
             return saved
         # Allow the chain its ordinary generation budget. Never silently
         # skip it because the Director consumed the old chain's time limit.
@@ -167,7 +196,8 @@ def choose(ctx, worker_db, started, start_edl, steps, applied, picked, render, b
             ctx.first_film_comparison = False
         baseline = measure(ctx, worker_db, 'before_style')
         rec['before_style'] = baseline
-        if prefer_floor(candidate, baseline):
+        floor_wins, rec['why'] = prefer_floor_why(candidate, baseline)
+        if floor_wins:
             import db
             preview = getattr(ctx, 'last_preview', None) or {}
             if not worker_db.run(db.publish_first_film_comparison, ctx.project_id,
