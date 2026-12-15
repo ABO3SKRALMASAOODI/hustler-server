@@ -40,8 +40,16 @@ MEASURE_TIMEOUT_S = 300
 # When the limiter passes cannot pull the encode under the ceiling (p6602,
 # job 142735, 5 Dec 2026: three passes all stayed at -0.9 dBTP and the
 # preview failed twice), a plain gain trim by the measured excess lowers the
-# true peak with it: the codec's overshoot scales with the level it rides on.
+# true peak with it. Ticket #3183 (15 Dec 2026): not with FFmpeg's default AAC
+# coder (twoloop). On p6602's sound a -0.8 dB trim measured -1.5 dBTP lossless
+# and +3.7 dBTP once encoded, at 128k to 256k and with PNS/TNS/IS/MS off alike;
+# the "fast" coder kept it at -1.6. So the trim encodes with "fast", and a pass
+# that is not enough is followed by a deeper one from the same file, where the
+# old loop repeated the same gain three times.
 TRIM_PASSES = 3
+TRIM_CODER = "fast"
+# Each pass moves by the measured excess, at least this much.
+TRIM_MIN_STEP_DB = 0.25
 
 _TP_RE = re.compile(r"True peak:\s*\n\s*Peak:\s*(-?[0-9.]+|-inf)\s*dBFS")
 
@@ -103,7 +111,7 @@ def _trim(src, dst, gain_db, bitrate, timeout):
            "-c:v", "copy", "-af",
            f"volume={float(gain_db):.3f}dB,"
            "aformat=sample_fmts=fltp:channel_layouts=stereo",
-           "-c:a", "aac", "-b:a", bitrate,
+           "-c:a", "aac", "-aac_coder", TRIM_CODER, "-b:a", bitrate,
            "-movflags", "+faststart", dst]
     subprocess.run(cmd, capture_output=True, timeout=timeout, check=True)
 
@@ -174,38 +182,42 @@ def guard(path, bitrate="192k", workdir=None, ceiling=CEILING_DBTP,
     if best_tp > ceiling and math.isfinite(best_tp):
         # The limiter could not absorb the codec's overshoot: trim the
         # level by the measured excess, from the best file so far.
-        trim_total = 0.0
+        trim_base, trim_tp, trimmed_tp, gain = (best_path, best_tp, best_tp,
+                                                0.0)
+        base_limit = (report["limit_dbfs"] if report["limit_dbfs"] is not None
+                      else RENDER_LIMIT_DBFS)
         try:
             for k in range(1, TRIM_PASSES + 1):
-                gain = min(-0.1, float(target) - best_tp)
-                src = best_path or path
+                # An encode that came back louder than its source says
+                # nothing about the level: step by the source's excess then.
+                over = min(trimmed_tp, trim_tp) - float(target)
+                gain -= max(TRIM_MIN_STEP_DB, over)
                 out = os.path.join(workdir, f"tp_guard_trim_{k}.mp4")
-                _trim(src, out, gain, bitrate, timeout)
+                _trim(trim_base or path, out, gain, bitrate, timeout)
                 dur = _duration(out)
                 if base_dur and dur and abs(dur - base_dur) > 0.1:
                     os.remove(out)
                     break
-                tp = read_peak(out)
-                if tp is None:
+                trimmed_tp = read_peak(out)
+                if trimmed_tp is None:
                     os.remove(out)
                     break
                 report["passes"] += 1
-                if tp < best_tp:
-                    if best_path:
+                if trimmed_tp < best_tp:
+                    if best_path and best_path != trim_base:
                         os.remove(best_path)
-                    best_path, best_tp = out, tp
-                    trim_total += gain
-                    report["trim_db"] = round(trim_total, 2)
+                    best_path, best_tp = out, trimmed_tp
+                    report["trim_db"] = round(gain, 2)
                     # The level the next master pass must stay under.
-                    report["limit_dbfs"] = round(
-                        (report["limit_dbfs"] if report["limit_dbfs"]
-                         is not None else RENDER_LIMIT_DBFS) + gain, 2)
+                    report["limit_dbfs"] = round(base_limit + gain, 2)
                 else:
                     os.remove(out)
                 if best_tp <= ceiling:
                     break
         except Exception as exc:  # noqa: BLE001 — never fail the render
             report["error"] = str(exc)[:160]
+        if trim_base and trim_base != best_path:
+            os.remove(trim_base)
     if best_path:
         shutil.move(best_path, path)
         report["tp"] = _round(best_tp)

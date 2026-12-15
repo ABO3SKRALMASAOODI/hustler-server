@@ -49,6 +49,8 @@ CREATE TABLE client_events(id serial PRIMARY KEY,
   user_id int REFERENCES users(id) ON DELETE CASCADE,
   project_id int REFERENCES projects(id) ON DELETE CASCADE,
   kind text, asset_id int, detail jsonb, created_at timestamptz DEFAULT NOW());
+CREATE TABLE video_jobs(id serial PRIMARY KEY, project_id int, type text,
+  state text, payload jsonb);
 INSERT INTO users (id, email) VALUES (2651, 'free@example.com');
 INSERT INTO projects VALUES (5254, 2651, 5359, 'Untitled project');
 """
@@ -158,4 +160,54 @@ def test_a_forensics_row_never_blocks_its_caller(db_url):
         assert seconds < base + v.CLIENT_EVENT_LOCK_TIMEOUT_MS / 1000 + 2
     finally:
         conn.rollback()
+        conn.close()
+
+
+def _dead_link(cur, state):
+    """An original whose pasted link has not come in, and its index job."""
+    cur.execute("""INSERT INTO assets (project_id, kind, storage_key, meta)
+                   VALUES (5254, 'original', 'originals/5254/dead.mp4',
+                           '{"link_src": "https://youtu.be/dead",
+                             "upload_state": "pending"}') RETURNING id""")
+    asset = cur.fetchone()["id"]
+    cur.execute("""INSERT INTO video_jobs (project_id, type, state, payload)
+                   VALUES (5254, 'index', %s,
+                           jsonb_build_object('asset_id', %s))""",
+                (state, asset))
+    return asset
+
+
+@pytest.mark.parametrize("state,bytes_,taken", [
+    ("failed", None, True),       # the link never came in: the next one does
+    ("running", None, False),     # still importing: one import at a time
+    ("queued", None, False),
+    ("failed", 2048, False),      # it came in and its analysis failed
+])
+def test_a_link_after_a_failed_link_is_its_own_import(db_url, monkeypatch,
+                                                       state, bytes_, taken):
+    """Ticket #3101: the failure note says "Paste a different link", and the
+    next link was ignored because the dead one still counted as the video."""
+    monkeypatch.setattr(v, "_upload_wall", lambda *a, **k: None)
+    jobs = []
+    monkeypatch.setattr(v, "_enqueue", lambda c, p, u, t, payload:
+                        jobs.append((t, payload)) or 555)
+    conn = psycopg2.connect(db_url, cursor_factory=RealDictCursor)
+    try:
+        cur = conn.cursor()
+        dead = _dead_link(cur, state)
+        cur.execute("UPDATE assets SET bytes = %s WHERE id = %s",
+                    (bytes_, dead))
+        url = "https://youtu.be/good"
+        out = v._register_link_original(cur, {"chat_session_id": 5359}, 5254,
+                                        2651, url, url)
+        if not taken:
+            assert out is None and jobs == []
+            return
+        assert out["asset_id"] != dead
+        assert jobs == [("index", {"asset_id": out["asset_id"]})]
+        cur.execute("""SELECT id, meta->>'link_src' AS src FROM assets
+                       WHERE project_id = 5254 AND kind = 'original'
+                       ORDER BY id DESC LIMIT 1""")
+        assert dict(cur.fetchone()) == {"id": out["asset_id"], "src": url}
+    finally:
         conn.close()

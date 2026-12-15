@@ -369,6 +369,12 @@ def _register_link_original(cur, project, project_id, user_id, url, text):
     the index (and with it the fetch) after checkout. Returns a dict for the
     response, or None when the project already has a main video.
 
+    A link whose import failed is not a main video (ticket #3101, 13 Dec
+    2026): it has no bytes and no index job at work, and its failure note
+    asks for "a different link". The next link gets its own asset, as a file
+    uploaded at that point does, so its import, progress and failure note
+    are its own.
+
     The project row is locked FOR NO KEY UPDATE, never FOR UPDATE (ticket
     #12, 30 Oct 2026). The caller records two client events on a SECOND
     connection before this transaction commits, and every client_events
@@ -381,8 +387,17 @@ def _register_link_original(cur, project, project_id, user_id, url, text):
     on the same project, and lets the foreign-key check through."""
     cur.execute("SELECT id FROM projects WHERE id = %s FOR NO KEY UPDATE",
                 (project_id,))
-    cur.execute("""SELECT 1 FROM assets WHERE project_id = %s
-                   AND kind = 'original' LIMIT 1""", (project_id,))
+    cur.execute("""SELECT 1 FROM assets a WHERE a.project_id = %s
+                   AND a.kind = 'original'
+                   AND NOT (a.bytes IS NULL
+                            AND COALESCE(a.meta->>'link_src', '') <> ''
+                            AND NOT EXISTS (
+                                SELECT 1 FROM video_jobs j
+                                WHERE j.project_id = a.project_id
+                                  AND j.type = 'index'
+                                  AND j.state IN ('queued', 'running')
+                                  AND j.payload->>'asset_id' = a.id::text))
+                   LIMIT 1""", (project_id,))
     if cur.fetchone():
         return None
     from urllib.parse import urlparse
@@ -423,6 +438,14 @@ def _register_link_original(cur, project, project_id, user_id, url, text):
                     "to send it again."),
                  Json({"kind": "link_import", "asset_id": asset_id})))
     return out
+
+
+def _relinks_failed_import(original, text):
+    """Does this message paste a video link while the project's main video is
+    a link that never came in? (The caller has checked no index is live.)"""
+    meta = original.get("meta") or {}
+    return bool(original.get("bytes") is None and meta.get("link_src")
+                and _url_fetch_enabled() and _pasted_video_link(text)[0])
 
 
 def _image_edit_enabled():
@@ -5338,6 +5361,7 @@ def post_message(user_id, project_id, data=None):
         # The account may have upgraded after uploading. No index job existed
         # while it was locked, so the first post-upgrade request becomes the
         # durable auto-resume prompt and starts analysis exactly once.
+        relink = False
         if original and not indexed:
             cur.execute("""SELECT id FROM video_jobs
                            WHERE project_id = %s AND type = 'index'
@@ -5353,10 +5377,14 @@ def post_message(user_id, project_id, data=None):
                                  "I'll start this video as soon as one "
                                  "finishes.",
                         "code": "busy_capacity"}), 429
-                _enqueue(cur, project_id, user_id, "index",
-                         {"asset_id": original["id"],
-                          "subscription_unlocked": True})
-            defer_until_index = True
+                relink = _relinks_failed_import(original, text)
+                if not relink:
+                    _enqueue(cur, project_id, user_id, "index",
+                             {"asset_id": original["id"],
+                              "subscription_unlocked": True})
+            # A new link in place of one that never came in is imported below
+            # as the first one was; anything else waits for this index.
+            defer_until_index = not relink
 
         # The plan gate — round 50: "this account has spent its 50 free
         # credits and holds no plan". It hangs off `indexed` for the SAME
@@ -5540,7 +5568,8 @@ def post_message(user_id, project_id, data=None):
             _stage = _concierge_stage(idx_job["state"] if idx_job else None)
             _history = list(reversed(cur.fetchall()))
             _link, _link_why = (_pasted_video_link(text)
-                                if _stage == "no_video" and _url_fetch_enabled()
+                                if (_stage == "no_video" or relink)
+                                and _url_fetch_enabled()
                                 else (None, None))
             _imported = None
             if _link:
