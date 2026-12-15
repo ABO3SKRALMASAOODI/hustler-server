@@ -24,6 +24,23 @@ import score.shape as shape
 from scene.spine import source_at
 
 OV_MIN_S, TX_MIN_S = 0.2, 0.3      # today's minimums: schemas.validate_edl
+# The slowest a picture of the upload plays to fill its slot (15 Dec, p6844 #3177: 0.2 s of a fan edit filled a
+# 1.13 s slot at rate 0.177 and its 2-frame white flash became 0.4 s of blank white). Past it the piece reads
+# on through the upload at this speed, so it moves and a flash stays a flash.
+RATE_FLOOR = 0.5
+
+
+def natural_range(t0, t1, dur, src_dur=None):
+    """(t0, t1) of the upload a slot of ``dur`` seconds plays: the authored range, widened forward (back at the
+    upload's end) so it plays no slower than RATE_FLOOR."""
+    if dur <= 0 or t1 <= t0 or (t1 - t0) / dur >= RATE_FLOOR:
+        return t0, t1
+    need = dur * RATE_FLOOR
+    end = t0 + need
+    if src_dur and end > src_dur:
+        end = float(src_dur)
+        t0 = max(0.0, end - need)
+    return t0, end
 RUN_FIT = 0.86                     # a running line keeps the whole words that fit this share of the frame
 KF_MAX = 20                        # keyframes on one curve, under schemas.ANIM_MAX_KEYFRAMES
 FAMILY = {"NotoSansThai-Variable": ("Noto Sans Thai", False),
@@ -547,6 +564,7 @@ def lower_pictures(l1, work, bake, rep):
             ov.update(asset_key=key, kind=asset["kind"])
             if asset["kind"] == "video":
                 t0, t1 = (it.get("src") or [0, 0])[:2]
+                t0, t1 = natural_range(t0, t1, dur, asset.get("duration") or asset.get("dur"))
                 ov["source_start_s"] = round(t0, 6)
                 # The output run can be longer than this source interval
                 # (including merged short shots). Keep its authored pacing
@@ -663,7 +681,7 @@ def spine_probes(l1, runs, rep):
         dur = r2((b - a) / fps)
         if dur < OV_MIN_S:
             continue
-        t0, t1 = (it.get("src") or [0, 0])[:2]
+        t0, t1 = natural_range(*(it.get("src") or [0, 0])[:2], dur)
         ov = {"id": f"pn.{it['id']}"[:60], "asset_key": "main", "kind": "video", "start": r2(a / fps), "duration_s": dur,
               "fit": "cover", "source_start_s": round(t0, 6), "source_crop": [round(float(v), 4) for v in win]}
         if dur > 0 and t1 > t0 and abs((t1 - t0) - dur) > .005:
