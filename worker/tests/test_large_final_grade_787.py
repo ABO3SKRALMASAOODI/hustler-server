@@ -19,10 +19,14 @@ needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"),
                                   reason="ffmpeg not on PATH")
 
 
-def _apart(grade, gc):
+def _apart(grade, gc, footage=False):
     """The grade as it was emitted before: each part baked alone."""
-    return ",".join(gradelut.fast_chain(c) for c in (
-        renderer.GRADE_FILTERS[grade], renderer.grade_custom_chain(gc)))
+    # 15 Dec: preset and custom share one contrast curve (renderer.grade_chain_unbaked); the parts are the
+    # preset without its contrast, the custom without its contrast, and that curve
+    preset, custom, curve = renderer.grade_chain_parts(grade, gc)
+    chain = ",".join(gradelut.fast_chain(c) for c in (preset, ",".join(x for x in (custom, curve) if x)) if c)
+    # the footage path converts to planar RGB first (GRADE_PLANAR); the reference does the same
+    return chain.replace("lutrgb=", f"{renderer.GRADE_PLANAR},lutrgb=") if footage else chain
 
 
 def _frames(chain, fmt):
@@ -43,7 +47,7 @@ def test_the_merged_grade_gives_the_same_pixels(grade, fmt):
     merged = renderer.global_grade_chain(grade, CUSTOM, footage=footage)
     assert "lut" in merged and ("gbrp" in merged) == (
         footage and "lutrgb=" in merged)
-    assert _frames(merged, fmt) == _frames(_apart(grade, CUSTOM), fmt)
+    assert _frames(merged, fmt) == _frames(_apart(grade, CUSTOM, footage), fmt)
 
 
 @needs_ffmpeg

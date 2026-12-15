@@ -378,7 +378,10 @@ def takes_tone(item):
     upload, fit cover or picture, opacity not animated): the render grades
     it with the take's own keyed grade windows (take_tone_windows), so a
     film that cuts its take in as a picture keeps one colour."""
-    return (item or {}).get("asset_key") == "main" \
+    # 15 Dec (p6840 #3162): the first cut's full-frame pieces of the upload carry its storage key
+    # (originals/<project>/...), not "main", so its keyed look skipped them and flipped shot to shot.
+    key = str((item or {}).get("asset_key") or "")
+    return (key == "main" or key.startswith("originals/")) \
         and item.get("fit") in ("cover", "picture") \
         and item.get("kind") in ("video", "image") \
         and not isinstance(item.get("opacity"), list)
@@ -562,6 +565,53 @@ GRADE_PLANAR = ("format=gbrp|gbrp10le|gbrp12le|gbrp14le|gbrp16le|"
                 "gbrap|gbrap10le|gbrap12le|gbrap16le")
 
 
+# 15 Dec (p6834 #56): the cinematic preset (eq contrast 1.12), grade_custom (1.15) and the Look's window (1.06)
+# each pivoted on mid-grey one after another, so a dark scene (mean luma 24.5) fell to 13.5 with its shadows
+# clipped. Contrast is now ONE curve for preset and custom together (their product), and every contrast keeps a
+# toe: a shadow never falls below SHADOW_KEEP of its own level, so dark footage keeps what is in its dark.
+PRESET_CONTRAST = {"vibrant": 1.08, "bw": 1.1, "cinematic": 1.12}
+SHADOW_KEEP = 0.8
+
+
+def protected_contrast_y(x, c, pivot=0.5):
+    """Contrast ``c`` about ``pivot`` for a level x in 0..1, with the shadow toe and a clean top."""
+    y = pivot + (x - pivot) * c
+    if x < pivot:
+        y = max(y, x * SHADOW_KEEP)
+    return min(max(y, 0.0), 1.0)
+
+
+def protected_contrast_curve(c):
+    """A curves filter for contrast c with the shadow toe, "" at 1."""
+    if abs(float(c) - 1.0) < 1e-4:
+        return ""
+    pts, last = [], -1.0
+    for x in (0.0, 0.04, 0.1, 0.2, 0.3, 0.4, 0.5, 0.65, 0.8, 0.9, 1.0):
+        y = max(protected_contrast_y(x, float(c)), last + 0.001 if x > 0 else 0.0)
+        last = y
+        pts.append(f"{x:g}/{min(y, 1.0):.4f}")
+    return "curves=master='" + " ".join(pts) + "'"
+
+
+def grade_chain_unbaked(grade, gc):
+    """The global grade's filters before gradelut bakes them: preset, custom, and their one contrast curve."""
+    return ",".join(c for c in grade_chain_parts(grade, gc) if c)
+
+
+def grade_chain_parts(grade, gc):
+    """(preset without its contrast, custom without its contrast, the one contrast curve of both)."""
+    preset = GRADE_FILTERS.get(grade or "", "")
+    c_total = PRESET_CONTRAST.get(grade or "", 1.0)
+    if c_total != 1.0:
+        preset = preset.replace(f"contrast={c_total:g}:", "").replace(f":contrast={c_total:g}", "") \
+            .replace(f"eq=contrast={c_total:g}", "")
+        preset = ",".join(p for p in preset.split(",") if p and p != "eq")
+    if gc and gc.get("contrast") is not None:
+        c_total *= float(gc["contrast"])
+        gc = {k: v for k, v in gc.items() if k != "contrast"}
+    return preset, (grade_custom_chain(gc) if gc else ""), protected_contrast_curve(c_total)
+
+
 def global_grade_chain(grade, gc, footage=False):
     """The whole global grade as one fast filter chain, "" when there is none.
 
@@ -570,8 +620,7 @@ def global_grade_chain(grade, gc, footage=False):
     over every pixel (#787, a graded 549 s 4K export). Same values.
     ``footage``: the main picture of a final that is never resized, graded on
     planar frames (GRADE_PLANAR)."""
-    chain = ",".join(c for c in (GRADE_FILTERS.get(grade or "", ""),
-                                 grade_custom_chain(gc) if gc else "") if c)
+    chain = grade_chain_unbaked(grade, gc)
     fast = gradelut.fast_chain(chain) if chain else ""
     return (fast.replace("lutrgb=", f"{GRADE_PLANAR},lutrgb=") if footage
             else fast)

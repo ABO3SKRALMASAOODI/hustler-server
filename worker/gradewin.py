@@ -191,7 +191,9 @@ def y_table(ev=None, contrast=None):
         else:
             y = xc
         if abs(c - 1.0) > 1e-9:
-            y = 0.46 + (y - 0.46) * c
+            # the same toe as renderer.protected_contrast_y: a dark scene keeps its dark (p6834 #56)
+            lo = y * 0.8 if y < 0.46 else 0.0
+            y = max(0.46 + (y - 0.46) * c, lo)
         y = min(max(y, 0.0), 1.0)
         out.append(int(round(16 + 219 * y)))
     return out
