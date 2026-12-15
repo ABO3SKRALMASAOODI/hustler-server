@@ -34247,16 +34247,10 @@ TOOLS = {
                     "generated/fetched/recorded asset. duration_s defaults: "
                     "image 4s, video the clip's length (bounded by the "
                     "program end); b-roll reads best at 2-6s. x/y = the "
-                    "overlay's CENTER as fractions of the frame — pass a "
-                    "keyframe list [{t,v}] (t = seconds from the overlay's "
-                    "own start) for a slow drift/slide. scale = overlay "
-                    "width as a fraction of the frame width (0.05-1.0, "
-                    "default 0.4). With fit='cover'/'picture' and no size "
-                    "the clip fills the whole frame (or picture); give a "
-                    "size (scale under 1, with x/y) or box=[left,top,right,"
-                    "bottom] fractions of the frame and the clip fills THAT "
-                    "box (e.g. the screen of a TV in the footage) while the "
-                    "footage stays visible around it. opacity 0.05-1.0 (omit = opaque). "
+                    "overlay's CENTER as frame fractions; a keyframe list "
+                    "[{t,v}] (t from the overlay's start) drifts it. scale = "
+                    "width as a frame fraction (0.05-1.0, default 0.4). A fit "
+                    "with scale<1 fills that box (a TV's screen). opacity 0.05-1.0 (omit = opaque). "
                     "entrance/exit: fade, slide_left, slide_right, "
                     "slide_up. source_start_s seeks into a video overlay. "
                     "Higher z_index draws above other overlays regardless of start time. source_crop=[left,top,right,bottom] selects a region of "
@@ -34290,22 +34284,16 @@ TOOLS = {
                      "z_index": {"type": "integer"},
                      "source_crop": {"type": "array", "minItems": 4, "maxItems": 4,
                                      "items": {"type": "number", "minimum": 0, "maximum": 1}},
-                     "box": {"type": "array", "minItems": 4, "maxItems": 4,
-                             "items": {"type": "number", "minimum": 0, "maximum": 1}},
                      "motion_motif": _MOTION_MOTIF_PROP}),
     "move_overlay": (move_overlay, "Reposition/retime/resize an EXISTING "
                      "overlay — 'move the logo to the other corner', 'make "
                      "the PIP smaller'. Only the fields you pass change. id "
-                     "from get_edl. On a fit='cover'/'picture' overlay a "
-                     "size (scale under 1) or box=[left,top,right,bottom] "
-                     "makes the clip fill that box instead of the frame.",
+                     "from get_edl.",
                      {"id": {"type": "string"},
                       "start": {"type": "number"},
                       "x": {"type": ["number", "array"]},
                       "y": {"type": ["number", "array"]},
-                      "scale": {"type": "number"},
-                      "box": {"type": "array", "minItems": 4, "maxItems": 4,
-                              "items": {"type": "number", "minimum": 0, "maximum": 1}}}),
+                      "scale": {"type": "number"}}),
     "set_overlay_motion": (
         set_overlay_motion,
         "Author or replace x/y/scale/rotation/opacity on an EXISTING visual "
