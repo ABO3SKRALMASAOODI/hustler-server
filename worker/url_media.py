@@ -404,13 +404,57 @@ def _fetched_bytes(workdir):
                if not p.endswith(".info.json"))
 
 
-def _resume_cmd(cmd, meta):
-    """The same yt-dlp run, carrying on with the file it left unfinished."""
+# Waits between resumes that added nothing. Euronews' CDN has spells of minutes
+# in which an edge sends the first 1-4 MB of a file and not a byte more, and
+# then serves all of it (15 Dec 2026, ticket 10).
+RESUME_WAITS_S = (1.0, 3.0, 8.0, 15.0, 25.0)
+RESUME_RETRY_SLEEP_S = 0.5
+
+
+def _resume_cmd(cmd, meta, pieces):
+    """The same yt-dlp run, carrying on with the file it left unfinished.
+    pieces: ask for 1 MB at a time, which a CDN caches apart from the file."""
     cmd = cmd[:cmd.index("--")]
     cmd[cmd.index("--no-continue")] = "--continue"
-    # The site has shown it serves the file in pieces: allow it many.
-    cmd[cmd.index("--retries") + 1] = "30"
-    return cmd + ["--load-info-json", meta]
+    if pieces:
+        cmd += ["--http-chunk-size", str(1 << 20)]
+    else:
+        # A site that closes every connection after a few MB: allow it many.
+        cmd[cmd.index("--retries") + 1] = "10"
+    return cmd + ["--retry-sleep", f"http:{RESUME_RETRY_SLEEP_S}",
+                  "--load-info-json", meta]
+
+
+def _resume(cmd, workdir, deadline, stated_s, code, out, err, patient):
+    """Carry on with a download that broke off, from where it stopped and on
+    the same media URL: the last (exit code, stdout, stderr).
+
+    yt-dlp gives up after two retries and leaves the first part of the file.
+    Fetching it again from zero stopped at the same byte (tickets 10, 3020)."""
+    meta = os.path.join(workdir, "dl.info.json")
+    have, dry, pieces = _fetched_bytes(workdir), 0, False
+    waits = RESUME_WAITS_S if patient else ()
+    while code and have and os.path.exists(meta):
+        print(f"[fetch_url] the transfer stopped at {have} bytes "
+              f"({_safe_detail((err or '').strip()[-200:])}); resuming"
+              f"{' in pieces' if pieces else ''}", flush=True)
+        left = deadline - time.monotonic()
+        if left <= 1:
+            break
+        code, out, err = _run_ytdlp(_resume_cmd(cmd, meta, pieces), left,
+                                    stated_s)
+        got = _fetched_bytes(workdir)
+        if code and got <= have:
+            if dry >= len(waits) or (
+                    deadline - time.monotonic() <= waits[dry] + 1):
+                break
+            time.sleep(waits[dry])
+            dry += 1
+            pieces = not pieces
+        else:
+            dry = 0
+        have = got
+    return code, out, err
 
 
 def _extract(url, workdir, prefer=None, client_override=None,
@@ -522,24 +566,10 @@ def _extract(url, workdir, prefer=None, client_override=None,
 
     deadline = time.monotonic() + timeout_s
     code, out, err = _run_ytdlp(cmd, timeout_s, timeout_s)
-    # A site that closes every connection after a few MB (Euronews' CDN, 13-15
-    # Dec 2026, tickets 10 and 3020) outlasts yt-dlp's two retries: it gives up
-    # and leaves the first part. While each run still adds to the file, the
-    # rest is asked for from where it stopped, on the same media URL, so the
-    # page is not asked again.
-    meta = os.path.join(workdir, "dl.info.json")
-    have = _fetched_bytes(workdir)
-    while code and have and os.path.exists(meta):
-        left = deadline - time.monotonic()
-        if left <= 1:
-            break
-        print(f"[fetch_url] the transfer stopped at {have} bytes; resuming",
-              flush=True)
-        code, out, err = _run_ytdlp(_resume_cmd(cmd, meta), left, timeout_s)
-        got = _fetched_bytes(workdir)
-        if got <= have:
-            break
-        have = got
+    if code:
+        code, out, err = _resume(cmd, workdir, deadline, timeout_s,
+                                 code, out, err,
+                                 patient=not ytaccess.is_youtube_url(url))
 
     info = {}
     for meta_path in glob.glob(os.path.join(workdir, "*.info.json")):

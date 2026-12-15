@@ -182,24 +182,29 @@ def capped_site():
     """serve(body, cap): each connection carries at most cap bytes of body."""
     servers = []
 
-    def serve(body, cap, ranges=True):
+    def serve(body, cap, ranges=True, dead=(0, 0)):
+        """dead: requests (from, to) in which nothing past cap is sent."""
         class Site(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
 
             def do_GET(self):
                 asked = self.headers.get("Range") if ranges else None
-                at = int(asked.split("=")[1].split("-")[0]) if asked else 0
+                at, _, to = (asked or "bytes=0-").split("=")[1].partition("-")
+                at, to = int(at), min(int(to or len(body)), len(body) - 1)
                 srv.asked.append(asked)
+                stop = min(at + cap, to + 1)
+                if dead[0] <= len(srv.asked) < dead[1]:
+                    stop = min(stop, cap)
                 self.send_response(206 if asked else 200)
                 self.send_header("Content-Type", "video/mp4")
                 if asked:
                     self.send_header("Content-Range",
-                                     f"bytes {at}-{len(body) - 1}/{len(body)}")
-                self.send_header("Content-Length", str(len(body) - at))
+                                     f"bytes {at}-{to}/{len(body)}")
+                self.send_header("Content-Length", str(to + 1 - at))
                 self.end_headers()
                 try:
-                    self.wfile.write(body[at:at + cap])
+                    self.wfile.write(body[at:stop])
                 except OSError:
                     pass
 
@@ -218,6 +223,18 @@ def no_guard(monkeypatch):
     # The guard refuses loopback, which is where the test site lives.
     monkeypatch.setattr(url_media.egress_guard, "url", lambda: "")
     monkeypatch.setattr(config, "YTDLP_REMOTE_COMPONENTS", "")
+    monkeypatch.setattr(url_media, "RESUME_WAITS_S", (0.0,) * 5)
+    monkeypatch.setattr(url_media, "RESUME_RETRY_SLEEP_S", 0)
+
+
+def test_a_spell_in_which_nothing_more_arrives_is_waited_out(
+        capped_site, no_guard, tmp_path):
+    body = os.urandom(3 << 20)
+    srv, link = capped_site(body, 1 << 20, dead=(0, 25))
+    path, _ = url_media._extract(link, str(tmp_path), impersonate=True)
+    with open(path, "rb") as f:
+        assert f.read() == body
+    assert len(srv.asked) >= 25
 
 
 @pytest.mark.parametrize("impersonate", [False, True])
@@ -231,10 +248,27 @@ def test_a_site_that_cuts_every_connection_still_yields_the_whole_file(
     assert len(srv.asked) > 10
 
 
-def test_a_site_that_cannot_resume_ends_after_one_try_more(
+def test_a_site_that_cannot_resume_still_ends(
         capped_site, no_guard, tmp_path):
     body = os.urandom(1 << 20)
     srv, link = capped_site(body, 256 << 10, ranges=False)
     path, _ = url_media._extract(link, str(tmp_path))
     assert os.path.getsize(path) < len(body)      # _whole_file judges it
-    assert len(srv.asked) < 40
+    assert len(srv.asked) < 200
+
+
+def test_a_file_is_finished_in_pieces(capped_site, no_guard, tmp_path):
+    body = os.urandom(3 << 20)
+    srv, link = capped_site(body, 64 << 10, dead=(0, 4))
+    cmd = [sys.executable, "-m", "yt_dlp", "--ignore-config", "--quiet",
+           "--no-part", "--no-continue", "--retries", "2",
+           "--write-info-json", "-o", str(tmp_path / "dl.%(ext)s"), "--", link]
+    code, _, _ = url_media._run_ytdlp(cmd, 60, 60)
+    had = url_media._fetched_bytes(str(tmp_path))
+    assert code and 0 < had < len(body)
+    asked = len(srv.asked)
+    url_media._run_ytdlp(url_media._resume_cmd(
+        cmd, str(tmp_path / "dl.info.json"), True), 60, 60)
+    assert url_media._fetched_bytes(str(tmp_path)) > had
+    first, last = srv.asked[asked].split("=")[1].split("-")
+    assert int(first) == had and int(last) - had < 1 << 20
