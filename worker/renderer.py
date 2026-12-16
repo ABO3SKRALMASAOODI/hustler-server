@@ -8042,6 +8042,10 @@ def _render_canvas_edl(edl_dict, out_path, workdir, preview, progress_cb=None,
 
     expected_out_s = (program_render_s(tl, fps)
                       + music_tail_ext(edl, tl.out_duration) + outro_s)
+    if render_fragment and discard_audio and program_edges \
+            and not program_edges[1]:
+        # whole frames and no more: see render_edl
+        expected_out_s = (round(tl.out_duration * fps) - 0.5) / fps
     keyframes = []
     if _batch_window is not None:
         start, span = _batch_window
@@ -10640,6 +10644,34 @@ def _main_video_reads(edl, tl):
     return spans
 
 
+def _continuable_clips(edl, tl):
+    """{insert id: (a, b)} output spans of the video inserts two windows of a
+    final may share: nothing in them runs on the clip's own clock."""
+    inserts = edl.get("inserts") or []
+    plain = {i.get("id") for i in inserts if i.get("kind") == "video"
+             and not any(i.get(k) for k in ("motion", "motion_motif", "hold"))}
+    return {iid: (float(w[0]), float(w[1])) for iid, w in
+            timeline_mod.insert_windows(inserts, tl).items() if iid in plain}
+
+
+def _continue_cut_clip(edl, window, clip_at, w0, fps, workdir, asset_locals):
+    """A window that opens inside a clip carries it on from the very next
+    source frame (render_plan.continue_source)."""
+    for item in window.get("inserts") or []:
+        a, b = clip_at.get(item.get("id")) or (w0, w0)
+        if not a + 0.5 / fps < w0 < b - 0.5 / fps:
+            continue
+        whole = next(i for i in edl["inserts"] if i.get("id") == item["id"])
+        start = render_plan.continue_source(
+            whole.get("source_start_s") or 0.0,
+            round(w0 * fps) - first_frame_at(a, fps), fps,
+            item.get("rate") or 1.0,
+            _render_probe(_render_asset_source(
+                item["asset_key"], "insert", 0, workdir, asset_locals)))
+        if start is not None:
+            item["source_start_s"] = start
+
+
 def _render_at_once(tasks, stopped, report):
     """Run render tasks side by side and return their results in order. The
     first failure sets ``stopped``, which ends the others, and is raised."""
@@ -10756,6 +10788,7 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     W, H, fps = geometry
     fx = edl.get("effects") or {}
     blocked = [(a, b) for a, b, _k in stitch._item_windows(edl, tl, dur)]
+    n_items = len(blocked)
     tr = fx.get("transition") or None
     if tr:
         blocks = timeline_mod.program_blocks(edl)
@@ -10769,9 +10802,17 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
         blocked.append((0.0, fi + 0.3))
     if fo > 0:
         blocked.append((dur - fo - 0.3, dur))
-    windows = (_parallel_windows(edl, tl, geometry, info, reads, blocked)
-               if parallel else render_plan.bounded_windows(
-                   dur, fps, reads, blocked, config.BOUNDED_MAIN_WINDOW_READS))
+    clip_at = {}
+    if parallel:
+        windows = _parallel_windows(edl, tl, geometry, info, reads, blocked)
+    else:
+        clip_at = _continuable_clips(edl, tl)
+        tight = blocked[n_items:] + [
+            (a, b) for a, b, _k in stitch._item_windows(
+                edl, tl, dur, junction_pad_s=0.0)]
+        windows = render_plan.bounded_windows(
+            dur, fps, reads, blocked, config.BOUNDED_MAIN_WINDOW_READS,
+            inner=render_plan.inner_cut_spans(clip_at.values(), tight, fps))
     if not windows:
         return None
     print(f"[render] large final: {len(windows)} picture sections at once"
@@ -10814,6 +10855,7 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
         os.makedirs(room, exist_ok=True)
         window = stitch.window_edl(edl, tl, a, b, fps=fps,
                                    render_fragment=True)
+        _continue_cut_clip(edl, window, clip_at, a, fps, room, asset_locals)
         if not window.get("keep") and window.get("inserts") \
                 and not window.get("canvas"):
             window["canvas"] = dict(width=int(W), height=int(H),
@@ -10877,8 +10919,16 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
                   "one graph instead", flush=True)
             return None
     else:
-        pieces = [picture(i) for i in range(len(windows))]
+        # what the windows drew of each effect is the film's report: the
+        # sound pass plans the same effects again without drawing them
+        drawn = []
+        token = fxgraph.collect(drawn)
+        try:
+            pieces = [picture(i) for i in range(len(windows))]
+        finally:
+            fxgraph.stop_collecting(token)
         sound()
+        fxgraph.report(drawn)
     joined = os.path.join(stage, "picture.mp4")
     listing = os.path.join(stage, "pieces.txt")
     with open(listing, "w", encoding="utf-8") as fh:

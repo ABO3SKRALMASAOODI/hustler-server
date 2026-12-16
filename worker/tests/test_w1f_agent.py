@@ -20,6 +20,7 @@ sys.path.insert(0, WORKER)
 
 import agent_prompt     # noqa: E402
 import agent_tools      # noqa: E402
+import fxgraph          # noqa: E402
 import job_completion   # noqa: E402
 import motion_qa        # noqa: E402
 import preview_critic   # noqa: E402
@@ -286,104 +287,43 @@ ROW = {"id": "sx1", "device": "subject_fill_flash", "family": "matte_fx",
        "reason": "matte.person pending -> full_frame_flash", "est_ms": 1.0}
 
 
-def test_hold_final_records_a_justifiable_finding():
-    held = quality_verifier.unacknowledged_degradations(None, [ROW])
-    assert held == [ROW]
-    rec = quality_verifier.hold_final(None, held, project_id=5, version=9)
-    assert rec["status"] == "repair_required"
-    f = rec["unresolved_findings"][0]
-    assert f["code"] == "device_degraded" and f["evidence"]["final"] is True
-    assert quality_verifier.hold_final(rec, held) == rec      # idempotent
-    acked = quality_verifier.justify_findings(
-        rec, ["device_degraded"], "the user accepted the flash substitute "
-        "while the matte measures")
-    assert quality_verifier.unacknowledged_degradations(acked, [ROW]) == []
-    # a further degrade of the same device is NOT covered
-    omit = dict(ROW, rung="omit")
-    assert quality_verifier.unacknowledged_degradations(acked, [omit]) == \
-        [omit]
-    assert "held" in quality_verifier.final_hold_message(held)
-
-
-class _WDB:
-    def __init__(self, record=None):
-        self.record, self.meta, self.calls = record, {}, []
-
-    def run(self, fn, *a):
-        name = fn.__name__
-        self.calls.append(name)
-        if name == "get_verification_record":
-            return self.record
-        if name == "upsert_verification_record":
-            self.record = a[2]
-            return True
-        if name == "update_asset_meta":
-            self.meta.update(a[1])
-            return None
-        raise AssertionError(name)
-
-
-def test_the_worker_export_path_holds_an_unacknowledged_degraded_final():
-    db = _WDB()
+def test_a_degraded_final_is_delivered_with_a_note():
+    """#3278: the finished file was held from the customer."""
     job = {"id": 1, "type": "final", "project_id": 5,
            "payload": {"edl_version": 9}}
-    result = {"render_asset_id": 77, "devices": [ROW, dict(ROW, id="ok",
-                                                           rung="full")]}
-    held = job_completion.hold_degraded_final(db, job, result)
-    assert [r["id"] for r in held] == ["sx1"]
-    assert db.meta["degraded_hold"] == held
-    assert result["export_held"].startswith("This export is held")
-    assert db.record["status"] == "repair_required"
-    # acknowledged: the next final is not held
-    db2 = _WDB(quality_verifier.justify_findings(
-        db.record, ["device_degraded"],
-        "the substitute flash is what the user approved on the preview"))
-    result2 = {"render_asset_id": 78, "devices": [ROW]}
-    assert job_completion.hold_degraded_final(db2, job, result2) == []
-    assert "export_held" not in result2
-    # ...and is stamped judged-and-released: the backend holds an UNSTAMPED
-    # final with degraded rows (routes/video.final_degraded_hold)
-    assert db2.meta == {"degraded_hold": []}
-    # previews and clean finals are untouched
-    assert job_completion.hold_degraded_final(
-        _WDB(), dict(job, type="preview"), {"devices": [ROW]}) == []
-    assert job_completion.hold_degraded_final(
-        _WDB(), job, {"devices": [dict(ROW, rung="full")]}) == []
+    result = {"render_asset_id": 77, "devices": [
+        ROW, dict(ROW, id="ok", rung="full")]}
+    assert [r["id"] for r in job_completion.report_degraded_final(
+        job, result)] == ["sx1"]
+    assert "subject_fill_flash (substitute)" in result["export_note"]
+    # a substitute the edit's own plan chose is not an encoder defect
+    assert "picture_qc" not in result
+    clean = {"devices": [dict(ROW, rung="full")]}
+    assert job_completion.report_degraded_final(job, clean) == []
+    assert "export_note" not in clean
+    preview = {"devices": [ROW]}
+    assert job_completion.report_degraded_final(
+        dict(job, type="preview"), preview) == []
 
 
-def test_acknowledging_releases_exactly_the_held_final():
-    rec = quality_verifier.hold_final(None, [ROW], project_id=5, version=9)
-
-    class DB:
-        meta = {"devices": [ROW], "degraded_hold": [ROW]}
-
-        def run(self, fn, *a):
-            if fn.__name__ == "find_render_asset":
-                assert a[1:] == ("final", 9)
-                return {"id": 77, "meta": dict(self.meta)}
-            if fn.__name__ == "update_asset_meta":
-                self.meta.update(a[1])
-                return None
-            raise AssertionError(fn.__name__)
-    db = DB()
-    assert job_completion.refresh_final_hold(db, 5, 9, rec) == [ROW]
-    acked = quality_verifier.justify_findings(
-        rec, ["device_degraded"], "confirmed with the user: the flash "
-        "substitute reads fine for this short")
-    assert job_completion.refresh_final_hold(db, 5, 9, acked) == []
-    assert db.meta["degraded_hold"] == []
-    # a final whose commit never stamped it (the stamp failed) is judged on
-    # the next acknowledgement from its own device rows
-    db.meta = {"devices": [ROW, dict(ROW, id="ok", rung="full")]}
-    assert job_completion.refresh_final_hold(db, 5, 9, rec) == [ROW]
-    assert db.meta["degraded_hold"] == [ROW]
-    db.meta = {"devices": [ROW]}
-    assert job_completion.refresh_final_hold(db, 5, 9, acked) == []
-    assert db.meta["degraded_hold"] == []
-    # a final with nothing degraded is left alone
-    db.meta = {"devices": [dict(ROW, rung="full")]}
-    assert job_completion.refresh_final_hold(db, 5, 9, rec) == []
-    assert "degraded_hold" not in db.meta
+def test_effects_our_encoder_lost_file_a_render_defect():
+    plan = fxgraph.empty_plan()
+    plan.junction_items = [{"id": "jn1", "stage": "junction",
+                            "type": "junction",
+                            "device": "junction_dissolve"}]
+    rows = []
+    token = fxgraph.collect(rows)
+    try:
+        fxgraph.without_fx(plan, "ffmpeg was killed (exit -9)")
+    finally:
+        fxgraph.stop_collecting(token)
+    result = {"devices": fxgraph.merge_report(rows),
+              "picture_qc": {"tool_defects": [{"layer": "caption"}]}}
+    job_completion.report_degraded_final({"type": "final"}, result)
+    first, lost = result["picture_qc"]["tool_defects"]
+    assert first == {"layer": "caption"}
+    assert (lost["layer"], lost["defect"]) == ("fx", "effects-lost")
+    assert "exit -9" in lost["detail"]
 
 
 # ── close-out guidance ───────────────────────────────────────────────────

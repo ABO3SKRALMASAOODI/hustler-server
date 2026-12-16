@@ -26134,13 +26134,6 @@ def justify_verification_findings(ctx, finding_ids, justification,
         return ("TRANSIENT FAILURE: the justification was not persisted: "
                 f"{str(exc)[:240]}. Retry this idempotent verification call.")
     ctx.verification_records[version] = updated
-    # Wave 1 (1F): an acknowledged device_degraded finding releases a final
-    # the export gate held for exactly that device instance
-    if any(str(f) == quality_verifier.DEGRADED_FINDING or str(f).startswith(
-            "vf_") for f in finding_ids or []):
-        import job_completion
-        job_completion.refresh_final_hold(ctx.db, ctx.project_id, version,
-                                          updated)
     resolved = {row.get("finding_id") for row in updated.get("justifications")
                 or []}
     resolved_messages = {

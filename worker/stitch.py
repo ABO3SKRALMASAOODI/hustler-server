@@ -82,13 +82,14 @@ def _fx_video(items):
             and i.get("stage") != "music_bus"]
 
 
-def _fx_window(item):
-    """(a, b) program span an fx video item can touch."""
+def _fx_window(item, pad_s=None):
+    """(a, b) program span an fx video item can touch. ``pad_s`` replaces the
+    default least reach either side of a junction."""
     if item.get("stage") == "junction":
         at = float(item.get("at") or 0.0)
         # fxgraph caps a junction's half-window at half the shorter shot:
         # a piece must hold 2h frames of each shot for the same window.
-        pad = max(_FX_JUNCTION_PAD_S,
+        pad = max(_FX_JUNCTION_PAD_S if pad_s is None else pad_s,
                   2.0 * float(item.get("frames") or 0) / 24.0 + 0.1,
                   float(item.get("duration_s") or 0.0) + 0.1)
         return max(0.0, at - pad), at + pad
@@ -152,7 +153,7 @@ def _footage_composite(edl):
     return False
 
 
-def _item_windows(edl, tl, duration):
+def _item_windows(edl, tl, duration, junction_pad_s=None):
     """[(a, b, kind)] output spans of every changeable item in this EDL."""
     out = []
     for t in (edl.get("texts") or []):
@@ -185,7 +186,7 @@ def _item_windows(edl, tl, duration):
         if c.get("start") is not None:
             out.append((float(c["start"]), float(c["end"]), "custom"))
     for it in _fx_video(edl.get("fx")):
-        a, b = _fx_window(it)
+        a, b = _fx_window(it, junction_pad_s)
         out.append((a, min(b, duration) if duration else b, "fx"))
     return out
 

@@ -225,6 +225,11 @@ def stop_collecting(token):
     _REPORT_SINK.reset(token)
 
 
+def report(rows):
+    """Record device rows another collector gathered, as this context's own."""
+    _emit(rows)
+
+
 def _emit(rows):
     sink = _REPORT_SINK.get()
     if sink is not None:
@@ -240,6 +245,8 @@ def merge_report(rows):
         if rid not in last:
             order.append(rid)
         last[rid] = {k: r.get(k) for k in REPORT_KEYS}
+        if r.get("graph_failed"):
+            last[rid]["graph_failed"] = True
     return [last[i] for i in order]
 
 
@@ -480,8 +487,10 @@ class FxPlan:
         return None if idx is None else f"{idx}:{stream}"
 
     # -- report ----------------------------------------------------------
-    def note(self, item, rung, reason, est_ms=None):
+    def note(self, item, rung, reason, est_ms=None, graph_failed=False):
         row = _row(item, rung, reason, est_ms)
+        if graph_failed:
+            row["graph_failed"] = True
         self.notes.append(row)
         self.rungs[item.get("id")] = rung
         _emit([row])
@@ -1314,8 +1323,9 @@ def without_fx(plan, err):
                    tl=plan.tl, source=plan.source)
     fresh.edl, fresh.media = plan.edl, plan.media
     for it in items:
+        # graph_failed: our encoder lost it, not the edit: files a ticket
         fresh.note(it, "omit", f"the fx graph failed on this lane "
-                   f"({first}); rendered without it")
+                   f"({first}); rendered without it", graph_failed=True)
     if plan.has_composites:
         # 1C's composites (blend, fill, ghost, clip region) are fx plumbing
         # too: the retry draws each such graphic plain, and says so

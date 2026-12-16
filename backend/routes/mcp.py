@@ -65,7 +65,7 @@ from mcp_directory_metadata import directory_tool_metadata
 import routes.mcp_oauth as mcp_oauth
 from routes.admin import ADMIN_EMAIL
 from routes.auth import token_required
-from routes.video import complete_upload_core, record_client_event, vdb, wschemas, apply_edit_batch_core, _request_final, _final_gate, final_degraded_hold, final_hold_message
+from routes.video import complete_upload_core, record_client_event, vdb, wschemas, apply_edit_batch_core, _request_final, _final_gate, final_degraded_devices
 from routes.video import wtimeline
 from video_services import held_request
 from video_services import mcp_fast_reads
@@ -3806,13 +3806,6 @@ def _t_download_url(tok, args):
             gate = _final_gate(cur, project_id, tok["user_id"])
         if row and kind == "final" and not gate(
                 row["id"], row.get("meta") or {}, (row.get("meta") or {}).get("edl_version")):
-            held = final_degraded_hold(row.get("meta") or {})
-            if held:
-                return _session_error(
-                    final_hold_message(held) + " Fix the cause in a new edit, "
-                    "or justify_verification_findings(['device_degraded'], "
-                    "...) saying why it is acceptable, then export_final "
-                    "again.")
             return _session_error("This export needs refreshing. Call export_final with this project_id and reviewed edl_version.")
         pending = missing = None
         if not row and kind == "final":
@@ -3966,8 +3959,19 @@ def _t_download_url(tok, args):
             size_line += (f", target {int(fit['target_bytes']) / 1e9:.2f} GB: "
                           + ("fits" if int(row["bytes"]) <= int(fit["target_bytes"])
                              else "over the target"))
+    degraded_line = ""
+    degraded = (final_degraded_devices(row.get("meta"))
+                if kind == "final" else [])
+    if degraded:
+        receipt["degraded_devices"] = degraded
+        names = ", ".join(f"{d['device'] or d['id']} ({d['rung']})"
+                          for d in degraded[:4])
+        degraded_line = (
+            f"\nEFFECTS BELOW FULL QUALITY IN THIS FILE: {names}"
+            + (f" and {len(degraded) - 4} more" if len(degraded) > 4 else "")
+            + f". Reason: {degraded[0]['reason'] or 'not recorded'}")
     return {"content": [{"type": "text",
-                         "text": f"{kind} of EDL v{ver}:\n{url}{inspect}{size_line}"
+                         "text": f"{kind} of EDL v{ver}:\n{url}{inspect}{size_line}{degraded_line}"
                          + "\nCRAFT REPORT: " + json.dumps(receipt["craft_report"])}],
             "structuredContent": {"download_receipt": receipt}, "isError": False}
 
