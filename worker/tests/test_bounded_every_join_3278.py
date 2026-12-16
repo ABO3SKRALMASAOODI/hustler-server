@@ -154,3 +154,74 @@ def test_a_window_that_loses_an_effect_is_not_hidden_by_the_sound_pass():
     finally:
         fxgraph.stop_collecting(token)
     assert fxgraph.merge_report(rows)[0]["rung"] == "omit"
+
+
+def rgb(path, t):
+    raw = ff("-ss", f"{t:.3f}", "-i", str(path), "-frames:v", "1", "-vf",
+             "scale=320:180,format=rgb24", "-f", "rawvideo", "-")
+    return np.frombuffer(raw, np.uint8).astype(float)
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"),
+                    reason="FFmpeg and FFprobe required")
+def test_windows_of_unlike_clips_join_into_one_steady_stream(
+        tmp_path, monkeypatch):
+    """The customer's film mixed full-range BT.601 phone clips with limited
+    BT.709 drone clips. The join held one frame for 14.8 s."""
+    def clip(name, rate, matrix, rng, hue):
+        ff("-f", "lavfi", "-i", f"testsrc2=s=320x180:r={rate}:d=8",
+           "-f", "lavfi", "-i", "sine=frequency=440:duration=8", "-vf",
+           f"hue=h={hue},scale=out_color_matrix={matrix}:out_range={rng},"
+           f"format={'yuvj420p' if rng == 'pc' else 'yuv420p'}", "-shortest",
+           "-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-g",
+           "15", "-color_range", rng, "-colorspace", matrix, "-c:a", "aac",
+           str(tmp_path / name))
+        return str(tmp_path / name)
+    clips = {"drone.mp4": clip("drone.mp4", "60000/1001", "bt709", "tv", 0),
+             "phone.mp4": clip("phone.mp4", "30000/1001", "smpte170m", "pc",
+                               90),
+             "tall.mp4": clip("tall.mp4", "30", "smpte170m", "tv", 180)}
+    source = clips["phone.mp4"]
+    monkeypatch.setattr(renderer, "_render_asset_source",
+                        lambda key, *a, **k: clips.get(key, source))
+    monkeypatch.setattr(renderer, "outro_seconds", lambda _p: 0.0)
+    # drone clips first, the phone's main footage in the middle, tall clips
+    order = ["drone.mp4"] * 8 + ["phone.mp4"] * 5 + ["tall.mp4"] * 6
+    edl = validate_edl({"keep": [[1.0, 3.0]], "inserts": [
+        dict(id=f"i{k}", kind="video", asset_key=key, duration_s=1.5,
+             at_output_s=0.0 if k < 8 else 2.0, source_start_s=0.25 * (k % 8),
+             mute=True) for k, key in enumerate(order)],
+        "fx": [dict(id=f"jn{k}", type="junction", stage="junction",
+                    style="dissolve", duration_s=0.4, at=1.5 * (k + 1))
+               for k in range(7)]}, 8).model_dump()
+    index = {"video": {"duration": 8}, "sentences": [], "words": []}
+    monkeypatch.setattr(config, "BOUNDED_MAIN_MAX_READS", 1000)
+    single = tmp_path / "single.mp4"
+    renderer.render_edl(edl, index, source, str(single), str(tmp_path), False)
+    monkeypatch.setattr(config, "BOUNDED_MAIN_MAX_READS", 6)
+    monkeypatch.setattr(config, "BOUNDED_MAIN_WINDOW_READS", 5)
+    bounded = tmp_path / "bounded.mp4"
+    renderer.render_edl(edl, index, source, str(bounded), str(tmp_path), False)
+
+    tags = ff_probe(bounded, "frame=pix_fmt,color_range,color_space")
+    assert len(set(tags)) == 1, set(tags)
+    pts = sorted(float(x) for x in ff_probe(bounded, "packet=pts_time"))
+    steps = np.diff(pts)
+    assert steps.max() < 1.2 * np.median(steps)
+    assert steps.min() > 0.8 * np.median(steps)
+    assert len(pts) == len(ff_probe(single, "packet=pts_time"))
+    for t in np.arange(0.75, 30.0, 1.5):
+        # a 30 fps clip in a 29.97 film may repeat its frame one frame
+        # apart from the single graph
+        want = rgb(single, t)
+        assert min(np.abs(rgb(bounded, t + k / 29.97) - want).mean()
+                   for k in (-1, 0, 1)) < 5, t
+
+
+def ff_probe(path, entries):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries",
+         entries, "-of", "csv=p=0", str(path)], check=True,
+        capture_output=True, text=True, timeout=120).stdout
+    return [",".join(x.split(",")[:3]).strip(", ") for x in out.split("\n")
+            if x.strip(", ")]

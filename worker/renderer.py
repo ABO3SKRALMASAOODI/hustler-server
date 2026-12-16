@@ -7842,7 +7842,8 @@ def _render_canvas_edl(edl_dict, out_path, workdir, preview, progress_cb=None,
                        cap_ass_override=None, cap_burn_offset=None,
                        render_fragment=False, _base_stage=False,
                        _batch_window=None, _source_stage=False,
-                       discard_audio=False, program_edges=None):
+                       discard_audio=False, program_edges=None,
+                       join_window=False):
     """Render a canvas program (round 34): a timeline with NO main video, where
     the ordered inserts (clips/images) are concatenated on the canvas, plus
     music / sfx / voiceover / manual captions / effects. Mirrors render_edl but
@@ -8108,22 +8109,25 @@ def _render_canvas_edl(edl_dict, out_path, workdir, preview, progress_cb=None,
 
     expected_out_s = (program_render_s(tl, fps)
                       + music_tail_ext(edl, tl.out_duration) + outro_s)
-    if render_fragment and discard_audio and program_edges \
-            and not program_edges[1]:
-        # whole frames and no more: see render_edl
-        expected_out_s = (round(tl.out_duration * fps) - 0.5) / fps
+    # A window another follows holds its whole frames and no more.
+    window_frames = (round(tl.out_duration * fps)
+                     if join_window and not program_edges[1] else None)
     keyframes = []
     if _batch_window is not None:
         start, span = _batch_window
         start = math.ceil((start - 1e-8) * fps) / fps
         keyframes = ["-force_key_frames", f"{start:.6f},{start + span:.6f}"]
     def _video_cmd(g):
+        out, shared = "[vout]", []
+        if join_window:
+            g, out, shared = _window_format(g, window_frames,
+                                            join_window == "unlike")
         return ["ffmpeg", "-y",
                 *(["-filter_complex_threads", "2"] if _base_stage else []),
                 *_stable_video_inputs(extra_inputs, decoder_threads=(
                     4 if _source_stage else 1 if _base_stage else None)),
-                *_graph_args(g, workdir), "-map", "[vout]", "-map", "[aout]",
-                *encode, *keyframes, *_output_clock(fps),
+                *_graph_args(g, workdir), "-map", out, "-map", "[aout]",
+                *encode, *shared, *keyframes, *_output_clock(fps),
                 "-t", f"{expected_out_s:.6f}",
                 *([] if _base_stage else ["-movflags", "+faststart"]),
                 "-progress", "pipe:1", "-nostats", out_path]
@@ -9067,7 +9071,7 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
                patch_locals=None, cap_ass_override=None,
                suppress_outro=False, cap_burn_offset=None,
                audio_only=False, asset_locals=None, render_fragment=False,
-               discard_audio=False, program_edges=None):
+               discard_audio=False, program_edges=None, join_window=False):
     """Render an EDL against a source file. Returns output duration (s).
 
     patch_locals (round 92): {patch id: local file} for the EDL's `patches` —
@@ -9095,6 +9099,10 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     start / end (the de-click edge fades, edge_fades)? Default: both for a
     whole programme, neither for a render_fragment (a stitched piece or a
     proof window decides for itself).
+
+    join_window: this file is joined to others as a stream copy, so it takes
+    the one clock they all share, and one colour format when it is
+    "unlike" (_window_format).
     """
     if program_edges is None:
         program_edges = (not render_fragment, not render_fragment)
@@ -9112,7 +9120,8 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
                                   cap_burn_offset=cap_burn_offset,
                                   render_fragment=render_fragment,
                                   discard_audio=discard_audio,
-                                  program_edges=program_edges)
+                                  program_edges=program_edges,
+                                  join_window=join_window)
     info = media.probe(src_path)
     src_dur = info["duration"]
     asset_locals = dict(asset_locals or {})
@@ -9942,12 +9951,9 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     expected_out_s = (program_render_s(tl, fps)
                       + music_tail_ext(edl, tl.out_duration) + outro_s)
 
-    if render_fragment and discard_audio and program_edges \
-            and not program_edges[1]:
-        # A window another follows holds its whole frames and no more. Its
-        # length in milliseconds can pass the next frame's time by a hair,
-        # and that extra frame put every later window one frame late.
-        expected_out_s = (round(tl.out_duration * fps) - 0.5) / fps
+    # A window another follows holds its whole frames and no more.
+    window_frames = (round(tl.out_duration * fps)
+                     if join_window and not program_edges[1] else None)
 
     # Every reused source window opens a decoder. A Director first film
     # with 20 windows of one 4K upload otherwise gives each read and each
@@ -9959,11 +9965,15 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
                        _many_video_threads(info["width"], info["height"], video_reads))
 
     def _video_cmd(g):
+        out, shared = "[vout]", []
+        if join_window:
+            g, out, shared = _window_format(g, window_frames,
+                                            join_window == "unlike")
         return ["ffmpeg", "-y", *_filter_thread_args(g),
                 *_stable_video_inputs(main_input_args + extra_inputs,
                                       decoder_threads=bounded_threads),
-                *_graph_args(g, workdir, max_threads=bounded_threads), "-map", "[vout]", "-map", "[aout]",
-                *encode, *_output_clock(fps), "-t", f"{expected_out_s:.3f}",
+                *_graph_args(g, workdir, max_threads=bounded_threads), "-map", out, "-map", "[aout]",
+                *encode, *shared, *_output_clock(fps), "-t", f"{expected_out_s:.3f}",
                 "-movflags", "+faststart",
                 "-progress", "pipe:1", "-nostats", out_path]
     # Progress is percent-of-expected, so it must be the RENDERED length. Left
@@ -9971,7 +9981,7 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     # flatlines through the whole end card.
     try:
         split_done = False
-        if expected_out_s >= config.SPLIT_AV_RENDER_S > 0:
+        if expected_out_s >= config.SPLIT_AV_RENDER_S > 0 and not join_window:
             split_done = _split_av_render(
                 graph, main_input_args + extra_inputs, workdir, out_path,
                 fps, expected_out_s, video_encode, audio_encode,
@@ -10117,6 +10127,41 @@ def _stable_video_inputs(args, decoder_threads=None):
             stable.extend(["-reinit_filter:v", "0"])
         stable.append(arg)
     return stable
+
+
+def _unlike_pictures(edl, info, workdir, asset_locals):
+    """Do this film's videos differ in colour matrix or range?"""
+    keys = {i["asset_key"] for i in (edl.get("inserts") or [])
+            + (edl.get("overlays") or []) if i.get("kind") == "video"}
+    seen = [info or {}] + [_render_probe(_render_asset_source(
+        k, "insert", 0, workdir, asset_locals)) for k in sorted(keys)]
+    return len({(x.get("color_space"), x.get("color_range"))
+                for x in seen}) > 1
+
+
+def _window_format(graph, frames=None, unlike=False):
+    """(graph, output label, encoder options) that give every window of one
+    film the same picture format and track clock, and exactly its ``frames``
+    (None: all of them, the last window). ``unlike``: the film's videos do
+    not share one colour format; where they do, every window already has it.
+
+    A graph takes its range, matrix and time base from the clips in it, and
+    the windows are joined as stream copies. With phone clips (full range,
+    BT.601, 29.97) beside drone clips (limited, BT.709, 59.94) the joined film
+    changed colour format at each window and held one frame for 14.8 s where
+    the next window's clock began (replay of job 146073, p6839, #3278).
+
+    A window's length in milliseconds can let one extra frame in, which puts
+    every later window a frame late. It is dropped by ``select``: ending the
+    picture early instead (a shorter -t, or trim) leaves ffmpeg 8.1 and 9.0
+    spinning for ever on some graphs whose sound runs on."""
+    steps = [f"select='lt(n,{int(frames)})'"] if frames else []
+    if unlike:
+        steps.append("scale=out_color_matrix=bt709:out_range=tv,"
+                     "format=yuv420p,setparams=range=tv:colorspace=bt709:"
+                     "color_primaries=bt709:color_trc=bt709")
+    return (graph + f";[vout]{','.join(steps) or 'null'}[vjoin]", "[vjoin]",
+            ["-video_track_timescale", "90000"])
 
 
 def _output_clock(fps):
@@ -10901,6 +10946,7 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     kbps = export_video_kbps(edl, program_render_s(tl, fps) + outro_total)
     stage = os.path.join(workdir, "bounded_" + uuid.uuid4().hex[:12])
     os.makedirs(stage)
+    unlike = _unlike_pictures(edl, info, stage, asset_locals)
     last = len(windows) - 1
     done = [0.0] * len(windows)          # seconds each window has rendered
     stopped = threading.Event()
@@ -10953,7 +10999,8 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
                          suppress_outro=(suppress_outro or i != last),
                          render_fragment=True, discard_audio=True,
                          asset_locals=asset_locals,
-                         program_edges=(i == 0, i == last))
+                         program_edges=(i == 0, i == last),
+                         join_window="unlike" if unlike else "alike")
         want = (b - a) + (outro_total if i == last else 0.0)
         if abs(got - want) > max(0.15, 2.0 / fps):
             raise RenderVerificationError(
@@ -10998,10 +11045,13 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     joined = os.path.join(stage, "picture.mp4")
     listing = os.path.join(stage, "pieces.txt")
     with open(listing, "w", encoding="utf-8") as fh:
-        for piece in pieces:
-            fh.write(f"file '{piece}'\n")
+        for (a, b), piece in zip(windows, pieces):
+            # each window's own frames place the next one, not its sound
+            fh.write(f"file '{piece}'\n"
+                     f"duration {round((b - a) * fps) / fps:.6f}\n")
     media.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
-               "-i", listing, "-map", "0:v:0", "-c", "copy", joined],
+               "-i", listing, "-map", "0:v:0", "-c", "copy",
+               "-video_track_timescale", "90000", joined],
               timeout=900, cancelled_cb=cancelled_cb)
     expected = program_render_s(tl, fps) + outro_total
     media.run(["ffmpeg", "-y", "-v", "error", "-i", joined, "-i", audio,
