@@ -4144,6 +4144,21 @@ WEAVE_MIN_WINDOWS = 4
 # memory grow with the number of cuts (p6311: 156 spans, 2.4-2.8 GB, OOM).
 # Below it a programme's graph is the per-block one, byte for byte.
 SHARED_PICTURE_MIN_BLOCKS = 8
+# Junctions drawn through one shared chain (fxgraph.batch_junctions) read one
+# frame ahead, which decodes the next block to its end and holds every frame of
+# it. Drawn alone, each junction keeps pools worth about this many frames
+# (130 MB at 4K). Whichever holds less is used: 13 dissolves between 3-6 s
+# clips of 4K60 took 13.5 GB shared and 5 GB alone (job 146085, p6848, #2658);
+# 135 dissolves between jump cuts stay shared (p6311).
+JUNCTION_POOL_FRAMES = 11
+
+# A still overlay shown at least this long is fed only while it changes (its
+# fade in, its fade out); the overlay repeats the last frame between them. Fed
+# as a stream of its window's length it made ffmpeg decode the programme far
+# ahead of it and hold the frames: a 51 s logo over a 55 s film of 4K60 clips
+# went past 14 GB and 3.5 GB without the stream, same picture (job 146092,
+# p6848, #2658).
+HELD_STILL_MIN_S = 2.0
 
 
 # A scale filter starts one thread per core for itself, on top of the graph's
@@ -6001,7 +6016,9 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
 
     # Many windows are drawn through shared chains (fxgraph.batch_junctions):
     # a chain per window held its frame pools for the whole render.
-    batching = len(fx_juncs) >= SHARED_PICTURE_MIN_BLOCKS
+    batching = len(fx_juncs) >= SHARED_PICTURE_MIN_BLOCKS and max(
+        blk_frames[order[sp["k"] + 1][:2]] for sp in fx_juncs) \
+        <= JUNCTION_POOL_FRAMES * len(fx_juncs)
     if batching:
         fxgraph.batch_junctions(parts, fx_plan)
     # [key, [(raw label, out label, h)]]: source handles drawn through one
@@ -7012,11 +7029,26 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             chain.append(f"colorchannelmixer=aa={float(op):.3f}")
         ent, ext = item.get("entrance"), item.get("exit")
         ed = min(float(item.get("transition_s") or 0.35), o_dur / 3)
+        # A still whose picture stops changing once it is in needs only the
+        # frames that change (HELD_STILL_MIN_S above).
+        fps3 = fxprims.fps3(fps)
+        hold = None
+        if item["kind"] == "image" and not look and not tone \
+                and not scale_animated and not opacity_animated \
+                and not isinstance(item.get("rotation"), list) \
+                and o_dur >= HELD_STILL_MIN_S:
+            hold = (math.ceil(ed * fps3) + 2,
+                    max(0, math.floor((o_dur - ed) * fps3) - 1))
+        base_chain = list(chain)
+        if hold:
+            chain.append(f"trim=end_frame={hold[0]}")
         if ent == "fade":
             chain.append(f"fade=t=in:st=0:d={ed:.2f}:alpha=1")
-        if ext == "fade":
-            chain.append(f"fade=t=out:st={max(0.0, o_dur - ed):.2f}"
-                         f":d={ed:.2f}:alpha=1")
+        fade_out = (f"fade=t=out:st={max(0.0, o_dur - ed):.2f}"
+                    f":d={ed:.2f}:alpha=1")
+        if ext == "fade" and not hold:
+            chain.append(fade_out)
+        fades_end = len(chain)
         rot = item.get("rotation")
         if isinstance(rot, list):
             rad = f"({_anim_expr(rot, 't')})*PI/180"
@@ -7060,7 +7092,21 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             chain.append(f"rotate={rad:.4f}:c=black@0.0"
                          f":ow=rotw({rad:.4f}):oh=roth({rad:.4f})")
         chain.append(f"setpts=PTS+{o_start:.3f}/TB")
-        parts.append(f"[{ov_src}]{','.join(chain)}[ovp{j}]")
+        out_from = None            # when a held still's fade-out takes over
+        if hold and ext == "fade":
+            # its own short stream: the still's frames from just before the
+            # fade, on the times they have in the looped still
+            out_from = o_start + hold[1] / fps3
+            tail = [f"trim=end_frame={math.ceil(o_dur * fps3) - hold[1] + 1}",
+                    f"setpts='(N+{hold[1]})/{fps3:.3f}/TB'", fade_out,
+                    *chain[fades_end:]]
+            parts.append(f"[{ov_src}]{','.join(base_chain)},split"
+                         f"[ovh{j}][ovt{j}]")
+            parts.append(f"[ovh{j}]{','.join(chain[len(base_chain):])}"
+                         f"[ovp{j}]")
+            parts.append(f"[ovt{j}]{','.join(tail)}[ovq{j}]")
+        else:
+            parts.append(f"[{ov_src}]{','.join(chain)}[ovp{j}]")
         # position: keyframed fractions of the MAIN frame, center-anchored.
         # Slide entrance/exit rides the position expression (quadratic ease
         # from/to one frame-width/height away).
@@ -7086,12 +7132,20 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             xe += f"+main_w*pow(max(0,({lt}-{xt0:.2f})/{ed:.2f}),2)"
         elif ext == "slide_up":
             ye += f"-main_h*pow(max(0,({lt}-{xt0:.2f})/{ed:.2f}),2)"
+        o_end = o_start + o_dur
+        shown_to = f"{o_end:.3f}" if out_from is None else \
+            f"{out_from - 0.5 / fps3:.6f}"
         parts.append(
             f"[{vlabel}][ovp{j}]overlay=x='{xe}':y='{ye}'"
-            f":eof_action=pass"
-            f":enable='gte(t,{o_start:.3f})*lt(t,{o_start + o_dur:.3f})'"
+            f":eof_action={'repeat' if hold else 'pass'}"
+            f":enable='gte(t,{o_start:.3f})*lt(t,{shown_to})'"
             f"[vov{j}]")
         vlabel = f"vov{j}"
+        if out_from is not None:
+            parts.append(
+                f"[{vlabel}][ovq{j}]overlay=x='{xe}':y='{ye}':eof_action=pass"
+                f":enable='gte(t,{shown_to})*lt(t,{o_end:.3f})'[vox{j}]")
+            vlabel = f"vox{j}"
     # Picture design precedes typography: captions, labels, and branding keep
     # their delivery-resolution geometry when the footage opens into a card.
     vlabel = picture_cards.append_graph(
