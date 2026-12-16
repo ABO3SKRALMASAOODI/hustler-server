@@ -8729,8 +8729,15 @@ def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
         return {}
     cache_dir = _preview_window_cache_dir()
 
+    def stop_if_cancelled():
+        # The preview was replaced: the windows still to come are for nobody.
+        if cancelled_cb and cancelled_cb():
+            raise dbx.JobLeaseLost(
+                "job was cancelled or handed to another worker")
+
     def build(plan):
         n, item, local, begin, start, span, (w, h), mute, tag = plan
+        stop_if_cancelled()
         out = os.path.join(cache_dir, f"{tag}.mkv")
         if not os.path.exists(out):
             tmp = out + f".{uuid.uuid4().hex[:8]}.part.mkv"
@@ -8752,6 +8759,7 @@ def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
                     os.remove(tmp)
                 if isinstance(exc, dbx.JobLeaseLost):
                     raise
+                stop_if_cancelled()
                 print(f"[render] preview window {item.get('id')} not "
                       f"pre-scaled ({str(exc)[:160]}); read as is", flush=True)
                 return n, None
@@ -12133,8 +12141,13 @@ def _run_render_job(worker_db, job):
 
     # Set the moment a progress write reports the row is no longer ours. The
     # encode watchdog reads it every 2s (media.run cancelled_cb) and kills
-    # ffmpeg — nothing here ever queries the DB on its own account.
+    # ffmpeg — nothing here ever queries the DB on its own account. A step
+    # that writes no progress (the insert windows made before the graph runs)
+    # learns it from the heartbeat thread instead (dbx.job_lost).
     _abandoned = [False]
+
+    def _cancelled():
+        return _abandoned[0] or dbx.job_lost(job_id)
 
     def _still_ours(progress):
         """Write progress; return False once this run has been superseded.
@@ -12382,7 +12395,7 @@ def _run_render_job(worker_db, job):
                             prev_row["json"], edl_row["json"], prev_asset,
                             index, src_local, workdir, out_local,
                             preview=(variant == "preview"), progress_cb=_prog,
-                            cancelled_cb=lambda: _abandoned[0],
+                            cancelled_cb=_cancelled,
                             asset_locals=asset_locals)
                         if out_dur is not None:
                             reused_visual_meta = pm
@@ -12414,7 +12427,7 @@ def _run_render_job(worker_db, job):
                                   preview=(variant == "preview"),
                                   progress_cb=_prog, want_wm=want_wm,
                                   wm_settings=wm_settings,
-                                  cancelled_cb=lambda: _abandoned[0])
+                                  cancelled_cb=_cancelled)
 
             def _scene_verify(path, dur):
                 try:
@@ -12436,7 +12449,7 @@ def _run_render_job(worker_db, job):
                                  preview=(variant == "preview"),
                                  progress_cb=_prog, want_wm=want_wm,
                                  wm_settings=wm_settings,
-                                 cancelled_cb=lambda: _abandoned[0],
+                                 cancelled_cb=_cancelled,
                                  patch_locals=patch_locals,
                                  asset_locals=asset_locals)
         _mark("encode_s")
@@ -12477,7 +12490,7 @@ def _run_render_job(worker_db, job):
                                  preview=(variant == "preview"),
                                  progress_cb=_prog, want_wm=want_wm,
                                  wm_settings=wm_settings,
-                                 cancelled_cb=lambda: _abandoned[0],
+                                 cancelled_cb=_cancelled,
                                  patch_locals=patch_locals,
                                  asset_locals=asset_locals)
             _verify_render(edl_row["json"], out_local, out_dur, job_id,
@@ -12485,7 +12498,7 @@ def _run_render_job(worker_db, job):
         if variant == "final" and not proof_only:
             # #861: "enhance the video quality to 2k" exports a 2K file
             upscaled = delivery_upscale(edl_row["json"], out_local, workdir,
-                                        cancelled_cb=lambda: _abandoned[0])
+                                        cancelled_cb=_cancelled)
             if upscaled:
                 print(f"[render {job_id}] delivered at "
                       f"{upscaled[0]}x{upscaled[1]}", flush=True)
@@ -12536,7 +12549,7 @@ def _run_render_job(worker_db, job):
             try:
                 size_fit = fit_export_size(edl_row["json"], out_local,
                                            workdir,
-                                           cancelled_cb=lambda: _abandoned[0])
+                                           cancelled_cb=_cancelled)
             except dbx.JobLeaseLost:
                 raise
             except Exception as fe:  # noqa: BLE001 — never fails an export

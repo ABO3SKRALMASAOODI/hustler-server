@@ -2312,9 +2312,31 @@ _REMOTE_LAUNCHES_STOPPED = False
 _ACTIVE_LOCK = threading.Lock()
 
 
+# Jobs this process still works on whose row a heartbeat found no longer
+# 'running': a newer edit replaced the preview, or the customer stopped it.
+# The progress write answers the same question, but a step that writes no
+# progress never asked it: on 15 Dec 2026 three replaced previews of p6839
+# each went on reading the same 23 camera windows for 20 minutes beside the
+# preview the customer was waiting for (#419, job 145634).
+LOST_JOBS = set()
+
+
 def track_job(job_id):
     with _ACTIVE_LOCK:
         ACTIVE_JOBS.add(job_id)
+        LOST_JOBS.discard(job_id)
+
+
+def job_lost(job_id):
+    """True once a heartbeat saw this job's row stop running. Memory only."""
+    return job_id in LOST_JOBS
+
+
+def _note_beat(ids, alive):
+    """Keep what a beat learnt: ``alive`` is the ids whose row still runs."""
+    with _ACTIVE_LOCK:
+        LOST_JOBS.difference_update(alive)
+        LOST_JOBS.update((set(ids) - set(alive)) & ACTIVE_JOBS)
 
 
 def mark_remote_dispatch(job_id, total_claims):
@@ -2391,6 +2413,7 @@ def unmark_remote_owned(job_id):
 def untrack_job(job_id):
     with _ACTIVE_LOCK:
         ACTIVE_JOBS.discard(job_id)
+        LOST_JOBS.discard(job_id)
         REMOTE_OWNED_JOBS.discard(job_id)
         REMOTE_LAUNCHING_JOBS.discard(job_id)
         REMOTE_DISPATCH_CLAIMS.pop(job_id, None)
@@ -2553,8 +2576,11 @@ def heartbeat_forever():
                 with conn.cursor() as cur:
                     cur.execute("""UPDATE video_jobs
                                    SET heartbeat_at = NOW()
-                                   WHERE id = ANY(%s) AND state = 'running'""",
+                                   WHERE id = ANY(%s) AND state = 'running'
+                                   RETURNING id""",
                                 (ids,))
+                    alive = {r["id"] if isinstance(r, dict) else r[0]
+                             for r in cur.fetchall()}
                     if remote_executions_table_ready(conn):
                         # On an executor process these ids have a matching
                         # durable handoff row. A local Render job simply
@@ -2571,7 +2597,10 @@ def heartbeat_forever():
                                          AND r.state IN
                                              ('submitted', 'running')""",
                                     (ids,))
-            hdb.run(_beat)
+                return alive
+            alive = hdb.run(_beat)
+            if alive is not None:
+                _note_beat(ids, alive)
             if fails:
                 print(f"[heartbeat] recovered after {fails} failed beat(s) — "
                       f"{len(ids)} job(s) still alive", flush=True)

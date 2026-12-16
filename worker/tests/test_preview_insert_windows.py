@@ -127,3 +127,99 @@ def test_preview_with_prescaled_window_matches_the_original_read(
         a, b = _gray(outs["windowed"], at), _gray(outs["original"], at)
         assert a.size == b.size and a.size
         assert np.mean((a - b) ** 2) < 65, at
+
+
+def test_a_replaced_preview_stops_making_its_windows(monkeypatch, tmp_path):
+    """#419 again (15 Dec 2026, p6839): three replaced previews each went on
+    making the same 23 windows for 20 minutes beside the live one."""
+    monkeypatch.setattr(renderer.config, "TMP_DIR", str(tmp_path))
+    monkeypatch.setattr(renderer, "_render_probe",
+                        lambda p: {"width": 3840, "height": 2160,
+                                   "has_audio": False})
+    lost, started = [], []
+
+    def run(cmd, timeout=None, cancelled_cb=None):
+        started.append(cmd)
+        lost.append(True)                       # replaced during this window
+        assert cancelled_cb()
+        raise media.MediaError("job was cancelled or handed to another worker")
+
+    monkeypatch.setattr(renderer, "_render_media_run", run)
+    inserts = [{"id": f"s{i}", "kind": "video", "asset_key": f"clips/1/{i}.mp4",
+                "at_output_s": 0.0, "duration_s": 1.0} for i in range(23)]
+    with pytest.raises(renderer.dbx.JobLeaseLost):
+        renderer._prescale_preview_inserts(
+            inserts, lambda key, n: "x.mp4", 854, 480,
+            cancelled_cb=lambda: bool(lost))
+    assert len(started) <= renderer.PREVIEW_WINDOW_WORKERS
+
+
+def test_the_heartbeat_tells_a_job_its_row_stopped_running(monkeypatch):
+    dbx = renderer.dbx
+    monkeypatch.setattr(dbx, "ACTIVE_JOBS", set())
+    monkeypatch.setattr(dbx, "LOST_JOBS", set())
+    dbx.track_job(7)
+    dbx.track_job(8)
+    dbx._note_beat([7, 8], {7, 8})
+    assert not dbx.job_lost(7)
+    dbx._note_beat([7, 8], {8})
+    assert dbx.job_lost(7) and not dbx.job_lost(8)
+    dbx.track_job(7)                            # claimed again here
+    assert not dbx.job_lost(7)
+    dbx.untrack_job(8)
+    dbx._note_beat([8], set())                  # finished meanwhile
+    assert not dbx.job_lost(8)
+
+
+class _BeatCursor:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        self.conn.sql.append(sql)
+
+    def fetchall(self):
+        return [{"id": 8}]
+
+
+def test_a_real_beat_records_the_lost_row(monkeypatch):
+    dbx = renderer.dbx
+
+    class Stop(BaseException):
+        pass
+
+    class Conn:
+        sql = []
+
+        def cursor(self):
+            return _BeatCursor(self)
+
+    class FakeDb:
+        def run(self, fn, *a, **k):
+            return fn(Conn(), *a, **k)
+
+        def reset(self):
+            raise AssertionError("the beat failed")
+
+    ticks = []
+
+    def sleep(_s):
+        ticks.append(1)
+        if len(ticks) > 1:
+            raise Stop()
+
+    monkeypatch.setattr(dbx, "ACTIVE_JOBS", {7, 8})
+    monkeypatch.setattr(dbx, "LOST_JOBS", set())
+    monkeypatch.setattr(dbx, "Db", FakeDb)
+    monkeypatch.setattr(dbx, "remote_executions_table_ready", lambda c: False)
+    monkeypatch.setattr(dbx.time, "sleep", sleep)
+    with pytest.raises(Stop):
+        dbx.heartbeat_forever()
+    assert "RETURNING id" in Conn.sql[0]
+    assert dbx.job_lost(7) and not dbx.job_lost(8)
