@@ -143,8 +143,8 @@ def _job(cur, w, now):
 
 def _request(cur, w, now):
     """A request that ended short is behind the customer when a later turn did
-    it, or when they went on with what it gave them: watched it or asked for the
-    export. In 14 days 7 requests were called stuck with the customer already
+    it, or when they went on with what it gave them: watched it, asked for the
+    export, or had their assistant work on it. In 14 days 7 requests were called stuck with the customer already
     doing that. The ticket stays open: the cause is still fixed."""
     if _job(cur, w, now) == RECOVERED:
         return RECOVERED
@@ -153,6 +153,21 @@ def _request(cur, w, now):
                       AND created_at > %s AND created_at <= %s LIMIT 1""",
                 (w["project_id"], w["user_id"], list(WENT_ON),
                  _aware(w["at"]), now))
+    if _one(cur):
+        return RECOVERED
+    # Their own assistant editing or rendering this project is going on with it.
+    # Account 3702 said "only add the files, edit nothing" in the Studio (requests
+    # 145700 and 145717) and edited over MCP 3-7 minutes later: both paged as stuck.
+    cur.execute("""SELECT 1 FROM video_jobs
+                    WHERE project_id = %s AND user_id = %s
+                      AND type = 'mcp_tool' AND state = 'done'
+                      AND updated_at > %s AND updated_at <= %s
+                      AND (payload->>'mutation' = 'true'
+                           OR payload->>'tool' = 'render_preview')
+                      AND COALESCE(result->'tool_outcome'->>'status',
+                                   'success') = 'success'
+                    LIMIT 1""",
+                (w["project_id"], w["user_id"], _aware(w["at"]), now))
     return RECOVERED if _one(cur) else STUCK
 
 
