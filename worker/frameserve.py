@@ -29,6 +29,7 @@ deployment with no executor configured, where there is no other box.
 
 import os
 import shutil
+import time
 import uuid
 
 import config
@@ -42,6 +43,14 @@ import storage
 # not a tuning knob: the payload is model-shaped input and this is the line
 # between "a look" and "a decode of the whole file one frame at a time".
 MAX_FRAMES = 12
+
+# The measurements that may follow the stills (motion, the picture map) decode
+# far more than the stills do. They get what is left of the call's lease minus
+# this much, kept for the probe, the answer and the lease's own slack.
+# 15 Dec 2026, ticket 3200: ten looks at 4K clips ran beside five analyses; the
+# motion scan of five of them was still decoding when the 300 s lease ended, and
+# the stills, finished minutes earlier, were thrown away with it.
+SCAN_RESERVE_S = 45.0
 
 
 def run_frames_job(worker_db, job):
@@ -57,6 +66,8 @@ def run_frames_job(worker_db, job):
     caller owns the ToolContext and any DB writes; this side only makes
     bytes.
     """
+    deadline = (time.monotonic() + config.cloudflare_timeout_for("frames")
+                - SCAN_RESERVE_S)
     payload = job.get("payload") or {}
     project_id = job.get("project_id")
     key = payload.get("storage_key")
@@ -69,10 +80,10 @@ def run_frames_job(worker_db, job):
     try:
         # A sparse look needs a few seeks, not a fresh download of an entire
         # 4K upload. Use the same range-reading policy as inserted video renders.
-        # Motion analysis scans the clip and retains the staged-file path.
-        if (not payload.get("motion_profile")
-                and not payload.get("picture_map")
-                and execution_inputs.streams_asset(key, storage.object_bytes(key))):
+        # The motion scan reads at most 30 s of the clip in windows it seeks
+        # to, and the picture map reads it once from end to end, so neither
+        # needs the whole file staged before the first still either.
+        if execution_inputs.streams_asset(key, storage.object_bytes(key)):
             local = storage.presign_get(key)
         else:
             local = os.path.join(workdir, "src" + os.path.splitext(key)[1])
@@ -100,11 +111,13 @@ def run_frames_job(worker_db, job):
         motion_profile = None
         if payload.get("motion_profile"):
             try:
-                motion_profile = motion_judge.analyze_video(local, dur)
-            except Exception:
-                pass
-        pictures = picture_map.run_on(local) if payload.get("picture_map") \
-            else None
+                motion_profile = motion_judge.analyze_video(
+                    local, dur, deadline=deadline)
+            except Exception as ex:  # noqa: BLE001 - the stills stand alone
+                print(f"[frames] motion not measured: {str(ex)[:160]}",
+                      flush=True)
+        pictures = picture_map.run_on(local, deadline=deadline) \
+            if payload.get("picture_map") else None
         # Dims ride along because the caller usually has none: browser
         # uploads record duration only, and the aspect feeds the screen
         # detector's plausibility check (probe applies the display matrix, so

@@ -94,8 +94,8 @@ def test_cache_is_optional_and_motion_measurement_is_not_skipped(setup, monkeypa
 
 
 @pytest.mark.parametrize('size,motion,stream', [(100*1024*1024, False, True),
-    (1024, False, False), (100*1024*1024, True, False), (None, False, False)])
-def test_sparse_large_source_seeks_stream_but_full_motion_analysis_stages(tmp_path, monkeypatch, size, motion, stream):
+    (1024, False, False), (100*1024*1024, True, True), (None, False, False)])
+def test_a_large_source_is_read_where_it_is_stored(tmp_path, monkeypatch, size, motion, stream):
     inputs, downloads, measured = [], [], []
     monkeypatch.setattr(frameserve.config, 'TMP_DIR', str(tmp_path))
     monkeypatch.setattr(frameserve.storage, 'object_bytes', lambda key: size)
@@ -104,7 +104,7 @@ def test_sparse_large_source_seeks_stream_but_full_motion_analysis_stages(tmp_pa
     monkeypatch.setattr(frameserve.storage, 'upload_file', lambda *a: None)
     monkeypatch.setattr(frameserve.media, 'frame_at', lambda path, *a, **k: inputs.append(path))
     monkeypatch.setattr(frameserve.media, 'probe', lambda path: {'duration': 10})
-    monkeypatch.setattr(frameserve.motion_judge, 'analyze_video', lambda path, dur: measured.append(path) or {'version': 1})
+    monkeypatch.setattr(frameserve.motion_judge, 'analyze_video', lambda path, dur, **k: measured.append(path) or {'version': 1})
     result = frameserve.run_frames_job(None, {'project_id': 2443, 'payload': {
         'storage_key': 'uploads/2443/video.mp4', 'times': [1, 3], 'motion_profile': motion}})
     assert len(result['keys']) == 2
