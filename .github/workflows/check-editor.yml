@@ -22,9 +22,10 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    # Real-media tests can exceed 40 minutes on a busy shared runner.
+    # Real-media tests take 38-58 minutes on a shared runner; at 60 two pushes
+    # in a row were cut off before the suite finished (15-16 Dec 2026).
     # Keep the full suite and allow dependency setup and cleanup to finish.
-    timeout-minutes: 60
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
