@@ -3357,6 +3357,18 @@ def patch_clock_current(meta, edl):
     return ((meta or {}).get("patch_v") or 0) == config.PATCH_CLOCK_VERSION
 
 
+def lost_effects_current(meta):
+    """False for a film that went out without effects the encoder lost, when
+    the graph has been made lighter since (config.GRAPH_MEMORY_VERSION): the
+    same version, exported again, is drawn again with them."""
+    meta = meta or {}
+    if not any(isinstance(r, dict) and r.get("graph_failed")
+               for r in meta.get("devices") or []):
+        return True
+    return ((meta.get("rules") or {}).get("GRAPH_MEMORY_VERSION")
+            == config.GRAPH_MEMORY_VERSION)
+
+
 def cards_current(meta, edl):
     """Was this render's layout drawn by today's cards and headline band
     (config.CARD_LAYOUT_VERSION)? Only EDLs that carry a picture card or a
@@ -11827,6 +11839,7 @@ def cache_rules_current(cached, edl, variant, *, src_shape=(None, None),
         and follow_current(meta, edl)
         and cards_current(meta, edl)
         and patch_clock_current(meta, edl)
+        and lost_effects_current(meta)
         and plate_current(meta, edl)
         and (not handoff_may_matter(edl)
              or handoff_current(meta, edl, _index() or {}))
@@ -12483,6 +12496,7 @@ def _run_render_job(worker_db, job):
                             and follow_current(pm, prev_row["json"]) \
                             and cards_current(pm, prev_row["json"]) \
                             and patch_clock_current(pm, prev_row["json"]) \
+                            and lost_effects_current(pm) \
                             and handoff_current(pm, prev_row["json"], index) \
                             and watermark_current(pm, variant, is_paid,
                                                   wm_settings) \

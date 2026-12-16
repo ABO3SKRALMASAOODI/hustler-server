@@ -2995,6 +2995,12 @@ HANDOFF_VERSION = 1
 # v3: explicit source cards align to indexed camera frames without a focus track.
 CARD_LAYOUT_VERSION = 3
 
+# What a render's graph holds in memory (renderer.lost_effects_current). A
+# film whose effects the encoder lost to memory is drawn again once this moves
+# on; every other film keeps its cache. 1 (16 Dec 2026, #2658): stills held by
+# their overlay, junctions sharing a chain only between short shots.
+GRAPH_MEMORY_VERSION = 1
+
 # Repaint patches on their own frames (renderer.patch_clock, Oct 2026). The
 # overlay shifted a patch clip by the REQUESTED src_start while
 # inpaint.build_patch starts it on the frame grid (floor(start * fps) / fps),
@@ -3119,6 +3125,7 @@ RENDER_RULE_CONSTANTS = (
     "CARD_LAYOUT_VERSION", "PATCH_CLOCK_VERSION", "HANDOFF_VERSION",
     "WATERMARK_VERSION", "FINISH_VERSION", "DELIVERY_VERSION",
     "AUDIO_PEAK_VERSION", "CAPTION_FP_VERSION", "CAPTION_PLATE_VERSION",
+    "GRAPH_MEMORY_VERSION",
 )
 # The mark's three lines (brandmark.py sets them; v6). Literals, not
 # .upper()'d at render time, so an operator override renders exactly as

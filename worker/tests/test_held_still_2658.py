@@ -10,6 +10,7 @@ import subprocess
 import numpy as np
 import pytest
 
+import config
 import fxgraph
 import renderer
 from schemas import validate_edl
@@ -141,3 +142,17 @@ def test_junctions_share_a_chain_only_between_short_shots(
         fxgraph.stop_collecting(token)
     assert all(r["rung"] == "full" for r in rows)
     assert (f"[jdx{n}A]" in graph) is shared
+
+
+def test_a_film_that_lost_its_effects_is_drawn_again_on_the_lighter_graph():
+    lost = {"devices": [{"id": "jn1", "rung": "omit", "graph_failed": True}],
+            "rules": {}}
+    assert not renderer.lost_effects_current(lost)
+    # drawn by today's graph and lost again: served, not rendered forever
+    assert renderer.lost_effects_current(
+        {**lost, "rules": {"GRAPH_MEMORY_VERSION":
+                           config.GRAPH_MEMORY_VERSION}})
+    # an effect this lane cannot draw is not one the encoder lost
+    assert renderer.lost_effects_current(
+        {"devices": [{"id": "jn1", "rung": "omit"}]})
+    assert renderer.lost_effects_current({})
