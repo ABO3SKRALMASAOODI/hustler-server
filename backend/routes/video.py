@@ -31,6 +31,7 @@ from flask import Blueprint, Response, request, jsonify, current_app
 from video_services.direct_edits import command_identity, read_receipt, receipt_meta
 from routes.auth import token_required
 from credits import check_and_reserve, get_balance
+import analysis_ahead
 import plan_gate
 import mp4probe
 import provider_creds
@@ -3637,6 +3638,12 @@ def complete_upload_core(user_id, project_id, data, studio=False):
             # honestly and automatically gains the index when it finishes.
             job_id = _enqueue(cur, project_id, user_id, "index",
                               {"asset_id": asset_id})
+        elif studio and staged and kind == "clip":
+            # Nothing joins the timeline before Send; the perception pass
+            # need not wait for it (ticket #3203).
+            analysis_ahead.maybe_enqueue(
+                cur, user_id, project_id, asset_id,
+                _subscribe_gate_applies(cur, user_id), _enqueue)
 
     record_client_event(user_id, project_id, "upload_landed", detail={
         "asset_id": asset_id, "index_job_id": job_id, "kind": asset_kind,

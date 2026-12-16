@@ -88,6 +88,7 @@ def _analysis_overdue(cur, since, now, p):
                    WHEN j.payload->>'asset_id' ~ '^[0-9]+$'
                    THEN (j.payload->>'asset_id')::int END
              WHERE j.type = 'index' AND j.created_at > %(lookback)s
+               AND COALESCE(j.payload->>'ahead', '') <> 'true'
                AND j.created_at <= %(now)s AND {_customers()}) o
          WHERE o.due > %(since)s AND o.due <= %(now)s
            AND (o.state NOT IN {TERMINAL} OR o.updated_at > o.due)
