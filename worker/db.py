@@ -437,6 +437,12 @@ def _serial_priority_sql(alias):
           THEN 0 ELSE 1 END"""
 
 
+# An index job that analyses a staged clip before the customer presses Send
+# (backend/analysis_ahead.py). It also carries ``proxy_only``, so every reader
+# that means "this upload's analysis" already leaves it out.
+AHEAD_SQL = "COALESCE({a}.payload->>'ahead', '') = 'true'"
+
+
 def claim_job(conn, types, max_attempts):
     # Previews (always a user or agent actively waiting) jump the queue over
     # finals, and both jump over indexing — a turn's render_preview never
@@ -544,6 +550,7 @@ def claim_job(conn, types, max_attempts):
                       SELECT 1 FROM video_jobs waiting
                       WHERE waiting.project_id <> video_jobs.project_id
                         AND waiting.type = 'index'
+                        AND COALESCE(waiting.payload->>'ahead', '') <> 'true'
                         AND waiting.state = 'queued'
                         AND waiting.attempts < %s)
                     OR (
@@ -551,6 +558,7 @@ def claim_job(conn, types, max_attempts):
                       WHERE ahead.project_id = video_jobs.project_id
                         AND ahead.id <> video_jobs.id
                         AND ahead.type = 'index'
+                        AND COALESCE(ahead.payload->>'ahead', '') <> 'true'
                         AND ((ahead.state = 'running'
                               AND ahead.heartbeat_at >= NOW()
                                   - make_interval(secs => %s))
@@ -560,6 +568,39 @@ def claim_job(conn, types, max_attempts):
                        < %s)"""
         params.extend([max_attempts, config.STALE_AFTER_S, max_attempts,
                        config.INDEX_FAIR_SHARE_PER_PROJECT])
+    ahead_where = ""
+    if "index" in types:
+        # Clips analysed ahead of the customer's Send (ticket #3203;
+        # backend/analysis_ahead.py): a few at a time, behind everybody's own
+        # analyses (ORDER BY below). An analysis somebody waits for does not
+        # repeat the decode its ahead twin is in the middle of: it starts
+        # when the twin ends and finds the result.
+        ahead_where = f"""
+                  AND (NOT ({AHEAD_SQL.format(a="video_jobs")}) OR (
+                    SELECT COUNT(*) FROM video_jobs ahead_live
+                    WHERE ahead_live.type = 'index'
+                      AND ahead_live.id <> video_jobs.id
+                      AND ahead_live.state = 'running'
+                      AND ahead_live.heartbeat_at >= NOW()
+                          - make_interval(secs => %s)
+                      AND {AHEAD_SQL.format(a="ahead_live")}) < %s)
+                  AND ({AHEAD_SQL.format(a="video_jobs")} OR NOT EXISTS (
+                    SELECT 1 FROM video_jobs twin
+                    JOIN assets twin_asset
+                      ON twin_asset.project_id = twin.project_id
+                     AND twin_asset.id::text = twin.payload->>'asset_id'
+                     AND twin_asset.kind = 'video_clip'
+                    WHERE twin.type = 'index'
+                      AND video_jobs.type = 'index'
+                      AND twin.project_id = video_jobs.project_id
+                      AND twin.state = 'running'
+                      AND twin.heartbeat_at >= NOW()
+                          - make_interval(secs => %s)
+                      AND {AHEAD_SQL.format(a="twin")}
+                      AND twin.payload->>'asset_id'
+                          = video_jobs.payload->>'asset_id'))"""
+        params.extend([config.STALE_AFTER_S, config.INDEX_AHEAD_MAX_LIVE,
+                       config.STALE_AFTER_S])
     render_group_where = """
                   AND (video_jobs.payload->>'render_group' IS NULL OR NOT EXISTS (
                     SELECT 1 FROM video_jobs ahead
@@ -604,6 +645,8 @@ def claim_job(conn, types, max_attempts):
                              SELECT 1 FROM video_jobs prereq
                              WHERE prereq.project_id = video_jobs.project_id
                                AND prereq.type = 'index'
+                               AND COALESCE(prereq.payload->>'ahead', '')
+                                   <> 'true'
                                AND (prereq.state = 'running'
                                     OR (prereq.state = 'queued'
                                         AND prereq.attempts < %s)))))
@@ -625,10 +668,12 @@ def claim_job(conn, types, max_attempts):
                   {remote_where}
                   {serial_where}
                   {index_fair_where}
+                  {ahead_where}
                   {render_group_where}
                   {admission_where}
                 ORDER BY CASE type WHEN 'preview' THEN 0
                                    WHEN 'final' THEN 1 ELSE 2 END,
+                         CASE WHEN {AHEAD_SQL.format(a="video_jobs")} THEN 1 ELSE 0 END,
                          COALESCE(u.is_subscribed, 0) DESC,
                          /* continuity priority: finish the logical request
                             before starting its queued follow-up */
@@ -637,6 +682,19 @@ def claim_job(conn, types, max_attempts):
                                      video_jobs.payload->>'logical_turn_continuation',
                                      'false') = 'true'
                               THEN 0 ELSE 1 END,
+                         /* one Send queues all its clips in one instant: the
+                            main video first, then the lightest, so most of
+                            a batch is ready in minutes and its 4K takes do
+                            not hold back the small ones (ticket #3203) */
+                         CASE WHEN video_jobs.type = 'index'
+                              THEN video_jobs.created_at END NULLS FIRST,
+                         CASE WHEN video_jobs.type = 'index' THEN (
+                              SELECT COALESCE(batch.bytes, 0) FROM assets batch
+                              WHERE batch.project_id = video_jobs.project_id
+                                AND batch.kind = 'video_clip'
+                                AND batch.id::text
+                                    = video_jobs.payload->>'asset_id')
+                              END NULLS FIRST,
                          video_jobs.id
                 FOR UPDATE OF video_jobs SKIP LOCKED
                 LIMIT 1
@@ -3086,6 +3144,7 @@ def live_index_job(conn, project_id, asset_id=None):
     with conn.cursor() as cur:
         cur.execute(f"""SELECT id, state, progress FROM video_jobs
                         WHERE project_id = %s AND type = 'index'
+                          AND COALESCE(payload->>'proxy_only', '') <> 'true'
                           AND (state = 'running'
                                OR (state = 'queued' AND attempts < %s))
                           {asset_where}
@@ -3113,6 +3172,7 @@ def last_index_failure(conn, project_id, asset_id):
     with conn.cursor() as cur:
         cur.execute("""SELECT state, error FROM video_jobs
                        WHERE project_id = %s AND type = 'index'
+                         AND COALESCE(payload->>'proxy_only', '') <> 'true'
                          AND payload->>'asset_id' = %s
                        ORDER BY id DESC LIMIT 1""",
                     (project_id, str(asset_id)))

@@ -189,13 +189,15 @@ def queue_db(monkeypatch):
         cur.execute(f'SET search_path TO {schema}')
         cur.execute('''CREATE TABLE users (id int PRIMARY KEY, is_subscribed int);
             INSERT INTO users VALUES (1,1), (2,1);
-            CREATE TABLE assets (id serial, project_id int, kind text, sha256 text);
+            CREATE TABLE assets (id serial, project_id int, kind text, sha256 text,
+                bytes bigint);
             CREATE TABLE indexes (video_sha256 text);
             CREATE TABLE video_jobs (id serial PRIMARY KEY, project_id int,
                 user_id int, type text, state text DEFAULT 'queued',
                 attempts int DEFAULT 0, total_claims int DEFAULT 0,
                 payload jsonb DEFAULT '{}', heartbeat_at timestamptz,
-                updated_at timestamptz DEFAULT now(), error text)''')
+                updated_at timestamptz DEFAULT now(),
+                created_at timestamptz DEFAULT now(), error text)''')
     monkeypatch.setattr(config, '_CLOUDFLARE_REMOTE_EXEC', True)
     monkeypatch.setattr(db, 'claims_column_ready', lambda conn: True)
     monkeypatch.setattr(db, 'remote_executions_table_ready', lambda conn: False)
@@ -273,3 +275,85 @@ def test_account_share_binds_while_another_account_waits(queue_db):
         assert db.claim_job(conn, ('index',), 3)['user_id'] == 2
     with queue_db() as conn:
         assert db.claim_job(conn, ('index',), 3)['user_id'] == 1
+
+
+# Ticket #3203, 15 Dec 2026, p6839: 40 clips, 33 of them 4K, analysed only
+# after Send, all at once and in upload order; the last was ready 52 min later.
+AHEAD = '{"asset_id": %d, "ahead": true, "proxy_only": true}'
+
+
+def _asset(cur, aid, size, kind='video_clip', project=1):
+    cur.execute("INSERT INTO assets (id,project_id,kind,bytes) VALUES (%s,%s,%s,%s)",
+                (aid, project, kind, size))
+
+
+def _index(cur, aid, project=1, user=1, ahead=False, state='queued'):
+    cur.execute("""INSERT INTO video_jobs (project_id,user_id,type,state,payload,heartbeat_at)
+                   VALUES (%s,%s,'index',%s,%s,now()) RETURNING id""",
+                (project, user, state,
+                 AHEAD % aid if ahead else '{"asset_id": %d}' % aid))
+    return cur.fetchone()['id']
+
+
+def _claimed_asset(queue_db):
+    with queue_db() as conn:
+        row = db.claim_job(conn, ('index',), 3)
+    return row and row['payload']['asset_id']
+
+
+def test_one_send_analyses_the_main_video_then_the_lightest_clips(queue_db):
+    with queue_db() as conn, conn.cursor() as cur:
+        _asset(cur, 1, 3_763_000_000)
+        _asset(cur, 2, 35_000_000)
+        _asset(cur, 3, 990_000_000, kind='original')
+        _asset(cur, 4, 412_000_000)
+        for aid in (1, 2, 3, 4):
+            _index(cur, aid)
+    with queue_db() as conn, conn.cursor() as cur:
+        _asset(cur, 5, 1_000)           # a later Send does not jump the batch
+        _index(cur, 5)
+    assert [_claimed_asset(queue_db) for _ in range(5)] == [3, 2, 4, 1, 5]
+
+
+def test_an_ahead_analysis_waits_for_everybodys_own(queue_db):
+    with queue_db() as conn, conn.cursor() as cur:
+        for aid in (1, 2, 3):
+            _asset(cur, aid, 10)
+            _index(cur, aid, ahead=True)
+        _asset(cur, 9, 10, project=2)
+        _index(cur, 9, project=2, user=2)
+    # The other account's upload first, then two ahead and never a third.
+    assert [_claimed_asset(queue_db) for _ in range(4)] == [9, 1, 2, None]
+
+
+def test_ahead_analyses_take_no_share_from_their_account(queue_db):
+    with queue_db() as conn, conn.cursor() as cur:
+        for aid in (1, 2):
+            _asset(cur, aid, 10)
+            _index(cur, aid, ahead=True, state='running')
+        cur.execute("INSERT INTO video_jobs (project_id,user_id,type) VALUES (1,1,'final'), (2,2,'final')")
+    for user in (1, 2):
+        with queue_db() as conn:
+            assert db.claim_job(conn, ('final',), 3)['user_id'] == user
+
+
+def test_the_analysis_send_queues_waits_for_its_running_twin(queue_db):
+    with queue_db() as conn, conn.cursor() as cur:
+        _asset(cur, 1, 10)
+        _asset(cur, 2, 20)
+        twin = _index(cur, 1, ahead=True, state='running')
+        _index(cur, 1)
+        _index(cur, 2)
+    assert _claimed_asset(queue_db) == 2
+    assert _claimed_asset(queue_db) is None
+    with queue_db() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE video_jobs SET state='done' WHERE id=%s", (twin,))
+    assert _claimed_asset(queue_db) == 1
+
+
+def test_the_clip_send_made_the_main_video_never_waits_for_its_twin(queue_db):
+    with queue_db() as conn, conn.cursor() as cur:
+        _asset(cur, 1, 10, kind='original')
+        _index(cur, 1, ahead=True, state='running')
+        _index(cur, 1)
+    assert _claimed_asset(queue_db) == 1

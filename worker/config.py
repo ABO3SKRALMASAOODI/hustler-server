@@ -1054,6 +1054,8 @@ INDEX_SLOTS = int(os.getenv(
 # still uses every available lane.
 INDEX_FAIR_SHARE_PER_PROJECT = max(
     1, int(os.getenv("WORKER_INDEX_FAIR_SHARE_PER_PROJECT", "2")))
+# Staged clips analysed before Send, at once, across all accounts (#3203).
+INDEX_AHEAD_MAX_LIVE = int(os.getenv("INDEX_AHEAD_MAX_LIVE", "2"))
 MEDIA_POLL_INTERVAL_S = float(os.getenv(
     "WORKER_MEDIA_POLL_INTERVAL_S", "0.5" if _REMOTE_EXEC else "2.0"))
 # Round 100: 4, up from 2, and claim_job now serializes agent work PER

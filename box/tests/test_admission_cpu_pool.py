@@ -172,3 +172,20 @@ def test_the_boost_is_configurable(adm):
     box = adm.Box(adm.Config(raw), adm.EnvSecret("/nonexistent"), "tok")
     _running(box, "batch1", "customer", 7, "index", 1)
     assert box.target_shares() == {"batch1": 8192}
+
+
+def test_several_analyses_share_the_boost_with_a_waiting_preview(adm):
+    """Ticket #3203, 15 Dec 2026 18:49-19:13 UTC: five clips of one upload at
+    4x each beside the same customer's preview (job 145634, 24 minutes)."""
+    slots = ([{"name": f"batch{i}", "lane": "batch", "port": 9200 + i,
+               "cpus": 4} for i in range(1, 6)]
+             + [{"name": "interactive1", "lane": "interactive", "port": 9101,
+                 "cpus": 2}])
+    raw = {"owner_user_ids": [60], "disk_min_free_gib": 0, "slots": slots}
+    box = adm.Box(adm.Config(raw), adm.EnvSecret("/nonexistent"), "tok")
+    _running(box, "interactive1", "customer", 7, "preview", 1)
+    for i in range(1, 6):
+        _running(box, f"batch{i}", "customer", 7, "index", 1 + i)
+        shares = box.target_shares()
+        assert _weight_share(adm, shares, "batch1") >= 1 / 6 - 1e-6
+    assert _weight_share(adm, shares, "interactive1") >= 1 / 6 - 1e-6
