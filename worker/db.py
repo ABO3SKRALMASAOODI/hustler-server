@@ -683,13 +683,18 @@ def claim_job(conn, types, max_attempts):
                                      'false') = 'true'
                               THEN 0 ELSE 1 END,
                          /* one Send queues all its clips in one instant: the
-                            main video first, then the lightest, so most of
-                            a batch is ready in minutes and its 4K takes do
-                            not hold back the small ones (ticket #3203) */
+                            main video first, then those already analysed in
+                            the tray (a second each: five ready clips sat
+                            160-344 s behind others' decodes on 16 Dec), then
+                            the lightest, so most of a batch is ready in
+                            minutes and its 4K takes do not hold back the
+                            small ones (ticket #3203) */
                          CASE WHEN video_jobs.type = 'index'
                               THEN video_jobs.created_at END NULLS FIRST,
                          CASE WHEN video_jobs.type = 'index' THEN (
-                              SELECT COALESCE(batch.bytes, 0) FROM assets batch
+                              SELECT CASE WHEN batch.meta->>'ahead_sha' = batch.sha256
+                                          THEN 0 ELSE COALESCE(batch.bytes, 0) END
+                              FROM assets batch
                               WHERE batch.project_id = video_jobs.project_id
                                 AND batch.kind = 'video_clip'
                                 AND batch.id::text

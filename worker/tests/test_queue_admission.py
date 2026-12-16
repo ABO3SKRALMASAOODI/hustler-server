@@ -190,7 +190,7 @@ def queue_db(monkeypatch):
         cur.execute('''CREATE TABLE users (id int PRIMARY KEY, is_subscribed int);
             INSERT INTO users VALUES (1,1), (2,1);
             CREATE TABLE assets (id serial, project_id int, kind text, sha256 text,
-                bytes bigint);
+                bytes bigint, meta jsonb DEFAULT '{}');
             CREATE TABLE indexes (video_sha256 text);
             CREATE TABLE video_jobs (id serial PRIMARY KEY, project_id int,
                 user_id int, type text, state text DEFAULT 'queued',
@@ -313,6 +313,20 @@ def test_one_send_analyses_the_main_video_then_the_lightest_clips(queue_db):
         _asset(cur, 5, 1_000)           # a later Send does not jump the batch
         _index(cur, 5)
     assert [_claimed_asset(queue_db) for _ in range(5)] == [3, 2, 4, 1, 5]
+
+
+def test_a_clip_already_analysed_in_the_tray_goes_before_any_decode(queue_db):
+    """16 Dec 2026, jobs 145927-145932: ready clips of 375 MB to 2.4 GB waited
+    160-344 s behind the same Send's unfinished ones for 1 s of work each."""
+    with queue_db() as conn, conn.cursor() as cur:
+        _asset(cur, 1, 2_449_000_000)
+        _asset(cur, 2, 35_000_000)
+        _asset(cur, 3, 990_000_000, kind='original')
+        cur.execute("""UPDATE assets SET sha256 = 'ab',
+                       meta = '{"ahead_sha": "ab"}' WHERE id = 1""")
+        for aid in (1, 2, 3):
+            _index(cur, aid)
+    assert [_claimed_asset(queue_db) for _ in range(3)] == [3, 1, 2]
 
 
 def test_an_ahead_analysis_waits_for_everybodys_own(queue_db):
