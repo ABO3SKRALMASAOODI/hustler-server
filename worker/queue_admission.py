@@ -35,7 +35,10 @@ def claim_filter(types, has_remote_ledger):
                   AND admission_remote.total_claims = admission_live.total_claims
                   AND admission_remote.state IN ('submitted', 'running')
                   AND admission_remote.deadline_at > NOW())"""
+        # A clip analysed ahead of Send is nobody's wait: it takes none of its
+        # account's share from that account's own analyses and exports.
         live = f"""admission_live.type = ANY(%s)
+            AND COALESCE(admission_live.payload->>'ahead', '') <> 'true'
             AND admission_live.id <> video_jobs.id
             AND admission_live.state = 'running'
             AND (admission_live.heartbeat_at >= NOW()
@@ -58,6 +61,8 @@ def claim_filter(types, has_remote_ledger):
                    SELECT 1 FROM video_jobs admission_wait
                    WHERE admission_wait.type = ANY(%s)
                      AND admission_wait.state = 'queued'
+                     AND COALESCE(admission_wait.payload->>'ahead', '')
+                         <> 'true'
                      AND admission_wait.user_id IS DISTINCT FROM
                          video_jobs.user_id
                      AND admission_wait.attempts < %s)))))""")

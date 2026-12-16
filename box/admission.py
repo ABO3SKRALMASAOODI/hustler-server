@@ -854,14 +854,20 @@ class Box:
                                      if prio in POOLED_CLASSES)
         out = {}
         boost = self.cfg.cpu_boost_by_type
+        # The boost is for a lone analysis among background calls. Several
+        # analyses share it (ticket #3203, 15 Dec 2026): five clips of one
+        # upload at 4x each left the same customer's preview 1/21 of the box,
+        # and it took 24 minutes (job 145634).
+        boosted = collections.Counter(jtype for _s, prio, jtype, _c in occupying
+                                      if prio not in POOLED_CLASSES)
         for slot, prio, jtype, _c in occupying:
             base = shares.get(prio or "", shares["customer"])
             if prio in POOLED_CLASSES and pooled[prio] > 1:
                 base = shares_for_weight(
                     cgroup_v2_weight(base) / pooled[prio])
             elif prio not in POOLED_CLASSES and boost.get(jtype, 1.0) > 1.0:
-                base = shares_for_weight(
-                    cgroup_v2_weight(base) * boost[jtype])
+                base = shares_for_weight(cgroup_v2_weight(base) * max(
+                    1.0, boost[jtype] / boosted[jtype]))
             out[slot.name] = base
         return out
 
