@@ -22753,6 +22753,10 @@ def fetch_url(ctx, url, as_kind=None):
     if measured:
         review += " " + measured
     page_note = ""
+    if got.get("first_part_of_s"):
+        page_note = (f" The link's video runs {got['first_part_of_s']:.0f}s "
+                     "and came slowly, so this file is its opening "
+                     f"{got.get('duration_s') or 0:.0f}s at full quality.")
     if got.get("page_images") is not None:
         # The link was a web page (an article): this is its lead photo, and
         # its other photos are direct links fetch_url takes one by one.

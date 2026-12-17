@@ -81,7 +81,18 @@ def access_blocked(detail):
     d = (detail or "").lower()
     return (bot_walled(d) or "http error 403" in d
             or "403 forbidden" in d or "403: forbidden" in d
-            or sabr_only(d))
+            or sabr_only(d) or embed_refused(d))
+
+
+def embed_refused(detail):
+    """The owner keeps the video off other websites. Only the embedded player
+    (web_embedded, the first rung) is told so; the video plays on YouTube and
+    the other clients get it. 17 Dec 2026, ticket 3292: "contains content from
+    LaLiga, who has blocked it from display on this website or application"
+    ended the fetch of a video the default client had at 1080p."""
+    d = (detail or "").lower()
+    return ("on this website or application" in d
+            or "playback on other websites has been disabled" in d)
 
 
 def sabr_only(detail):

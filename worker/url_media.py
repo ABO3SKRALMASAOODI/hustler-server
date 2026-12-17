@@ -366,9 +366,13 @@ def _ytdlp_available():
 _bot_walled = ytaccess.bot_walled
 
 
-def _run_ytdlp(cmd, timeout_s, stated_s):
+PACE_CHECK_EVERY_S = 1.0
+
+
+def _run_ytdlp(cmd, timeout_s, stated_s, pace=None):
     """(exit code, stdout, stderr) of one yt-dlp run, killed at timeout_s.
-    stated_s is the whole fetch's limit, for the sentence a user reads."""
+    stated_s is the whole fetch's limit, for the sentence a user reads.
+    pace: asked every second; True ends the run early (see _Pace)."""
     try:
         # start_new_session puts yt-dlp in its OWN process group, so the
         # timeout below can kill the ffmpeg it spawns for the merge/transcode
@@ -380,9 +384,16 @@ def _run_ytdlp(cmd, timeout_s, stated_s):
                                 errors="replace", start_new_session=True)
     except FileNotFoundError:
         raise FetchMediaError("the link extractor is not installed")
-    try:
-        out, err = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
+    stop_at = time.monotonic() + timeout_s
+    while True:
+        left = max(0.0, stop_at - time.monotonic())
+        try:
+            out, err = proc.communicate(
+                timeout=min(left, PACE_CHECK_EVERY_S) if pace else left)
+            break
+        except subprocess.TimeoutExpired:
+            if pace and time.monotonic() < stop_at and not pace():
+                continue
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except (OSError, ProcessLookupError):
@@ -395,6 +406,167 @@ def _run_ytdlp(cmd, timeout_s, stated_s):
             f"that link took longer than {stated_s:.0f}s to "
             "download")
     return proc.returncode, out, err
+
+
+# How long a transfer is measured before its end is predicted, and the seconds
+# kept back for the merge.
+PACE_WATCH_S = 12.0
+PACE_RESERVE_S = 15.0
+# An HLS format's tbr is its PEAK bandwidth. Ticket 3292's video: 6424 kbit/s
+# stated, 4600 to 4800 delivered.
+HLS_REAL_SHARE = 0.75
+# The smallest picture that still makes a clip worth cutting.
+WORTH_CUTTING_HEIGHT = 720
+# Never change to less than this.
+LEAST_HEIGHT = 360
+YOUTUBE_FRAGMENTS = 4
+
+
+def _read_info(workdir):
+    try:
+        with open(os.path.join(workdir, "dl.info.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _has(fmt, track):
+    return (fmt.get(track) or "none") != "none"
+
+
+def _is_hls(fmt):
+    return str(fmt.get("protocol") or "").startswith("m3u8")
+
+
+def _format_bytes(fmt, duration_s):
+    """What a format weighs, or 0 when nothing says."""
+    if fmt.get("filesize"):
+        return float(fmt["filesize"])
+    by_rate = float(fmt.get("tbr") or 0) * 125 * float(duration_s or 0)
+    if _is_hls(fmt):
+        return by_rate * HLS_REAL_SHARE
+    return float(fmt.get("filesize_approx") or 0) or by_rate
+
+
+def _can_keep_first_part(info):
+    """One stream with picture and sound, written in order as it arrives: the
+    part that is here plays. Not for a project's main video, which a customer
+    expects whole."""
+    return (_LIMITS.get() is None and not info.get("requested_formats")
+            and _is_hls(info) and _has(info, "vcodec")
+            and _has(info, "acodec"))
+
+
+def _lighter_format(info, got, room, max_bytes, max_height):
+    """The yt-dlp format to change to when the one being fetched will not be
+    here in time, or None to carry on. room: bytes that still fit the time."""
+    duration = info.get("duration")
+    now = info.get("requested_formats") or [info]
+    weight = sum(_format_bytes(f, duration) for f in now)
+    if not weight or (weight - got <= room and weight <= max_bytes):
+        return None
+    formats = info.get("formats") or []
+    sound = max((f for f in formats
+                 if _has(f, "acodec") and not _has(f, "vcodec")),
+                key=lambda f: float(f.get("tbr") or f.get("abr") or 0),
+                default=None)
+    choices = []
+    for f in formats:
+        height = int(f.get("height") or 0)
+        if not (_has(f, "vcodec") and LEAST_HEIGHT <= height <= max_height):
+            continue
+        name, size = f.get("format_id"), _format_bytes(f, duration)
+        whole = _has(f, "acodec")
+        if not whole and sound:
+            name, size = f"{name}+{sound['format_id']}", \
+                size + _format_bytes(sound, duration)
+        if name and 0 < size < weight:
+            choices.append((height, size, name, whole and _is_hls(f)))
+    fits = [c for c in choices if c[1] <= min(room, max_bytes)]
+    best = max(fits, default=None)
+    if best and best[0] >= WORTH_CUTTING_HEIGHT:
+        return best[2]
+    if _can_keep_first_part(info):
+        # The whole video would only fit too small to cut with: a sharp first
+        # part is worth more, and the lightest sharp stream holds most of it.
+        sharp = [c for c in choices
+                 if c[3] and c[0] >= WORTH_CUTTING_HEIGHT]
+        return min(sharp, key=lambda c: c[1])[2] if sharp else None
+    best = best or min(choices, key=lambda c: c[1], default=None)
+    return best[2] if best else None
+
+
+class _Pace:
+    """Watches one transfer (ticket 3292, 17 Dec 2026: 11 minutes of 1080p50
+    came through the proxy at 1.4 MB/s, so five fetches ran into the 180 s
+    clock and the customer got nothing from any of them). Says stop once, when
+    the measured speed misses the deadline and `lighter` names a format that
+    does not; and at the byte limit, which HLS never declares up front."""
+
+    def __init__(self, workdir, deadline, max_bytes, max_height,
+                 may_change=True):
+        self.workdir, self.deadline = workdir, deadline
+        self.max_bytes, self.max_height = max_bytes, max_height
+        self.judged, self.began, self.lighter = not may_change, None, None
+
+    def __call__(self):
+        # Without yt-dlp's own merge and fixup output, which is a second copy.
+        got = 0
+        for path in glob.glob(os.path.join(self.workdir, "dl.*")):
+            if ".temp." in path or path.endswith(".info.json"):
+                continue
+            with contextlib.suppress(OSError):  # a fragment just joined
+                got += os.path.getsize(path)
+        now = time.monotonic()
+        if got >= 0.95 * self.max_bytes and _can_keep_first_part(
+                _read_info(self.workdir)):
+            return True
+        if self.judged or not got:
+            return False
+        if self.began is None:
+            self.began = (now, got)
+            return False
+        seconds = now - self.began[0]
+        if seconds < PACE_WATCH_S:
+            return False
+        self.judged = True
+        speed = (got - self.began[1]) / seconds
+        room = speed * max(0.0, self.deadline - now - PACE_RESERVE_S)
+        info = _read_info(self.workdir)
+        self.lighter = _lighter_format(info, got, room, self.max_bytes,
+                                       self.max_height)
+        if self.lighter:
+            print(f"[fetch_url] {speed / 1e6:.2f} MB/s is too slow for "
+                  f"format {info.get('format_id')}; changing to "
+                  f"{self.lighter}", flush=True)
+        return bool(self.lighter)
+
+
+def _keep_first_part(workdir):
+    """The clock or the byte limit ended an HLS stream: turn what arrived into
+    a file that plays. True when there is one."""
+    info = _read_info(workdir)
+    src = os.path.join(workdir, f"dl.{info.get('ext') or 'mp4'}")
+    if not _can_keep_first_part(info) or not os.path.exists(src):
+        return False
+    out = os.path.join(workdir, "dl.first.mp4")
+    try:
+        media.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-map", "0:v:0",
+                   "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart",
+                   out], timeout=120)
+        seconds = media.probe(out)["duration"]
+    except Exception as exc:  # noqa: BLE001 the clock's own sentence stands
+        print(f"[fetch_url] the first part does not play: {str(exc)[:160]}",
+              flush=True)
+        if os.path.exists(out):
+            os.remove(out)
+        return False
+    for path in glob.glob(os.path.join(workdir, "dl.*")):
+        if path != out and not path.endswith(".info.json"):
+            os.remove(path)
+    print(f"[fetch_url] out of time: keeping the first {seconds:.0f}s of "
+          f"{info.get('duration')}s", flush=True)
+    return True
 
 
 def _fetched_bytes(workdir):
@@ -539,6 +711,9 @@ def _extract(url, workdir, prefer=None, client_override=None,
     # ``proxy`` overrides it for one fallback route (_extract_with_fallback).
     route = config.YTDLP_PROXY if proxy is None else proxy
     if ytaccess.is_youtube_url(url):
+        # Through the proxy one HLS fragment at a time moved 0.6-1.4 MB/s and
+        # four moved 2.4-2.9 (17 Dec 2026). They are still joined in order.
+        cmd += ["--concurrent-fragments", str(YOUTUBE_FRAGMENTS)]
         if route:
             cmd += ["--proxy", route]
     else:
@@ -568,11 +743,34 @@ def _extract(url, workdir, prefer=None, client_override=None,
     cmd += ["--", url]
 
     deadline = time.monotonic() + timeout_s
-    code, out, err = _run_ytdlp(cmd, timeout_s, timeout_s)
-    if code:
-        code, out, err = _resume(cmd, workdir, deadline, timeout_s,
-                                 code, out, err,
-                                 patient=not ytaccess.is_youtube_url(url))
+    pace = (_Pace(workdir, deadline, max_bytes, max_height)
+            if prefer != KIND_AUDIO else None)
+    first_part = False
+    try:
+        try:
+            code, out, err = _run_ytdlp(cmd, timeout_s, timeout_s, pace)
+            if code:
+                code, out, err = _resume(
+                    cmd, workdir, deadline, timeout_s, code, out, err,
+                    patient=not ytaccess.is_youtube_url(url))
+        except FetchMediaError:
+            if not (pace and pace.lighter):
+                raise
+            # The same media URLs, so no second extraction.
+            for part in glob.glob(os.path.join(workdir, "dl.*")):
+                if not part.endswith(".info.json"):
+                    os.remove(part)
+            cmd = cmd[:cmd.index("--")]
+            cmd[cmd.index("-f") + 1] = pace.lighter
+            cmd += ["--load-info-json", os.path.join(workdir, "dl.info.json")]
+            code, out, err = _run_ytdlp(
+                cmd, max(1.0, deadline - time.monotonic()), timeout_s,
+                _Pace(workdir, deadline, max_bytes, max_height,
+                      may_change=False))
+    except FetchMediaError:
+        first_part = pace is not None and _keep_first_part(workdir)
+        if not first_part:
+            raise
 
     info = {}
     for meta_path in glob.glob(os.path.join(workdir, "*.info.json")):
@@ -583,6 +781,8 @@ def _extract(url, workdir, prefer=None, client_override=None,
             info = {}
         os.remove(meta_path)
         break
+    if first_part:
+        info["first_part_of_s"] = info.get("duration")
 
     files = [p for p in glob.glob(os.path.join(workdir, "dl.*"))
              if not p.endswith(".info.json")]
@@ -828,7 +1028,9 @@ def _walk_route(url, workdir, prefer, route):
     deadline = time.monotonic() + config.FETCH_RETRY_BUDGET_S
     walled, aged = None, False
     via = {} if route is None else {"proxy": route}
-    for attempt in ytaccess.extraction_strategies():
+    ladder = list(ytaccess.extraction_strategies())
+    while ladder:
+        attempt = ladder.pop(0)
         if time.monotonic() >= deadline:
             break
         _clear_partials(workdir)
@@ -847,6 +1049,11 @@ def _walk_route(url, workdir, prefer, route):
                 return None, None, err
             if not ytaccess.access_blocked(said):
                 raise
+            if ytaccess.embed_refused(said):
+                # yt-dlp's own client selection has such a video at full
+                # quality, mweb at 360p: ask it next.
+                ladder.sort(key=lambda a: bool(a.get("client")
+                                               or a.get("cookies")))
             aged = aged or ytaccess.age_restricted(said)
             walled = err
     if aged:
@@ -1272,6 +1479,9 @@ def fetch(url, workdir, prefer=None):
     if (info or {}).get("page_images") is not None:
         out["page_url"] = info.get("page_url")
         out["page_images"] = list(info.get("page_images") or [])
+    whole_s = float((info or {}).get("first_part_of_s") or 0)
+    if whole_s > float(duration or 0) + 2:
+        out["first_part_of_s"] = whole_s
     out.update(probed)
     return out
 
