@@ -36,6 +36,7 @@ import mcp_exec
 import remote
 import renderer
 import shorts
+import storage
 import version
 import ytaccess
 
@@ -222,6 +223,7 @@ def process_one(worker_db, job):
         print(f"[job {job_id}] start {job['type']} project={job['project_id']} "
               f"attempt={job['attempts']} queue_wait={queue_wait}s "
               f"policy={execution_policy} provider={provider}", flush=True)
+        storage.ensure_mode()
         try:
             with export_context.job_scope(worker_db, job):
                 result = runner(worker_db, job)

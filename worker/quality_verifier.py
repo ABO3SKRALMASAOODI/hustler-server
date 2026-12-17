@@ -14,10 +14,10 @@ cannot complete or export.
 
 Wave 0 (track 0C) adds two owner gates here. The DEGRADED gate: a render
 whose ``devices`` report lists a creative device at any rung other than
-``full`` (a substitute, a reduced rung or an omit) records one blocking
-``device_degraded`` finding per device, so the export stays blocked until
-the degradation is acknowledged (justify_verification_findings) or fixed —
-never shipped silently. Flash safety informs: more than
+``full`` (a substitute, a reduced rung or an omit) records one
+``device_degraded`` finding per device for the editor to fix or acknowledge
+(justify_verification_findings). A finished export is always delivered; its
+job says what it drew below full quality (job_completion). Flash safety informs: more than
 ``config.FLASH_SAFE_MAX_PER_S`` full-frame flashes in any second is an
 advisory ``flash_rate_exceeded`` finding and the program is flagged
 ``contains_flashing`` on the record.
@@ -1099,82 +1099,6 @@ def device_findings(preview):
              "rung": rung, "reason": row.get("reason")},
             severity="advisory"))
     return findings
-
-
-def unacknowledged_degradations(record, rows):
-    """The DEGRADED gate at export: the rows of a FINAL render's ``devices``
-    report that the version's verification record has not acknowledged.
-
-    An acknowledgement (justify_verification_findings on a device_degraded
-    finding) covers that device instance at that rung only: a final that
-    degrades further (substitute -> omit) or degrades a device the preview
-    drew in full is not covered, so the final path holds it instead of
-    shipping it silently. Empty when nothing degraded."""
-    record = record or {}
-    if isinstance(record.get("record"), dict):
-        record = record["record"]
-    by_id = {f.get("finding_id"): f for f in record.get("findings") or []
-             if isinstance(f, dict)}
-    acked = set()
-    for j in record.get("justifications") or []:
-        if not isinstance(j, dict) or j.get("code") != DEGRADED_FINDING:
-            continue
-        ev = (by_id.get(j.get("finding_id")) or {}).get("evidence") or {}
-        acked.add((ev.get("item_id"), ev.get("device"), ev.get("rung")))
-    out = []
-    for row in rows or ():
-        if not isinstance(row, dict) or row.get("rung") == "full":
-            continue
-        if (row.get("id"), row.get("device"), row.get("rung")) not in acked:
-            out.append(row)
-    return out
-
-
-def hold_final(record, rows, *, project_id=None, version=None):
-    """The final-export DEGRADED gate (Wave 1, 1F): ``rows`` are a FINAL
-    render's device rows that ``unacknowledged_degradations`` held. Returns
-    the verification record with one blocking ``device_degraded`` finding
-    per held row (marked ``final``), so the editor can fix the cause or
-    acknowledge exactly that instance with justify_verification_findings
-    (finding id or the code ``device_degraded``). Idempotent: a row already
-    recorded is not added twice. Never mutates ``record``."""
-    record = record or {}
-    if isinstance(record.get("record"), dict):
-        record = record["record"]
-    updated = json_record(record) if record else {
-        "verification_version": VERIFICATION_VERSION,
-        "project_id": int(project_id) if project_id is not None else None,
-        "edl_version": int(version) if version is not None else None,
-        "findings": [], "unresolved_findings": [], "justifications": [],
-        "advisories": [], "repairs": []}
-    findings = list(updated.get("findings") or [])
-    unresolved = list(updated.get("unresolved_findings") or [])
-    have = {row.get("finding_id") for row in findings}
-    for row in device_findings({"devices": rows}):
-        row["evidence"]["final"] = True
-        row["message"] = "Final export: " + row["message"]
-        row["finding_id"] = "vf_" + hashlib.sha256(
-            _canon(row).encode("utf-8")).hexdigest()[:16]
-        if row["finding_id"] in have:
-            continue
-        have.add(row["finding_id"])
-        findings.append(row)
-        unresolved.append(row)
-    updated["findings"] = findings
-    updated["unresolved_findings"] = unresolved
-    if unresolved:
-        updated["status"] = "repair_required"
-    return updated
-
-
-def final_hold_message(held):
-    """One line for the export path: what a held final degraded."""
-    names = ", ".join(f"{r.get('device') or r.get('id')} ({r.get('rung')})"
-                      for r in held[:4])
-    return ("This export is held: " + names + (" and more" if len(held) > 4
-                                               else "")
-            + " rendered below full quality. Ask the editor to fix it, or to "
-              "confirm it is acceptable, then export again.")
 
 
 def flash_assessment(edl, index=None, request_text=None):

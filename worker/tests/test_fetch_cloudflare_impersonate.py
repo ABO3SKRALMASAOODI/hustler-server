@@ -19,6 +19,7 @@ CLOUDFLARE = ("ERROR: [generic] Got HTTP Error 403 caused by Cloudflare "
 
 class _Proc:
     pid = 123
+    returncode = 0
 
     def __init__(self, err):
         self.err = err

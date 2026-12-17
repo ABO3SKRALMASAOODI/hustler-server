@@ -128,3 +128,17 @@ def stored_parts(storage, claims):
     if len(have) != n_parts:
         return None, len(have)
     return [have[i] for i in range(1, n_parts + 1)], n_parts
+
+
+def stored_bytes(storage, claims):
+    """Bytes of this upload storage holds, or None when it cannot say.
+
+    P0 #1355 (13 Dec 2026, project 6777): the beat reported the last part's
+    place in the file as the bytes sent. Parts arrive out of order, so part
+    972 of 991 read as 98% sent while storage held 876 parts, 88%."""
+    try:
+        return min(int(claims["n"]), sum(
+            int(p.get("size") or 0)
+            for p in storage.list_parts(claims["k"], claims["x"])))
+    except Exception:  # noqa: BLE001 (a measurement, never a gate)
+        return None

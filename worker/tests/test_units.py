@@ -2717,14 +2717,14 @@ try:
     # Finals carry the branded end card, so the rendered file is longer than
     # the EDL by exactly that much. Every expectation below is programme+outro.
     _OUT = renderer.outro_seconds(False)
-    media.black_seconds = lambda p, d=None: d      # every frame black
+    media.black_seconds = lambda p, d=None, **_k: d      # every frame black
     try:
         renderer._verify_render({"keep": [[0.0, 10.0]]}, "out.mp4", 10.0 + _OUT,
                                 1, "final", src_path="src.mp4", src_dur=10.0)
         check("mostly-black output passes when the SOURCE is also black", True)
     except media.MediaError:
         check("mostly-black output passes when the SOURCE is also black", False)
-    media.black_seconds = lambda p, d=None: (d if "out" in p else 0.0)
+    media.black_seconds = lambda p, d=None, **_k: (d if "out" in p else 0.0)
     try:
         renderer._verify_render({"keep": [[0.0, 10.0]]}, "out.mp4", 10.0 + _OUT,
                                 1, "final", src_path="src.mp4", src_dur=10.0)
@@ -2732,7 +2732,7 @@ try:
     except media.MediaError as e:
         check("newly-black output (black where source wasn't) is rejected",
               "black" in str(e))
-    media.black_seconds = lambda p, d=None: 0.0
+    media.black_seconds = lambda p, d=None, **_k: 0.0
     try:
         # keep claims 120s but real source is 90s; a 90s output must PASS
         renderer._verify_render({"keep": [[0.0, 120.0]]}, "out.mp4", 90.0 + _OUT,
@@ -4631,7 +4631,7 @@ check("outro: the poster remains a bounded graceful fallback",
 # --- render verification must expect programme + card ---------------------
 _ob2 = media.black_seconds
 try:
-    media.black_seconds = lambda p, d=None: 0.0
+    media.black_seconds = lambda p, d=None, **_k: 0.0
     _OS = renderer.outro_seconds(False)
     renderer._verify_render({"keep": [[0.0, 10.0]]}, "o.mp4", 10.0 + _OS, 1,
                             "final", src_path="s", src_dur=10.0)
@@ -4645,7 +4645,7 @@ try:
     # The black check must measure the PROGRAMME window only, or every short
     # export reads as newly-black against a source that has no card.
     _win = []
-    media.black_seconds = lambda p, d=None: (_win.append(d) or 0.0)
+    media.black_seconds = lambda p, d=None, **_k: (_win.append(d) or 0.0)
     renderer._verify_render({"keep": [[0.0, 10.0]]}, "o.mp4", 10.0 + _OS, 1,
                             "final", src_path="s", src_dur=10.0)
     check("outro: the black check excludes the card's seconds",
@@ -5031,6 +5031,8 @@ check("a private address is rejected even when allowlisted",
 # player clients is the best we can do without operator cookies, so the
 # control flow around it is pinned here.
 _real_extract = url_media._extract
+_real_pause = url_media.config.FETCH_WALL_PAUSE_S
+url_media.config.FETCH_WALL_PAUSE_S = 0      # the second walk has its own tests
 try:
     _tried = []
 
@@ -5105,6 +5107,7 @@ try:
           _p == "/tmp/dl.mp4"
           and _tried == _expected[:2])
 finally:
+    url_media.config.FETCH_WALL_PAUSE_S = _real_pause
     url_media._extract = _real_extract
 
 # URLs as models actually pass them.

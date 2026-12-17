@@ -159,3 +159,92 @@ def test_the_concierge_no_longer_denies_link_import(monkeypatch):
     assert "pasting its LINK" in seen["system"]
     assert "Never say links can't be imported" in seen["system"]
     assert "FOLDER" in seen["system"]
+
+
+# ── ticket #3101: a link pasted after a link that failed ────────────────────
+
+def _send(monkeypatch, text, *, bytes_=None, live=False):
+    """POST /messages on a project whose main video is a pasted link."""
+    import contextlib
+    from flask import Flask
+    jobs, registered = [], []
+
+    class C:
+        _one = None
+
+        def execute(self, sql, params=None):
+            flat = " ".join(sql.split())
+            if flat.startswith("SELECT COUNT(*) AS n FROM chat_messages"):
+                self._one = {"n": 2}
+            elif flat.startswith("INSERT INTO chat_messages"):
+                self._one = {"id": 901}
+            elif flat.startswith("SELECT id FROM video_jobs"):
+                self._one = {"id": 7} if live else None
+            elif flat.startswith("SELECT state, error FROM video_jobs"):
+                self._one = {"state": "failed", "error": "no video there"}
+            else:
+                self._one = None
+
+        def fetchone(self):
+            return self._one
+
+        def fetchall(self):
+            return []
+    cur = C()
+
+    @contextlib.contextmanager
+    def fake_vdb(*_a):
+        yield types.SimpleNamespace(cursor=lambda: cur, commit=lambda: None,
+                                    rollback=lambda: None)
+    for name, fn in {
+            "vdb": fake_vdb,
+            "_project_for_user": lambda *_: {"id": 7, "chat_session_id": 40},
+            "_studio_ai_gate": lambda *_: None,
+            "_active_original": lambda *_: {
+                "id": 41, "sha256": None, "kind": "original", "bytes": bytes_,
+                "meta": {"link_src": "https://youtu.be/dead"}},
+            "_media_purged": lambda *_: None,
+            "_index_row": lambda *_: None,
+            "_subscribe_gate_applies": lambda *_: False,
+            "_running_jobs_count": lambda *_: 0,
+            "record_client_event": lambda *a, **k: None,
+            "_enqueue": lambda c, p, u, t, payload:
+                jobs.append((t, payload)) or 778,
+            "_register_link_original": lambda c, proj, p, u, url, t:
+                registered.append(url) or {"asset_id": 42,
+                                           "subscribe_gated": False,
+                                           "index_job_id": 779},
+    }.items():
+        monkeypatch.setattr(v, name, fn)
+    app = Flask(__name__)
+    app.config["DATABASE_URL"] = "postgresql://stub/stub"
+    with app.app_context():
+        body = v.send_as_user(60, 7, {"text": text,
+                                      "client_msg_id": "m-1"}).get_json()
+    return body, jobs, registered
+
+
+@pytest.mark.parametrize("url", ["https://youtu.be/good",
+                                 "https://youtu.be/dead"])
+def test_a_link_pasted_after_a_failed_link_is_imported(monkeypatch, url):
+    body, jobs, registered = _send(monkeypatch, f"import {url}")
+    assert registered == [url]
+    assert jobs == []                     # never the dead asset again
+    assert body["queued"] and body["link_import"]["asset_id"] == 42
+
+
+@pytest.mark.parametrize("text,kw,jobs", [
+    # A request, not a link: the analysis is tried again, as before.
+    ("cut the pauses", {}, [("index", {"asset_id": 41,
+                                       "subscription_unlocked": True})]),
+    # The first link is in; the new one is material for the edit.
+    ("add https://youtu.be/good", {"bytes_": 9},
+     [("index", {"asset_id": 41, "subscription_unlocked": True})]),
+    # The first link is still importing.
+    ("import https://youtu.be/good", {"live": True}, []),
+])
+def test_everything_else_waits_for_the_main_video_as_before(monkeypatch, text,
+                                                            kw, jobs):
+    body, queued, registered = _send(monkeypatch, text, **kw)
+    assert registered == [] and queued == jobs
+    assert body["waiting_for_index"] is True

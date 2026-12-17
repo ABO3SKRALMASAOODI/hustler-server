@@ -329,15 +329,16 @@ def ask(system, content, *, effort="medium", max_tokens=8000, what="look"):
 
 
 def json_block(text):
-    """The model's JSON answer: the outermost object in its text (machine syntax only)."""
-    s = text.strip()
-    i, j = s.find("{"), s.rfind("}")
-    while i != -1 and j > i:
-        try:
-            return json.loads(s[i:j + 1])
-        except ValueError:
-            i = s.find("{", i + 1)
-    raise ValueError("no JSON in the model's answer")
+    """The model's JSON answer (machine syntax only), read by the shell's shared reader: the complete JSON value the
+    model wrote, not a first-brace-to-last-brace slice (a second object or trailing JSON broke that)."""
+    import importlib.util
+    name = "valmera_shell_llm"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(HERE), "_shell", "llm.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules[name] = mod
+    return sys.modules[name].json_block(text)
 
 
 # ----------------------------------------------------------------- ideas

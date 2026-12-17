@@ -437,6 +437,12 @@ def _serial_priority_sql(alias):
           THEN 0 ELSE 1 END"""
 
 
+# An index job that analyses a staged clip before the customer presses Send
+# (backend/analysis_ahead.py). It also carries ``proxy_only``, so every reader
+# that means "this upload's analysis" already leaves it out.
+AHEAD_SQL = "COALESCE({a}.payload->>'ahead', '') = 'true'"
+
+
 def claim_job(conn, types, max_attempts):
     # Previews (always a user or agent actively waiting) jump the queue over
     # finals, and both jump over indexing — a turn's render_preview never
@@ -544,6 +550,7 @@ def claim_job(conn, types, max_attempts):
                       SELECT 1 FROM video_jobs waiting
                       WHERE waiting.project_id <> video_jobs.project_id
                         AND waiting.type = 'index'
+                        AND COALESCE(waiting.payload->>'ahead', '') <> 'true'
                         AND waiting.state = 'queued'
                         AND waiting.attempts < %s)
                     OR (
@@ -551,6 +558,7 @@ def claim_job(conn, types, max_attempts):
                       WHERE ahead.project_id = video_jobs.project_id
                         AND ahead.id <> video_jobs.id
                         AND ahead.type = 'index'
+                        AND COALESCE(ahead.payload->>'ahead', '') <> 'true'
                         AND ((ahead.state = 'running'
                               AND ahead.heartbeat_at >= NOW()
                                   - make_interval(secs => %s))
@@ -560,6 +568,39 @@ def claim_job(conn, types, max_attempts):
                        < %s)"""
         params.extend([max_attempts, config.STALE_AFTER_S, max_attempts,
                        config.INDEX_FAIR_SHARE_PER_PROJECT])
+    ahead_where = ""
+    if "index" in types:
+        # Clips analysed ahead of the customer's Send (ticket #3203;
+        # backend/analysis_ahead.py): a few at a time, behind everybody's own
+        # analyses (ORDER BY below). An analysis somebody waits for does not
+        # repeat the decode its ahead twin is in the middle of: it starts
+        # when the twin ends and finds the result.
+        ahead_where = f"""
+                  AND (NOT ({AHEAD_SQL.format(a="video_jobs")}) OR (
+                    SELECT COUNT(*) FROM video_jobs ahead_live
+                    WHERE ahead_live.type = 'index'
+                      AND ahead_live.id <> video_jobs.id
+                      AND ahead_live.state = 'running'
+                      AND ahead_live.heartbeat_at >= NOW()
+                          - make_interval(secs => %s)
+                      AND {AHEAD_SQL.format(a="ahead_live")}) < %s)
+                  AND ({AHEAD_SQL.format(a="video_jobs")} OR NOT EXISTS (
+                    SELECT 1 FROM video_jobs twin
+                    JOIN assets twin_asset
+                      ON twin_asset.project_id = twin.project_id
+                     AND twin_asset.id::text = twin.payload->>'asset_id'
+                     AND twin_asset.kind = 'video_clip'
+                    WHERE twin.type = 'index'
+                      AND video_jobs.type = 'index'
+                      AND twin.project_id = video_jobs.project_id
+                      AND twin.state = 'running'
+                      AND twin.heartbeat_at >= NOW()
+                          - make_interval(secs => %s)
+                      AND {AHEAD_SQL.format(a="twin")}
+                      AND twin.payload->>'asset_id'
+                          = video_jobs.payload->>'asset_id'))"""
+        params.extend([config.STALE_AFTER_S, config.INDEX_AHEAD_MAX_LIVE,
+                       config.STALE_AFTER_S])
     render_group_where = """
                   AND (video_jobs.payload->>'render_group' IS NULL OR NOT EXISTS (
                     SELECT 1 FROM video_jobs ahead
@@ -604,6 +645,8 @@ def claim_job(conn, types, max_attempts):
                              SELECT 1 FROM video_jobs prereq
                              WHERE prereq.project_id = video_jobs.project_id
                                AND prereq.type = 'index'
+                               AND COALESCE(prereq.payload->>'ahead', '')
+                                   <> 'true'
                                AND (prereq.state = 'running'
                                     OR (prereq.state = 'queued'
                                         AND prereq.attempts < %s)))))
@@ -625,10 +668,12 @@ def claim_job(conn, types, max_attempts):
                   {remote_where}
                   {serial_where}
                   {index_fair_where}
+                  {ahead_where}
                   {render_group_where}
                   {admission_where}
                 ORDER BY CASE type WHEN 'preview' THEN 0
                                    WHEN 'final' THEN 1 ELSE 2 END,
+                         CASE WHEN {AHEAD_SQL.format(a="video_jobs")} THEN 1 ELSE 0 END,
                          COALESCE(u.is_subscribed, 0) DESC,
                          /* continuity priority: finish the logical request
                             before starting its queued follow-up */
@@ -637,6 +682,24 @@ def claim_job(conn, types, max_attempts):
                                      video_jobs.payload->>'logical_turn_continuation',
                                      'false') = 'true'
                               THEN 0 ELSE 1 END,
+                         /* one Send queues all its clips in one instant: the
+                            main video first, then those already analysed in
+                            the tray (a second each: five ready clips sat
+                            160-344 s behind others' decodes on 16 Dec), then
+                            the lightest, so most of a batch is ready in
+                            minutes and its 4K takes do not hold back the
+                            small ones (ticket #3203) */
+                         CASE WHEN video_jobs.type = 'index'
+                              THEN video_jobs.created_at END NULLS FIRST,
+                         CASE WHEN video_jobs.type = 'index' THEN (
+                              SELECT CASE WHEN batch.meta->>'ahead_sha' = batch.sha256
+                                          THEN 0 ELSE COALESCE(batch.bytes, 0) END
+                              FROM assets batch
+                              WHERE batch.project_id = video_jobs.project_id
+                                AND batch.kind = 'video_clip'
+                                AND batch.id::text
+                                    = video_jobs.payload->>'asset_id')
+                              END NULLS FIRST,
                          video_jobs.id
                 FOR UPDATE OF video_jobs SKIP LOCKED
                 LIMIT 1
@@ -2135,6 +2198,28 @@ def get_or_enqueue_preview_check_job(conn, project_id, user_id, payload):
         row = cur.fetchone()
         if row:
             return row["id"], False
+        # A FINISHED proof of the same immutable EDL, ranges and renderer is
+        # the answer itself: adopt it instead of rendering it again. Ticket
+        # #1991 (5 customers, 28 Nov - 11 Dec): on long programs the batch
+        # outlives one call's wait, the slice ends, and the next slice's
+        # render_preview enqueued an identical batch because only queued or
+        # running jobs were joined (p6743: v74 rendered 3x, ~10 min each;
+        # p6607: v18 4x), so the proof never reached the editor.
+        cur.execute("""SELECT id FROM video_jobs
+                       WHERE project_id = %s AND type = 'preview_check'
+                         AND state = 'done'
+                         AND payload->>'edl_version' = %s
+                         AND payload->'check_ranges' = %s::jsonb
+                         AND COALESCE(payload->>'render_signature', '') = %s
+                         AND result ? 'render_asset_id'
+                         AND NOT (result ? 'superseded_by')
+                         AND updated_at > NOW() - INTERVAL '6 hours'
+                       ORDER BY id DESC LIMIT 1""",
+                    (project_id, str(version), Json(ranges),
+                     str(body.get("render_signature") or "")))
+        row = cur.fetchone()
+        if row:
+            return row["id"], False
         failed = _failed_render_for_request(cur, project_id, 'preview_check', body)
         if failed is not None:
             return failed, False
@@ -2326,9 +2411,31 @@ _REMOTE_LAUNCHES_STOPPED = False
 _ACTIVE_LOCK = threading.Lock()
 
 
+# Jobs this process still works on whose row a heartbeat found no longer
+# 'running': a newer edit replaced the preview, or the customer stopped it.
+# The progress write answers the same question, but a step that writes no
+# progress never asked it: on 15 Dec 2026 three replaced previews of p6839
+# each went on reading the same 23 camera windows for 20 minutes beside the
+# preview the customer was waiting for (#419, job 145634).
+LOST_JOBS = set()
+
+
 def track_job(job_id):
     with _ACTIVE_LOCK:
         ACTIVE_JOBS.add(job_id)
+        LOST_JOBS.discard(job_id)
+
+
+def job_lost(job_id):
+    """True once a heartbeat saw this job's row stop running. Memory only."""
+    return job_id in LOST_JOBS
+
+
+def _note_beat(ids, alive):
+    """Keep what a beat learnt: ``alive`` is the ids whose row still runs."""
+    with _ACTIVE_LOCK:
+        LOST_JOBS.difference_update(alive)
+        LOST_JOBS.update((set(ids) - set(alive)) & ACTIVE_JOBS)
 
 
 def mark_remote_dispatch(job_id, total_claims):
@@ -2405,6 +2512,7 @@ def unmark_remote_owned(job_id):
 def untrack_job(job_id):
     with _ACTIVE_LOCK:
         ACTIVE_JOBS.discard(job_id)
+        LOST_JOBS.discard(job_id)
         REMOTE_OWNED_JOBS.discard(job_id)
         REMOTE_LAUNCHING_JOBS.discard(job_id)
         REMOTE_DISPATCH_CLAIMS.pop(job_id, None)
@@ -2567,8 +2675,11 @@ def heartbeat_forever():
                 with conn.cursor() as cur:
                     cur.execute("""UPDATE video_jobs
                                    SET heartbeat_at = NOW()
-                                   WHERE id = ANY(%s) AND state = 'running'""",
+                                   WHERE id = ANY(%s) AND state = 'running'
+                                   RETURNING id""",
                                 (ids,))
+                    alive = {r["id"] if isinstance(r, dict) else r[0]
+                             for r in cur.fetchall()}
                     if remote_executions_table_ready(conn):
                         # On an executor process these ids have a matching
                         # durable handoff row. A local Render job simply
@@ -2585,7 +2696,10 @@ def heartbeat_forever():
                                          AND r.state IN
                                              ('submitted', 'running')""",
                                     (ids,))
-            hdb.run(_beat)
+                return alive
+            alive = hdb.run(_beat)
+            if alive is not None:
+                _note_beat(ids, alive)
             if fails:
                 print(f"[heartbeat] recovered after {fails} failed beat(s) — "
                       f"{len(ids)} job(s) still alive", flush=True)
@@ -3071,6 +3185,7 @@ def live_index_job(conn, project_id, asset_id=None):
     with conn.cursor() as cur:
         cur.execute(f"""SELECT id, state, progress FROM video_jobs
                         WHERE project_id = %s AND type = 'index'
+                          AND COALESCE(payload->>'proxy_only', '') <> 'true'
                           AND (state = 'running'
                                OR (state = 'queued' AND attempts < %s))
                           {asset_where}
@@ -3098,6 +3213,7 @@ def last_index_failure(conn, project_id, asset_id):
     with conn.cursor() as cur:
         cur.execute("""SELECT state, error FROM video_jobs
                        WHERE project_id = %s AND type = 'index'
+                         AND COALESCE(payload->>'proxy_only', '') <> 'true'
                          AND payload->>'asset_id' = %s
                        ORDER BY id DESC LIMIT 1""",
                     (project_id, str(asset_id)))

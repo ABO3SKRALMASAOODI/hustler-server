@@ -178,10 +178,13 @@ def test_the_probe_is_one_query_per_ttl_not_one_per_poll():
     assert sum("render_asset_id" in c for c in cur.calls) == 3
 
 
-def test_a_current_final_with_a_legacy_device_hold_is_available():
+def test_a_final_that_lost_effects_is_downloadable():
+    """#3278 (16 Dec 2026): a finished 188 s export was held from a paying
+    customer because our encoder had dropped its dissolves."""
     ok = _gate(rendered=LIVE)
-    held = [{"device": "x", "rung": "substitute"}]
-    assert ok(600, dict(S23_META, rules=TODAY, degraded_hold=held), 5)
+    rows = [{"device": "junction_dissolve", "rung": "omit"}]
+    assert ok(600, dict(S23_META, rules=TODAY, devices=rows,
+                        degraded_hold=rows), 5)
 
 
 # ── export_final: a hidden final is a new job, not the old file ─────────────

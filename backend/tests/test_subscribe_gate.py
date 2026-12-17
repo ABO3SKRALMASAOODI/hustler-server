@@ -82,25 +82,6 @@ def test_gate_lookup_error_rolls_back_savepoint_and_fails_open():
                for command in cur.commands)
 
 
-def test_deterministic_final_failure_requires_a_new_edit():
-    assert video._deterministic_final_failure({
-        "result": {"failure": {"kind": "invalid_edl", "retryable": False}},
-        "error": "final render black-frame check failed",
-    }) is True
-    assert video._deterministic_final_failure({
-        "result": {"failure": {"kind": "transient_infrastructure",
-                                "retryable": True}},
-        "error": "HTTP 503",
-    }) is False
-    assert video._deterministic_final_failure({
-        "result": {"failure": {"kind": "render_budget_exceeded",
-                                "retryable": False}},
-        "error": ("ffmpeg killed: runaway encode: produced "
-                  "9223372036855s of output for a 56s timeline; last progress "
-                  "9223372036854.6/56.3s"),
-    }) is False
-
-
 def test_subscriber_and_trial_pass():
     # A live trial is is_subscribed=1 from checkout day zero. No second
     # query: the gate never looks for an edit on a subscriber.

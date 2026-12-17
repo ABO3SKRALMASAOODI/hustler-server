@@ -20,6 +20,7 @@ sys.path.insert(0, WORKER)
 
 import agent_prompt     # noqa: E402
 import agent_tools      # noqa: E402
+import fxgraph          # noqa: E402
 import job_completion   # noqa: E402
 import motion_qa        # noqa: E402
 import preview_critic   # noqa: E402
@@ -288,43 +289,6 @@ ROW = {"id": "sx1", "device": "subject_fill_flash", "family": "matte_fx",
        "reason": "matte.person pending -> full_frame_flash", "est_ms": 1.0}
 
 
-def test_hold_final_records_a_justifiable_finding():
-    held = quality_verifier.unacknowledged_degradations(None, [ROW])
-    assert held == [ROW]
-    rec = quality_verifier.hold_final(None, held, project_id=5, version=9)
-    assert rec["status"] == "repair_required"
-    f = rec["unresolved_findings"][0]
-    assert f["code"] == "device_degraded" and f["evidence"]["final"] is True
-    assert quality_verifier.hold_final(rec, held) == rec      # idempotent
-    acked = quality_verifier.justify_findings(
-        rec, ["device_degraded"], "the user accepted the flash substitute "
-        "while the matte measures")
-    assert quality_verifier.unacknowledged_degradations(acked, [ROW]) == []
-    # a further degrade of the same device is NOT covered
-    omit = dict(ROW, rung="omit")
-    assert quality_verifier.unacknowledged_degradations(acked, [omit]) == \
-        [omit]
-    assert "held" in quality_verifier.final_hold_message(held)
-
-
-class _WDB:
-    def __init__(self, record=None):
-        self.record, self.meta, self.calls = record, {}, []
-
-    def run(self, fn, *a):
-        name = fn.__name__
-        self.calls.append(name)
-        if name == "get_verification_record":
-            return self.record
-        if name == "upsert_verification_record":
-            self.record = a[2]
-            return True
-        if name == "update_asset_meta":
-            self.meta.update(a[1])
-            return None
-        raise AssertionError(name)
-
-
 def test_a_final_reports_the_exact_device_once_on_its_reply():
     import db
     class Cursor:
@@ -341,6 +305,49 @@ def test_a_final_reports_the_exact_device_once_on_its_reply():
     assert cur.row["content"].count("sx1 (substitute)") == 1
     db._update_final_device_note(cur, 2, {"devices": [dict(ROW, rung="full")]})
     assert cur.row["content"] == "Edited."
+
+
+def test_a_degraded_final_is_delivered_with_a_note():
+    """#3278: the finished file was held from the customer."""
+    job = {"id": 1, "type": "final", "project_id": 5,
+           "payload": {"edl_version": 9}}
+    result = {"render_asset_id": 77, "devices": [
+        ROW, dict(ROW, id="ok", rung="full")]}
+    assert [r["id"] for r in job_completion.report_degraded_final(
+        job, result)] == ["sx1"]
+    assert "subject_fill_flash (substitute)" in result["export_note"]
+    # a substitute the edit's own plan chose is not an encoder defect
+    assert "picture_qc" not in result
+    clean = {"devices": [dict(ROW, rung="full")]}
+    assert job_completion.report_degraded_final(job, clean) == []
+    assert "export_note" not in clean
+    preview = {"devices": [ROW]}
+    assert job_completion.report_degraded_final(
+        dict(job, type="preview"), preview) == []
+
+
+def test_effects_our_encoder_lost_file_a_render_defect():
+    """A device the renderer's fx fallback had to leave out (_fx_run notes
+    it graph_failed) is filed as a render defect, so the cause gets a
+    ticket; the file is still delivered."""
+    plan = fxgraph.empty_plan()
+    item = {"id": "jn1", "stage": "junction", "type": "junction",
+            "device": "junction_dissolve"}
+    plan.junction_items = [item]
+    rows = []
+    token = fxgraph.collect(rows)
+    try:
+        plan.note(item, "omit", "this device failed to encode individually "
+                  "(ffmpeg was killed (exit -9))", graph_failed=True)
+    finally:
+        fxgraph.stop_collecting(token)
+    result = {"devices": fxgraph.merge_report(rows),
+              "picture_qc": {"tool_defects": [{"layer": "caption"}]}}
+    job_completion.report_degraded_final({"type": "final"}, result)
+    first, lost = result["picture_qc"]["tool_defects"]
+    assert first == {"layer": "caption"}
+    assert (lost["layer"], lost["defect"]) == ("fx", "effects-lost")
+    assert "exit -9" in lost["detail"]
 
 
 # ── close-out guidance ───────────────────────────────────────────────────

@@ -32,6 +32,7 @@ def _strategies():
 def calls(monkeypatch):
     seen = []
     monkeypatch.setattr(url_media, "_clear_partials", lambda workdir: None)
+    monkeypatch.setattr(config, "FETCH_WALL_PAUSE_S", 0)
     return seen
 
 
@@ -114,6 +115,7 @@ def test_non_youtube_links_never_use_any_proxy_route(monkeypatch, calls):
 
 class _Proc:
     pid = 123
+    returncode = 0
 
     def communicate(self, timeout=None):
         return "", ""
@@ -146,7 +148,9 @@ def test_a_route_proxy_replaces_the_primary_on_the_command_line(
     assert cmd[cmd.index("--proxy") + 1] == "http://primary.invalid:8080"
     cmd = _command(monkeypatch, tmp_path, "https://soundcloud.com/a/b",
                    proxy="http://fb.invalid:1")
-    assert "--proxy" not in cmd
+    import egress_guard
+    assert cmd.count("--proxy") == 1
+    assert cmd[cmd.index("--proxy") + 1] == egress_guard.url()
 
 
 def test_the_env_list_is_parsed_and_empty_means_none(monkeypatch):

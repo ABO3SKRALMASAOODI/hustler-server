@@ -183,14 +183,6 @@ def test_anchored_items_report_their_rung(tmp_path, monkeypatch, composed,
     assert row["rung"] == rung
 
 
-def test_a_degraded_anchor_is_held_at_export():
-    import quality_verifier
-    rows = [{"id": "m2", "device": "anchor_face", "family": "world",
-             "stage": "world", "rung": "substitute",
-             "reason": "pinned static: face landmarks not measured yet"}]
-    assert quality_verifier.unacknowledged_degradations({}, rows) == rows
-
-
 # ── the face detector's box: the rung under the face mesh ──────────────
 
 def test_a_face_anchor_rides_the_detector_box_while_the_mesh_measures(store):

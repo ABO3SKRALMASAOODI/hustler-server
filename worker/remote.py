@@ -990,6 +990,12 @@ def _interpret_executor_data(data, job):
             skew = (f"the responding executor is running DIFFERENT code than this "
                     f"dispatcher (executor {executed_version}, dispatcher {mine})"
                     if mine != "unknown" and executed_version != mine else "")
+        elif _job_target(job) == "box":
+            # The box's own ledger answered (a lease, a lost slot) and names no
+            # version. The default health endpoint is another provider's idle
+            # executor: its version read as "our renderer runs different code"
+            # in a customer's chat (project 6777, 13 Dec 2026).
+            skew = ""
         else:
             skew = (check_agent_executor_version(quiet=True)
                     if job.get("type") == "agent_turn"
@@ -3690,7 +3696,10 @@ def frames_available():
 
 
 def _call_lease_s(job):
-    """The execution lease of one call: an index's follows its source (#555)."""
+    """The execution lease of one call: an index's follows its source (#555),
+    a proof's the windows it renders (#1355)."""
+    if job.get("type") == "preview_check":
+        return config.proof_lease_s((job.get("payload") or {}).get("check_ranges"))
     if job.get("type") != "index":
         return config.cloudflare_timeout_for(job.get("type"))
     payload = job.get("payload") or {}

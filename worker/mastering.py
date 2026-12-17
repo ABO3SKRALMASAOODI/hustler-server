@@ -76,6 +76,11 @@ def cached_guard(path, workdir, bitrate):
         return report
 
 
+def _miss(measured):
+    """How far a measured mix is from the loudness target, in LU."""
+    return math.inf if measured is None else abs(measured['i'] - TARGET)
+
+
 def guard(path, workdir, bitrate='192k'):
     first = current = measure(path)
     if current is None:
@@ -89,8 +94,15 @@ def guard(path, workdir, bitrate='192k'):
     # bounded room to use the measured gain response after that settles.
     # The same p5574 approval mix needs three passes with FFmpeg 9, four
     # with FFmpeg 8; three stopped at -15.01 LUFS despite useful progress.
+    #
+    # The closest pass under the ceiling so far, kept aside once a later pass
+    # lands further from the target: p6602's sound (#3183) stood at -14.9
+    # LUFS / -1.9 dBTP and then shipped its fifth pass, -16.0 LUFS.
+    best, best_path = None, os.path.join(workdir, 'master_guard_best.mp4')
     for n in range(MAX_PASSES):
         if abs(current['i']-TARGET) <= TOLERANCE and current['tp'] <= -1.0:
+            if best is not None:
+                os.remove(best_path)
             return dict(report, **current, held=True)
         tmp = os.path.join(workdir, f'master_guard_{n}.mp4')
         try:
@@ -130,6 +142,8 @@ def guard(path, workdir, bitrate='192k'):
                       f"(ceiling -1.0); delivering the measured mix; "
                       f"correction={peak_report}", flush=True)
                 os.replace(tmp, path)
+                if best is not None:
+                    os.remove(best_path)
                 report['passes'] += 1
                 return dict(report, **checked, held=False)
             # Once the codec ceiling holds, limiting can absorb much of a
@@ -141,12 +155,22 @@ def guard(path, workdir, bitrate='192k'):
             if gain > .1 and achieved > .1 and limit_dbfs == previous_limit:
                 gain_response = max(.25, min(1.0, achieved / gain))
                 report['gain_response'] = gain_response
+            if current['tp'] <= -1.0 and _miss(current) < min(
+                    _miss(checked), _miss(best)):
+                os.replace(path, best_path)
+                best = current
             os.replace(tmp, path)
             current = checked
             report['passes'] += 1
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
+    if best is not None:
+        if _miss(best) < _miss(current):
+            os.replace(best_path, path)
+            current = best
+        else:
+            os.remove(best_path)
     if abs(current['i']-TARGET) > TOLERANCE:
         # A mix that limiting keeps from converging (p6579: 24 min of
         # gunshots ended at -14.9 LUFS) still ships at its measured level,

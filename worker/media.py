@@ -4,12 +4,16 @@ pixel-shaped funnels through here."""
 import collections
 import hashlib
 import json
+import math
 import os
 import re
+import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 import time
+from concurrent import futures
 
 import config
 import http_inputs
@@ -856,6 +860,9 @@ def _encode_proxy(src, dst, fps, vfr, has_audio, pad_s=0.0, progress_cb=None,
     # indexing dramatically faster means not decoding 4K on a CPU at all —
     # hardware decode, or a proxy produced by the client's own GPU before
     # upload — not a cleverer arrangement of this loop.
+    #
+    # The one exception is a stream whose decode does NOT fill the cores; see
+    # _proxy_slices, which make_proxy asks first.
     cmd = ["ffmpeg", "-y", *input_args(src, limit_s), "-vf",
            _proxy_vf(config.PROXY_HEIGHT, pad_s, fps if lead else None),
            "-c:v", "libx264", "-preset", config.PROXY_PRESET,
@@ -882,6 +889,141 @@ def _encode_proxy(src, dst, fps, vfr, has_audio, pad_s=0.0, progress_cb=None,
     cmd += ["-movflags", "+faststart", dst]
     run(cmd, progress_cb=progress_cb, expected_out_s=expected_out_s,
         cancelled_cb=cancelled_cb)
+
+
+# A 4K HEVC stream with no reordered frames (camera "IPPP" footage) decodes as
+# a chain: every frame waits for the one before it, so ffmpeg's frame threads
+# kept 1.8 of a 4-CPU slot busy on 59.94 fps 130 Mbps clips and a 223 s clip's
+# analysis took 17 minutes (ticket #3203, 16 Dec 2026). Independent stretches
+# of time have no such chain. Measured on that footage on the render box, 12 s:
+# one encode 32.5 s, two slices 22.2 s, three 21.2 s, four 20.7 s. 4K H.264 and
+# 4K HEVC with B-frames gained nothing there, so they keep the single encode.
+PROXY_SLICES = 3
+PROXY_SLICE_MIN_S = 10.0
+# The slices and the joined proxy are on disk together for a moment, which the
+# streamed index's scratch plan does not count on a multi-hour source.
+PROXY_SLICED_MAX_S = 1800.0
+_UHD_PIXELS = 3840 * 2160
+
+
+def _proxy_slices(src, duration):
+    """[(first frame, frames)], fps as "num/den" when `src` is the footage
+    above and this slot has the CPUs for it; otherwise (None, None), and the
+    proxy is one encode as always."""
+    import analysis_jobs
+    if not duration or not (2 * PROXY_SLICE_MIN_S <= duration
+                            <= PROXY_SLICED_MAX_S):
+        return None, None
+    if analysis_jobs.effective_cpus() < PROXY_SLICES:
+        return None, None
+    try:
+        data = json.loads(run(
+            ["ffprobe", "-v", "error", "-print_format", "json",
+             "-show_entries", "format=start_time:stream=codec_type,codec_name,"
+             "has_b_frames,width,height,nb_frames,r_frame_rate,avg_frame_rate,"
+             "start_time", src], timeout=120))
+        v = next(s for s in data["streams"] if s.get("codec_type") == "video")
+        if v.get("codec_name") != "hevc" or int(v.get("has_b_frames", 1)) or \
+                int(v["width"]) * int(v["height"]) < _UHD_PIXELS:
+            return None, None
+        num, den = (int(x) for x in v["r_frame_rate"].split("/"))
+        fps, frames = num / den, int(v["nb_frames"])
+        avg_num, avg_den = (int(x) for x in v["avg_frame_rate"].split("/"))
+        late = float(v["start_time"]) - float(data["format"]["start_time"])
+    except (MediaError, KeyError, TypeError, ValueError, StopIteration,
+            ZeroDivisionError):
+        return None, None
+    # Slices are cut by frame number, so the frames must be evenly spaced from
+    # the recording's start to its end.
+    if abs(avg_num / avg_den - fps) > 0.001 or abs(late) > 0.5 / fps or \
+            abs(frames / fps - duration) > max(
+                PROXY_SHORT_MIN_S, PROXY_SHORT_FRAC * duration):
+        return None, None
+    n = min(PROXY_SLICES, int(duration // PROXY_SLICE_MIN_S))
+    step = math.ceil(frames / n)
+    key = max(1, config.PROXY_KEYINT)
+    step = math.ceil(step / key) * key      # the same keyframe grid throughout
+    return ([(k, min(step, frames - k)) for k in range(0, frames, step)],
+            f"{num}/{den}")
+
+
+def _encode_proxy_sliced(src, dst, slices, rate, has_audio, duration,
+                         progress_cb=None, cancelled_cb=None,
+                         maxrate_kbps=None):
+    """The same proxy as _encode_proxy, its picture encoded as concurrent
+    stretches of time and joined by stream copy. Raises MediaError when the
+    joined picture is not exactly the source's frames."""
+    num, den = (int(x) for x in rate.split("/"))
+    work = tempfile.mkdtemp(prefix="proxy_slices_",
+                            dir=os.path.dirname(os.path.abspath(dst)))
+    stop = threading.Event()
+    done = [0.0] * len(slices)
+
+    def halted():
+        return stop.is_set() or bool(cancelled_cb and cancelled_cb())
+
+    def picture(i):
+        first, count = slices[i]
+        # Half a frame early, so rounding can never drop the first frame.
+        at = (["-ss", f"{(first - 0.5) * den / num:.6f}"] if first else [])
+        cmd = ["ffmpeg", "-y", *at, *input_args(src), "-frames:v", str(count),
+               "-vf", "setpts=PTS-STARTPTS," + _proxy_vf(config.PROXY_HEIGHT),
+               "-c:v", "libx264", "-preset", config.PROXY_PRESET,
+               "-crf", str(config.PROXY_CRF), "-pix_fmt", "yuv420p"]
+        if config.PROXY_KEYINT > 0:
+            cmd += ["-g", str(config.PROXY_KEYINT),
+                    "-keyint_min", str(config.PROXY_KEYINT),
+                    "-sc_threshold", "0"]
+        if maxrate_kbps:
+            cmd += ["-maxrate", f"{int(maxrate_kbps)}k",
+                    "-bufsize", f"{2 * int(maxrate_kbps)}k"]
+        cmd += ["-an", "-progress", "pipe:1", "-nostats",
+                os.path.join(work, f"{i}.mp4")]
+        run(cmd, progress_cb=lambda f: done.__setitem__(i, f),
+            expected_out_s=count * den / num, cancelled_cb=halted)
+        done[i] = 1.0
+
+    def sound():
+        run(["ffmpeg", "-y", *input_args(src), "-vn", "-c:a", "aac",
+             "-b:a", "128k", os.path.join(work, "a.m4a")],
+            cancelled_cb=halted, timeout=max(
+                config.FFMPEG_TIMEOUT_S, int(duration * 1.5 + 600)))
+
+    pool = futures.ThreadPoolExecutor(max_workers=len(slices) + 1)
+    try:
+        jobs = [pool.submit(picture, i) for i in range(len(slices))]
+        if has_audio:
+            jobs.append(pool.submit(sound))
+        left = set(jobs)
+        while left:
+            finished, left = futures.wait(
+                left, timeout=2, return_when=futures.FIRST_EXCEPTION)
+            for job in finished:
+                job.result()
+            if progress_cb:
+                progress_cb(min(0.999, sum(
+                    f * c for f, (_k, c) in zip(done, slices))
+                    / sum(c for _k, c in slices)))
+        with open(os.path.join(work, "list.txt"), "w") as f:
+            for i, (_first, count) in enumerate(slices):
+                f.write(f"file '{i}.mp4'\nduration {count * den / num:.6f}\n")
+        cmd = ["ffmpeg", "-y", "-copyts", "-f", "concat", "-safe", "0",
+               "-i", os.path.join(work, "list.txt")]
+        if has_audio:
+            cmd += ["-i", os.path.join(work, "a.m4a"),
+                    "-map", "0:v:0", "-map", "1:a:0"]
+        run([*cmd, "-c", "copy", "-movflags", "+faststart", dst],
+            cancelled_cb=cancelled_cb)
+        got = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                   "-show_entries", "stream=nb_frames", "-of", "csv=p=0",
+                   dst], timeout=120).strip().strip(",")
+        want = sum(c for _k, c in slices)
+        if got != str(want):
+            raise MediaError(f"the joined proxy has {got} frames of {want}")
+    finally:
+        stop.set()
+        pool.shutdown(wait=True)
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # A proxy shorter than this fraction/margin of the recording isn't a proxy of
@@ -938,8 +1080,23 @@ def make_proxy(src, dst, fps, vfr, has_audio, duration=None, progress_cb=None,
         cancel_kw["maxrate_kbps"] = maxrate_kbps
     if limit_s:
         cancel_kw["limit_s"] = limit_s
-    _encode_proxy(src, dst, fps, vfr, has_audio, progress_cb=progress_cb,
-                  expected_out_s=duration, **cancel_kw)
+    slices, rate = ((None, None) if vfr or limit_s
+                    else _proxy_slices(src, duration))
+    if slices:
+        try:
+            _encode_proxy_sliced(
+                src, dst, slices, rate, has_audio, duration,
+                progress_cb=progress_cb, cancelled_cb=cancelled_cb,
+                maxrate_kbps=maxrate_kbps)
+        except MediaError as e:
+            if cancelled_cb and cancelled_cb():
+                raise
+            print(f"[media] sliced proxy failed ({str(e)[:200]}) — encoding "
+                  "it in one piece", flush=True)
+            slices = None
+    if not slices:
+        _encode_proxy(src, dst, fps, vfr, has_audio, progress_cb=progress_cb,
+                      expected_out_s=duration, **cancel_kw)
     if not duration or duration <= 0:
         return
     got = probe(dst)
@@ -1179,10 +1336,11 @@ _SIL_START = re.compile(r"silence_start:\s*([0-9.]+)")
 _SIL_END = re.compile(r"silence_end:\s*([0-9.]+)")
 
 
-BLACK_KEYFRAMES_ONLY_S = 600.0
+BLACK_KEYFRAMES_ONLY_S = 600.0    # seconds of a 1080p-sized picture
+BLACK_KEYFRAMES_MIN_S = 120.0
 
 
-def black_seconds(path, duration=None):
+def black_seconds(path, duration=None, pixels=None):
     """Total seconds of (near-)black video via ffmpeg blackdetect on a cheap
     downscaled/low-fps pass (fast even on a full-res final). Best-effort: any
     failure returns 0.0 so render verification can never itself fail a good
@@ -1199,7 +1357,11 @@ def black_seconds(path, duration=None):
     # whole spent 55-65 s of every p5857 preview job on this check. Previews carry a keyframe
     # every 48 frames (renderer.preview_video_encode), so the black share is measured every ~1.6 s;
     # the check fails only on a mostly-black programme, far coarser than that.
-    sparse = bool(duration and duration >= BLACK_KEYFRAMES_ONLY_S)
+    # ``pixels`` (W x H) weighs the length by what a frame costs to decode: a 549 s 4K export
+    # (four 1080p frames each) spent 126 s here at full rate (#787).
+    weight = max(1.0, float(pixels or 0) / (1920.0 * 1080.0))
+    sparse = bool(duration and duration * weight >= BLACK_KEYFRAMES_ONLY_S
+                  and duration >= BLACK_KEYFRAMES_MIN_S)
     cmd = ["ffmpeg"] + (["-skip_frame", "nokey"] if sparse else []) + ["-i", path]
     if duration and duration > 0:
         cmd += ["-t", f"{float(duration):.3f}"]

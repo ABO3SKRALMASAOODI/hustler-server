@@ -654,18 +654,22 @@ def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None):
                 continue
             box = sp.get("box")
             faces = [dict(box=box["box"], eyes=box["eyes"], samples=box.get("samples", []), score=1.0)] if box and sp.get("who") != "quiet" else None
-            segs.append(dict(f=[fa, fb], faces=faces, who=sp.get("who") or "speaker", cut=k, punch=False))
+            # person: the talker (wf1_speaker's identity, speaker spans only); shown: whose face the framing shows
+            segs.append(dict(f=[fa, fb], faces=faces, who=sp.get("who") or "speaker", cut=k, punch=False,
+                             person=sp.get("person") if sp.get("who", "speaker") == "speaker" else None, shown=sp.get("shown")))
     for i, sg in enumerate(segs):                     # a quiet stretch (or a reading with no face) keeps its neighbour's framing
         if sg["faces"] is None:
             same = [x for x in segs[:i][::-1] if x["cut"] == sg["cut"] and x["faces"]] or \
                    [x for x in segs[i + 1:] if x["cut"] == sg["cut"] and x["faces"]]
             sg["faces"] = same[0]["faces"] if same else list(cuts[sg["cut"]].get("faces") or [])
+            sg["shown"] = same[0].get("shown") if same else sg.get("shown")
     out = []
     for sg in segs:
         if out and out[-1]["cut"] == sg["cut"] and out[-1]["faces"] == sg["faces"]:
             out[-1]["f"][1] = sg["f"][1]
             if out[-1]["who"] != "speaker":
                 out[-1]["who"] = sg["who"]
+                out[-1]["person"] = sg.get("person")
         else:
             out.append(dict(sg, f=list(sg["f"])))
     for p in sorted(int(x) for x in punch or ()):
@@ -1391,6 +1395,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         punches.append(story_turn_f)
     pieces = take_pieces(tshots, float(take["dur"]), punch=punches,
                          until=f_voice_end)
+    # the opening and the payoff on the person who says them, by face (wf1_identity): the show's camera on a listener
+    # there is reframed on the talker in a wide shot, or the cut to his own framing is retimed onto the line
+    import wf1_identity
+    identity = d.get("speaker_identity") or {}
+    talker_lines = [dict(what="opening", f=[0, LEAD_F + int(wf1_identity.SLIP_MAX_S * FPS)],
+                         person=wf1_identity.talker_at(identity, script, LEAD_F, FPS, LEAD_F))]
+    if punches:
+        talker_lines.append(dict(what="payoff", f=[turn_f, f_voice_end],
+                                 person=wf1_identity.talker_at(identity, script, turn_f + 1, FPS, LEAD_F)))
+    pieces, talker_rows = wf1_identity.on_the_talker(pieces, tshots, talker_lines, fps=FPS, lead=LEAD_F)
     for k, pc in enumerate(pieces):
         key = P.video("main" if k == 0 else f"own:cut{k}", dict(path=take["path"], w=take["w"], h=take["h"], fps=take.get("fps") or FPS, seconds=take["dur"]))
         fm = F.face_meta(dict(faces=pc["faces"] or take.get("faces") or []))
@@ -1525,7 +1539,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                                      for a,b,row in jcuts]
     coverage_report['speaker_moves']=resolved_moves
     coverage_report['stress_moves']=signal_moves
-    coverage_report['take_pieces']=[dict(f=pc["f"], who=pc["who"], punch=pc["punch"], cut=pc["cut"]) for pc in pieces]
+    coverage_report['take_pieces']=[dict(f=pc["f"], who=pc["who"], punch=pc["punch"], cut=pc["cut"], person=pc.get("person"),
+                                         **{k: pc[k] for k in ("slip", "repaired") if pc.get(k)}) for pc in pieces]
     coverage_report['speaker_on_camera']=take.get("on_camera")
     # The Director's devices that stand on the speaker (a lamp relights his take, the world goes negative round him, a
     # spotlight finds his face) need him on screen over their span: the take holds there and the cutaways step round it
@@ -1826,6 +1841,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         for fa, fb in zip(edges, edges[1:]):
             k = sum(1 for c in tcuts if c <= (fa+fb)/2)
             t0, t1 = max(fa-LEAD_F,0)/FPS, min(max(fb-LEAD_F,1)/FPS,float(take["dur"]))
+            if pieces[k].get("slip"):                    # a framing retimed onto its line plays the talker's own frames
+                t0, t1 = t0 + pieces[k]["slip"], min(t1 + pieces[k]["slip"], float(take["dur"]))
             if argument and word_frame(argument["first"]) <= fa < argument_end:
                 from scene.motion import fit_panel
                 caveat = fa >= word_frame(argument["close"])
@@ -2191,14 +2208,23 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     # with a director the sections it prints in black and white are the mono ones, whatever the style; else the style's rule
     mono_dir = [(a_, min(b_, f_voice_end)) for a_, b_, s_ in secs if str(s_.get("surface")).lower() in ("mono", "gate") and
                 min(b_, f_voice_end) - a_ >= 12] if secs else None
-    # the take itself takes the section's finish too (low saturation while he tells of the past), cut at the joins
-    take_past = (mono_dir if mono_dir is not None else
-                 section_spans(past, seg_f, f_voice_end) if st["mono"] == "past" and by_section else [])
+    # the take is the interview as it is recorded today: it keeps its own colour, whatever the story tells (9 Dec, Raj
+    # Shamani 17: the past grade over 87% of the take passed today's studio off as the first episode)
+    take_past = []
+    # a found picture takes the past finish only where the story is told in the past AND the picture shows that past
+    # (archive, a photograph of the time): a model reads the pictures' provenance against the story (wf1_past)
+    import wf1_past
+    past_pics = wf1_past.past_pictures(
+        script["segments"], sorted(past), [(seg_at(r[0]), r[4]) for r in ins],
+        interview={k: script.get(k) for k in ("source_title", "channel", "upload_date", "title") if script.get(k)},
+        cache_dir=sup["work"]) if past and ins else {}
 
-    def is_mono(f0):
+    def is_mono(f0, rec=None):
+        if not (seg_at(f0) in past and rec is not None and past_pics.get(rec.get("path")) is True):
+            return False
         if mono_dir is not None:
-            return any(a_ <= f0 < b_ for a_, b_ in mono_dir)
-        return st["mono"] == "all" or (st["mono"] == "past" and by_section and seg_at(f0) in past)
+            return st["mono"] == "all" or any(a_ <= f0 < b_ for a_, b_ in mono_dir)
+        return st["mono"] in ("all", "past")
 
     def note(f0, f1, kind, name, rec, mode):
         # origin: the candidate this picture is (a copy the check cut clear of another editor's text is placed under a
@@ -2213,7 +2239,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                                w=rec.get("w"), h=rec.get("h"), upscaled_from=rec.get("upscaled_from"), rung=rec.get("rung"),
                                how=rec.get("how"), source_size=rec.get("source_size"),
                                illustration=rec.get('illustration'), source_evidence=rec.get('source') or dict(url=rec.get('page'),title=rec.get('title'),channel=rec.get('credit')),
-                               finish="black and white" if is_mono(f0) else None, motion_p90=rec.get('placed_motion_p90'),
+                               finish="black and white" if is_mono(f0, rec) else None, motion_p90=rec.get('placed_motion_p90'),
                                verified_motion=rec.get('verified_motion') is True,
                                source=(rec.get("source") or {}).get("url") if kind == "clip" else rec.get("page"), time_range=rec.get("time_range")))
 
@@ -2258,7 +2284,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         # A verified action's row already ends where the action ends (wf1_coverage.action_holds); the take returns
         # after it, and the row's credits end with it.
         n = f1 - f0
-        mono = is_mono(f0)
+        mono = is_mono(f0, rec)
         evidence = bool(source_ink or rec.get("action_box") or rec.get("attribution") or rec.get("reframe") or rec.get("full_source") or archive_event(rec)) or rec.get("provider") == "primary-document"
         if evidence:
             P.page([f0, f1], "#171B23", "#0D1015", grain=.018)
@@ -2398,7 +2424,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         source_ink = clipped_source_ink(rec) if kind == "clip" else []
         if rec.get("action_box") or rec.get("reframe") or rec.get("full_source") or rec.get("provider") == "primary-document" or source_ink or archive_event(rec) or (rec.get("attribution") and rec.get("verified_motion") is False):
             return window(f0, f1, kind, name, rec, key, source_ink)             # the approved document crop is already the editorial rectangle
-        bal = None if is_mono(f0) else clip_balance(take.get("still"), rec.get("still") if kind == "clip" else rec.get("path"))
+        bal = None if is_mono(f0, rec) else clip_balance(take.get("still"), rec.get("still") if kind == "clip" else rec.get("path"))
         gk = dict(grade=bal) if bal else {}               # matched to the take it cuts against, part of the way (round1 colour)
         if kind == "clip":                                   # moving footage fills the phone, whatever its size (fill_size)
             it = P.shot([f0, f1], key, None, src=list(rec["src"]), **gk)
@@ -2424,7 +2450,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                         pass
                 meta[key] = m
         drive_ids.add(it["id"])
-        if is_mono(f0):
+        if is_mono(f0, rec):
             mono_spans.append((f0, f1))
         if seat_luma(rec, kind, cap_y - 0.06, cap_y + 0.02) > 0.6:      # a bright ground under the seat: dark ink while it is up
             bright.append((f0, f1))
@@ -2437,7 +2463,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             if kind == "clip" or rec.get('provider') in ('interview-frame', 'primary-document'):
                 continue                                     # composed in its own layout below
             key = keys[rec["path"]]
-            bed_of(f0, f1, key, kind, rec, is_mono(f0))
+            bed_of(f0, f1, key, kind, rec, is_mono(f0, rec))
             aspect = float(rec.get("w") or W)/float(rec.get("h") or H)
             width = .91
             height = min(.38, width*W/H/aspect)
@@ -2448,7 +2474,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                     s=[r4(1+.025*(1-smooth(min(j/6,1)))) for j in range(n)],
                     shadow=dict(a=.62,blur=.03,dx=.004,dy=.014))
             if kind=="clip":kw['src']=list(rec['src'])
-            if is_mono(f0):kw['look']='mono_silver'
+            if is_mono(f0, rec):kw['look']='mono_silver'
             P.card([f0,f1],key,[cx-width/2,cy-height/2,cx+width/2,cy+height/2],**kw)
             note(f0,f1,kind,name,rec,"print")
 
@@ -3355,18 +3381,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     l1["speaker_layout"] = {pc["key"]: meta[pc["key"]] for pc in pieces if meta[pc["key"]]["faces"]}
     # A name super on the interview follows both the audible turn and the visible
     # camera asset. The palette resolves actual picture spans after its other cuts.
+    # Its name is the face's (wf1_identity): a turn the script labelled from the words alone is corrected from the
+    # face that talks, and a turn whose voice is off camera has its super moved to where its owner talks.
     turns = script.get("speaking_turns") or d.get("claims") or []
-    credits = []
-    for turn in turns:
-        if not (turn.get("speaker") and all(type(turn.get(k)) in (int,float) for k in ("start","end"))):
-            continue
-        first, last = [round((turn[k]-script.get("source_start",0))*FPS)+LEAD_F for k in ("start","end")]
-        for pc in pieces:
-            a, b = max(first, pc["f"][0]), min(last, pc["f"][1])
-            if a < b and pc["who"] == "speaker":
-                credits.append(dict(f=[a,b], pic=pc["key"], name_super=turn["speaker"],
-                                    source_evidence=dict(url=script.get("source_url"), time_s=turn["start"])))
+    credits, super_rows = wf1_identity.place_supers(turns, pieces, identity, fps=FPS, lead=LEAD_F,
+                                                    source_start=script.get("source_start", 0), url=script.get("source_url"))
     l1["interview_credits"] = credits
+    coverage_report["speaker_identity"] = dict(
+        people={k: {f: v for f, v in r.items() if f in ("name", "how", "why", "talk_s", "seen_s", "similarity")}
+                for k, r in (identity.get("people") or {}).items()},
+        cast=identity.get("cast"), fault=identity.get("fault") or identity.get("why"), supers=super_rows, talker=talker_rows)
     title_layout = seat_display(l1, meta, P.R)
     caps = [i for i in l1["items"] if i["k"] == "word" and i.get("role") == "cap"]
     if caps:
@@ -3390,6 +3414,10 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         # a picture the film placed is its scene asset; one it did not is its path, which the palette reads from the pool
         by_id = {pid: keys.get(path) or path for pid, path in (dr.get("pictures") or {}).items()}
         asks, notes = DR.palette_asks(dr, word_frame, seg_span, by_id.get, f_end)
+        # a memory finish (gate, projector, tape, bloom...) is laid only over the pictures that show the past the story
+        # tells; the present (the take, today's pictures) keeps its colour (wf1_past)
+        asks, past_notes = wf1_past.past_finishes(asks, [tuple(p["f"]) for p in P.pictures if p.get("finish") == "black and white"])
+        notes = list(notes) + past_notes
         owned = list(model_spans) + ([demo_span] if demo_span else [])
         if thought:
             owned.append((word_frame(thought["first"]), word_frame(thought["last"]+1) or f_end))
@@ -3432,6 +3460,11 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                  title_layout=title_layout, caption_restarts=restarts, face_metadata=meta,
                  finishes=dict(black_and_white=len([p for p in P.pictures if p.get("finish")]), flashes=len(flashes), dark_ink_spans=len(bright),
                                take_past=[list(sp) for sp in take_past], past_share=round(past_share, 3),
+                               past_pictures=past_pics,
+                               past_look_share=round(len({f for p in P.pictures if p.get("finish") == "black and white"
+                                                          for f in range(int(p["f"][0]), int(p["f"][1]))}
+                                                         | {f for a in asks if wf1_past.memory_surface(a) and isinstance(a.get("f"), list)
+                                                            for f in range(int(a["f"][0]), int(a["f"][1]))}) / max(f_end, 1), 3),
                                balanced=sum(1 for it in l1["items"] if it.get("k") == "shot" and it.get("grade") and it.get("pic") not in {pc["key"] for pc in pieces})),
                  devices=dict(by=dr.get("by"), asked=[a["dev"] for a in asks], notes=why, layouts=sorted(set(layouts_used)),
                               sections=[dict(f=[a_, b_], words=[s_.get("start"), s_.get("end")], surface=s_.get("surface"),

@@ -426,14 +426,9 @@ def cutaway_look_chain(edl, o_start, o_dur, aspect=None):
     are laid. [] when the edit has no look to share."""
     fx = (edl or {}).get("effects") or {}
     out = []
-    grade = fx.get("grade")
-    if grade and grade in GRADE_FILTERS:
-        out.append(gradelut.fast_chain(GRADE_FILTERS[grade]))
-    gc = fx.get("grade_custom")
-    if gc:
-        chain = grade_custom_chain(gc)
-        if chain:
-            out.append(gradelut.fast_chain(chain))
+    chain = global_grade_chain(fx.get("grade"), fx.get("grade_custom"))
+    if chain:
+        out.append(chain)
     a0, a1 = float(o_start), float(o_start) + float(o_dur)
     try:
         import gradewin
@@ -555,6 +550,31 @@ def gain_curves(gain):
         last = y
         pts.append(f"{x:.4f}/{min(1.0, y):.4f}")
     return "curves=master='" + " ".join(pts) + "'"
+
+
+# The footage's RGB frames, for the grade. Left to itself ffmpeg gives lutrgb
+# packed rgb24, whose conversions are slower than the planar ones; at the
+# source's own size the values are the same bit for bit. (A graph that resizes
+# folds the resize into the conversion, and there the two round chroma
+# differently: it keeps the packed frames.) Measured on the box on 4K footage with the merged
+# table (#787): 9.1 s against 10.9 s. Every depth, so 10-bit stays 10-bit.
+GRADE_PLANAR = ("format=gbrp|gbrp10le|gbrp12le|gbrp14le|gbrp16le|"
+                "gbrap|gbrap10le|gbrap12le|gbrap16le")
+
+
+def global_grade_chain(grade, gc, footage=False):
+    """The whole global grade as one fast filter chain, "" when there is none.
+
+    Preset and custom are baked together: the preset ends and the custom
+    starts with YUV controls, which become one table instead of two passes
+    over every pixel (#787, a graded 549 s 4K export). Same values.
+    ``footage``: the main picture of a final that is never resized, graded on
+    planar frames (GRADE_PLANAR)."""
+    chain = ",".join(c for c in (GRADE_FILTERS.get(grade or "", ""),
+                                 grade_custom_chain(gc) if gc else "") if c)
+    fast = gradelut.fast_chain(chain) if chain else ""
+    return (fast.replace("lutrgb=", f"{GRADE_PLANAR},lutrgb=") if footage
+            else fast)
 
 
 def grade_custom_chain(gc):
@@ -1487,10 +1507,19 @@ def final_video_encode(W, H, fps, target_kbps=None):
     is cheap, and VBV holds every second at or under the target, so the
     file's video can never exceed target x length (constrained VBR). Its
     buffer is one second of the target, so the bound is tight."""
-    enc = ["-c:v", "libx264", "-preset", config.FINAL_PRESET,
-           "-crf", str(config.FINAL_CRF), "-g", "120"]
     cap = final_rate_cap_kbps(W, H, fps)
-    if target_kbps and (not cap or int(target_kbps) < cap):
+    tight = bool(target_kbps and (not cap or int(target_kbps) < cap))
+    # A large export whose owner asked for a bitrate at or above the ceiling
+    # wants bits, not a small file: config.FINAL_PRESET_LARGE spends them and
+    # encodes sooner. Every other export keeps its preset and its size. Both
+    # presets write the same SPS/PPS, so stitched pieces join.
+    rich = bool(target_kbps and cap and int(target_kbps) >= cap)
+    large = float(W) * float(H) >= config.FINAL_LARGE_PIXELS
+    preset = (config.FINAL_PRESET_LARGE if large and rich
+              else config.FINAL_PRESET)
+    enc = ["-c:v", "libx264", "-preset", preset,
+           "-crf", str(config.FINAL_CRF), "-g", "120"]
+    if tight:
         cap = max(int(target_kbps), 1)
         enc += ["-maxrate", f"{cap}k", "-bufsize", f"{cap}k"]
     elif cap:
@@ -3362,6 +3391,18 @@ def patch_clock_current(meta, edl):
     return ((meta or {}).get("patch_v") or 0) == config.PATCH_CLOCK_VERSION
 
 
+def lost_effects_current(meta):
+    """False for a film that went out without effects the encoder lost, when
+    the graph has been made lighter since (config.GRAPH_MEMORY_VERSION): the
+    same version, exported again, is drawn again with them."""
+    meta = meta or {}
+    if not any(isinstance(r, dict) and r.get("graph_failed")
+               for r in meta.get("devices") or []):
+        return True
+    return ((meta.get("rules") or {}).get("GRAPH_MEMORY_VERSION")
+            == config.GRAPH_MEMORY_VERSION)
+
+
 def cards_current(meta, edl):
     """Was this render's layout drawn by today's cards and headline band
     (config.CARD_LAYOUT_VERSION)? Only EDLs that carry a picture card or a
@@ -4178,6 +4219,21 @@ WEAVE_MIN_WINDOWS = 4
 # memory grow with the number of cuts (p6311: 156 spans, 2.4-2.8 GB, OOM).
 # Below it a programme's graph is the per-block one, byte for byte.
 SHARED_PICTURE_MIN_BLOCKS = 8
+# Junctions drawn through one shared chain (fxgraph.batch_junctions) read one
+# frame ahead, which decodes the next block to its end and holds every frame of
+# it. Drawn alone, each junction keeps pools worth about this many frames
+# (130 MB at 4K). Whichever holds less is used: 13 dissolves between 3-6 s
+# clips of 4K60 took 13.5 GB shared and 5 GB alone (job 146085, p6848, #2658);
+# 135 dissolves between jump cuts stay shared (p6311).
+JUNCTION_POOL_FRAMES = 11
+
+# A still overlay shown at least this long is fed only while it changes (its
+# fade in, its fade out); the overlay repeats the last frame between them. Fed
+# as a stream of its window's length it made ffmpeg decode the programme far
+# ahead of it and hold the frames: a 51 s logo over a 55 s film of 4K60 clips
+# went past 14 GB and 3.5 GB without the stream, same picture (job 146092,
+# p6848, #2658).
+HELD_STILL_MIN_S = 2.0
 
 
 # A scale filter starts one thread per core for itself, on top of the graph's
@@ -4703,18 +4759,16 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
     # whips over black) or noise, which the old order graded and the new
     # would not. Those keep the post-concat grade; zoom_punch is pure
     # geometry and allowed.
-    _grade_parts = []
-    if fx.get("grade") and fx["grade"] in GRADE_FILTERS:
-        _grade_parts.append(gradelut.fast_chain(GRADE_FILTERS[fx["grade"]]))
-    if grade_custom:
-        _gc = grade_custom_chain(grade_custom)
-        if _gc:
-            _grade_parts.append(gradelut.fast_chain(_gc))
+    _grade = global_grade_chain(
+        fx.get("grade"), grade_custom,
+        footage=bool(not preview and not do_norm and W and H
+                     and (src_w, src_h) == (W, H)))
     if fx_plan is not None:
         # A picture stage that brings in its own frames grades them alike.
-        fx_plan.grade_chain = ",".join(_grade_parts) or None
-    block_grade = (",".join(_grade_parts)
-                   if _grade_parts and do_norm
+        fx_plan.grade_chain = global_grade_chain(
+            fx.get("grade"), grade_custom) or None
+    block_grade = (_grade
+                   if _grade and do_norm
                    and (not transition or tstyle == "zoom_punch")
                    and os.getenv("BLOCK_GRADE_DISABLE", "").strip() != "1"
                    else None)
@@ -5251,9 +5305,11 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
     # except a key on a still background). Decided here, before the key: a
     # key then runs once per cluster input instead of on the whole source.
     owners = None
+    handle_owner = {}
     if main_video_inputs and n > 1 and not patch_inputs and src_pad <= 0 \
-            and not fx_taps and (key_input is None
-                                 or chroma_key.per_input_ok(key_input[1])):
+            and (not fx_taps or key_input is None) \
+            and (key_input is None
+                 or chroma_key.per_input_ok(key_input[1])):
         owners = []
         for seg_a, seg_b in keep:
             hit = [ix for ix, a, b in main_video_inputs
@@ -5262,6 +5318,33 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                 owners = None
                 break
             owners.append(hit[0])
+        # A junction's source handles read the cluster input whose window
+        # holds them (render_edl widens the windows by
+        # KEEP_CLUSTER_HANDLE_PAD_S); one handle outside every window keeps
+        # the single whole-source read (#93).
+        if owners is not None and fx_taps:
+            f3h = round(float(fps), 3)
+            for sp in fx_juncs:
+                for key in ("a_src", "b_src"):
+                    src = sp.get(key)
+                    if not src:
+                        continue
+                    i = src["seg"]
+                    if key == "a_src":
+                        h0 = float(keep[i][0])
+                        h1 = h0 + (src["frames"] + sp["h"] + 2) / f3h
+                    else:
+                        h0 = float(src["start"])
+                        h1 = float(keep[i][0]) + 2.0 / f3h
+                    own = owners[i]
+                    if not any(ix == own and a - 0.01 <= h0
+                               and h1 <= b + 0.01
+                               for ix, a, b in main_video_inputs):
+                        owners, handle_owner = None, {}
+                        break
+                    handle_owner[(sp["k"], key)] = own
+                if owners is None:
+                    break
     if n >= 1 and key_input is not None and owners is None:
         # Chroma key (worker/chroma_key.py): the screen keyed out of the
         # SOURCE picture and the new background laid under it, so every
@@ -5280,10 +5363,22 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
     # With owners, each segment's video tap comes from the cluster input that
     # holds it; every frame it receives carries the same source timestamp
     # (-copyts) the single split delivered.
-    if fx_taps:
+    handle_taps = {}
+    if fx_taps and owners:
+        # Source handles from their own cluster input (#93): one more output
+        # of that input's split each, carrying the same source timestamps.
+        t_n = 0
+        for sp in fx_juncs:
+            for key in ("a_src", "b_src"):
+                if sp.get(key):
+                    tap = f"fxh{t_n}"
+                    t_n += 1
+                    sp[key]["tap"] = tap
+                    handle_taps.setdefault(
+                        handle_owner[(sp["k"], key)], []).append(tap)
+    elif fx_taps:
         # Source handles for fx junctions read the main picture like the
-        # blocks do: one more tap each (the bounded per-cluster reads stay
-        # off — a handle may sit outside every cluster's window).
+        # blocks do: one more tap each (no cluster read holds them all).
         taps = [f"fxh{i}" for i in range(sum(
             1 for sp in fx_juncs for key in ("a_src", "b_src")
             if sp.get(key)))]
@@ -5314,11 +5409,12 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                     src, key_input[1], bgs.get(ix), src_w or W, src_h or H,
                     tag=f"ck{ix}_")
                 parts.extend(kparts)
-            if len(segs) == 1:
-                parts.append(f"[{src}]null[vin{segs[0]}]")
+            outs = [f"vin{i}" for i in segs] + handle_taps.get(ix, [])
+            if len(outs) == 1:
+                parts.append(f"[{src}]null[{outs[0]}]")
             else:
-                parts.append(f"[{src}]split={len(segs)}"
-                             + "".join(f"[vin{i}]" for i in segs))
+                parts.append(f"[{src}]split={len(outs)}"
+                             + "".join(f"[{o}]" for o in outs))
 
     if speed and n >= 1:
         # Speed path: every segment needs its own video AND audio tap.
@@ -6036,7 +6132,9 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
 
     # Many windows are drawn through shared chains (fxgraph.batch_junctions):
     # a chain per window held its frame pools for the whole render.
-    batching = len(fx_juncs) >= SHARED_PICTURE_MIN_BLOCKS
+    batching = len(fx_juncs) >= SHARED_PICTURE_MIN_BLOCKS and max(
+        blk_frames[order[sp["k"] + 1][:2]] for sp in fx_juncs) \
+        <= JUNCTION_POOL_FRAMES * len(fx_juncs)
     if batching:
         fxgraph.batch_junctions(parts, fx_plan)
     # [key, [(raw label, out label, h)]]: source handles drawn through one
@@ -6380,19 +6478,12 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
     # entering it are exact CFR WxH so on/fps is program time. Overlays sit
     # ABOVE zooms deliberately (a corner PIP must not scale when the footage
     # punches) and BELOW both text layers (words always win).
-    grade = None if block_grade else fx.get("grade")
-    if grade and grade in GRADE_FILTERS:
+    if _grade and not block_grade:
         # gradelut turns the per-pixel grade math into baked table filters —
         # same values, several times cheaper — or returns the chain untouched
         # when it can't (see worker/gradelut.py).
-        parts.append(f"[{vlabel}]{gradelut.fast_chain(GRADE_FILTERS[grade])}"
-                     "[vgrade]")
+        parts.append(f"[{vlabel}]{_grade}[vgrade]")
         vlabel = "vgrade"
-    if grade_custom and not block_grade:
-        chain = grade_custom_chain(grade_custom)
-        if chain:
-            parts.append(f"[{vlabel}]{gradelut.fast_chain(chain)}[vgcust]")
-            vlabel = "vgcust"
     for si, styl in enumerate(stylize):
         kind = styl.get("kind")
         i_ = float(styl.get("intensity") or 0.5)
@@ -7062,11 +7153,26 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             chain.append(f"colorchannelmixer=aa={float(op):.3f}")
         ent, ext = item.get("entrance"), item.get("exit")
         ed = min(float(item.get("transition_s") or 0.35), o_dur / 3)
+        # A still whose picture stops changing once it is in needs only the
+        # frames that change (HELD_STILL_MIN_S above).
+        fps3 = fxprims.fps3(fps)
+        hold = None
+        if item["kind"] == "image" and not look and not tone \
+                and not scale_animated and not opacity_animated \
+                and not isinstance(item.get("rotation"), list) \
+                and o_dur >= HELD_STILL_MIN_S:
+            hold = (math.ceil(ed * fps3) + 2,
+                    max(0, math.floor((o_dur - ed) * fps3) - 1))
+        base_chain = list(chain)
+        if hold:
+            chain.append(f"trim=end_frame={hold[0]}")
         if ent == "fade":
             chain.append(f"fade=t=in:st=0:d={ed:.2f}:alpha=1")
-        if ext == "fade":
-            chain.append(f"fade=t=out:st={max(0.0, o_dur - ed):.2f}"
-                         f":d={ed:.2f}:alpha=1")
+        fade_out = (f"fade=t=out:st={max(0.0, o_dur - ed):.2f}"
+                    f":d={ed:.2f}:alpha=1")
+        if ext == "fade" and not hold:
+            chain.append(fade_out)
+        fades_end = len(chain)
         rot = item.get("rotation")
         if isinstance(rot, list):
             rad = f"({_anim_expr(rot, 't')})*PI/180"
@@ -7110,7 +7216,21 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             chain.append(f"rotate={rad:.4f}:c=black@0.0"
                          f":ow=rotw({rad:.4f}):oh=roth({rad:.4f})")
         chain.append(f"setpts=PTS+{o_start:.3f}/TB")
-        parts.append(f"[{ov_src}]{','.join(chain)}[ovp{j}]")
+        out_from = None            # when a held still's fade-out takes over
+        if hold and ext == "fade":
+            # its own short stream: the still's frames from just before the
+            # fade, on the times they have in the looped still
+            out_from = o_start + hold[1] / fps3
+            tail = [f"trim=end_frame={math.ceil(o_dur * fps3) - hold[1] + 1}",
+                    f"setpts='(N+{hold[1]})/{fps3:.3f}/TB'", fade_out,
+                    *chain[fades_end:]]
+            parts.append(f"[{ov_src}]{','.join(base_chain)},split"
+                         f"[ovh{j}][ovt{j}]")
+            parts.append(f"[ovh{j}]{','.join(chain[len(base_chain):])}"
+                         f"[ovp{j}]")
+            parts.append(f"[ovt{j}]{','.join(tail)}[ovq{j}]")
+        else:
+            parts.append(f"[{ov_src}]{','.join(chain)}[ovp{j}]")
         # position: keyframed fractions of the MAIN frame, center-anchored.
         # Slide entrance/exit rides the position expression (quadratic ease
         # from/to one frame-width/height away).
@@ -7136,12 +7256,20 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             xe += f"+main_w*pow(max(0,({lt}-{xt0:.2f})/{ed:.2f}),2)"
         elif ext == "slide_up":
             ye += f"-main_h*pow(max(0,({lt}-{xt0:.2f})/{ed:.2f}),2)"
+        o_end = o_start + o_dur
+        shown_to = f"{o_end:.3f}" if out_from is None else \
+            f"{out_from - 0.5 / fps3:.6f}"
         parts.append(
             f"[{vlabel}][ovp{j}]overlay=x='{xe}':y='{ye}'"
-            f":eof_action=pass"
-            f":enable='gte(t,{o_start:.3f})*lt(t,{o_start + o_dur:.3f})'"
+            f":eof_action={'repeat' if hold else 'pass'}"
+            f":enable='gte(t,{o_start:.3f})*lt(t,{shown_to})'"
             f"[vov{j}]")
         vlabel = f"vov{j}"
+        if out_from is not None:
+            parts.append(
+                f"[{vlabel}][ovq{j}]overlay=x='{xe}':y='{ye}':eof_action=pass"
+                f":enable='gte(t,{shown_to})*lt(t,{o_end:.3f})'[vox{j}]")
+            vlabel = f"vox{j}"
     # Picture design precedes typography: captions, labels, and branding keep
     # their delivery-resolution geometry when the footage opens into a card.
     vlabel = picture_cards.append_graph(
@@ -7833,7 +7961,8 @@ def _render_canvas_edl(edl_dict, out_path, workdir, preview, progress_cb=None,
                        cap_ass_override=None, cap_burn_offset=None,
                        render_fragment=False, _base_stage=False,
                        _batch_window=None, _source_stage=False,
-                       discard_audio=False, program_edges=None):
+                       discard_audio=False, program_edges=None,
+                       join_window=False):
     """Render a canvas program (round 34): a timeline with NO main video, where
     the ordered inserts (clips/images) are concatenated on the canvas, plus
     music / sfx / voiceover / manual captions / effects. Mirrors render_edl but
@@ -8103,18 +8232,25 @@ def _render_canvas_edl(edl_dict, out_path, workdir, preview, progress_cb=None,
 
     expected_out_s = (program_render_s(tl, fps)
                       + music_tail_ext(edl, tl.out_duration) + outro_s)
+    # A window another follows holds its whole frames and no more.
+    window_frames = (round(tl.out_duration * fps)
+                     if join_window and not program_edges[1] else None)
     keyframes = []
     if _batch_window is not None:
         start, span = _batch_window
         start = math.ceil((start - 1e-8) * fps) / fps
         keyframes = ["-force_key_frames", f"{start:.6f},{start + span:.6f}"]
     def _video_cmd(g):
+        out, shared = "[vout]", []
+        if join_window:
+            g, out, shared = _window_format(g, window_frames,
+                                            join_window == "unlike")
         return ["ffmpeg", "-y",
                 *(["-filter_complex_threads", "2"] if _base_stage else []),
                 *_stable_video_inputs(extra_inputs, decoder_threads=(
                     4 if _source_stage else 1 if _base_stage else None)),
-                *_graph_args(g, workdir), "-map", "[vout]", "-map", "[aout]",
-                *encode, *keyframes, *_output_clock(fps),
+                *_graph_args(g, workdir), "-map", out, "-map", "[aout]",
+                *encode, *shared, *keyframes, *_output_clock(fps),
                 "-t", f"{expected_out_s:.6f}",
                 *([] if _base_stage else ["-movflags", "+faststart"]),
                 "-progress", "pipe:1", "-nostats", out_path]
@@ -8361,7 +8497,7 @@ def _prune_graph_to_audio(graph, target="aout"):
 
     def _parse(g):
         out = []
-        for chain in g.split(";"):
+        for chain in _graph_chains(g):
             s = chain.strip()
             if not s:
                 continue
@@ -8432,7 +8568,7 @@ def _prune_graph_to_audio(graph, target="aout"):
     keep, need = _reach(parsed)
     kept = [p for i, p in enumerate(parsed) if keep[i]]
     if not kept:
-        raise media.MediaError(f"audio-only prune found no [{target}]")
+        raise media.MediaError(f"prune found no [{target}]")
     consumed = set()
     for _c, ins, _outs, _f in kept:
         consumed.update(ins)
@@ -8442,6 +8578,126 @@ def _prune_graph_to_audio(graph, target="aout"):
                 raise media.MediaError(
                     f"audio-only prune left [{o}] dangling")
     return ";".join(c for c, _i, _o, _f in kept)
+
+
+def _graph_chains(graph):
+    """The chains of a filter_complex. A filter argument may hold ';'
+    inside quotes (lutrgb's grade expressions): only a top-level ';' ends a
+    chain."""
+    parts, cur, quoted = [], [], False
+    for ch in graph:
+        if ch == "'":
+            quoted = not quoted
+        if ch == ";" and not quoted:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def _chain_labels(chain):
+    """(input labels, output labels, filter body) of one chain."""
+    s = chain.strip()
+    ins, outs = [], []
+    while True:
+        m = re.match(r"^\[([^\]]+)\]", s)
+        if not m:
+            break
+        ins.append(m.group(1))
+        s = s[m.end():]
+    while True:
+        m = re.search(r"\[([^\]]+)\]$", s)
+        if not m:
+            break
+        outs.append(m.group(1))
+        s = s[:m.start()].rstrip()
+    return ins, list(reversed(outs)), s
+
+
+def _prune_graph_to_video(graph, fps, target="vout"):
+    """The picture side of a render's graph, for a picture pass that runs
+    beside the sound pass (_split_av_render).
+
+    The programme concat interleaves each keep's picture and sound and
+    starts every keep at the later of the two ends, so the sound's sample
+    rounding places the picture's frames: dropping the sound side moved
+    frames by a tick and lost 2-4 of them at the cfr output. Feeding the
+    concat each keep's sound side as generated silence of the keep's own
+    length (its frame count at ``fps``, in samples at the sound's rate)
+    keeps that clock exactly (3,505 of 3,505 frames and timestamps equal on
+    the replayed graph of ticket #419) without decoding, splitting and
+    crossfading the sound, which made the combined render 2.6x slower.
+
+    Everything else the picture does not need is removed. Raises
+    media.MediaError when a keep's length or its sound's format cannot be
+    read: the caller then renders the combined graph, as before."""
+    chains = [c.strip() for c in _graph_chains(graph) if c.strip()]
+    parsed = [(c, *_chain_labels(c)) for c in chains]
+    producer = {}
+    for c, ins, outs, body in parsed:
+        for o in outs:
+            producer[o] = body
+    fps = float(fps or 0)
+    if fps <= 0:
+        raise media.MediaError("video-only prune needs the frame rate")
+    rewritten, sinks, n_sil = [], [], 0
+    for c, ins, outs, body in parsed:
+        m = re.match(r"^concat=([^\s,]*)$", body)
+        args = dict(kv.split("=", 1) for kv in (m.group(1) if m else "").split(
+            ":") if "=" in kv)
+        nv, na = int(args.get("v", 1)), int(args.get("a", 0))
+        if not m or nv != 1 or na != 1:
+            rewritten.append(c)
+            continue
+        n = int(args.get("n", 2))
+        if len(ins) != 2 * n or len(outs) != 2:
+            raise media.MediaError(f"video-only prune: concat inputs {len(ins)}")
+        new_ins = []
+        for seg in range(n):
+            v, a = ins[2 * seg], ins[2 * seg + 1]
+            fm = re.search(r"trim=start_frame=(\d+):end_frame=(\d+)",
+                           producer.get(v, ""))
+            abody = producer.get(a, "")
+            rm = re.findall(r"aresample=(\d+)", abody)
+            lm = re.findall(r"channel_layouts=(\w+)", abody)
+            if not fm or not rm or not lm:
+                raise media.MediaError(
+                    f"video-only prune: keep [{v}][{a}] length unread")
+            frames = int(fm.group(2)) - int(fm.group(1))
+            rate, layout = int(rm[-1]), lm[-1]
+            label = f"vsil{n_sil}"
+            n_sil += 1
+            rewritten.append(
+                f"anullsrc=r={rate}:cl={layout},"
+                f"atrim=end_sample={round(frames / fps * rate)},"
+                f"aformat=sample_fmts=fltp:channel_layouts={layout}[{label}]")
+            new_ins += [v, label]
+        rewritten.append("".join(f"[{x}]" for x in new_ins) + body
+                         + "".join(f"[{x}]" for x in outs))
+        sinks.append(outs[1])
+    parsed = [(c, *_chain_labels(c)) for c in rewritten]
+    need = {target} | set(sinks)
+    keep = [False] * len(parsed)
+    changed = True
+    while changed:
+        changed = False
+        for i, (_c, ins, outs, _b) in enumerate(parsed):
+            if not keep[i] and any(o in need for o in outs):
+                keep[i] = True
+                need.update(ins)
+                changed = True
+    kept = [p for i, p in enumerate(parsed) if keep[i]]
+    if not any(target in outs for _c, _i, outs, _b in kept):
+        raise media.MediaError(f"video-only prune found no [{target}]")
+    consumed = {x for _c, ins, _o, _b in kept for x in ins}
+    for _c, _i, outs, _b in kept:
+        for o in outs:
+            if o != target and o not in consumed and o not in sinks:
+                raise media.MediaError(f"video-only prune left [{o}] dangling")
+    return ";".join([c for c, _i, _o, _b in kept]
+                    + [f"[{o}]anullsink" for o in sinks])
 
 
 def _resolve_asset_local(key, asset_locals, fallback):
@@ -8669,8 +8925,15 @@ def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
         return {}
     cache_dir = _preview_window_cache_dir()
 
+    def stop_if_cancelled():
+        # The preview was replaced: the windows still to come are for nobody.
+        if cancelled_cb and cancelled_cb():
+            raise dbx.JobLeaseLost(
+                "job was cancelled or handed to another worker")
+
     def build(plan):
         n, item, local, begin, start, span, (w, h), mute, tag = plan
+        stop_if_cancelled()
         out = os.path.join(cache_dir, f"{tag}.mkv")
         if not os.path.exists(out):
             tmp = out + f".{uuid.uuid4().hex[:8]}.part.mkv"
@@ -8692,6 +8955,7 @@ def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
                     os.remove(tmp)
                 if isinstance(exc, dbx.JobLeaseLost):
                     raise
+                stop_if_cancelled()
                 print(f"[render] preview window {item.get('id')} not "
                       f"pre-scaled ({str(exc)[:160]}); read as is", flush=True)
                 return n, None
@@ -8764,6 +9028,13 @@ def _cluster_input_cap(width, height):
     afford = 1 + int(max(0.0, config.KEEP_CLUSTER_MEM_MB)
                      // (_CLUSTER_MB_PER_MPIX * mpix))
     return max(1, min(int(config.KEEP_CLUSTER_MAX_INPUTS), afford))
+
+
+def _has_junction_fx(edl):
+    """True when the EDL holds a junction fx item (a dissolve, a wipe ...)
+    whose handles read source frames past the kept spans."""
+    return any(isinstance(it, dict) and it.get("stage") == "junction"
+               for it in (edl.get("fx") or []))
 
 
 def _keep_clusters(keep, gap_s, max_clusters):
@@ -8918,7 +9189,8 @@ def _fx_run(cmd, fx_box, rebuild, cancelled_cb, cache_fragment=False, **run_kw):
                         if not eligible(retry_error):
                             raise
                     else:
-                        plan.note(item, "omit", "this device failed to encode individually")
+                        plan.note(item, "omit", "this device failed to encode individually",
+                                  graph_failed=True)
                         return result
                     finally:
                         fx_box[0] = plan
@@ -8931,7 +9203,8 @@ def _fx_run(cmd, fx_box, rebuild, cancelled_cb, cache_fragment=False, **run_kw):
                         result = run(rebuild())
                         for item in plan.edl.get("motion") or []:
                             if item.get("composite"):
-                                plan.note(item, "substitute", "drawn as its plain graphic")
+                                plan.note(item, "substitute", "drawn as its plain graphic",
+                                          graph_failed=True)
                         return result
                     finally:
                         fx_box[0] = plan
@@ -9021,7 +9294,8 @@ def _fx_run(cmd, fx_box, rebuild, cancelled_cb, cache_fragment=False, **run_kw):
                     if not eligible(exc):
                         raise
                     continue
-                plan.note(item, "omit", f"{a/fps:.2f}-{b/fps:.2f}s rendered without it: {error}")
+                plan.note(item, "omit", f"{a/fps:.2f}-{b/fps:.2f}s rendered without it: {error}",
+                          graph_failed=True)
                 return
             if pm_on():
                 try:
@@ -9114,7 +9388,7 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
                patch_locals=None, cap_ass_override=None,
                suppress_outro=False, cap_burn_offset=None,
                audio_only=False, asset_locals=None, render_fragment=False,
-               discard_audio=False, program_edges=None):
+               discard_audio=False, program_edges=None, join_window=False):
     """Render an EDL against a source file. Returns output duration (s).
 
     patch_locals (round 92): {patch id: local file} for the EDL's `patches` —
@@ -9142,10 +9416,15 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     start / end (the de-click edge fades, edge_fades)? Default: both for a
     whole programme, neither for a render_fragment (a stitched piece or a
     proof window decides for itself).
+
+    join_window: this file is joined to others as a stream copy, so it takes
+    the one clock they all share, and one colour format when it is
+    "unlike" (_window_format).
     """
     if program_edges is None:
         program_edges = (not render_fragment, not render_fragment)
-    edl_dict = render_plan.canonical_program(edl_dict)
+    edl_dict = render_plan.join_contiguous_keeps(
+        render_plan.canonical_program(edl_dict))
     if is_canvas_program(edl_dict):
         # No main video: the program is built on the canvas from inserts alone.
         return _render_canvas_edl(edl_dict, out_path, workdir, preview,
@@ -9158,7 +9437,8 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
                                   cap_burn_offset=cap_burn_offset,
                                   render_fragment=render_fragment,
                                   discard_audio=discard_audio,
-                                  program_edges=program_edges)
+                                  program_edges=program_edges,
+                                  join_window=join_window)
     turn = edl_dict.get("source_rotation")
     if turn:
         src_path = media.oriented_source(src_path, turn, workdir)
@@ -9263,7 +9543,7 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
             progress_cb=progress_cb, want_wm=want_wm, wm_settings=wm_settings,
             cancelled_cb=cancelled_cb, patch_locals=patch_locals,
             cap_ass_override=cap_ass_override, suppress_outro=suppress_outro,
-            asset_locals=asset_locals)
+            asset_locals=asset_locals, info=info)
         if bounded is not None:
             return bounded
     # A stitched piece suppresses the card entirely. Otherwise resolve the
@@ -9567,8 +9847,19 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     if seek_main_source and not patch_inputs and src_pad <= 0 \
             and not audio_only and (key_input is None or
                                     chroma_key.per_input_ok(key_input[1])):
+        # Junction handles (a dissolve's frames past a span's out-point or
+        # before its in-point) are read from the cluster that holds their
+        # span, so each window reaches JUNCTION_HANDLE_PAD_S past its spans
+        # when the edit has junctions (#93, p6743: 30 dissolves on a 70 s cut
+        # of an 86-minute source turned the bounded reads off and every
+        # draft decoded all 86 minutes, 7-14 min a preview).
+        pad = (max(0.0, float(config.KEEP_CLUSTER_HANDLE_PAD_S))
+               if _has_junction_fx(edl) else 0.0)
+        cluster_keep = ([[max(0.0, float(a) - pad),
+                          min(float(src_dur), float(b) + pad)]
+                         for a, b in edl["keep"]] if pad else edl["keep"])
         clusters = _keep_clusters(
-            edl["keep"], config.KEEP_CLUSTER_GAP_S,
+            cluster_keep, config.KEEP_CLUSTER_GAP_S,
             _cluster_input_cap(info.get("width"), info.get("height")))
         if len(clusters) > 1:
             main_video_inputs = []
@@ -9980,34 +10271,47 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
                 progress_cb=progress_cb, expected_out_s=expected_out_s)
         return media.probe_audio_duration(out_path)
 
+    audio_encode = ["-c:a", "aac", "-b:a", "128k" if preview else "192k"]
     if preview:
-        encode = [*preview_video_encode(), "-c:a", "aac", "-b:a", "128k"]
+        video_encode = preview_video_encode()
     else:
         # veryfast keeps export wall time low (the graph, not x264, is the
         # cost); config.FINAL_CRF sets the delivered quality (see config),
         # under the export's rate ceiling (final_video_encode).
         # An export size or bitrate target (EDL export) lowers the ceiling.
-        encode = [*final_video_encode(*delivery_dims, fps, export_video_kbps(
-                      edl, program_render_s(tl, fps)
-                      + music_tail_ext(edl, tl.out_duration) + outro_s)),
-                  "-c:a", "aac", "-b:a", "192k"]
+        video_encode = final_video_encode(*delivery_dims, fps, export_video_kbps(
+            edl, program_render_s(tl, fps)
+            + music_tail_ext(edl, tl.out_duration) + outro_s))
+    encode = [*video_encode, *audio_encode]
 
     expected_out_s = (program_render_s(tl, fps)
                       + music_tail_ext(edl, tl.out_duration) + outro_s)
+
+    # A window another follows holds its whole frames and no more.
+    window_frames = (round(tl.out_duration * fps)
+                     if join_window and not program_edges[1] else None)
 
     # Every reused source window opens a decoder. A Director first film
     # with 20 windows of one 4K upload otherwise gives each read and each
     # RGB scaler a full CPU-sized pool, multiplying buffered full-size
     # frames even though only a few windows are visible at once (p5716).
-    def _video_cmd(g):
+    def _video_threads(g):
+        # (decoder reads in this graph, the thread bound they share)
         readers = len(set(re.findall(r"\[(\d+):v(?::\d+)?\]", g)))
-        bounded_threads = (2 if overlay_folder else
-                           _many_video_threads(info["width"], info["height"], readers))
+        return readers, (2 if overlay_folder else
+                         _many_video_threads(info["width"], info["height"], readers))
+
+    def _video_cmd(g):
+        readers, bounded_threads = _video_threads(g)
+        out, shared = "[vout]", []
+        if join_window:
+            g, out, shared = _window_format(g, window_frames,
+                                            join_window == "unlike")
         return ["ffmpeg", "-y", *_filter_thread_args(g),
                 *_stable_video_inputs(main_input_args + extra_inputs,
                                       decoder_threads=bounded_threads),
-                *_graph_args(g, workdir, max_threads=bounded_threads), "-map", "[vout]", "-map", "[aout]",
-                *encode, *(["-threads:v", "2"] if readers >= 12 else []),
+                *_graph_args(g, workdir, max_threads=bounded_threads), "-map", out, "-map", "[aout]",
+                *encode, *shared, *(["-threads:v", "2"] if readers >= 12 else []),
                 *_output_clock(fps), "-t", f"{expected_out_s:.3f}",
                 "-movflags", "+faststart",
                 "-progress", "pipe:1", "-nostats", out_path]
@@ -10015,11 +10319,18 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     # at the programme duration the bar hits 99.9% at programme end and then
     # flatlines through the whole end card.
     try:
-        _fx_run(_video_cmd(graph), fx_box,
-                lambda: _video_cmd(_graph(dialogue_gain=dialogue_gain, ambient_bed=ambient_bed)),
-                cancelled_cb, cache_fragment=discard_audio,
-                timeout=_render_ffmpeg_timeout(preview, expected_out_s),
-                progress_cb=progress_cb, expected_out_s=expected_out_s)
+        split_done = False
+        if expected_out_s >= config.SPLIT_AV_RENDER_S > 0 and not join_window:
+            split_done = _split_av_render(
+                graph, main_input_args + extra_inputs, workdir, out_path,
+                fps, expected_out_s, video_encode, audio_encode,
+                _video_threads(graph)[1], preview, progress_cb, cancelled_cb)
+        if not split_done:
+            _fx_run(_video_cmd(graph), fx_box,
+                    lambda: _video_cmd(_graph(dialogue_gain=dialogue_gain, ambient_bed=ambient_bed)),
+                    cancelled_cb, cache_fragment=discard_audio,
+                    timeout=_render_ffmpeg_timeout(preview, expected_out_s),
+                    progress_cb=progress_cb, expected_out_s=expected_out_s)
     finally:
         if overlay_folder:
             shutil.rmtree(overlay_folder)
@@ -10027,6 +10338,95 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     if mark_img and not preview:
         adaptive_ink_pass(out_path, workdir, *delivery_dims, fps, tl.out_duration, wm_anchor_y)
     return media.duration_of(out_path)
+
+
+def _split_av_render(graph, inputs, workdir, out_path, fps, expected_out_s,
+                     video_encode, audio_encode, video_threads, preview,
+                     progress_cb, cancelled_cb):
+    """Render a long programme's picture and sound as two ffmpeg processes
+    at once, from the SAME graph pruned to each side, and mux the streams.
+
+    One ffmpeg runs a filter_complex on one filtergraph thread: the picture
+    chains and the sound chains (an asplit per keep, a crossfade per joint,
+    the music duck, loudnorm) took turns on it, and the segment concat
+    interleaved them. Ticket #419, job 145105: a 75-minute draft with 525
+    keeps encoded for 6,320 s on a 2-core box slot that used 1.2 of its cores,
+    past its deadline. Apart, the two graphs ran 2.5x faster in wall time on
+    the replayed graph, for less CPU in total. Same filters, same order, same
+    inputs: the muxed file is the combined render's picture and track.
+
+    Returns True when the file is written; False sends the caller to the
+    combined render (a graph whose sides cannot be separated, or a pass that
+    failed for a reason the combined render's own retry may handle).
+    Cancellation and timeouts propagate: their budget is spent either way."""
+    try:
+        vgraph = _prune_graph_to_video(graph, fps)
+        agraph = _prune_graph_to_audio(graph)
+    except media.MediaError as e:
+        print(f"[render] split render not possible ({str(e)[:160]}) — "
+              "combined render", flush=True)
+        return False
+    vpath = f"{out_path}.picture.mp4"
+    apath = f"{out_path}.sound.m4a"
+    timeout = _render_ffmpeg_timeout(preview, expected_out_s)
+    t = f"{expected_out_s:.3f}"
+    vcmd = ["ffmpeg", "-y", *_filter_thread_args(vgraph),
+            *_stable_video_inputs(inputs, decoder_threads=video_threads),
+            *_graph_args(vgraph, workdir, max_threads=video_threads),
+            "-map", "[vout]", *video_encode, *_output_clock(fps), "-t", t,
+            "-progress", "pipe:1", "-nostats", vpath]
+    acmd = ["ffmpeg", "-y", *inputs, *_graph_args(agraph, workdir),
+            "-map", "[aout]", *audio_encode, "-t", t,
+            "-progress", "pipe:1", "-nostats", apath]
+    sound_error = []
+    picture_failed = [False]
+
+    def _sound_cancelled():
+        return picture_failed[0] or bool(cancelled_cb and cancelled_cb())
+
+    def _sound():
+        try:
+            _render_media_run(acmd, cancelled_cb=_sound_cancelled,
+                              timeout=timeout, expected_out_s=expected_out_s)
+        except BaseException as e:  # noqa: BLE001 — joined below
+            sound_error.append(e)
+
+    import contextvars
+    worker = threading.Thread(target=contextvars.copy_context().run,
+                              args=(_sound,), daemon=True,
+                              name="render-sound")
+    worker.start()
+    try:
+        try:
+            _render_media_run(vcmd, cancelled_cb=cancelled_cb,
+                              timeout=timeout, progress_cb=progress_cb,
+                              expected_out_s=expected_out_s)
+        except BaseException:
+            picture_failed[0] = True       # the sound pass stops with it
+            raise
+        finally:
+            worker.join()
+        for e in sound_error:
+            raise e
+        # both files already end at the programme's length (-t above)
+        _render_media_run(["ffmpeg", "-y", "-i", vpath, "-i", apath,
+                           "-map", "0:v:0", "-map", "1:a:0", "-c", "copy",
+                           "-movflags", "+faststart", out_path],
+                          cancelled_cb=cancelled_cb, timeout=timeout)
+        return True
+    except media.MediaError as e:
+        if (cancelled_cb and cancelled_cb()) or "timed out" in str(e) \
+                or "cancelled" in str(e):
+            raise
+        print(f"[render] split render failed ({str(e).splitlines()[-1][:200] if str(e) else e!r})"
+              " — combined render", flush=True)
+        return False
+    finally:
+        for p in (vpath, apath):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
 
 
 # ------------------------------------------------------------------ #
@@ -10068,6 +10468,41 @@ def _stable_video_inputs(args, decoder_threads=None):
             stable.extend(["-reinit_filter:v", "0"])
         stable.append(arg)
     return stable
+
+
+def _unlike_pictures(edl, info, workdir, asset_locals):
+    """Do this film's videos differ in colour matrix or range?"""
+    keys = {i["asset_key"] for i in (edl.get("inserts") or [])
+            + (edl.get("overlays") or []) if i.get("kind") == "video"}
+    seen = [info or {}] + [_render_probe(_render_asset_source(
+        k, "insert", 0, workdir, asset_locals)) for k in sorted(keys)]
+    return len({(x.get("color_space"), x.get("color_range"))
+                for x in seen}) > 1
+
+
+def _window_format(graph, frames=None, unlike=False):
+    """(graph, output label, encoder options) that give every window of one
+    film the same picture format and track clock, and exactly its ``frames``
+    (None: all of them, the last window). ``unlike``: the film's videos do
+    not share one colour format; where they do, every window already has it.
+
+    A graph takes its range, matrix and time base from the clips in it, and
+    the windows are joined as stream copies. With phone clips (full range,
+    BT.601, 29.97) beside drone clips (limited, BT.709, 59.94) the joined film
+    changed colour format at each window and held one frame for 14.8 s where
+    the next window's clock began (replay of job 146073, p6839, #3278).
+
+    A window's length in milliseconds can let one extra frame in, which puts
+    every later window a frame late. It is dropped by ``select``: ending the
+    picture early instead (a shorter -t, or trim) leaves ffmpeg 8.1 and 9.0
+    spinning for ever on some graphs whose sound runs on."""
+    steps = [f"select='lt(n,{int(frames)})'"] if frames else []
+    if unlike:
+        steps.append("scale=out_color_matrix=bt709:out_range=tv,"
+                     "format=yuv420p,setparams=range=tv:colorspace=bt709:"
+                     "color_primaries=bt709:color_trc=bt709")
+    return (graph + f";[vout]{','.join(steps) or 'null'}[vjoin]", "[vjoin]",
+            ["-video_track_timescale", "90000"])
 
 
 def _output_clock(fps):
@@ -10218,6 +10653,15 @@ def picture_qc(edl_json, index, out_path, out_info, variant, want_wm,
         return None
 
 
+def _picture_pixels(path):
+    """Width x height of a file's picture, or None when it cannot be read."""
+    try:
+        info = media.probe(path)
+        return int(info["width"]) * int(info["height"])
+    except Exception:  # noqa: BLE001 — only picks how the check reads it
+        return None
+
+
 def _verify_render(edl_json, out_path, out_dur, job_id, variant,
                    src_path=None, src_dur=None):
     """Fail a render whose output is the wrong length or newly-black. The EDL
@@ -10283,7 +10727,9 @@ def _verify_render(edl_json, out_path, out_dur, job_id, variant,
         # unmatched numerator in the out_black - src_black comparison below.
         prog_dur = max(0.1, out_dur - outro - tail)
         out_black = min(1.0, max(
-            0.0, media.black_seconds(out_path, prog_dur) / prog_dur))
+            0.0, media.black_seconds(out_path, prog_dur,
+                                     pixels=_picture_pixels(out_path))
+            / prog_dur))
         if out_black > config.RENDER_BLACK_MAX_RATIO:
             # The output is mostly black — but that's only a DEFECT if the
             # source wasn't. Probe the source (once, only in this rare case).
@@ -10651,14 +11097,133 @@ def _main_video_reads(edl, tl):
     return spans
 
 
+def _continuable_clips(edl, tl):
+    """{insert id: (a, b)} output spans of the video inserts two windows of a
+    final may share: nothing in them runs on the clip's own clock."""
+    inserts = edl.get("inserts") or []
+    plain = {i.get("id") for i in inserts if i.get("kind") == "video"
+             and not any(i.get(k) for k in ("motion", "motion_motif", "hold"))}
+    return {iid: (float(w[0]), float(w[1])) for iid, w in
+            timeline_mod.insert_windows(inserts, tl).items() if iid in plain}
+
+
+def _continue_cut_clip(edl, window, clip_at, w0, fps, workdir, asset_locals):
+    """A window that opens inside a clip carries it on from the very next
+    source frame (render_plan.continue_source)."""
+    for item in window.get("inserts") or []:
+        a, b = clip_at.get(item.get("id")) or (w0, w0)
+        if not a + 0.5 / fps < w0 < b - 0.5 / fps:
+            continue
+        whole = next(i for i in edl["inserts"] if i.get("id") == item["id"])
+        start = render_plan.continue_source(
+            whole.get("source_start_s") or 0.0,
+            round(w0 * fps) - first_frame_at(a, fps), fps,
+            item.get("rate") or 1.0,
+            _render_probe(_render_asset_source(
+                item["asset_key"], "insert", 0, workdir, asset_locals)))
+        if start is not None:
+            item["source_start_s"] = start
+
+
+def _render_at_once(tasks, stopped, report):
+    """Run render tasks side by side and return their results in order. The
+    first failure sets ``stopped``, which ends the others, and is raised."""
+    from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+    from contextvars import copy_context
+    with ThreadPoolExecutor(max_workers=len(tasks),
+                            thread_name_prefix="render-section") as pool:
+        futures = [pool.submit(copy_context().run, t) for t in tasks]
+        try:
+            pending = set(futures)
+            while pending:
+                finished, pending = wait(pending, timeout=1.0,
+                                         return_when=FIRST_EXCEPTION)
+                for f in finished:
+                    f.result()
+                report()
+        except BaseException:
+            stopped.set()
+            raise
+        return [f.result() for f in futures]
+
+
+def _parallel_sections():
+    """How many picture sections this machine's memory holds at once."""
+    import resource_usage
+    sections = max(1, int(config.PARALLEL_FINAL_SECTIONS))
+    limit = resource_usage.snapshot().get("container_memory_limit_mib")
+    if limit:
+        sections = min(sections, max(1, int(
+            float(limit) // max(1, config.PARALLEL_FINAL_SECTION_MIB))))
+    return sections
+
+
+def _parallel_windows(edl, tl, geometry, info, reads, blocked):
+    """Output windows of a long, large final to render at once, or None.
+
+    Only programmes a window reproduces exactly: nothing whose look runs on
+    the whole programme's clock or reads another moment's frames. The rest
+    keep the single graph."""
+    W, H, fps = geometry
+    fx = edl.get("effects") or {}
+    if (float(W) * float(H) < config.FINAL_LARGE_PIXELS
+            or tl.out_duration < config.PARALLEL_FINAL_MIN_S):
+        return None
+    origin = (None if info.get("vfr") or info.get("video_start") is None
+              else float(info["video_start"])
+              - float(info.get("format_start") or 0.0))
+    if (origin is None or media.picture_lead(info)
+            or abs(float(info.get("fps") or 0.0) - fps) > 0.01
+            or not edl.get("keep") or edl.get("canvas")
+            or edl.get("patches") or edl.get("fx")
+            or any(fx.get(k) for k in ("key", "stylize", "custom",
+                                       "frame_shifts", "screen_frame"))
+            or any(t.get("behind") for t in edl.get("texts") or [])
+            or any(o.get("screen") for o in edl.get("overlays") or [])
+            or stitch._behind_motion(edl) or stitch._footage_composite(edl)):
+        return None
+    sections = min(_parallel_sections(),
+                   max(1, config.BOUNDED_MAIN_WINDOW_READS - len(reads)))
+
+    def first(t):
+        # the first source frame a trim starting at t shows
+        return math.ceil((t - origin) * fps - 1e-3)
+
+    def seamless(frame):
+        # Both windows write this cut as one source time in milliseconds
+        # (stitch.window_edl). It must fall on or just before the frame the
+        # whole programme shows there: past it, the second window would open
+        # a frame late and every frame after it would run one early.
+        t = frame / fps
+        src = tl.out_to_src(t)
+        if src is None or any(a - 0.5 / fps < t < b + 0.5 / fps
+                              for a, b in reads):
+            return False
+        for (s, e), pieces, off, length in zip(
+                tl.segs, tl.pieces, tl.offsets, tl.seg_out_len):
+            if off + 1.0 < t < off + length - 1.0:
+                shown = first(s) + frame - round(off * fps)
+                early = src - round(src, 3)
+                return (len(pieces) == 1 and abs(pieces[0][2] - 1.0) < 1e-9
+                        and (abs(early) < 1e-6 or early > 2e-5)
+                        and first(round(src, 3)) == shown)
+        return False
+
+    return render_plan.parallel_windows(
+        tl.out_duration, fps, sections, blocked, seamless)
+
+
 def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
                           workdir, geometry, progress_cb=None, want_wm=False,
                           wm_settings=None, cancelled_cb=None,
                           patch_locals=None, cap_ass_override=None,
-                          suppress_outro=False, asset_locals=None):
+                          suppress_outro=False, asset_locals=None, info=None):
     """Render a final with many video reads picture-window by window, the
     audio once over the whole program, and join them. Returns the output
     duration, or None to render the ordinary single graph.
+
+    A long, large final with few reads renders a few windows at the same
+    time instead (_parallel_windows): one graph leaves cores idle.
 
     Every piece is the same EDL cut by stitch.window_edl (the stitched
     previews' and changed-section proofs' windowing), rendered at final
@@ -10666,7 +11231,9 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     the audio is the identical graph pruned to sound (audio_only), so the
     mix, the leveler and the mastering are the whole programme's."""
     reads = _main_video_reads(edl, tl)
-    if len(reads) + 1 <= config.BOUNDED_MAIN_MAX_READS:
+    parallel = len(reads) + 1 <= config.BOUNDED_MAIN_MAX_READS
+    if parallel and (info is None
+                     or tl.out_duration < config.PARALLEL_FINAL_MIN_S):
         return None
     dur = tl.out_duration
     if motion_captions.look_of(edl) or music_tail_ext(edl, dur):
@@ -10674,6 +11241,7 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     W, H, fps = geometry
     fx = edl.get("effects") or {}
     blocked = [(a, b) for a, b, _k in stitch._item_windows(edl, tl, dur)]
+    n_items = len(blocked)
     tr = fx.get("transition") or None
     if tr:
         blocks = timeline_mod.program_blocks(edl)
@@ -10687,11 +11255,22 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
         blocked.append((0.0, fi + 0.3))
     if fo > 0:
         blocked.append((dur - fo - 0.3, dur))
-    windows = render_plan.bounded_windows(
-        dur, fps, reads, blocked, config.BOUNDED_MAIN_WINDOW_READS)
+    clip_at = {}
+    if parallel:
+        windows = _parallel_windows(edl, tl, geometry, info, reads, blocked)
+    else:
+        clip_at = _continuable_clips(edl, tl)
+        tight = blocked[n_items:] + [
+            (a, b) for a, b, _k in stitch._item_windows(
+                edl, tl, dur, junction_pad_s=0.0)]
+        windows = render_plan.bounded_windows(
+            dur, fps, reads, blocked, config.BOUNDED_MAIN_WINDOW_READS,
+            inner=render_plan.inner_cut_spans(clip_at.values(), tight, fps))
     if not windows:
         return None
-    print(f"[render] bounded final: {len(reads) + 1} video reads in "
+    print(f"[render] large final: {len(windows)} picture sections at once"
+          if parallel else
+          f"[render] bounded final: {len(reads) + 1} video reads in "
           f"{len(windows)} windows of at most "
           f"{config.BOUNDED_MAIN_WINDOW_READS}", flush=True)
     if cap_ass_override is not None:
@@ -10709,12 +11288,28 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     kbps = export_video_kbps(edl, program_render_s(tl, fps) + outro_total)
     stage = os.path.join(workdir, "bounded_" + uuid.uuid4().hex[:12])
     os.makedirs(stage)
-    pieces, last = [], len(windows) - 1
-    for i, (a, b) in enumerate(windows):
-        if cancelled_cb and cancelled_cb():
+    unlike = _unlike_pictures(edl, info, stage, asset_locals)
+    last = len(windows) - 1
+    done = [0.0] * len(windows)          # seconds each window has rendered
+    stopped = threading.Event()
+
+    def ended():
+        return stopped.is_set() or bool(cancelled_cb and cancelled_cb())
+
+    def report():
+        if progress_cb:
+            progress_cb(0.9 * sum(done) / max(dur, 1e-6))
+
+    def picture(i):
+        a, b = windows[i]
+        if ended():
             raise dbx.JobLeaseLost("Bounded final execution lease ended")
+        # windows rendered at once never share a scratch file
+        room = os.path.join(stage, f"window_{i}") if parallel else stage
+        os.makedirs(room, exist_ok=True)
         window = stitch.window_edl(edl, tl, a, b, fps=fps,
                                    render_fragment=True)
+        _continue_cut_clip(edl, window, clip_at, a, fps, room, asset_locals)
         if not window.get("keep") and window.get("inserts") \
                 and not window.get("canvas"):
             window["canvas"] = dict(width=int(W), height=int(H),
@@ -10734,37 +11329,71 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
             window["export"] = {"video_kbps": int(kbps), "max_size_mb": None}
         piece = os.path.join(stage, f"piece_{i}.mp4")
 
-        def progress(f, a=a, b=b):
-            if progress_cb:
-                progress_cb(0.9 * (a + f * (b - a)) / max(dur, 1e-6))
-        got = render_edl(window, index, src_path, piece, stage, False,
+        def progress(f):
+            done[i] = f * (b - a)
+            if not parallel:             # the job's own thread reports
+                report()
+        got = render_edl(window, index, src_path, piece, room, False,
                          progress_cb=progress, want_wm=want_wm,
-                         wm_settings=wm_settings, cancelled_cb=cancelled_cb,
+                         wm_settings=wm_settings, cancelled_cb=ended,
                          patch_locals=patch_locals, cap_ass_override=cap,
                          cap_burn_offset=(a if cap else None),
                          suppress_outro=(suppress_outro or i != last),
                          render_fragment=True, discard_audio=True,
                          asset_locals=asset_locals,
-                         program_edges=(i == 0, i == last))
+                         program_edges=(i == 0, i == last),
+                         join_window="unlike" if unlike else "alike")
         want = (b - a) + (outro_total if i == last else 0.0)
         if abs(got - want) > max(0.15, 2.0 / fps):
             raise RenderVerificationError(
                 f"bounded final piece {i} rendered {got:.2f}s, expected "
                 f"{want:.2f}s")
-        pieces.append(piece)
+        done[i] = b - a
+        return piece
+
     audio = os.path.join(stage, "audio.m4a")
-    render_edl(edl_dict, index, src_path, audio, stage, False,
-               want_wm=False, cancelled_cb=cancelled_cb,
-               patch_locals=patch_locals, cap_ass_override="",
-               suppress_outro=suppress_outro, audio_only=True,
-               asset_locals=asset_locals)
+
+    def sound():
+        render_edl(edl_dict, index, src_path, audio, stage, False,
+                   want_wm=False, cancelled_cb=ended,
+                   patch_locals=patch_locals, cap_ass_override="",
+                   suppress_outro=suppress_outro, audio_only=True,
+                   asset_locals=asset_locals)
+
+    if parallel:
+        try:
+            pieces = _render_at_once(
+                [lambda i=i: picture(i) for i in range(len(windows))]
+                + [sound], stopped, report)[:-1]
+        except Exception as exc:  # noqa: BLE001 - the single graph follows
+            shutil.rmtree(stage, ignore_errors=True)
+            if isinstance(exc, dbx.JobLeaseLost) or (
+                    cancelled_cb and cancelled_cb()):
+                raise
+            print(f"[render] sections failed ({str(exc)[-300:]}) - "
+                  "one graph instead", flush=True)
+            return None
+    else:
+        # what the windows drew of each effect is the film's report: the
+        # sound pass plans the same effects again without drawing them
+        drawn = []
+        token = fxgraph.collect(drawn)
+        try:
+            pieces = [picture(i) for i in range(len(windows))]
+        finally:
+            fxgraph.stop_collecting(token)
+        sound()
+        fxgraph.report(drawn)
     joined = os.path.join(stage, "picture.mp4")
     listing = os.path.join(stage, "pieces.txt")
     with open(listing, "w", encoding="utf-8") as fh:
-        for piece in pieces:
-            fh.write(f"file '{piece}'\n")
+        for (a, b), piece in zip(windows, pieces):
+            # each window's own frames place the next one, not its sound
+            fh.write(f"file '{piece}'\n"
+                     f"duration {round((b - a) * fps) / fps:.6f}\n")
     media.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
-               "-i", listing, "-map", "0:v:0", "-c", "copy", joined],
+               "-i", listing, "-map", "0:v:0", "-c", "copy",
+               "-video_track_timescale", "90000", joined],
               timeout=900, cancelled_cb=cancelled_cb)
     expected = program_render_s(tl, fps) + outro_total
     media.run(["ffmpeg", "-y", "-v", "error", "-i", joined, "-i", audio,
@@ -11604,6 +12233,7 @@ def cache_rules_current(cached, edl, variant, *, src_shape=(None, None),
         and follow_current(meta, edl)
         and cards_current(meta, edl)
         and patch_clock_current(meta, edl)
+        and lost_effects_current(meta)
         and plate_current(meta, edl)
         and (not handoff_may_matter(edl)
              or handoff_current(meta, edl, _index() or {}))
@@ -12022,8 +12652,13 @@ def _run_render_job(worker_db, job):
 
     # Set the moment a progress write reports the row is no longer ours. The
     # encode watchdog reads it every 2s (media.run cancelled_cb) and kills
-    # ffmpeg — nothing here ever queries the DB on its own account.
+    # ffmpeg — nothing here ever queries the DB on its own account. A step
+    # that writes no progress (the insert windows made before the graph runs)
+    # learns it from the heartbeat thread instead (dbx.job_lost).
     _abandoned = [False]
+
+    def _cancelled():
+        return _abandoned[0] or dbx.job_lost(job_id)
 
     def _still_ours(progress):
         """Write progress; return False once this run has been superseded.
@@ -12255,6 +12890,7 @@ def _run_render_job(worker_db, job):
                             and follow_current(pm, prev_row["json"]) \
                             and cards_current(pm, prev_row["json"]) \
                             and patch_clock_current(pm, prev_row["json"]) \
+                            and lost_effects_current(pm) \
                             and handoff_current(pm, prev_row["json"], index) \
                             and watermark_current(pm, variant, is_paid,
                                                   wm_settings) \
@@ -12271,7 +12907,7 @@ def _run_render_job(worker_db, job):
                             prev_row["json"], edl_row["json"], prev_asset,
                             index, src_local, workdir, out_local,
                             preview=(variant == "preview"), progress_cb=_prog,
-                            cancelled_cb=lambda: _abandoned[0],
+                            cancelled_cb=_cancelled,
                             asset_locals=asset_locals)
                         if out_dur is not None:
                             reused_visual_meta = pm
@@ -12303,7 +12939,7 @@ def _run_render_job(worker_db, job):
                                   preview=(variant == "preview"),
                                   progress_cb=_prog, want_wm=want_wm,
                                   wm_settings=wm_settings,
-                                  cancelled_cb=lambda: _abandoned[0])
+                                  cancelled_cb=_cancelled)
 
             def _scene_verify(path, dur):
                 try:
@@ -12325,7 +12961,7 @@ def _run_render_job(worker_db, job):
                                  preview=(variant == "preview"),
                                  progress_cb=_prog, want_wm=want_wm,
                                  wm_settings=wm_settings,
-                                 cancelled_cb=lambda: _abandoned[0],
+                                 cancelled_cb=_cancelled,
                                  patch_locals=patch_locals,
                                  asset_locals=asset_locals)
         _mark("encode_s")
@@ -12366,7 +13002,7 @@ def _run_render_job(worker_db, job):
                                  preview=(variant == "preview"),
                                  progress_cb=_prog, want_wm=want_wm,
                                  wm_settings=wm_settings,
-                                 cancelled_cb=lambda: _abandoned[0],
+                                 cancelled_cb=_cancelled,
                                  patch_locals=patch_locals,
                                  asset_locals=asset_locals)
             _verify_render(edl_row["json"], out_local, out_dur, job_id,
@@ -12374,7 +13010,7 @@ def _run_render_job(worker_db, job):
         if variant == "final" and not proof_only:
             # #861: "enhance the video quality to 2k" exports a 2K file
             upscaled = delivery_upscale(edl_row["json"], out_local, workdir,
-                                        cancelled_cb=lambda: _abandoned[0])
+                                        cancelled_cb=_cancelled)
             if upscaled:
                 print(f"[render {job_id}] delivered at "
                       f"{upscaled[0]}x{upscaled[1]}", flush=True)
@@ -12425,7 +13061,7 @@ def _run_render_job(worker_db, job):
             try:
                 size_fit = fit_export_size(edl_row["json"], out_local,
                                            workdir,
-                                           cancelled_cb=lambda: _abandoned[0])
+                                           cancelled_cb=_cancelled)
             except dbx.JobLeaseLost:
                 raise
             except Exception as fe:  # noqa: BLE001 — never fails an export

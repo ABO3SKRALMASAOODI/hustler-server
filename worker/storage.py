@@ -32,6 +32,12 @@ TRANSFER_CONFIG = TransferConfig(
     max_concurrency=config.STORAGE_MULTIPART_CONCURRENCY,
     use_threads=config.STORAGE_MULTIPART_CONCURRENCY > 1,
 )
+LARGE_DOWNLOAD_CONFIG = TransferConfig(
+    multipart_threshold=config.STORAGE_MULTIPART_THRESHOLD_MB * 1024 * 1024,
+    multipart_chunksize=config.STORAGE_MULTIPART_CHUNK_MB * 1024 * 1024,
+    max_concurrency=config.STORAGE_LARGE_DOWNLOAD_CONCURRENCY,
+    use_threads=config.STORAGE_LARGE_DOWNLOAD_CONCURRENCY > 1,
+)
 UPLOAD_CONFIG = TransferConfig(
     multipart_threshold=config.STORAGE_MULTIPART_CHUNK_MB * 1024 * 1024,
     multipart_chunksize=config.STORAGE_MULTIPART_CHUNK_MB * 1024 * 1024,
@@ -46,7 +52,9 @@ def _connection_config():
     # s3transfer aborts an incomplete multipart upload on terminal failure.
     return dict(connect_timeout=config.STORAGE_CONNECT_TIMEOUT_S,
                 read_timeout=config.STORAGE_READ_TIMEOUT_S,
-                max_pool_connections=max(10, config.STORAGE_UPLOAD_CONCURRENCY),
+                max_pool_connections=max(
+                    10, config.STORAGE_UPLOAD_CONCURRENCY,
+                    config.STORAGE_LARGE_DOWNLOAD_CONCURRENCY + 2),
                 retries={"mode": "standard", "total_max_attempts": 3})
 
 
@@ -215,6 +223,16 @@ def next_config():
 import storage_health as _health  # noqa: E402
 
 _prober = _health.Prober(env=creds.ENV, mode=lambda: _router.mode())
+
+
+def ensure_mode():
+    """The routing mode as the database has it now, read once at the start
+    of a job or of an upload's completion. P0 #1063 replay (13 Dec 2026): an
+    upload landed on the second store seconds after the failover, and the
+    worker, up to STORAGE_ROUTING_TTL_S behind, spent both index attempts
+    asking the dead store for it. Never raises; the last mode stands when
+    the database does not answer."""
+    _mode_feed.ensure_fresh()
 
 
 def store_prober():
@@ -488,12 +506,15 @@ def read_range(key, offset, length):
 def download_to(key, path, check_capacity=True):
     """Stream one object to local scratch, refusing up front if it cannot fit."""
     name = locate(key)
+    size = None
     if check_capacity:
-        check_workdir_capacity(_head(name, key) if len(_plan().read) > 1
-                               else object_bytes(key),
-                               os.path.dirname(path) or None)
-    store_client(name).download_file(store_bucket(name), key, path,
-                                     Config=TRANSFER_CONFIG)
+        size = (_head(name, key) if len(_plan().read) > 1
+                else object_bytes(key))
+        check_workdir_capacity(size, os.path.dirname(path) or None)
+    large = (size or 0) >= config.STORAGE_LARGE_DOWNLOAD_MB * 1024 * 1024
+    store_client(name).download_file(
+        store_bucket(name), key, path,
+        Config=LARGE_DOWNLOAD_CONFIG if large else TRANSFER_CONFIG)
     try:
         io_telemetry.add_downloaded(os.path.getsize(path))
     except OSError:

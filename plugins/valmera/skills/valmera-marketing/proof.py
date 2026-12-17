@@ -50,6 +50,9 @@ _inventory_spec.loader.exec_module(VI)
 _devices_spec = importlib.util.spec_from_file_location("_wf2_devices", os.path.join(HERE, "devices.py"))
 D = importlib.util.module_from_spec(_devices_spec)
 _devices_spec.loader.exec_module(D)
+_supply_spec = importlib.util.spec_from_file_location("_wf2_source_supply", os.path.join(HERE, "source_supply.py"))
+SUP = importlib.util.module_from_spec(_supply_spec)
+_supply_spec.loader.exec_module(SUP)
 SKILLS = os.path.dirname(HERE)
 STORIES = os.path.join(SKILLS, "valmera-stories")
 # this folder's own film.py (the three built styles) must not shadow the stories' film.py that reel.py and wf3.py import
@@ -65,6 +68,7 @@ import delivered as DL  # noqa: E402
 import film as F  # noqa: E402
 import pictures as PX  # noqa: E402
 import reel as R  # noqa: E402
+import spoken_numbers  # noqa: E402
 import wf3 as W3  # noqa: E402
 import writer  # noqa: E402
 sys.modules.update(_held)
@@ -162,17 +166,29 @@ def boundaries(words, gap_s=0.7):
 
 
 def sources():
-    """The clips the owner already works from: podcast sources downloaded by the podcast workflow, with captions."""
+    """The clips the owner already works from: podcast sources downloaded by the podcast workflow, with captions, and the
+    one or two sources marketing fetched for itself (source_supply.CACHE_ROOT, the same layout)."""
     out = []
-    for d in sorted(os.listdir(SRC_ROOT)) if os.path.isdir(SRC_ROOT) else []:
-        s = os.path.join(SRC_ROOT, d, "source")
-        vid = next((os.path.join(s, n) for n in ("podcast.mp4", "source.mp4") if os.path.exists(os.path.join(s, n))
-                    and os.path.getsize(os.path.join(s, n)) > 50e6), None)
-        cap = os.path.join(s, "captions.en-orig.json3")
-        if vid and os.path.exists(cap):
-            yt = next((x for x in d.split("-") if len(x) == 11), d.split("-")[0])
-            out.append(dict(id=yt, file=vid, captions=cap))
+    for root in dict.fromkeys((SRC_ROOT, SUP.CACHE_ROOT)):
+        for d in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            s = os.path.join(root, d, "source")
+            vid = next((os.path.join(s, n) for n in ("podcast.mp4", "source.mp4") if os.path.exists(os.path.join(s, n))
+                        and os.path.getsize(os.path.join(s, n)) > SUP.MIN_BYTES), None)
+            cap = os.path.join(s, "captions.en-orig.json3")
+            if vid and os.path.exists(cap):
+                yt = (jload(os.path.join(s, "info.json"), {}) or {}).get("id") or next((x for x in d.split("-") if len(x) == 11), d.split("-")[0])
+                out.append(dict(id=yt, file=vid, captions=cap))
     return out
+
+
+def supply_source(ctx):
+    """No source on this Mac (the podcast workflow deletes its work folder, the janitor its old sources): marketing
+    fetches one itself through the podcast workflow's fetch stage, a recent high-interest interview a model chooses
+    that no workflow delivered (source_supply.py), and keeps it cached for reruns."""
+    def delivered(vid):
+        return DL.find([f"yt:{vid}"])[0] is not None
+    SUP.supply(ask, delivered, DL.prompt_block(ctx.workflow), log=print)
+    return sources()
 
 
 LOOK_V = 1                # the measures below; a cached look of another version is measured again
@@ -471,9 +487,9 @@ def idea_frames(menu, files, per=IDEA_FRAMES, w=384):
 
 def ideas(ctx):
     able = able_cards(ctx)
-    srcs = sources()
+    srcs = sources() or supply_source(ctx)
     if not srcs:
-        raise RuntimeError(f"no source clip with captions under {SRC_ROOT}")
+        raise RuntimeError(f"no source clip with captions under {SRC_ROOT} or {SUP.CACHE_ROOT}")
     count = ctx.args.get("batch_candidates")
     recordings = {} if count else recorded_pool(srcs)
     rows = ledger_rows(ctx)
@@ -1162,13 +1178,15 @@ def script_problems(sc, ask_text, rc):
     b, a = pr.get("before_after"), pr.get("after_after")
     if not (isinstance(b, int) and isinstance(a, int) and 0 <= b < a <= len(segs) - 2):
         p.append("proof.before_after and proof.after_after must be segment indexes with before < after < the last segment")
-    if any(ch.isdigit() for s in segs for ch in str(s.get("say", ""))):
-        p.append("digits in say: write numbers as words")
+    # a numeral left in a spoken line is written out as it is said (speak_say, before this check), never refused; a
+    # typed sentence with a figure is said in that spoken form too
     want = norm_words(ask_text)
-    if not any(" ".join(want) in " ".join(norm_words(s.get("say", ""))) for s in segs):
+    spoken_want = norm_words(spoken_numbers.say_numbers(ask_text))
+    if not any(" ".join(w) in " ".join(norm_words(s.get("say", ""))) for s in segs for w in (want, spoken_want)):
         p.append(f"no segment says the typed sentence word for word: {ask_text!r}")
     for f in (rc or {}).get("follow_ups") or []:       # the film never says one sentence did what two did
-        if not any(" ".join(norm_words(f["typed"])) in " ".join(norm_words(s.get("say", ""))) for s in segs):
+        if not any(" ".join(norm_words(t)) in " ".join(norm_words(s.get("say", ""))) for s in segs
+                   for t in (f["typed"], spoken_numbers.say_numbers(f["typed"]))):
             p.append(f"no segment says the follow-up typed after the first result word for word: {f['typed']!r}")
     have = json.dumps(rc)
     for s in segs:
@@ -1458,6 +1476,9 @@ def script(ctx, ideas_out):
     for attempt in range(4):
         sc, use = write(ctx, idea, card, rc, notes, inventory, hook=hook)
         spend.append(use)
+        spoken = spoken_numbers.speak_segments(sc.get("segments"))     # 9 Dec: a numeral in say is written out, never refused
+        if spoken:
+            ctx.log("numerals written as spoken: " + "; ".join(spoken)[:600])
         fixed = anchor_show(sc)
         fill_display_phrases(sc)
         if fixed:
@@ -1528,12 +1549,40 @@ def siblings(ctx, idea, rec, tag, stt, keep):
 
 
 # The music step's brief for a showcase (chain.music_version hands it to the chooser, a model when one is available).
-# The references under a speaker and a product screen (marketing-rebuild/SPEC.md section 4): a steady beat low under the
-# voice and forward where nobody speaks; the 16 Nov showcase got an epic orchestral cue under a podcast ("Turkish series").
+# The chooser is the podcast story path's (music_film: the signal's shortlist, the model's reading of the speaker's own
+# lines, the audition); the brief says who watches and what the film must make them feel. 9 Dec: the old line asked for
+# "a steady modern beat (hip-hop or electronic)" with no line of the speaker to read, and all five films got a funk loop.
 SHOWCASE_DIRECTION = ("showcase: a podcast speaker's own words carry the film (Valmera's edit of his clip): the raw clip and the edit side "
                       "by side, then the Valmera Studio on a phone being typed into, the edit full frame on his voice, then the website. "
-                      "The music sits like the references' under a speaker and a product screen: a steady modern beat (hip-hop or "
-                      "electronic) low under his voice, filling the screen's stretch and the website; never an epic, orchestral or drama cue.")
+                      "It is made for video editors watching a tool do their work: the music is driven and inspiring, with momentum "
+                      "that builds through the typing and lifts as the finished edit takes the frame, low under his voice and forward "
+                      "where nobody speaks. It must feel like progress and craft, never a funk or groove loop, never a jokey beat.")
+
+
+def showcase_lines(words, hook, win, marks, fps=None, lead_f=None):
+    """The showcase's spoken lines on the film's own clock, [[second, text]]: the export's words (export_words) where
+    showcase_supply's voice plays them, the split from hook[0] + lead on frame lead_f, the export stretch from win[0]
+    on the export's first frame. The music step reads them (music_film.lines_of) as it reads a narrated film's lines."""
+    fps = float(fps or F.FPS)
+    lead_f = int(marks.get("lead_f", F.LEAD_F) if lead_f is None else lead_f)
+    lead = lead_f / fps
+    pieces = [(float(hook[0]) + lead, (marks["split"][1] - lead_f) / fps, lead),
+              (float(win[0]), (marks["export_voice"][1] - marks["export_voice"][0]) / fps, marks["export"][0] / fps)]
+    timed = sorted((t0 + float(t) - a, str(w)) for a, n, t0 in pieces for t, w in words if a <= float(t) < a + n)
+    out, cur, at, last = [], [], None, None
+    for t, w in timed:
+        if cur and (t - last > 0.7 or len(cur) >= 16):
+            out.append([round(at, 2), " ".join(cur)])
+            cur, at = [], None
+        at = t if at is None else at
+        cur.append(w)
+        last = t
+        if w[-1:] in ".?!":
+            out.append([round(at, 2), " ".join(cur)])
+            cur, at = [], None
+    if cur:
+        out.append([round(at, 2), " ".join(cur)])
+    return out
 
 
 def showcase_script(idea, card, rec, rc, chk, stt, tag, spend):
@@ -3701,7 +3750,10 @@ def showcase_score(ctx, script, pack):
     out = os.path.join(ctx.supply, "l1.json")
     jsave(out, l1)
     l1_audio = os.path.join(ctx.supply, "l1_audio.json")
-    jsave(l1_audio, F.audio_scene(l1, pack))
+    # the music is chosen from what he says, like every other film's: his words on the film's clock (no caption carries
+    # them in this plan, the export plays its own)
+    jsave(l1_audio, dict(F.audio_scene(l1, pack), lines=showcase_lines(export_words(rec, ex, edl), prod["hook"], prod["window"],
+                                                                       beats["marks"])))
     jsave(os.path.join(ctx.supply, "beats.json"), beats)
     taste = dict(ok=True, problems=[], min_text_px=min(d["min_text_px"] for d in beats["devices"] if d.get("min_text_px")), sounds=len(l1["sound"]))
     devices = dict(device="studio", format="showcase", laid=beats["devices"], faults=[], typed_line="studio")

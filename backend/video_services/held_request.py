@@ -228,6 +228,7 @@ def started(cur, session_id, window_h=WINDOW_H):
         # the analysis lands (the index job's durable auto-resume).
         cur.execute("""SELECT id, state FROM video_jobs
                         WHERE type = 'index'
+                          AND COALESCE(payload->>'ahead', '') <> 'true'
                           AND project_id = (SELECT id FROM projects
                                              WHERE chat_session_id = %s
                                              LIMIT 1)

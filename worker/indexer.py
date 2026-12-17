@@ -495,6 +495,8 @@ def storyboard_after_ready(worker_db, job, project_id, session_id,
 def run_index_job(worker_db, job):
     job_id, project_id = job["id"], job["project_id"]
     asset = worker_db.run(dbx.get_asset, job["payload"].get("asset_id"))
+    if (job.get("payload") or {}).get("ahead"):
+        return run_ahead_job(worker_db, job, asset)
     if not asset:
         raise RuntimeError("Original asset not found")
     if asset["kind"] in ("video_clip", "music"):
@@ -730,7 +732,8 @@ def run_index_job(worker_db, job):
 
         # Cache hit: this exact file was indexed before (any project) BY THE
         # CURRENT PIPELINE, and its filmstrip is still readable in storage.
-        cached = worker_db.run(dbx.get_index_by_sha, sha)
+        cached = (None if upload_meta.get("ahead_sha") == sha
+                  else worker_db.run(dbx.get_index_by_sha, sha))
         if cached and (not needs_source_screen or ((cached.get("json") or {}).get("source_screen") or {}).get("version") == source_screen.VERSION) \
                 and not (cached.get("json") or {}).get("visual_storyboard_pending") \
                 and cached.get("pipeline_version", 1) == \
@@ -1217,7 +1220,46 @@ def perception_is_heavy(info):
     return rate > HEAVY_PIXEL_RATE or duration > HEAVY_DURATION_S
 
 
-def _run_clip_index(worker_db, job, asset):
+def _still_staged(asset):
+    return bool(asset and asset.get("kind") == "video_clip"
+                and (asset.get("meta") or {}).get("staged"))
+
+
+def run_ahead_job(worker_db, job, asset):
+    """Analyse a staged clip before the customer presses Send (#3203).
+
+    15 Dec 2026, p6839: 40 clips (33 of them 4K, 23 at 60 fps and 135 Mbps)
+    uploaded over 95 minutes beside an idle box; Send then queued all 40
+    analyses at once, the box ran at 99 % CPU and the last clip was ready 52
+    minutes later. This is the same perception pass, run as each clip lands.
+    It stores the index by content hash and nothing else: the clip stays in
+    the tray, and the analysis Send queues finds the result. Nothing is ever
+    charged for it, and a clip the customer took out or already sent is left
+    to them."""
+    done = {"proxy_only": True, "ahead": True, "billable": False}
+    if not _still_staged(asset):
+        return {**done, "skipped": "not in the tray any more"}
+    try:
+        return {**_run_clip_index(worker_db, job, asset, ahead=True), **done}
+    except Exception:
+        # Removing a clip from the tray deletes its file under this job.
+        if worker_db.run(dbx.get_asset, asset["id"]) is None:
+            return {**done, "skipped": "removed from the tray"}
+        raise
+
+
+def _ready_index(worker_db, asset):
+    """The current-pipeline index of this clip's bytes, or None. The hash on
+    the asset is of the landed object at its own immutable key."""
+    sha = asset.get("sha256")
+    cached = worker_db.run(dbx.get_index_by_sha, sha) if sha else None
+    if cached and cached.get("pipeline_version", 1) == \
+            config.PIPELINE_VERSION and _index_has_tiles(cached["json"]):
+        return cached
+    return None
+
+
+def _run_clip_index(worker_db, job, asset, ahead=False):
     """Perception for a NON-MAIN upload — a spliced clip or a music file.
 
     Exactly the same senses as the main video (tiles + transcript + silences
@@ -1228,6 +1270,13 @@ def _run_clip_index(worker_db, job, asset):
     job_id, project_id = job["id"], job["project_id"]
     is_music = asset["kind"] == "music"
     _refuse_unfinished_source(asset)
+    if not is_music and _ready_index(worker_db, asset):
+        # Analysed while it waited in the tray: nothing to fetch or decode.
+        if not ahead:
+            worker_db.run(dbx.update_asset_meta, asset["id"],
+                          {"indexed": True, "staged": None})
+        return {"sha256": asset["sha256"], "cached": True,
+                "kind": asset["kind"], "timings": {"ready_ahead": True}}
     workdir = os.path.join(config.TMP_DIR, f"index_{job_id}")
     os.makedirs(workdir, exist_ok=True)
     timings, _t = {}, time.monotonic()
@@ -1292,8 +1341,9 @@ def _run_clip_index(worker_db, job, asset):
         if cached and cached.get("pipeline_version", 1) == \
                 config.PIPELINE_VERSION and \
                 (is_music or _index_has_tiles(cached["json"])):
-            worker_db.run(dbx.update_asset_meta, asset["id"],
-                          {"indexed": True, "staged": None})
+            if not ahead:
+                worker_db.run(dbx.update_asset_meta, asset["id"],
+                              {"indexed": True, "staged": None})
             return {"sha256": sha, "cached": True, "kind": asset["kind"],
                     "timings": timings}
 
@@ -1414,8 +1464,12 @@ def _run_clip_index(worker_db, job, asset):
             visual_storyboard=visual_storyboard,
         ).model_dump()
         worker_db.run(dbx.upsert_index, project_id, sha, index)
+        # An ahead pass leaves the clip in the tray. The mark makes the main
+        # video's own, fuller analysis run if the customer picks this clip as
+        # the footage (run_index_job).
         worker_db.run(dbx.update_asset_meta, asset["id"],
-                      {"indexed": True, "staged": None})
+                      {"ahead_sha": sha} if ahead
+                      else {"indexed": True, "staged": None})
         _mark("persist_s")
         print(f"[index {job_id}] {asset['kind']} indexed: "
               f"{info['duration']:.1f}s, {len(words)} words, "

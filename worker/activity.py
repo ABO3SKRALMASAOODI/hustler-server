@@ -210,6 +210,86 @@ def measure(path, fps=ACTIVITY_FPS, budget_s=MEASURE_BUDGET_S, cancel=None,
             "elapsed_s": round(time.monotonic() - started, 2)}
 
 
+# P0 #2931 (11 Dec 2026): an 86-minute upload's motion pass, one ffmpeg
+# decode at ~7.6x realtime, reached 3200 s of source when the tool's 420 s
+# budget ran out, and find_activity failed twice. A long take is measured in
+# parallel windows (each decodes only its own seconds) and stitched into one
+# track, so the measurement finishes on any length.
+CHUNK_MIN_S = 900.0         # a take shorter than this is one pass
+CHUNK_MAX_PARTS = 4
+
+
+def _parts(duration):
+    if not duration or duration <= CHUNK_MIN_S:
+        return 1
+    return int(min(CHUNK_MAX_PARTS, math.ceil(duration / CHUNK_MIN_S)))
+
+
+def measure_long(path, duration, fps=ACTIVITY_FPS, budget_s=MEASURE_BUDGET_S,
+                 cancel=None, progress=None):
+    """measure() of the whole file, in up to CHUNK_MAX_PARTS parallel
+    windows when the take is long. Same track shape as measure()."""
+    parts = _parts(float(duration or 0))
+    if parts <= 1:
+        return measure(path, fps=fps, budget_s=budget_s, cancel=cancel,
+                       progress=progress)
+    started = time.monotonic()
+    # whole samples per window, so the stitched index i is exactly i/fps
+    per = int(math.ceil(float(duration) * fps / parts))
+    spans = [(k * per / fps, per / fps) for k in range(parts)]
+    spans[-1] = (spans[-1][0], None)      # the last window reads to the end
+    done = [0.0] * parts
+    results = [None] * parts
+    errors = []
+    lock = threading.Lock()
+
+    def _run(k):
+        a, ln = spans[k]
+
+        def _prog(t, k=k):
+            with lock:
+                done[k] = t
+                total = sum(done)
+            if progress is not None:
+                progress(total)
+        try:
+            results[k] = measure(path, fps=fps, budget_s=budget_s,
+                                 cancel=cancel, progress=_prog, start=a,
+                                 length=ln)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run, args=(k,), daemon=True,
+                                name=f"activity-part-{k}")
+               for k in range(parts)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    if errors:
+        raise errors[0]
+    motion, audio, level = [], [], []
+    has_audio = all(r.get("audio") is not None for r in results)
+    has_level = all(r.get("level") is not None for r in results)
+    for k, r in enumerate(results):
+        m = list(r.get("motion") or [])
+        if k < parts - 1:
+            m = (m + [m[-1] if m else 0.0] * per)[:per]
+        n = len(m)
+        motion += m
+        if has_audio:
+            audio += (list(r["audio"]) + [0.0] * n)[:n]
+        if has_level:
+            level += (list(r["level"]) + [-120.0] * n)[:n]
+    return {"version": ACTIVITY_VERSION, "fps": float(fps),
+            "motion": motion,
+            "audio": audio if has_audio else None,
+            "level": level if has_level else None,
+            "duration": round(len(motion) / float(fps), 2),
+            "t0": 0.0, "parts": parts,
+            "elapsed_s": round(time.monotonic() - started, 2)}
+
+
 def _smooth(x, n):
     if n <= 1 or x.size == 0:
         return x

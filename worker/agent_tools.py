@@ -2700,8 +2700,11 @@ def _activity_track(ctx, cached_only=False):
         return None, f"the video's proxy is not available ({str(exc)[:120]})"
     _touch_job_heartbeat(ctx, progress=18)
     try:
-        track = activity.measure(
-            proxy, budget_s=ACTIVITY_TOOL_BUDGET_S,
+        dur = float(getattr(ctx, "duration", 0) or 0)
+        # P0 #2931: a long take is measured in parallel windows, and the
+        # budget grows with the take (the heartbeat keeps the turn alive).
+        track = activity.measure_long(
+            proxy, dur, budget_s=max(ACTIVITY_TOOL_BUDGET_S, dur * 0.3),
             progress=lambda _t: _touch_job_heartbeat(ctx))
     except Exception as exc:  # noqa: BLE001
         return None, f"measuring failed ({type(exc).__name__}: {str(exc)[:140]})"
@@ -13557,9 +13560,7 @@ def erase_burned_text(ctx, scope="captions", start=None, end=None):
         # Patches keep faces whole (face_guard, 14 Nov 2026).
         import face_guard
         added, on_face = face_guard.erase_split(ctx, added)
-        face_line = face_guard.erase_refusal_line(on_face)
-        if not added and face_line:
-            return "REJECTED: " + face_line
+        face_line = face_guard.erase_report_line(on_face)
     if not added:
         return ("NO CHANGE: every detected region is already erased — the "
                 "repaint is in place. If the user still sees text THERE, "
@@ -13712,13 +13713,11 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
         wording = str(spec.get("replacement") or "").strip()
         if wording:
             row["replacement"] = wording
-    # Patches keep faces whole (face_guard, 14 Nov 2026): a rectangle on a
-    # face is never repainted; the others in the call go ahead.
+    # Patches keep faces whole (face_guard): a rectangle that meets a face
+    # is split, off-face erased as asked, on-face repainted face-safe (#2369).
     import face_guard
     new_items, on_face = face_guard.erase_split(ctx, new_items)
-    face_line = face_guard.erase_refusal_line(on_face)
-    if not new_items:
-        return "REJECTED: " + face_line
+    face_line = face_guard.erase_report_line(on_face)
     descs = []
     for it in new_items:
         window = (f" {it['start']}-{it['end']}s" if it["start"] is not None
@@ -22897,6 +22896,15 @@ def fetch_url(ctx, url, as_kind=None):
                     "Do not call fetch_url on this link again until they say "
                     "it is done. Continue the current edit NOW with any "
                     "already-attached music or clips.")
+        # An age-restricted YouTube video: no repeat can open it, another
+        # upload of the same footage can.
+        if url_media.YOUTUBE_AGE in str(e):
+            return (f"PREREQUISITE: nothing was added, {e}. Fetch another "
+                    "upload of the same footage now if you can find one. "
+                    "Otherwise tell the user that plainly: if they have the "
+                    "file, they can upload it with the paperclip. Do not "
+                    "call fetch_url on this link again. Continue the current "
+                    "edit NOW with any already-attached music or clips.")
         # A bot-walled candidate is the one failure that is NOT final: the
         # wall is per-upload, so the error itself instructs the model to
         # try the next find_song link. Bolting the generic "tell the user /
@@ -23033,6 +23041,10 @@ def fetch_url(ctx, url, as_kind=None):
     if measured:
         review += " " + measured
     page_note = ""
+    if got.get("first_part_of_s"):
+        page_note = (f" The link's video runs {got['first_part_of_s']:.0f}s "
+                     "and came slowly, so this file is its opening "
+                     f"{got.get('duration_s') or 0:.0f}s at full quality.")
     if got.get("page_images") is not None:
         # The link was a web page (an article): this is its lead photo, and
         # its other photos are direct links fetch_url takes one by one.

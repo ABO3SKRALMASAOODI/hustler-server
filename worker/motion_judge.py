@@ -16,6 +16,7 @@ enough to persist in asset metadata.
 import json
 import math
 import subprocess
+import time
 
 import numpy as np
 
@@ -196,7 +197,8 @@ def combine_profiles(sections, source_duration_s):
     }
 
 
-def _decode_window(path, start_s, window_s, sample_fps, max_samples):
+def _decode_window(path, start_s, window_s, sample_fps, max_samples,
+                   deadline=None):
     expected_max = int(math.ceil(window_s * sample_fps)) + 2
     cmd = ["ffmpeg", "-v", "error"]
     if start_s > 0:
@@ -210,9 +212,14 @@ def _decode_window(path, start_s, window_s, sample_fps, max_samples):
          f"pad={FRAME_W}:{FRAME_H}:(ow-iw)/2:(oh-ih)/2,format=gray"),
         "-f", "rawvideo", "-pix_fmt", "gray", "-",
     ]
+    timeout = max(30.0, window_s * 2.0 + 15.0)
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise MotionProfileError("no time left to measure motion")
     try:
         proc = subprocess.run(cmd, capture_output=True, check=True,
-                              timeout=max(30.0, window_s * 2.0 + 15.0))
+                              timeout=timeout)
     except (subprocess.SubprocessError, OSError) as exc:
         raise MotionProfileError(f"motion decode failed ({str(exc)[:160]})")
     frame_bytes = FRAME_W * FRAME_H
@@ -224,8 +231,11 @@ def _decode_window(path, start_s, window_s, sample_fps, max_samples):
 
 
 def analyze_video(path, duration_s=None, max_window_s=MAX_WINDOW_S,
-                  max_samples=MAX_SAMPLES):
-    """Measure temporal behavior with a bounded whole-program sparse decode."""
+                  max_samples=MAX_SAMPLES, deadline=None):
+    """Measure temporal behavior with a bounded whole-program sparse decode.
+
+    ``deadline`` (time.monotonic) is the moment the caller needs its answer:
+    past it this raises like any clip that cannot be measured."""
     try:
         duration = float(duration_s or 0.0)
     except (TypeError, ValueError):
@@ -244,7 +254,9 @@ def analyze_video(path, duration_s=None, max_window_s=MAX_WINDOW_S,
     sections = []
     for start, window in windows:
         sample_fps = min(4.0, max(1.0, per_window / max(window, 0.01)))
-        arr = _decode_window(path, start, window, sample_fps, per_window)
+        timed = {} if deadline is None else {"deadline": deadline}
+        arr = _decode_window(path, start, window, sample_fps, per_window,
+                             **timed)
         actual_window = min(window, (arr.shape[0] - 1) / sample_fps)
         row = profile_frames(arr, sample_fps, actual_window)
         row["start_s"] = round(start, 2)

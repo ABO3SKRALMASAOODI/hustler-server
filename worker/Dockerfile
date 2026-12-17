@@ -33,14 +33,16 @@ RUN apt-get update \
 # cards, styled text — rendered pixel-correct through system fontconfig.
 # FFMPEG_STATIC=0 falls back to the apt build if a future ffmpeg surprise
 # needs unwinding.
-# ffmpeg is PINNED to n8.1.3-41-ga8029b6528 (the build the render box ran on 28 Nov 2026).
-# BtbN's 8.1 'latest' of 28 Nov (n8.1.3-1004) fails every filter after a per-frame
-# 'scale ... eval=frame' (pad, rotate, transpose: EINVAL), which our overlay motion and
-# picture cards use. 'latest' is only the fallback for when BtbN prunes the pinned release.
+# ffmpeg is PINNED to n8.1.3-27-g8dca1586f4, BtbN's MONTH-END build of October 2026.
+# BtbN deletes daily builds after two weeks and keeps month-end ones for two years:
+# the daily pin of 27 Nov was gone by 12 Dec (ticket #3002). Pin month-end builds only.
+# No fallback to 'latest': since 28 Nov (n8.1.3-1004; 30 Nov's month-end too) it fails every
+# filter after a per-frame 'scale ... eval=frame' (pad, rotate, transpose: EINVAL), which our
+# overlay motion and picture cards use. A build that cannot get this file must stop.
 ARG FFMPEG_STATIC=1
 RUN if [ "$FFMPEG_STATIC" = "1" ]; then \
-      (python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-27-12-42/ffmpeg-n8.1.3-41-ga8029b6528-linux64-gpl-8.1.tar.xz', '/tmp/ff.tar.xz')" \
-       || python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz', '/tmp/ff.tar.xz')") \
+      python -c "import urllib.request; urllib.request.urlretrieve('https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n8.1.3-27-g8dca1586f4-linux64-gpl-8.1.tar.xz', '/tmp/ff.tar.xz')" \
+      && echo '41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380  /tmp/ff.tar.xz' | sha256sum -c - \
       && tar -xJf /tmp/ff.tar.xz -C /tmp \
       && install -m755 /tmp/ffmpeg-*/bin/ffmpeg /usr/local/bin/ffmpeg \
       && install -m755 /tmp/ffmpeg-*/bin/ffprobe /usr/local/bin/ffprobe \

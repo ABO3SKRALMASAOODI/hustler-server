@@ -156,3 +156,25 @@ def test_sound_that_does_not_follow_the_picture_is_left_out():
     _s, _f, used = activity.score({"fps": fps, "motion": list(motion),
                                    "audio": gym})
     assert used == ["motion"]
+
+
+def test_p0_2931_a_long_take_is_measured_in_parallel_windows(match, monkeypatch):
+    """P0 #2931: an 86-minute upload's single motion pass ran out of its 420 s
+    budget at 3200 s of source. A long take is measured in parallel windows
+    and stitched into the same track, rallies and all."""
+    whole = activity.measure(match)
+    monkeypatch.setattr(activity, "CHUNK_MIN_S", 20.0)
+    track = activity.measure_long(match, DURATION)
+    assert track["parts"] == 4
+    assert abs(len(track["motion"]) - len(whole["motion"])) <= 2
+    assert track["audio"] is not None and track["level"] is not None
+    assert len(track["audio"]) == len(track["motion"]) == len(track["level"])
+    seg = activity.segment(track)
+    assert len(seg["active"]) == len(RALLIES)
+    for a, b in RALLIES:
+        assert _covers(seg["active"], a, b)
+
+
+def test_p0_2931_a_short_take_stays_one_pass(match):
+    track = activity.measure_long(match, DURATION)
+    assert "parts" not in track and len(track["motion"]) > 200

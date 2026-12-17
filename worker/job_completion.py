@@ -51,6 +51,36 @@ def _qualifies_subscribe_gate(job, result):
     return False
 
 
+def report_degraded_final(job, result):
+    """Say what a final drew below full quality; the file is delivered.
+
+    Until 16 Dec 2026 such a final was HELD: the kernel killed a customer's
+    effects graph, the retry without it made a whole 188 s film, and the
+    customer was refused the file (p6839, #3278). The result now names the
+    devices (``export_note``), and effects our own encoder lost are filed as
+    a render defect (picture_qc.tool_defects), so the cause gets a ticket."""
+    if job.get("type") != "final":
+        return []
+    rows = [r for r in (result or {}).get("devices") or []
+            if isinstance(r, dict) and r.get("rung") != "full"]
+    if not rows:
+        return []
+    names = ", ".join(f"{r.get('device') or r.get('id')} ({r.get('rung')})"
+                      for r in rows[:4])
+    result["export_note"] = (
+        "Rendered below full quality in this export: " + names
+        + (f" and {len(rows) - 4} more" if len(rows) > 4 else "") + ".")
+    lost = [r for r in rows if r.get("graph_failed")]
+    if lost:
+        qc = dict(result.get("picture_qc") or {})
+        qc["tool_defects"] = [*(qc.get("tool_defects") or []), {
+            "layer": "fx", "defect": "effects-lost", "t": None,
+            "detail": f"{len(lost)} effects left out: "
+                      f"{str(lost[0].get('reason') or '')[:300]}"}]
+        result["picture_qc"] = qc
+    return rows
+
+
 def finalize_success(worker_db, job, result, lease_claim):
     """Charge (best effort) and atomically fence the terminal job write.
 
@@ -60,6 +90,9 @@ def finalize_success(worker_db, job, result, lease_claim):
     if not isinstance(result, dict):
         return worker_db.run(
             dbx.finish_job, job["id"], "done", None, result, lease_claim)
+    if job["type"] == "final":
+        report_degraded_final(job, result)
+
     accounted = (job["type"] in ("agent_turn", "shorts_plan") or
                  (job["type"] == "mcp_tool" and
                   result.get("metered_contract") is True))

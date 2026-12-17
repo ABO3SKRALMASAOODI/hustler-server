@@ -3008,6 +3008,18 @@ class NoiseClean(BaseModel):
 CLEAN_FILLS = ("text", "box")
 
 
+def _fp_region(r):
+    """One region's identity. ``face`` and ``replacement`` join only when
+    set, so every fingerprint written before them (#2369) stays
+    byte-identical."""
+    row = {k: r.get(k) for k in ("x", "y", "w", "h", "start", "end", "fill")}
+    if r.get("face"):
+        row["face"] = True
+    if r.get("replacement"):
+        row["replacement"] = r["replacement"]
+    return row
+
+
 def patch_fingerprint(src_sha, regions, window):
     """Identity of one repainted WINDOW (round 92): which video, which
     rectangles, which span. Content-addresses the patch clips so re-erasing
@@ -3025,10 +3037,7 @@ def patch_fingerprint(src_sha, regions, window):
     (patch_clip_key)."""
     payload = json.dumps(
         {"w": [round(float(window[0]), 2), round(float(window[1]), 2)],
-         "r": [{k: r.get(k) for k in
-                ("x", "y", "w", "h", "start", "end", "fill")}
-               | ({"replacement": r["replacement"]} if r.get("replacement") else {})
-               for r in (regions or [])]}, sort_keys=True)
+         "r": [_fp_region(r) for r in (regions or [])]}, sort_keys=True)
     return hashlib.sha1(f"{src_sha}|patch|{payload}".encode()).hexdigest()
 
 
@@ -3053,9 +3062,8 @@ def clean_fingerprint(src_sha, regions, cursor=None):
     replace, so without it a project whose captions were erased would keep
     rendering the erased copy of the video the user just swapped out.
     """
-    payload = json.dumps([{k: r.get(k) for k in
-                           ("x", "y", "w", "h", "start", "end", "fill")}
-                          for r in (regions or [])], sort_keys=True)
+    payload = json.dumps([_fp_region(r) for r in (regions or [])],
+                         sort_keys=True)
     # Round 51: the cursor pass is a SECOND way the source can be derived, and
     # it shares this one identity because there is one derived file. Appending
     # only when a cursor pass exists is what keeps every fingerprint written
@@ -3118,6 +3126,10 @@ class CleanRegion(BaseModel):
     fill: Literal["text", "box"] = "text"
     replacement: Optional[str] = None
     kind: Optional[str] = None          # what the detector called it
+    # #2369: the part of an erase that lies on a face. inpaint repaints only
+    # the mark's persistent ink there, from neighbouring frames' clean plate,
+    # never a whole box and never the moving features of the face.
+    face: Optional[bool] = None
 
 
 # ── The cursor pass (round 51) ──────────────────────────────────────────────

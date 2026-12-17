@@ -136,6 +136,26 @@ approved pictures the film has not shown, each checked on its own words (`wf1_fi
 shown twice: a window whose candidates were all shown takes a fresh interval of the same kept original beside the
 verified one (`wf1_coverage.fresh_interval`).
 
+The named referents are only where the plan starts. Every stretch the plan still leaves on the speaker for more than
+6.5 s is measured on the words' clock and handed to a model, which plans pictures for what its phrases say (the
+object, place, action, number or subject being discussed; a genuine example of its kind when nothing is named),
+spread over the whole stretch, or says why the speaker's own face is the moment there (`wf1_phrase_pictures.fill`).
+Those windows are illustrations of what the words mean (`association`), judged as such by the placement check, and
+research, the ladder and the hold research work on them like on any other window. A picture-led style (footage-cut,
+archive-reel, prints) that still has fewer than two pictures once research and the ladder are spent is built as
+window instead (`wf1_short.rechoose_style`).
+
+The script stage's window is checked at its edges by a model (`wf1_edges.design`): the first line must stand alone
+for a stranger and hook, the last must land the payoff; otherwise the edge moves (an opening from inside the moment
+that states its stakes is often stronger), past any stutter or false start.
+
+A composed check's finding repairs, never only removes: the picture is framed again, the window's next candidate
+takes the slot, the window is searched again with the check's own reasons (`rejected_for`), then it goes down its
+depiction ladder; only with nothing left is the window the speaker's. A measured hold left after the first research
+pass sends its windows down their ladder too (`HOLD_PASSES`). The record's `checks.film` measures the delivered
+programme (pictures, longest hold, holds over 7 s that are not a face moment) and decides `checks_ok`; the README
+reports those measures for every short and never calls the selection's story grade the film's bar.
+
 ## What every short is built from
 
 | Part | How | Engine |
@@ -145,6 +165,7 @@ verified one (`wf1_coverage.fresh_interval`).
 | Photographs | Of the same things, after the footage of them and where footage is thin: Commons and Openverse, checked by eye, licence kept |
 | Documentary coverage | A model inventories every concrete named thing and assigns pictures to exact word spans. The targets: actual pictures on at least 45% of the short, moving footage on at least 60% of picture time, six new real pictures per ten seconds of named stretches. Every picture is chosen for its clause on gpt-6-sol and every composed entry, middle, exit and display transition is looked at again; a picture that contradicts its words never ships, and its slot goes to the next-ranked candidate. Under target, the short spends at most `RECOVERY_PASSES` (2) research passes, counted across rebuilds, and one more pass for moving footage after the render review; then the film is built from every approved picture, the speaker carries the rest with his own camera cuts and motivated moves, and `coverage.short` in the record says what was short. A target is never a reason to lose a short | `wf1_coverage.py`, `placement_check.py` |
 | Pace and moves | New pictures carry pace. Speaker footage keeps its own camera cuts; only model-justified rhetorical words trigger eased, face-safe moves. Never alternate hard crops to fill a cut quota | `worker/scene/pace.py`, `wf1_film.py` |
+| Who is who | Every face of the take is one person across the show's cameras (SFace) and the signal says who talks when. The episode's cast is read once a run: a model finds moments where a named person surely talks, the signal reads his face there, and every film names its faces by that face; a talking face the cast misses is named by one small reading of the conversation, never from his features. A name super carries the name of the face that talks (the script's text-only label is corrected, never dropped), and the opening and the payoff open on the person saying them (the show's cut retimed onto the line, or reframed on him in a wide shot). The record keeps a row per super (`checks.podcast.speaker_identity`) | `wf1_identity.py`, `wf1_speaker.py` |
 | Look | One look solved on the film's own pictures, skin kept | `worker/scene/looks.py` |
 | Finishes by section | With a Director, each section's surface is its choice (mono and gate take the black-and-white machinery below, the other surfaces are laid by the palette); without one, the past is measured on spoken time over the sentences the direction names as past. When part of the story (not all of it) tells of the past, that part's pictures are black and white and the take itself is desaturated through those sentences, cut at their joins (a story that is all past keeps its colour, except in `archive-reel`). Every cut-in gets a grade that brings it part of the way to the take (exposure lightly, saturation and white balance more, measured on both stills). One new picture in three opens soft and is sharp by its fourth frame. With a Director every flash, flip, dip and echo is one of its asks; without one, in the styles that flash on the turn, a white flash goes on the payoff join (the cut back to his face), on the story-turn join and on the take's joins into the past; the styles that flash on runs flash into a run of archive | `wf1_film.build`, `wf1_film.section_spans`, `wf1_film.clip_balance` |
 | Captions | One face-safe seat for the whole film, measured against every final camera crop; when faces fill every height somewhere, each caption page takes its own seat. A line is laid as it will stand and each word is inked on its own spoken word. The words a display word has just printed are left out of the captions by position (the clock's own word records from `film.said_span`, never by matching text on the page); after a display hold only the current and following words resume, never a restarted chunk. The shade under the captions is one pool per caption page, sized to that page's shaped words where the seat finally put them. Split window tokens ('49' '%') are joined on the run transcript's own boundaries before captioning, each word captioned once. On a picture that is bright under the seat the type is dark for as long as that picture is up | `film.caption_build` (`omit=`), `wf1_film.caption_pools`, `wf1_alignment.run_tokens`, `wf1_film.ink_by_ground` |

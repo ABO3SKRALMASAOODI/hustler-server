@@ -13,6 +13,7 @@ import url_media  # noqa: E402
 
 
 class _ExtractProcess:
+    returncode = 0
     pid = 123
 
     def communicate(self, timeout=None):
@@ -46,7 +47,10 @@ def test_fetch_uses_proxy_for_youtube(monkeypatch, tmp_path):
 def test_fetch_keeps_non_youtube_providers_direct(monkeypatch, tmp_path):
     cmd = _extract_command(
         monkeypatch, tmp_path, "https://soundcloud.com/artist/song")
-    assert "--proxy" not in cmd
+    # never the paid YouTube egress: only our own address guard (#3088)
+    import egress_guard
+    assert cmd.count("--proxy") == 1
+    assert cmd[cmd.index("--proxy") + 1] == egress_guard.url()
 
 
 def test_soundcloud_search_keeps_direct_path(monkeypatch):

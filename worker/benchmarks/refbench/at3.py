@@ -2114,7 +2114,9 @@ def at_3f_4():
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
     th.start()
-    saved = (net_fetch.check_url, webrecord._guard_router)
+    saved = (net_fetch.check_url, webrecord._guard_router,
+             webrecord._browser_proxy)
+    webrecord._browser_proxy = lambda: None
     net_fetch.check_url = lambda url, allowed_hosts=None: "127.0.0.1"
 
     def open_router(cache):
@@ -2131,7 +2133,8 @@ def at_3f_4():
              {"do": "hover", "text": "Pricing"},
              {"do": "hover", "text": "Studio"}])
     finally:
-        net_fetch.check_url, webrecord._guard_router = saved
+        (net_fetch.check_url, webrecord._guard_router,
+         webrecord._browser_proxy) = saved
         srv.shutdown()
     path = got.get("path") or got.get("out")
     evs = [e for e in got.get("events") or [] if e.get("box")]

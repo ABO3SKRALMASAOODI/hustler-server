@@ -501,18 +501,53 @@ def _shell_llm():
     return sys.modules[name]
 
 
+def _json_values(text):
+    """Every complete JSON object or array in the model's text, in order (json.JSONDecoder.raw_decode from each
+    opening brace or bracket, then on past the value read). Prose around them and a second value are fine."""
+    s, dec, k = text or "", json.JSONDecoder(), 0
+    while k < len(s):
+        if s[k] not in "{[":
+            k += 1
+            continue
+        try:
+            v, k = dec.raw_decode(s, k)
+        except ValueError:
+            k += 1
+            continue
+        yield v
+
+
 def _json_answer(text):
-    """The model's JSON answer: the outermost object in its text (machine syntax only)."""
-    s = (text or "").strip()
-    i, j = s.find("{"), s.rfind("}")
-    if i == -1 or j <= i:
-        raise ValueError("no JSON in the repeat judgement's answer")
-    return json.loads(s[i:j + 1])
+    """The model's JSON answer: the first complete JSON value in its text, else the shell's shared reader (which
+    also repairs a quote the model left unescaped). 9 Dec: 'Extra data' from the first-brace-to-last-brace slice
+    killed Marketing at idea discovery when the reply held a second object."""
+    for v in _json_values(text):
+        return v
+    return _shell_llm().json_block(text or "")
+
+
+JUDGE_TRIES = 3
+
+
+def _verdicts_of(text, candidates):
+    """{id: verdict} from the first JSON value in the judge's reply that holds a verdict for every candidate, or
+    None when the reply holds none."""
+    try:
+        values = list(_json_values(text)) or [_json_answer(text)]
+    except ValueError:
+        return None
+    for got in values:
+        got = got.get("verdicts") if isinstance(got, dict) else got
+        by = {str(v.get("id")): v for v in got or [] if isinstance(v, dict)}
+        if by and all(str(c["id"]) in by for c in candidates):
+            return by
+    return None
 
 
 def judge(candidates, delivered, ask=None):
     """[{id, same, of, why}] for the candidates, from one small model call. `ask(system, content)` returns
-    (text, usage); the default is the OpenAI rung on gpt-6-sol."""
+    (text, usage); the default is the OpenAI rung on gpt-6-sol. A reply with no usable verdicts is asked for again
+    (JUDGE_TRIES calls at most); only an answer that stays unusable raises."""
     if not candidates or not delivered:
         return [dict(id=c["id"], same=False, of=None, why="nothing delivered to compare") for c in candidates], None
     if ask is None:
@@ -520,15 +555,17 @@ def judge(candidates, delivered, ask=None):
             return _shell_llm().ask_openai(system, content, model=JUDGE_MODEL, effort="low", max_tokens=4000)
     content = ("# Delivered\n" + json.dumps(delivered, ensure_ascii=False) + "\n\n# Candidates\n"
                + json.dumps(candidates, ensure_ascii=False))
-    text, use = ask(JUDGE_SYSTEM, content)
-    got = _json_answer(text)
-    got = got.get("verdicts") if isinstance(got, dict) else got
-    by = {str(v.get("id")): v for v in got or [] if isinstance(v, dict)}
+    by, use = None, None
+    for _ in range(JUDGE_TRIES):
+        text, use = ask(JUDGE_SYSTEM, content)
+        by = _verdicts_of(text, candidates)
+        if by is not None:
+            break
+    if by is None:
+        raise RuntimeError(f"the repeat judgement gave no usable verdicts in {JUDGE_TRIES} answers")
     out = []
     for c in candidates:
-        v = by.get(str(c["id"]))
-        if v is None:
-            raise RuntimeError(f"the repeat judgement gave no verdict for candidate {c['id']}")
+        v = by[str(c["id"])]
         out.append(dict(id=c["id"], same=v.get("same") is True, of=v.get("of"), why=str(v.get("why") or "")[:300]))
     return out, use
 

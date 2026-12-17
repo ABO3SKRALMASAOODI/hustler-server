@@ -163,6 +163,22 @@ CPU_SHARES = {"customer": 8192, "trial": 4096, "owner": 1024}
 # after the user had left. Customers and trial users keep the full weight
 # per container: each is a different person waiting.
 POOLED_CLASSES = ("owner",)
+# A person's upload analysis is what they sit and watch (#555, 10 Dec 2026):
+# job 144716's 428 s source spent 596 s in its proxy decode on batch2 while
+# two other calls on batch4/batch5 (same cpuset 4-7) held equal customer
+# weight, so it got ~1.5 of its 4 CPUs and overran the 642 s deadline. Under
+# contention an index of a customer or trial user weighs this many times its
+# class weight (cgroup v2 weight), so it gets most of its CPU set while
+# background calls of the same class still run. The pooled owner factory is
+# never boosted. box.json "cpu_boost_by_type" overrides it.
+CPU_BOOST_BY_TYPE = {"index": 4.0}
+# An export borrows the cores nobody is using (#787, 14 Dec 2026): job
+# 144434, a graded 549 s 4K final, filled the 4 CPUs of batch1's cpuset for
+# 25 minutes while the other 4 idled. Measured on the box on that footage, 8
+# CPUs encode it in 0.69x the time of 4, same settings. Only these job types
+# of a customer or trial user borrow, only cores outside every other running
+# call's set (borrowed_cpus), and they go back when another call starts.
+CPU_BORROWERS = ("final",)
 
 
 def cgroup_v2_weight(shares):
@@ -250,6 +266,9 @@ class Config:
         self.cpu_shares = dict(CPU_SHARES)
         self.cpu_shares.update({str(k): int(v) for k, v in (
             raw.get("cpu_shares") or {}).items()})
+        self.cpu_boost_by_type = dict(CPU_BOOST_BY_TYPE)
+        self.cpu_boost_by_type.update({str(k): max(1.0, float(v)) for k, v in (
+            raw.get("cpu_boost_by_type") or {}).items()})
         self.strict_source = bool(raw.get("strict_source", True))
         self.disk_min_free_gib = float(raw.get("disk_min_free_gib", 20))
         self.rate_per_s = float(raw.get("rate_per_s", 40))
@@ -453,6 +472,8 @@ class Slot:
         # capture): an agent's look_at never queues behind 3-minute renders.
         self.quick = bool(spec.get("quick", False))
         self.cpuset = parse_cpuset(spec.get("cpuset"))
+        self.plan_cpuset = str(spec.get("cpuset") or "")
+        self.borrowed = None      # the wider cpuset applied now, or None
         self.shares = None        # the cgroup CPU weight last applied
         self.container = spec.get("container") or f"vbox-{self.name}"
         self.memory = str(spec.get("memory") or "")
@@ -473,6 +494,7 @@ class Slot:
                 "release": self.release, "status": self.health_status,
                 "retiring": self.retiring, "busy": active is not None,
                 "call": active, "cpus": self.cpus, "quick": self.quick,
+                "borrowed_cpuset": self.borrowed,
                 "container_started_at": self.started_at,
                 "error": self.last_error[:200] or None}
 
@@ -532,6 +554,17 @@ def docker_cpu_shares(container, shares):
         return False
 
 
+def docker_cpus(container, cpus, cpuset):
+    """Set a running slot's CPU ceiling and set; False when refused."""
+    try:
+        out = subprocess.run(["docker", "update", "--cpus", f"{cpus:g}",
+                              "--cpuset-cpus", cpuset, container],
+                             capture_output=True, text=True, timeout=15)
+        return out.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def container_health(port, timeout=3.0):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
@@ -551,6 +584,7 @@ class Box:
         self.admin_token = admin_token
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)
+        self.cpu_lock = threading.Lock()    # one CPU-set change at a time
         self.slots = [Slot(s) for s in cfg.slots]
         self.by_name = {s.name: s for s in self.slots}
         self.lanes = sorted({s.lane for s in self.slots})
@@ -772,6 +806,7 @@ class Box:
                       "mem_headroom_gib": self.cfg.owner_mem_headroom_gib,
                       "light_gib": self.cfg.light_gib},
             "cpu_shares": self.cfg.cpu_shares,
+            "cpu_boost_by_type": self.cfg.cpu_boost_by_type,
             "queue": {"depth": sum(queue.values()), "by_class": dict(queue),
                       "by_lane": dict(queue_lanes),
                       "oldest_wait_s": (round(now() - oldest, 1)
@@ -818,11 +853,21 @@ class Box:
         pooled = collections.Counter(prio for _s, prio, _t, _c in occupying
                                      if prio in POOLED_CLASSES)
         out = {}
-        for slot, prio, _t, _c in occupying:
+        boost = self.cfg.cpu_boost_by_type
+        # The boost is for a lone analysis among background calls. Several
+        # analyses share it (ticket #3203, 15 Dec 2026): five clips of one
+        # upload at 4x each left the same customer's preview 1/21 of the box,
+        # and it took 24 minutes (job 145634).
+        boosted = collections.Counter(jtype for _s, prio, jtype, _c in occupying
+                                      if prio not in POOLED_CLASSES)
+        for slot, prio, jtype, _c in occupying:
             base = shares.get(prio or "", shares["customer"])
             if prio in POOLED_CLASSES and pooled[prio] > 1:
                 base = shares_for_weight(
                     cgroup_v2_weight(base) / pooled[prio])
+            elif prio not in POOLED_CLASSES and boost.get(jtype, 1.0) > 1.0:
+                base = shares_for_weight(cgroup_v2_weight(base) * max(
+                    1.0, boost[jtype] / boosted[jtype]))
             out[slot.name] = base
         return out
 
@@ -838,6 +883,48 @@ class Box:
                 slot.shares = value
             else:
                 log(f"could not set cpu shares {value} on {slot.container}")
+
+    def borrowed_cpus(self, occupying=None):
+        """{slot name: cpuset} for each export that may use more than its
+        own CPU set now: its set plus every core outside the sets of the
+        other running calls, less the ceiling of each running call that has
+        no set of its own (it runs anywhere, so room is left for it)."""
+        occupying = self._occupying() if occupying is None else occupying
+        every = set(range(os.cpu_count() or 1))
+        out = {}
+        for slot, prio, jtype, _c in occupying:
+            if jtype not in CPU_BORROWERS or prio in POOLED_CLASSES \
+                    or not slot.cpuset:
+                continue
+            others = [o[0] for o in occupying if o[0] is not slot]
+            idle = every - slot.cpuset
+            for other in others:
+                idle -= other.cpuset or set()
+            room = len(idle) - sum(math.ceil(o.cpus) for o in others
+                                   if o.cpuset is None)
+            if room > 0:
+                out[slot.name] = ",".join(str(c) for c in sorted(
+                    slot.cpuset | set(sorted(idle)[:room])))
+        # Two exports never borrow the same core.
+        return out if len(out) == 1 else {}
+
+    def _apply_cpus(self):
+        """Bring every slot's CPU set to borrowed_cpus(), or back to its
+        plan. Best effort: a refusal is logged, never raised."""
+        with self.cpu_lock:
+            with self.lock:
+                want = self.borrowed_cpus()
+                change = [(s, want.get(s.name)) for s in self.slots
+                          if s.borrowed != want.get(s.name)]
+            # Cores go back before anyone else borrows them.
+            for slot, cpuset in sorted(change, key=lambda c: c[1] or ""):
+                cpus = len(parse_cpuset(cpuset)) if cpuset else slot.cpus
+                if docker_cpus(slot.container, cpus,
+                               cpuset or slot.plan_cpuset):
+                    slot.borrowed = cpuset
+                else:
+                    log(f"could not set cpus {cpuset or slot.plan_cpuset} "
+                        f"on {slot.container}")
 
     def _owner_busy(self, occupying=None):
         """Owner factory TOP-LEVEL calls: (count, cpus, {lane: count}).
@@ -1259,6 +1346,7 @@ class Box:
         # slot's cgroup weight (pooled for the owner factory, so every
         # factory call re-splits it). Best effort: never fails a call.
         self._apply_shares()
+        self._apply_cpus()
         rel = self.release_info()
         forwarded = dict(job)
         forwarded["provider_call_id"] = call_id
@@ -1318,6 +1406,7 @@ class Box:
                 self.terminalize(rec, status, envelope)
             self._prune()
         self._apply_shares()       # the factory's pool is split one fewer
+        self._apply_cpus()         # an export may borrow what this one used
         return 200, envelope
 
     # ── status, lease and liveness ──

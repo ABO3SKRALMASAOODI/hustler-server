@@ -125,6 +125,32 @@ def test_a_checkout_that_loaded_is_silent(world):    # noqa: F811
     assert fired(world, gaps._checkout) == []
 
 
+def test_a_failure_that_lands_before_its_own_open_is_not_never_loaded(world):    # noqa: F811
+    """#403, 2 Dec, user 2555: setup_failed arrived 48 ms before its own
+    `opened` (lower id). That is a setup failure, filed as one, never a form
+    that never loaded."""
+    world.event("checkout_stage", user=2846, project=None, stage="setup_failed",
+                plan="pro_2026")
+    world.event("checkout_stage", user=2846, project=None, stage="opened",
+                plan="pro_2026")
+    at_deadline(world, gaps.CHECKOUT_WAIT)
+    got = fired(world, gaps._checkout, minutes=2)
+    assert [f["cause_key"] for f in got] == ["auto-gap-checkout-setup-failed"]
+
+
+def test_another_plans_exit_before_an_open_still_fires(world):    # noqa: F811
+    """#403, 4 Dec, user 3679: Pro left 0.6 s before Plus opened, and Plus
+    then sent nothing. The Plus form is still unaccounted for."""
+    world.event("checkout_stage", user=2846, project=None,
+                stage="left_before_payment", plan="pro_2026")
+    eid = world.event("checkout_stage", user=2846, project=None, stage="opened",
+                      plan="plus_2026")
+    at_deadline(world, gaps.CHECKOUT_WAIT)
+    got = fired(world, gaps._checkout, minutes=2)
+    assert [(f["ref"], f["cause_key"]) for f in got] == \
+        [(f"gap:checkout:{eid}", "auto-gap-checkout-not-loaded")]
+
+
 def turn(world, outcome="fulfilled", payload=None, **result):    # noqa: F811
     return world.job("agent_turn", project=5600, user=2846,
                      result=dict(result, outcome=outcome),

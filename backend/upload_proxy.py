@@ -171,6 +171,7 @@ def decide(cur, user_id, project_id, asset_id, detail, gated):
         return "attempts_used"
     cur.execute(f"""SELECT COUNT(*) AS n FROM video_jobs
                     WHERE type = 'index' AND NOT ({NOT_PROXY_ONLY})
+                      AND COALESCE(payload->>'ahead', '') <> 'true'
                       AND state IN ('queued', 'running')""")
     if int(_v(cur.fetchone(), "n", 0) or 0) >= int(cfg.get("max_live") or 0):
         return "busy"

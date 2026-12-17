@@ -953,6 +953,10 @@ YTDLP_FALLBACK_CLIENTS = [
 # Ceiling on the whole bot-wall retry chain, so a pathological case cannot
 # stack full download timeouts and eat the agent turn.
 FETCH_RETRY_BUDGET_S = float(os.getenv("FETCH_RETRY_BUDGET_S", "75"))
+# YouTube walls the proxy's address for a short while after a burst of
+# downloads. When every route ended on that wall, wait this long and walk the
+# primary route once more before giving the link up. 0 = no second walk.
+FETCH_WALL_PAUSE_S = float(os.getenv("FETCH_WALL_PAUSE_S", "20"))
 FETCH_MAX_DURATION_S = float(os.getenv("FETCH_MAX_DURATION_S", "3600"))
 # A link pasted as the project's MAIN video (url_media.main_video_limits;
 # indexer._import_link_source). It downloads into the batch lane's scratch
@@ -1053,6 +1057,8 @@ INDEX_SLOTS = int(os.getenv(
 # still uses every available lane.
 INDEX_FAIR_SHARE_PER_PROJECT = max(
     1, int(os.getenv("WORKER_INDEX_FAIR_SHARE_PER_PROJECT", "2")))
+# Staged clips analysed before Send, at once, across all accounts (#3203).
+INDEX_AHEAD_MAX_LIVE = int(os.getenv("INDEX_AHEAD_MAX_LIVE", "2"))
 MEDIA_POLL_INTERVAL_S = float(os.getenv(
     "WORKER_MEDIA_POLL_INTERVAL_S", "0.5" if _REMOTE_EXEC else "2.0"))
 # Round 100: 4, up from 2, and claim_job now serializes agent work PER
@@ -1157,6 +1163,14 @@ STORAGE_MULTIPART_CHUNK_MB = max(5, int(os.getenv(
 STORAGE_MULTIPART_THRESHOLD_MB = max(
     STORAGE_MULTIPART_CHUNK_MB, int(os.getenv(
         "STORAGE_MULTIPART_THRESHOLD_MB", "16")))
+# A file this big is staged only on a media worker (the dispatchers never
+# hold one), and two streams are its floor there: job 144434's 3.4 GB original
+# took 93 s before the render could start (#787). On the box it lands at 35
+# MB/s over 2 streams and 72 MB/s over 16.
+STORAGE_LARGE_DOWNLOAD_MB = max(1, int(os.getenv(
+    "STORAGE_LARGE_DOWNLOAD_MB", "512")))
+STORAGE_LARGE_DOWNLOAD_CONCURRENCY = max(1, int(os.getenv(
+    "STORAGE_LARGE_DOWNLOAD_CONCURRENCY", "12")))
 # Artifact uploads run on the media workers. Four bounded 8-MiB parts keep
 # one slow B2 connection from serialising the whole preview. Downloads retain
 # their existing memory/concurrency budget above.
@@ -2075,6 +2089,29 @@ def index_lease_s(duration_s=0.0, total_bytes=0):
     return int(min(max(base, INDEX_LEASE_MAX_S), max(base, scaled)))
 
 
+
+# A proof renders every changed window, so its work scales with their summed
+# length, not with a fixed reel. Measured over 30 proofs (2-14 Dec 2026): 0.4 to
+# 0.65 s of work per second of proof. A 75-minute vlog's 167 pages (3,881 s)
+# were ended at the flat 900 s twice for a customer who had just paid, and the
+# agent told them our renderer was broken (job 145264, project 6777, #1355).
+PROOF_LEASE_S_PER_PROOF_S = float(os.getenv("PROOF_LEASE_S_PER_PROOF_S", "2"))
+
+
+def proof_lease_s(ranges=None):
+    """The lease of one preview_check, following the seconds it renders.
+    Never below the flat lease, never above a complete preview's."""
+    base = cloudflare_timeout_for("preview_check")
+    seconds = 0.0
+    for pair in ranges or []:
+        try:
+            seconds += max(0.0, float(pair[1]) - float(pair[0]))
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+    return int(min(max(base, cloudflare_timeout_for("preview")),
+                   base + seconds * PROOF_LEASE_S_PER_PROOF_S))
+
+
 # Port the executor's HTTP server binds (Cloud Run injects $PORT, default 8080).
 EXECUTOR_PORT = int(os.getenv("PORT", "8080"))
 # How many index artifacts (proxy, wav, thumbnails, contact sheets) are PUT to
@@ -2474,6 +2511,10 @@ PREVIEW_MAX_FPS = float(os.getenv("PREVIEW_MAX_FPS", "30"))
 # the approval render and the final export keep their sizes.
 PREVIEW_LONG_PROGRAM_S = float(os.getenv("PREVIEW_LONG_PROGRAM_S", "1200"))
 PREVIEW_LONG_MAX_HEIGHT = int(os.getenv("PREVIEW_LONG_MAX_HEIGHT", "360"))
+# From this rendered length a render runs its picture and its sound as two
+# ffmpeg processes at once from the same graph (renderer._split_av_render,
+# ticket #419: one filtergraph thread carried both). 0 turns it off.
+SPLIT_AV_RENDER_S = float(os.getenv("SPLIT_AV_RENDER_S", "600"))
 # The approval render: what a First cut and a Studio request's complete preview
 # are, read from the original. A trial account only ever sees a preview, because
 # export is the paywall, and previews carry no mark, so for an account that has
@@ -2522,6 +2563,13 @@ FINAL_CRF = int(os.getenv("FINAL_CRF", "18"))
 # it. Bufsize is FINAL_BUFSIZE_S seconds of the ceiling. 0 = uncapped.
 FINAL_MAXRATE_KBPS = int(os.getenv("FINAL_MAXRATE_KBPS", "12000"))
 FINAL_BUFSIZE_S = float(os.getenv("FINAL_BUFSIZE_S", "2.0"))
+# An export of 2560x1440 or more whose customer asked for a bitrate at or
+# above that ceiling (#787, job 144434: "at least 50 Mbps", 549 s of 4K, 30
+# minutes). Measured on the box on that footage at the same CRF 18: superfast
+# takes 18% less time than veryfast and writes ~1.7x the bitrate (SSIM 0.9866
+# against 0.9855), which is what was asked. Nobody else's file grows.
+FINAL_PRESET_LARGE = os.getenv("FINAL_PRESET_LARGE", "superfast")
+FINAL_LARGE_PIXELS = int(os.getenv("FINAL_LARGE_PIXELS", str(2560 * 1440)))
 # Programme edges (renderer.edge_fades): a few-ms fade from zero at the TRUE
 # programme start and at an end with no card, so a first kept span that
 # starts mid-sound does not open on a click (Thiel's first sample was -0.64).
@@ -2533,6 +2581,10 @@ PROGRAM_EDGE_FADE_S = float(os.getenv("PROGRAM_EDGE_FADE_S", "0.005"))
 # in one read. 0 disables; MAX bounds the extra demuxer/decoder pairs.
 KEEP_CLUSTER_GAP_S = float(os.getenv("KEEP_CLUSTER_GAP_S", "20"))
 KEEP_CLUSTER_MAX_INPUTS = int(os.getenv("KEEP_CLUSTER_MAX_INPUTS", "8"))
+# How far past its kept spans a cluster read reaches when the edit has junction
+# fx, so a dissolve's source handles come from the bounded read too (#93). A
+# handle outside every window keeps the whole-source read for that render.
+KEEP_CLUSTER_HANDLE_PAD_S = float(os.getenv("KEEP_CLUSTER_HANDLE_PAD_S", "2.0"))
 # Decoder threads per cluster input (0 = ffmpeg's auto). Every input's decoder
 # starts at launch and holds its own frame-thread buffers, so with auto
 # threads peak RSS grew with the cluster count (4K, 8 clusters: +66%). The
@@ -2558,6 +2610,14 @@ KEEP_CLUSTER_AUTO_THREADS_MAX_MPIX = float(os.getenv("KEEP_CLUSTER_AUTO_THREADS_
 # ~17 GB and were OOM-killed on the 12 GiB batch lane (job 144027, 7 Dec).
 BOUNDED_MAIN_MAX_READS = int(os.getenv("BOUNDED_MAIN_MAX_READS", "16"))
 BOUNDED_MAIN_WINDOW_READS = int(os.getenv("BOUNDED_MAIN_WINDOW_READS", "8"))
+# A long final of 2560x1440 or more renders its picture in this many sections
+# at once (renderer._parallel_windows). One ffmpeg runs its picture chain on
+# one thread: a graded 549 s 4K final used 5 of the box's 8 cores and landed
+# 282 s past its deadline (#787). In three sections the whole job took 859 s
+# there instead of 1,482 s, at 5.8 GB of memory. 1 turns it off.
+PARALLEL_FINAL_SECTIONS = int(os.getenv("PARALLEL_FINAL_SECTIONS", "3"))
+PARALLEL_FINAL_MIN_S = float(os.getenv("PARALLEL_FINAL_MIN_S", "120"))
+PARALLEL_FINAL_SECTION_MIB = int(os.getenv("PARALLEL_FINAL_SECTION_MIB", "3584"))
 
 SILENCE_NOISE_DB = "-35dB"
 SILENCE_MIN_S = 0.6
@@ -2938,6 +2998,12 @@ HANDOFF_VERSION = 1
 # v3: explicit source cards align to indexed camera frames without a focus track.
 CARD_LAYOUT_VERSION = 3
 
+# What a render's graph holds in memory (renderer.lost_effects_current). A
+# film whose effects the encoder lost to memory is drawn again once this moves
+# on; every other film keeps its cache. 1 (16 Dec 2026, #2658): stills held by
+# their overlay, junctions sharing a chain only between short shots.
+GRAPH_MEMORY_VERSION = 1
+
 # Repaint patches on their own frames (renderer.patch_clock, Oct 2026). The
 # overlay shifted a patch clip by the REQUESTED src_start while
 # inpaint.build_patch starts it on the frame grid (floor(start * fps) / fps),
@@ -3062,6 +3128,7 @@ RENDER_RULE_CONSTANTS = (
     "CARD_LAYOUT_VERSION", "PATCH_CLOCK_VERSION", "HANDOFF_VERSION",
     "WATERMARK_VERSION", "FINISH_VERSION", "DELIVERY_VERSION",
     "AUDIO_PEAK_VERSION", "CAPTION_FP_VERSION", "CAPTION_PLATE_VERSION",
+    "GRAPH_MEMORY_VERSION",
 )
 # The mark's three lines (brandmark.py sets them; v6). Literals, not
 # .upper()'d at render time, so an operator override renders exactly as

@@ -22,6 +22,7 @@ import io_telemetry
 import job_completion
 import resource_usage
 import skew_guard
+import storage
 
 
 _heartbeat_started = False
@@ -317,6 +318,7 @@ def execute(job, runners):
     print(f"[executor] start {jtype} job={job_id} "
           f"project={job.get('project_id')} provider="
           f"{os.getenv('EXECUTOR_PROVIDER', 'cloud_run')}", flush=True)
+    storage.ensure_mode()
     db = LeasedDb(job_id, lease_claim)
     if job_id is not None:
         dbx.track_job(job_id)

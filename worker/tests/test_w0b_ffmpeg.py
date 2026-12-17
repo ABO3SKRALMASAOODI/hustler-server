@@ -2,7 +2,7 @@
 the product renders with.
 
 CI installs the exact production pin before the worker suite runs — the
-BtbN ``ffmpeg-n8.1-latest-linux64-gpl-8.1`` static build every executor
+BtbN month-end static build (PIN below) every executor
 image bakes (worker/Dockerfile, Dockerfile.cloudflare, Dockerfile.agent-base)
 — and the Cloudflare deploy workflow runs this suite before it publishes.
 A missing filter therefore fails the build, never a customer's render.
@@ -23,7 +23,8 @@ sys.path.insert(0, WORKER)
 
 import fxgraph                                               # noqa: E402
 
-PIN = "ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz"
+PIN = ("autobuild-2026-10-31-12-59/"
+       "ffmpeg-n8.1.3-27-g8dca1586f4-linux64-gpl-8.1.tar.xz")
 IN_CI = bool(os.environ.get("GITHUB_ACTIONS") or os.environ.get("CI"))
 
 # ROADMAP §2 "ffmpeg filters relied on", verbatim.
@@ -60,14 +61,21 @@ def test_at_0b_4_every_required_filter_exists_in_this_ffmpeg():
 def test_ci_runs_the_suite_on_the_production_pin():
     """The ffmpeg this suite runs on in CI is the one production ships."""
     files = [os.path.join(WORKER, n) for n in
-             ("Dockerfile", "Dockerfile.cloudflare", "Dockerfile.agent-base")]
+             ("Dockerfile", "Dockerfile.cloudflare", "Dockerfile.agent-base",
+              "Dockerfile.vision")]
     files += [os.path.join(REPO, ".github", "workflows", n) for n in
-              ("check-editor.yml", "deploy-cloudflare-executor.yml")]
+              ("check-editor.yml", "deploy-cloudflare-executor.yml",
+               "refbench-nightly.yml")]
     present = [f for f in files if os.path.exists(f)]
     if len(present) < len(files):
         pytest.skip("repository layout not available")
     for f in present:
-        assert PIN in open(f, encoding="utf-8").read(), f
+        text = open(f, encoding="utf-8").read()
+        assert PIN in text, f
+        # 'latest' moves under us and broke per-frame scales on 28 Nov;
+        # a daily build is deleted after two weeks (#3002).
+        assert "releases/download/latest" not in "".join(
+            line for line in text.splitlines() if "FFmpeg-Builds" in line), f
     if IN_CI and shutil.which("ffmpeg"):
         first = subprocess.run(["ffmpeg", "-version"], capture_output=True,
                                text=True).stdout.splitlines()[0]

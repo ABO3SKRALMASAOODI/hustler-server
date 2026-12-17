@@ -224,3 +224,43 @@ def test_gain_trim_follows_failed_limiter_passes(tmp_path, monkeypatch):
     assert gains == [pytest.approx(-0.6)]
     assert report["passes"] == true_peak.MAX_PASSES + 1
     assert path.read_bytes() == b"trimmed"
+
+
+def test_a_trim_that_is_not_enough_goes_deeper_from_the_same_file(
+        tmp_path, monkeypatch):
+    """Ticket #3183: the old loop asked for the same gain three times, so a
+    trim whose encode came back louder was simply repeated and thrown away."""
+    from pathlib import Path
+    path = tmp_path / "x.mp4"
+    path.write_bytes(b"original")
+    monkeypatch.setattr(true_peak, "_duration", lambda _p: 6.0)
+    monkeypatch.setattr(true_peak, "_reencode",
+                        lambda src, dst, *a: Path(dst).write_bytes(b"limited"))
+    calls = []
+
+    def trim(src, dst, gain, *a):
+        calls.append((Path(src).read_bytes(), round(gain, 2)))
+        Path(dst).write_bytes(f"trim{len(calls)}".encode())
+    monkeypatch.setattr(true_peak, "_trim", trim)
+    meter = {b"original": 0.4, b"limited": -0.7,
+             b"trim1": 3.7, b"trim2": -0.9, b"trim3": -1.4}
+    report = true_peak.guard(str(path), workdir=str(tmp_path),
+                             meter=lambda p: meter[Path(p).read_bytes()])
+    # Each pass starts from the limited file (no stacked encodes), by the
+    # measured excess, never by more than the source's own.
+    assert calls == [(b"limited", -0.8), (b"limited", -1.6),
+                     (b"limited", -2.2)]
+    assert report["held"] is True and report["tp"] == -1.4
+    assert report["trim_db"] == -2.2
+    assert path.read_bytes() == b"trim3"
+    assert os.listdir(tmp_path) == ["x.mp4"]
+
+
+def test_the_trim_encodes_with_the_coder_that_follows_the_gain(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(true_peak.subprocess, "run",
+                        lambda cmd, **k: seen.setdefault("cmd", cmd))
+    true_peak._trim("a.mp4", "b.mp4", -0.8, "128k", 60)
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("-aac_coder") + 1] == "fast"
+    assert "volume=-0.800dB" in cmd[cmd.index("-af") + 1]

@@ -26,6 +26,7 @@ old edits): unknown keys are dropped, numbers clamped, defaults filled.
 editor exactly what it got wrong.
 """
 
+import difflib
 import json
 import os
 import re
@@ -207,7 +208,36 @@ def _unset(p, v):
         and isinstance(v, str) and not v.strip()
 
 
-def _coerce(name, key, p, v, strict):
+def _enum_key(x):
+    return re.sub(r"[^a-z0-9]", "", str(x).lower())
+
+
+def _nearest_enum(v, vals, default=None):
+    """The allowed value an off-list one meant, so the write applies (#2623:
+    'Inter' / 'Montserrat Black' for a font refused six times in one request
+    and the request ended short). Same letters ignoring case and spacing,
+    then a family prefix either way ('Inter' -> 'Inter Display', 'Montserrat
+    ExtraBold' -> 'Montserrat'), then the closest spelling, then the
+    template's default (or its first value). None only for an empty list."""
+    vals = list(vals or [])
+    if not vals:
+        return None
+    k = _enum_key(v)
+    keyed = [(_enum_key(c), c) for c in vals]
+    for kc, c in keyed:
+        if kc == k:
+            return c
+    if len(k) >= 3:
+        pref = [c for kc, c in keyed if kc and (k.startswith(kc) or kc.startswith(k))]
+        if pref:
+            return max(pref, key=lambda c: len(_enum_key(c)))
+        close = difflib.get_close_matches(k, [kc for kc, _ in keyed], n=1, cutoff=0.75)
+        if close:
+            return dict(keyed)[close[0]]
+    return default if default in vals else vals[0]
+
+
+def _coerce(name, key, p, v, strict, notes=None):
     t = p.get("type", "str")
     where = f"{name}.{key}"
     if t in ("str", "text"):
@@ -273,9 +303,13 @@ def _coerce(name, key, p, v, strict):
     if t == "enum":
         vals = p.get("values") or []
         if v not in vals:
-            if strict or "default" not in p:
+            got = _nearest_enum(v, vals, p.get("default"))
+            if got is None:
                 raise ValueError(f"{where} must be one of {vals}")
-            return p["default"]
+            if notes is not None:
+                notes.append(f"{where} '{v}' is not one of {vals}: drew '{got}'")
+            print(f"[motion] {where}: '{str(v)[:40]}' -> '{got}'", flush=True)
+            return got
         return v
     if t == "list":
         if isinstance(v, str):
@@ -350,7 +384,7 @@ def _coerce(name, key, p, v, strict):
     raise ValueError(f"{where}: unsupported parameter type {t}")
 
 
-def normalize_params(name, params, html=None, strict=False):
+def normalize_params(name, params, html=None, strict=False, notes=None):
     """Validated params for a template (lenient by default; see module doc)."""
     params = dict(params or {})
     if name == "html":
@@ -370,7 +404,7 @@ def normalize_params(name, params, html=None, strict=False):
     for key, p in s["params"].items():
         if key in params and params[key] is not None \
                 and not _unset(p, params[key]):
-            out[key] = _coerce(name, key, p, params[key], strict)
+            out[key] = _coerce(name, key, p, params[key], strict, notes)
         elif p.get("required"):
             raise ValueError(f"{name} needs '{key}' ({p.get('hint') or p.get('type', 'str')})")
         elif "default" in p:
@@ -378,9 +412,10 @@ def normalize_params(name, params, html=None, strict=False):
     return out
 
 
-def check_params(name, params, html=None):
-    """Strict validation for write tools; raises ValueError with guidance."""
-    return normalize_params(name, params, html=html, strict=True)
+def check_params(name, params, html=None, notes=None):
+    """Strict validation for write tools; raises ValueError with guidance.
+    A value it resolves instead (an off-list enum) is said in ``notes``."""
+    return normalize_params(name, params, html=html, strict=True, notes=notes)
 
 
 def asset_params(name, params):
