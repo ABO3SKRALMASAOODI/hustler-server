@@ -545,7 +545,7 @@ class _Pace:
         return bool(self.lighter)
 
 
-def _keep_first_part(workdir):
+def _keep_first_part(workdir, max_bytes):
     """The clock or the byte limit ended an HLS stream: turn what arrived into
     a file that plays. True when there is one."""
     info = _read_info(workdir)
@@ -555,8 +555,12 @@ def _keep_first_part(workdir):
     out = os.path.join(workdir, "dl.first.mp4")
     try:
         media.run(["ffmpeg", "-v", "error", "-y", "-i", src, "-map", "0:v:0",
-                   "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart",
-                   out], timeout=120)
+                   "-map", "0:a:0?", "-c", "copy",
+                   # Between two looks the stream can pass the byte limit; the
+                   # part that fits is kept, not refused for its size. ffmpeg
+                   # writes one last chunk past -fs, hence the megabyte.
+                   "-fs", str(int(0.97 * max_bytes) - (1 << 20)),
+                   "-movflags", "+faststart", out], timeout=120)
         seconds = media.probe(out)["duration"]
     except Exception as exc:  # noqa: BLE001 the clock's own sentence stands
         print(f"[fetch_url] the first part does not play: {str(exc)[:160]}",
@@ -777,7 +781,7 @@ def _extract(url, workdir, prefer=None, client_override=None,
                 _Pace(workdir, deadline, max_bytes, max_height,
                       may_change=False))
     except FetchMediaError:
-        first_part = pace is not None and _keep_first_part(workdir)
+        first_part = pace is not None and _keep_first_part(workdir, max_bytes)
         if not first_part:
             raise
 

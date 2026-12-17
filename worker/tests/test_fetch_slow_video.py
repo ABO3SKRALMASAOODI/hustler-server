@@ -2,6 +2,7 @@
 fetches brought nothing. Two videos were only closed to embedded players, three
 were 1080p50 HLS too slow for the 180 s clock."""
 import http.server
+import json
 import os
 import subprocess
 import sys
@@ -211,6 +212,22 @@ def test_the_byte_limit_keeps_the_first_part(slow_site, monkeypatch, tmp_path):
     path, info = url_media._extract(slow_site({1080: 0.8}), str(tmp_path))
     assert 2 << 20 < os.path.getsize(path) <= 4 << 20
     assert media.probe(path)["duration"] > 3
+
+
+def test_a_stream_that_passed_the_byte_limit_is_cut_to_fit(tmp_path):
+    """The stream is looked at once a second, so it can be past the limit when
+    it is stopped. The kept part was then refused as over the limit."""
+    src = tmp_path / "dl.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                    "testsrc2=s=1280x720:r=25:d=20", "-c:v", "libx264", "-g",
+                    "25", "-b:v", "4M", "-f", "mpegts", str(src)], check=True)
+    (tmp_path / "dl.info.json").write_text(json.dumps(
+        {**_hls("300", 720, 4000), "duration": 60}))
+    limit = os.path.getsize(src) // 2
+    assert url_media._keep_first_part(str(tmp_path), limit)
+    kept = tmp_path / "dl.first.mp4"
+    assert 0.5 * limit < os.path.getsize(kept) <= limit
+    assert media.probe(str(kept))["duration"] > 3
 
 
 def test_a_stuck_extractor_is_still_killed(monkeypatch, tmp_path):
