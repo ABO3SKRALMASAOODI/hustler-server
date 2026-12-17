@@ -77,7 +77,23 @@ def openai_body(system, content, *, model, effort, max_tokens, purpose):
     return body
 
 
-def ask_openai(system, content, *, model=None, effort="medium", max_tokens=16000, timeout=1800):
+CAP_RESET_MARK = "resets 00:00 UTC"     # the local proxy's own daily-cap refusal (codex-proxy server.py, Unavailable)
+CAP_RESET_GRACE_S = 90.0
+CAP_RESET_DAYS = 2
+
+
+def cap_reset_s(status, msg, now=None):
+    """Seconds until the local proxy's daily cap resets (its 503 says it ran nothing and resets at 00:00 UTC), else None.
+    17 Dec: a capped search call raised and the batch driver died with three finished films; it now waits the reset out."""
+    if status != 503 or CAP_RESET_MARK not in str(msg or ""):
+        return None
+    import datetime as _dt
+    t = _dt.datetime.fromtimestamp(time.time() if now is None else now, _dt.timezone.utc)
+    nxt = (t + _dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return (nxt - t).total_seconds() + CAP_RESET_GRACE_S
+
+
+def ask_openai(system, content, *, model=None, effort="medium", max_tokens=16000, timeout=1800, _cap_waits=0):
     """(text, usage record): one streamed Responses call, retried on a busy or broken line."""
     import httpx
     import openai_budget
@@ -102,6 +118,12 @@ def ask_openai(system, content, *, model=None, effort="medium", max_tokens=16000
                     openai_cache.record(model, purpose, status="http_error", usd=0.0,
                                         http_status=r.status_code, attempt=attempt + 1, force=True)
                     msg = r.read().decode("utf-8", "replace")[:400]
+                    reset = cap_reset_s(r.status_code, msg)
+                    if reset is not None and _cap_waits < CAP_RESET_DAYS:
+                        print(f"the proxy's daily cap is reached; waiting {reset / 3600:.1f} h for its reset", flush=True)
+                        time.sleep(reset)
+                        return ask_openai(system, content, model=model, effort=effort, max_tokens=max_tokens, timeout=timeout,
+                                          _cap_waits=_cap_waits + 1)
                     if r.status_code in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
                         time.sleep(10 * (attempt + 1))
                         continue

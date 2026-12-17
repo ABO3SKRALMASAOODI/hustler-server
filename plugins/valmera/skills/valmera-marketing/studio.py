@@ -447,12 +447,32 @@ def drive(run, sid, browser="chrome"):
             rec.update(files=got, seconds=round(time.time() - t0, 1))
             self.log.save()
 
+        def snap_edl(self, version):
+            """The export's own edit list, written to edl/v<NNN>.json the moment its MP4 is downloaded (17 Dec, 8a4af3:
+            the snapshots were written only when the session ended; a browser call that froze after the export ended the
+            process first, and the film's supply found ask1's v024.json missing). Never fails the recording."""
+            if version is None or not self.pid:
+                return
+            try:
+                path = os.path.join(self.out, "edl", f"v{int(version):03d}.json")
+                if os.path.exists(path):
+                    return
+                e = self.stack.q("SELECT json FROM edls WHERE project_id=%s AND version=%s", (self.pid, int(version)), one=True)
+                if e:
+                    os.makedirs(os.path.dirname(path), exist_ok=True)
+                    with open(path + ".part", "w") as f:
+                        json.dump(e["json"], f, ensure_ascii=False)
+                    os.replace(path + ".part", path)
+            except Exception as exc:  # noqa: BLE001   the end of the session writes every version again
+                self.log.doc.setdefault("edl_snap_errors", []).append(str(exc)[:200])
+
         def keep_export(self, tag):
             v = self.edl()
             self.download()
             src = os.path.join(self.out, "delivered.mp4")
             if os.path.exists(src):
                 os.replace(src, os.path.join(self.out, f"export_{tag}.mp4"))
+                self.snap_edl(v and v["version"])
                 self.log.doc.setdefault("exports", []).append(dict(tag=tag, file=f"export_{tag}.mp4", edl_version=v and v["version"], at_s=self.log.t()))
             self.log.doc.pop("delivered", None)
             self.log.save()
@@ -463,6 +483,7 @@ def drive(run, sid, browser="chrome"):
             if fr and v and v["version"] == fr.get("edl_version") and os.path.exists(os.path.join(self.out, fr["file"])):
                 # the session ended on a result it already exported (turn): the same edit version, the same file
                 shutil.copy2(os.path.join(self.out, fr["file"]), os.path.join(self.out, "delivered.mp4"))
+                self.snap_edl(v["version"])
                 self.log.doc["delivered"] = dict(file="delivered.mp4", what=f"the export of the last request ({fr['tag']}), the same edit version",
                                                  edl_version=v["version"])
                 self.log.save()
@@ -470,6 +491,7 @@ def drive(run, sid, browser="chrome"):
             super().download()
             if (self.log.doc.get("delivered") or {}).get("file") == "delivered.mp4":
                 self.log.doc["delivered"]["edl_version"] = v and v["version"]
+                self.snap_edl(v and v["version"])
 
         def project_jobs(self, pid):
             # the project and its Shorts children (a board's editors work on the children)
@@ -477,46 +499,56 @@ def drive(run, sid, browser="chrome"):
                                    OR project_id IN (SELECT id FROM projects WHERE parent_project_id=%s)""", (pid, pid))
 
         def run(self):
-            clock = JobClock(self.project_jobs, D.awake)
-            clock.start(lambda: self.pid)
+            self.clock = JobClock(self.project_jobs, D.awake)
+            self.clock.start(lambda: self.pid)
             try:
                 super().run()
             finally:
-                try:
-                    # the product's own work time (queue excluded): to the first result, and per typed sentence
-                    spans = clock.stop()
-                    t_up, fr = getattr(self, "t_upload", None), self.log.doc.get("first_result_s")
-                    work = dict(spans=[[round(a, 1), round(b, 1)] for a, b in spans], t_upload=t_up)
-                    if t_up is not None and fr is not None:
-                        work["first_result_s"] = work_seconds(spans, t_up, t_up + float(fr))
-                    sends = list(getattr(self, "sent_at", []))
-                    if sends:                      # from Send to the end (a Shorts board's finished films included)
-                        work["after_send_s"] = work_seconds(spans, sends[0], D.awake())
-                    prompts = [s for s in self.log.doc.get("steps") or [] if s.get("prompt")]
-                    for s, at in zip(prompts, sends):
-                        if s.get("seconds") is not None:
-                            s["work_s"] = work_seconds(spans, at, at + float(s["seconds"]))
-                    self.log.doc["work"] = work
-                    self.log.save()
-                except Exception as e:  # noqa: BLE001   a record without its work clock shows no time label
-                    self.log.doc["work_error"] = str(e)[:200]
-                try:
-                    out = os.path.join(self.out, "edl")
-                    os.makedirs(out, exist_ok=True)
-                    for r in self.stack.q("SELECT version, json FROM edls WHERE project_id=%s ORDER BY version", (self.pid,)):
-                        with open(os.path.join(out, f"v{int(r['version']):03d}.json"), "w") as f:
-                            json.dump(r["json"], f, ensure_ascii=False)
-                    # every asset's provenance (a stock picture's provider, author, licence and page) for SOURCES.md
-                    assets = self.stack.q("SELECT id, kind, storage_key, meta FROM assets WHERE project_id=%s ORDER BY id", (self.pid,))
-                    with open(os.path.join(self.out, "assets.json"), "w") as f:
-                        json.dump([dict(r) for r in assets], f, default=str, indent=1)
-                    jobs = self.stack.q("""SELECT id, type, state, created_at, updated_at FROM video_jobs
-                                           WHERE project_id=%s ORDER BY id""", (self.pid,))
-                    with open(os.path.join(self.out, "jobs.json"), "w") as f:
-                        json.dump([dict(r) for r in jobs], f, default=str, indent=1)
-                except Exception as e:  # noqa: BLE001   a record without its EDLs says so; the session's result stands
-                    with open(os.path.join(self.out, "edl_error.txt"), "w") as f:
-                        f.write(str(e)[:400])
+                self.before_close()
+
+        def before_close(self):
+            """The session's own facts (work clock, every EDL version, assets, jobs), written once the session is over and
+            before the browser closes: drive.Replay.run calls it ahead of ctx.close(), which can hang on a long recording
+            (17 Dec, 8a4af3: the watchdog ended the process 715 s into the close and these were never written)."""
+            if getattr(self, "_closed_record", False):
+                return
+            self._closed_record = True
+            clock = self.clock
+            try:
+                # the product's own work time (queue excluded): to the first result, and per typed sentence
+                spans = clock.stop()
+                t_up, fr = getattr(self, "t_upload", None), self.log.doc.get("first_result_s")
+                work = dict(spans=[[round(a, 1), round(b, 1)] for a, b in spans], t_upload=t_up)
+                if t_up is not None and fr is not None:
+                    work["first_result_s"] = work_seconds(spans, t_up, t_up + float(fr))
+                sends = list(getattr(self, "sent_at", []))
+                if sends:                      # from Send to the end (a Shorts board's finished films included)
+                    work["after_send_s"] = work_seconds(spans, sends[0], D.awake())
+                prompts = [s for s in self.log.doc.get("steps") or [] if s.get("prompt")]
+                for s, at in zip(prompts, sends):
+                    if s.get("seconds") is not None:
+                        s["work_s"] = work_seconds(spans, at, at + float(s["seconds"]))
+                self.log.doc["work"] = work
+                self.log.save()
+            except Exception as e:  # noqa: BLE001   a record without its work clock shows no time label
+                self.log.doc["work_error"] = str(e)[:200]
+            try:
+                out = os.path.join(self.out, "edl")
+                os.makedirs(out, exist_ok=True)
+                for r in self.stack.q("SELECT version, json FROM edls WHERE project_id=%s ORDER BY version", (self.pid,)):
+                    with open(os.path.join(out, f"v{int(r['version']):03d}.json"), "w") as f:
+                        json.dump(r["json"], f, ensure_ascii=False)
+                # every asset's provenance (a stock picture's provider, author, licence and page) for SOURCES.md
+                assets = self.stack.q("SELECT id, kind, storage_key, meta FROM assets WHERE project_id=%s ORDER BY id", (self.pid,))
+                with open(os.path.join(self.out, "assets.json"), "w") as f:
+                    json.dump([dict(r) for r in assets], f, default=str, indent=1)
+                jobs = self.stack.q("""SELECT id, type, state, created_at, updated_at FROM video_jobs
+                                       WHERE project_id=%s ORDER BY id""", (self.pid,))
+                with open(os.path.join(self.out, "jobs.json"), "w") as f:
+                    json.dump([dict(r) for r in jobs], f, default=str, indent=1)
+            except Exception as e:  # noqa: BLE001   a record without its EDLs says so; the session's result stands
+                with open(os.path.join(self.out, "edl_error.txt"), "w") as f:
+                    f.write(str(e)[:400])
 
     try:
         view = (json.load(open(os.path.join(CORPUS, sid, "session.json"))).get("studio") or {}).get("view") or "desktop"
@@ -545,6 +577,28 @@ def ensure_batch_stack(stack, run, settings_file, spec_file):
         stack.up(run, stack.load_settings(settings_file))
 
 
+FROZEN_RETRIES = 2      # a session whose browser froze before its first export is driven again this many times
+
+
+def frozen_again(run_dir, sid, retried):
+    """True when the session just ended on a frozen browser call (drive's watchdog: runner_crash "drive frozen") before
+    anything was exported: its folder is set aside and the session is driven again from the start, the way a person
+    reopens a hung tab. A session that froze after its export keeps what it has (the export is judged as it is)."""
+    sdir = os.path.join(run_dir, "sessions", sid)
+    try:
+        j = json.load(open(os.path.join(sdir, "journey.json")))
+    except (OSError, ValueError):
+        return False
+    frozen = any(f.get("kind") == "runner_crash" and "drive frozen" in str(f.get("detail")) for f in j.get("failures") or [])
+    if not frozen or j.get("exports") or (j.get("delivered") or {}).get("file") or retried.get(sid, 0) >= FROZEN_RETRIES:
+        return False
+    retried[sid] = retried.get(sid, 0) + 1
+    aside = f"{sdir}.frozen{retried[sid]}"
+    shutil.rmtree(aside, ignore_errors=True)
+    os.rename(sdir, aside)
+    return True
+
+
 def record(a):
     spec = json.load(open(a.spec))
     run = a.run or "studio-" + time.strftime("%m%d%H%M")
@@ -571,7 +625,7 @@ def record(a):
         st = S.load_stack(run)
         cap = float(settings.get("spend_cap_usd") or 1e9)
         logs = os.path.join(st["dir"], "logs")
-        queue, live = list(sids), {}
+        queue, live, retried = list(sids), {}, {}
         while queue or live:
             while queue and len(live) < a.parallel:
                 sid = queue.pop(0)
@@ -584,6 +638,9 @@ def record(a):
                 if p.poll() is not None:
                     print(f"finished {sid} rc={p.returncode} spend ${S.spend(st)}", flush=True)
                     del live[sid]
+                    if frozen_again(S.run_dir(run), sid, retried):
+                        print(f"{sid}: a browser call froze before anything was exported; recording it again", flush=True)
+                        queue.append(sid)
             if (S.spend(st) or 0) >= cap * 1.25 and "worker" in st["pids"]:
                 print(S.stop("worker", st["pids"]["worker"]), flush=True)
                 break

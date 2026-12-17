@@ -141,8 +141,26 @@ def retry_after(r, default):
     return min(max(v, 1.0), RETRY_AFTER_MAX) if v == v else default
 
 
+CAP_RESET_MARK = "resets 00:00 UTC"     # the local proxy's own daily-cap refusal (codex-proxy server.py, Unavailable)
+CAP_RESET_GRACE_S = 90.0
+CAP_RESET_DAYS = 2        # a capped call waits for at most this many resets before its refusal stands
+
+
+def cap_reset_s(status, msg, now=None):
+    """Seconds until the local proxy's daily cap resets, when its 503 refusal says the cap is a daily one that resets at
+    00:00 UTC (it ran nothing), else None. 17 Dec: a replacement film's source search met "Claude backend daily token
+    cap reached ...; resets 00:00 UTC", was asked four times within 150 s, raised, and the batch driver died with three
+    finished films in it. A daily cap is waited out until it resets, then the same call is asked again."""
+    if status != 503 or CAP_RESET_MARK not in str(msg or ""):
+        return None
+    import datetime as _dt
+    t = _dt.datetime.fromtimestamp(time.time() if now is None else now, _dt.timezone.utc)
+    nxt = (t + _dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return (nxt - t).total_seconds() + CAP_RESET_GRACE_S
+
+
 def ask_openai(system, content, *, effort="high", max_tokens=32000, searches=0, what="writer", model=None, timeout=2400,
-               max_tool_calls=None):
+               max_tool_calls=None, _cap_waits=0):
     """(text, usage): one streamed Responses call; with `searches`, the model may use OpenAI's web search. The key comes
     from this process's environment (OPENAI_API_KEY) and is never printed or stored. `max_tool_calls` caps the searches
     of one call (each one feeds its results back as input: uncapped, an ideas call ran 21 searches and read 191k tokens)."""
@@ -188,6 +206,12 @@ def ask_openai(system, content, *, effort="high", max_tokens=32000, searches=0, 
                     openai_cache.record(model, "writer:" + what, status="http_error", usd=0.0,
                                         http_status=r.status_code, attempt=attempt + 1, force=True)
                     msg = r.read().decode("utf-8", "replace")[:400]
+                    reset = cap_reset_s(r.status_code, msg)
+                    if reset is not None and _cap_waits < CAP_RESET_DAYS:
+                        print(f"{what}: the proxy's daily cap is reached; waiting {reset / 3600:.1f} h for its reset", flush=True)
+                        time.sleep(reset)
+                        return ask_openai(system, content, effort=effort, max_tokens=max_tokens, searches=searches, what=what,
+                                          model=model, timeout=timeout, max_tool_calls=max_tool_calls, _cap_waits=_cap_waits + 1)
                     if r.status_code in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
                         wait(attempt, r)
                         continue

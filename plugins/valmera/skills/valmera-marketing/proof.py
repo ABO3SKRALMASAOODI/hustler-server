@@ -885,7 +885,9 @@ def img(b64):
     return dict(type="image", source=dict(type="base64", media_type="image/jpeg", data=b64))
 
 
-CHECK_V = 8           # the export check reads the spoken words too (EDL keep ranges on the source's captions); the end card is the brand's;
+CHECK_V = 9           # 9 (17 Dec): each element names the typed sentence it belongs to (best_delivered), and an export is judged
+                      # by what it shows, never refused for the jobs that failed beside it
+                      # 8: the export check reads the spoken words too (EDL keep ranges on the source's captions); the end card is the brand's;
                       # 6 (20 Nov): its "looks" is read on 720 px frames beside the measured picture (it called a soft 4x VHS upscale
                       # "a clean vertical cut" from 288 px frames). A record, never a reason to refuse the recording
                       # 7 (20 Nov): the after is the stretch that holds the landings the sentence names (the after held the trash
@@ -893,10 +895,66 @@ CHECK_V = 8           # the export check reads the spoken words too (EDL keep ra
 LOOK_CHECK_FRAMES = 4     # full-size frames of the export the check reads its look from
 
 
+def stack_edl(run, project_id, version):
+    """One EDL version from the recording stack's own database (the batch's shared stack stays up while its films are
+    made), or None when the stack or the row is not there."""
+    try:
+        import psycopg2
+        st = json.load(open(os.path.join(G, "runs", str(run), "stack.json")))
+        with psycopg2.connect(st["db_url"], connect_timeout=10) as c, c.cursor() as cur:
+            cur.execute("SELECT json FROM edls WHERE project_id=%s AND version=%s", (int(project_id), int(version)))
+            row = cur.fetchone()
+        return row[0] if row else None
+    except Exception:  # noqa: BLE001 - no stack: the caller has no snapshot to read
+        return None
+
+
+def restore_edl(rdir, version):
+    """The path of a recording's EDL snapshot records/<sid>/edl/v<NNN>.json, restored when it is missing. 17 Dec (8a4af3):
+    the session's browser froze after its export was downloaded, the process ended before the snapshots were written,
+    and the film's supply stopped on a missing v024.json although the session had handed the same version to the
+    workflow (live/<sid>/turn_<i>/edl/) and the stack's database still held it. Read from those, in that order, and
+    kept beside the record; None when no copy exists anywhere."""
+    if version is None:
+        return None
+    name = f"v{int(version):03d}.json"
+    own = os.path.join(rdir, "edl", name)
+    if os.path.exists(own):
+        return own
+    edl = None
+    live = os.path.join(os.path.dirname(os.path.dirname(rdir)), "live", os.path.basename(rdir))
+    for turn in sorted(os.listdir(live)) if os.path.isdir(live) else []:
+        p = os.path.join(live, turn, "edl", name)
+        if turn.startswith("turn_") and os.path.isfile(p):
+            edl = jload(p)
+            if edl:
+                break
+    if not edl:
+        rec = jload(os.path.join(rdir, "record.json"), {}) or {}
+        j = jload(os.path.join(rdir, "journey.json"), {}) or {}
+        pid = next((s.get("project") for s in j.get("steps") or [] if s.get("project")), None) or rec.get("project_id")
+        if rec.get("run") and pid:
+            edl = stack_edl(rec["run"], pid, version)
+    if not edl:
+        return None
+    os.makedirs(os.path.dirname(own), exist_ok=True)
+    jsave(own, edl)
+    return own
+
+
+def record_edl(record_path, ex):
+    """The EDL of a recording's export (the version it was exported at), restored when its snapshot is missing; raises
+    FileNotFoundError only when no copy exists anywhere."""
+    path = restore_edl(os.path.dirname(record_path), ex.get("edl_version"))
+    if not path:
+        raise FileNotFoundError(f"no EDL v{ex.get('edl_version')} for {record_path}")
+    return json.load(open(path))
+
+
 def export_edl(ex):
     """The export's own edit list (records/<sid>/edl/v<NNN>.json beside its file's folder), or None."""
     d = os.path.join(os.path.dirname(os.path.dirname(ex["file"])), "edl")
-    if ex.get("edl_version") is not None and os.path.exists(os.path.join(d, f"v{int(ex['edl_version']):03d}.json")):
+    if ex.get("edl_version") is not None and restore_edl(os.path.dirname(d), ex["edl_version"]):
         return jload(os.path.join(d, f"v{int(ex['edl_version']):03d}.json"), {})
     if os.path.isdir(d) and os.listdir(d):
         return jload(os.path.join(d, sorted(os.listdir(d))[-1]), {})
@@ -955,7 +1013,7 @@ def hook_beat(rec, record_path):
     export or its edit list is not on disk."""
     ex = next((e for e in rec.get("exports") or [] if e.get("tag") == "final"), (rec.get("exports") or [None])[-1])
     try:
-        edl = json.load(open(os.path.join(os.path.dirname(record_path), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(record_path, ex)
     except (OSError, ValueError, KeyError, TypeError):
         return None
     if not os.path.isfile(str(ex.get("file") or "")):
@@ -1007,8 +1065,10 @@ def export_check(ctx, rec, ask_text, must_see):
     ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1] if rec.get("exports") else None)
     if not ex:
         return dict(ok=False, v=CHECK_V, why="no export")
-    if rec.get("failures") or rec.get("state") != "done":
-        return dict(ok=False, v=CHECK_V, why="the session failed: " + "; ".join(str(f.get("kind")) for f in rec.get("failures") or []), export=ex)
+    # 17 Dec (e45807, 5b6622): six preview jobs failed beside a delivered export, a turn's end was missed by the driver,
+    # and the check returned "the session failed" without looking: the exports were thrown away. An export is judged by
+    # what it shows; what failed beside it is kept as a note for the product lane, never as the verdict.
+    beside = [dict(kind=f.get("kind"), step=f.get("step"), detail=str(f.get("detail"))[:300]) for f in rec.get("failures") or []]
     up = rec["upload"]
     if ex["w"] >= ex["h"]:
         return dict(ok=False, v=CHECK_V, why=f"the export is {ex['w']}x{ex['h']}, not vertical", export=ex)
@@ -1059,7 +1119,7 @@ def export_check(ctx, rec, ask_text, must_see):
               "the sentence, not by one edge word. Every Valmera export ends on Valmera's own end card and carries its small watermark: "
               "that is the brand, never a defect, and never part of the after you choose. You also choose the seconds the film will show.")
     content.append(dict(type="text", text=(
-        "Return JSON only: {\"elements\": [{\"asked\": a part of the typed sentence, \"visible\": true|false, \"seconds\": [export seconds where "
+        "Return JSON only: {\"elements\": [{\"asked\": a part of the typed sentence, \"ask\": the number of the typed sentence it is part of (1 for the first; the latest one that asks it), \"visible\": true|false, \"seconds\": [export seconds where "
         "it shows], \"how\": what is seen, \"caption_line\": for an asked caption change, transcribe one complete visible line verbatim, else null, \"caption_y\": its vertical centre as a fraction of frame height}], \"all_visible\": true|false, \"after\": [start, end] export seconds, 2 to 4 s, before the end card: "
         "the stretch that holds the most of the asked change landing (each picture, title, caption or cut the sentence asks for, "
         "entered a breath before the first one lands and ended once the last is seen; when not all fit in 4 s, the ones that read "
@@ -1076,7 +1136,8 @@ def export_check(ctx, rec, ask_text, must_see):
     ok = bool(vis) and all(e.get("visible") for e in vis) and bool(got.get("all_visible")) and not got.get("defects")
     return dict(ok=ok, v=CHECK_V, why=None if ok else ("not visible: " + "; ".join(str(e.get("asked")) for e in vis if not e.get("visible"))
                                              + ("; defects: " + "; ".join(map(str, got.get("defects") or [])) if got.get("defects") else "")),
-                export=ex, upload=up, **got, look_measured=measured, spend=[use])
+                export=ex, upload=up, **got, look_measured=measured, spend=[use],
+                **(dict(failed_beside=beside) if beside else {}))
 
 
 # ----------------------------------------------------------------- the script
@@ -1115,7 +1176,7 @@ def export_pictures(rec, ex):
     SOURCES.md credits them all (9 Dec 2026: the stock pictures of the exports carried no credits)."""
     d = os.path.dirname(str(rec.get("journey") or ""))
     v = (ex or {}).get("edl_version")
-    edl = jload(os.path.join(d, "edl", f"v{int(v):03d}.json"), {}) if (d and v is not None) else {}
+    edl = (jload(restore_edl(d, v) or "", {}) or {}) if (d and v is not None) else {}
     rows = {a.get("storage_key"): a for a in rec.get("assets") or [] if a.get("storage_key")}
     own = ("original", "proxy", "audio", "thumb", "sheet", "render")      # the upload and what the product made of it
     assets = {k: (a.get("meta") or {}) for k, a in rows.items() if a.get("kind") not in own}
@@ -1532,6 +1593,12 @@ def script(ctx, ideas_out):
                 old = {}
             else:
                 continue                 # checked by this check and not shown: never shown
+        if stt.get(tag, {}).get("delivered_best") and old.get("v") == CHECK_V and os.path.isfile(stt[tag].get("record") or ""):
+            # a resume of a film made from its recording's best export (best_delivered): the same export, the same claims
+            drec = jload(stt[tag]["record"], {})
+            shown = asks_of(drec)
+            chosen = (dict(idea, follow_ups=shown[1:]) if len(shown) > 1 else idea, ask_text, drec, old, tag)
+            break
         rec = record(ctx, idea, k, ask_text)
         asks = asks_of(rec) or [ask_text]
         if old.get("v") == CHECK_V and old.get("stack_v") == STACK_V:
@@ -1554,6 +1621,11 @@ def script(ctx, ideas_out):
                 idea = dict(idea, follow_ups=asks[1:])
             chosen = (idea, ask_text, rec, chk, tag)
             break
+    if not chosen:
+        # 17 Dec (8e5851, a08b31): every turn's export was checked short of everything typed, and the film stopped. The
+        # film is made from the recording's best export with the sentences it plainly delivered; what it did not
+        # deliver is not claimed, and goes to the product lane.
+        chosen = best_delivered(ctx, [(t[0], t[1], t[2], t[3]) for t in tries], stt, keep, spend)
     if not chosen:
         raise RuntimeError("no recording delivered what its sentence asked, visibly: " + "; ".join(
             f"{v['check'].get('why')}" for v in stt.values() if isinstance(v, dict) and v.get("check")))
@@ -1622,6 +1694,113 @@ def script(ctx, ideas_out):
                 words=writer.words_of(sc), spend=spend)
 
 
+def _ask_n(element, n_asks):
+    """The typed sentence (1-based) a checked element belongs to: the check's own attribution, or the only sentence."""
+    try:
+        k = int(element.get("ask"))
+        return k if 1 <= k <= n_asks else None
+    except (TypeError, ValueError):
+        return 1 if n_asks == 1 else None
+
+
+def delivered_count(chk, n_asks):
+    """How many of the typed sentences, in order from the first, the checked export plainly shows: a sentence counts when
+    the check found at least one part of it and every part of it visible. Defects are kept apart (they are the product
+    lane's, and the film never claims a fix that is not seen)."""
+    els = [e for e in (chk or {}).get("elements") or [] if isinstance(e, dict)]
+    k = 0
+    for i in range(1, n_asks + 1):
+        mine = [e for e in els if _ask_n(e, n_asks) == i]
+        if not mine or not all(e.get("visible") for e in mine):
+            break
+        k = i
+    return k
+
+
+def product_lane_note(ctx, row):
+    """An unmet ask or a defect the product showed, for the product lane: the batch's record (product-lane.jsonl in the
+    batch folder) and the workflow's own ledger, which outlives the batch."""
+    row = dict(row, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), run_id=ctx.run_id)
+    root = getattr(ctx, "state_root", None) or os.path.dirname(ctx.run_dir)
+    paths = [os.path.join(root, "product-lane.jsonl")]
+    batch = os.environ.get("VALMERA_FILM_BATCH")
+    if batch:
+        paths.append(os.path.join(root, "batches", batch, "product-lane.jsonl"))
+    for p in paths:
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "a") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+
+def best_delivered(ctx, tries, stt, keep, spend):
+    """When no recording's export showed everything typed in its session: the best export any recording kept, with the
+    sentences it plainly delivered (delivered_count, from the first). Each typed turn's export is a candidate (its own
+    check, made again when it predates CHECK_V); the most sentences delivered win, then the fewest defects, then the
+    fewest unseen parts, then the latest turn. The film shows that export for those sentences only (its record is
+    record_delivered.json beside the session's record); the unmet asks and the defects go to the product lane. None when
+    no export delivered even the first sentence (the batch then records a different sentence on the same source)."""
+    best = None
+    for ii, idea, ask_text, must in tries:
+        tag = f"i{ii}"
+        rp = (stt.get(tag) or {}).get("record")
+        rec = jload(rp or "", {}) or {}
+        asks = asks_of(rec)
+        if not rec.get("exports") or not asks:
+            continue
+        live = live_dir(ctx, rec.get("sid") or "")
+        rdir = os.path.dirname(rp)
+        for i in range(1, len(asks) + 1):
+            ex = next((e for e in rec["exports"] if e.get("tag") == f"ask{i}"), None)
+            if ex is None and i == len(asks):
+                ex = next((e for e in rec["exports"] if e.get("tag") == "final"), None)
+            if not ex or not os.path.isfile(str(ex.get("file") or "")):
+                continue
+            chk = jload(os.path.join(live, f"check_{i}.json"), {}) or {}
+            if not (chk.get("v") == CHECK_V and (chk.get("export") or {}).get("sha256") == ex.get("sha256")):
+                try:
+                    chk = dict(export_check(ctx, dict(rec, exports=[dict(ex, tag="final")]), check_text(asks[:i]), must),
+                               stack_v=STACK_V)
+                except Exception as e:  # noqa: BLE001 - one turn's check failing leaves the others
+                    ctx.log(f"recording {tag} turn {i}: the check failed: {repr(e)[:200]}")
+                    continue
+                spend += chk.pop("spend", [])
+                os.makedirs(live, exist_ok=True)
+                jsave(os.path.join(live, f"check_{i}.json"), chk)
+            k = delivered_count(chk, i)
+            els = [e for e in chk.get("elements") or [] if isinstance(e, dict)]
+            score = (k, -len(chk.get("defects") or []), -sum(1 for e in els if not e.get("visible")), i)
+            ctx.log(f"recording {tag} turn {i}: delivers {k} of {i} typed sentences; defects {len(chk.get('defects') or [])}")
+            if k >= 1 and (best is None or score > best[0]):
+                best = (score, ii, idea, ask_text, rec, rdir, tag, i, ex, chk, asks)
+    if not best:
+        return None
+    (k, _, _, i), ii, idea, ask_text, rec, rdir, tag, i, ex, chk, asks = best
+    els = [e for e in chk.get("elements") or [] if isinstance(e, dict)]
+    shown = [e for e in els if (_ask_n(e, i) or 0) <= k and (_ask_n(e, i) or 0) >= 1]
+    unmet = [dict(asked=e.get("asked"), ask=_ask_n(e, i), observed=e.get("how"), seconds=e.get("seconds"))
+             for e in els if e not in shown or not e.get("visible")]
+    kept = [e for e in rec["exports"] if e.get("tag") in {f"ask{n}" for n in range(1, i + 1)}]
+    drec = dict(rec, asks=list(rec.get("asks") or [])[:k], exports=kept + [dict(ex, tag="final")],
+                delivered_from=dict(turn=i, sentences=k, typed=len(asks)))
+    dpath = os.path.join(rdir, "record_delivered.json")
+    jsave(dpath, drec)
+    dchk = dict(chk, ok=True, why=None, elements=shown, all_visible=True, export=dict(ex, tag="final"), upload=rec.get("upload"),
+                delivered=dict(turn=i, sentences=k, typed=len(asks)), unmet=unmet)
+    stt[tag] = dict(stt.get(tag) or {}, ok=True, check=dchk, record=dpath, asks=asks[:k], delivered_best=True)
+    jsave(keep, stt)
+    product_lane_note(ctx, dict(kind="marketing recording", sid=rec.get("sid"), typed=asks, export=f"ask{i}",
+                                delivered=asks[:k], unmet=unmet, defects=chk.get("defects") or [],
+                                failed_beside=chk.get("failed_beside") or []))
+    ctx.log(f"recording {tag}: the film shows turn {i}'s export for the {k} sentence(s) it delivered of {len(asks)} typed; "
+            f"{len(unmet)} unmet part(s) and {len(chk.get('defects') or [])} defect(s) go to the product lane")
+    if k > 1:
+        idea = dict(idea, follow_ups=asks[1:k])
+    return idea, ask_text, drec, dchk, tag
+
+
 def same_upload(rec, roots):
     """Real exports the product made from this exact upload (same sha256) in other synthetic Studio sessions under
     `roots`: [{sid, record, typed, export, export_sha256, edl}], vertical, finished, never this one."""
@@ -1635,7 +1814,7 @@ def same_upload(rec, roots):
             if r.get("sid") in seen or (r.get("upload") or {}).get("sha256") != sha or r.get("state") != "done" or r.get("failures"):
                 continue
             ex = next((e for e in r.get("exports") or [] if e.get("tag") == "final"), None)
-            edl = os.path.join(root, sid, "edl", f"v{int((ex or {}).get('edl_version') or 0):03d}.json")
+            edl = restore_edl(os.path.join(root, sid), (ex or {}).get("edl_version")) or ""
             if not ex or ex.get("h", 0) <= ex.get("w", 0) or not os.path.isfile(ex.get("file", "")) or not os.path.isfile(edl):
                 continue
             seen.add(r.get("sid"))
@@ -2164,7 +2343,7 @@ def showcase_supply(ctx, script, sup_dir, pk):
     if plan:                      # a Shorts board carried to films: the scale film
         return scale_supply(ctx, script, sup_dir, pk, rec, plan)
     ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-    edl = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+    edl = record_edl(script["record"], ex)
     prod = os.path.join(sup_dir, "footage", "product")
     os.makedirs(prod, exist_ok=True)
     body = export_program_seconds(ex, edl)    # 27 Nov: a Pro export ends on the edit, not on a card (41.2 s cut to 35.6)
@@ -2353,7 +2532,7 @@ def product_crop(record_path, rec, t):
     overriding it in its seconds). None when the product did not crop (a fit, a canvas) or the list is missing."""
     ex = next((e for e in rec.get("exports") or [] if e.get("tag") == "final"), (rec.get("exports") or [{}])[-1])
     try:
-        edl = json.load(open(os.path.join(os.path.dirname(record_path), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(record_path, ex)
         fr = edl.get("frame") or {}
         if fr.get("mode") != "crop":
             return None
@@ -2391,7 +2570,7 @@ def product_clips(script, out):
     b = min(quiet_snap(ex["file"], b), a + 4.0, body)
     ba, bb = [float(x) for x in (chk.get("before") or [1.0, 4.0])]
     try:          # the before is the same moment as the after (owner, 17 Nov: one continuous thought, never a topic jump)
-        edl = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(script["record"], ex)
         tl = D.program(edl)[0]
         ba = D.src_at(tl, a)
         bb = min(ba + min(b - a, 3.0), up["dur"] - 0.1)
@@ -2422,7 +2601,7 @@ def export_landings(script):
     try:
         rec = json.load(open(script["record"]))
         ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-        edl = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(script["record"], ex)
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         return []
     rows = [dict(t=round(float(o["start"]), 3), kind="picture") for o in D.MF.pictures_of(edl)]
@@ -2530,7 +2709,7 @@ def export_events(record_path, rec, ex, body):
     where its picture measurably changes (cut_times). Read from the recording's files; what cannot be read is left out."""
     hard, soft = [], []
     try:
-        edl = json.load(open(os.path.join(os.path.dirname(record_path), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(record_path, ex)
         tl, _ = D.program(edl)
         hard += [float(x) for x in list(tl.offsets)[1:]]
         for o in D.MF.pictures_of(edl) + D.MF.titles_of(edl):
@@ -3267,7 +3446,7 @@ def recording_words(script):
         t0, t1 = float(rec["source"]["t0"]), float(rec["source"]["t1"])
         up = [(round(t - t0, 3), w) for t, w in json3_words(src["captions"]) if t0 <= t <= t1]
         ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-        edl = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(script["record"], ex)
     except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration):
         return {}
     out, at = [], 0.0
@@ -3733,7 +3912,7 @@ def lay_devices(ctx, l1, sc, pack, clock, script, knobs):
     try:
         rec = json.load(open(script["record"]))
         ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-        edl_b = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl_b = record_edl(script["record"], ex)
         up = rec["upload"]
         upload = dict(path=up["file"], w=int(up["w"]), h=int(up["h"]), fps=float(up.get("fps") or 30.0), dur=float(up["dur"]))
         edl_a = dict(keep=[[0.0, round(float(up["dur"]), 3)]])        # the upload as it came in: the sentence was typed before any cut
@@ -3824,7 +4003,7 @@ def lay_hook(ctx, l1, pack, script):
     try:
         rec = json.load(open(script["record"]))
         ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-        edl_b = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl_b = record_edl(script["record"], ex)
         up = rec["upload"]
         upload = dict(path=up["file"], w=int(up["w"]), h=int(up["h"]), fps=float(up.get("fps") or 30.0), dur=float(up["dur"]))
         body = D.media(pack["ffmpeg"], os.path.join(os.path.dirname(pack["product"]["paths"][0]), "export_body.mp4"))
@@ -3853,7 +4032,7 @@ def showcase_score(ctx, script, pack):
     if pack["product"].get("variant") == "scale":
         return scale_score(ctx, script, pack, upload)
     ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-    edl = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+    edl = record_edl(script["record"], ex)
     body = D.media(pack["ffmpeg"], pack["product"]["paths"][0])
     lib = dict(pack.get("sounds") or {})
     lib.update(PX.sound_facts(("typing_2", "click_1", "tick_1", "whoosh_soft_1")))

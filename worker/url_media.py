@@ -1389,6 +1389,30 @@ def _page_photos_failed(exc):
     return exc
 
 
+# The demuxers a renderer's ``-loop 1`` still input opens. A still that ffmpeg reads through another container (a GIF
+# through "gif", an AVIF or HEIC through "mov,mp4,...") has no `loop` option: every render that lays it fails with
+# "Option loop not found" (exit 8). 17 Dec, marketing recording e45807: a fetched still saved as ".jpg" failed six
+# previews of one turn.
+_LOOPABLE_STILL_FORMATS = {"png_pipe", "image2", "jpeg_pipe", "webp_pipe", "bmp_pipe", "tiff_pipe"}
+
+
+def _as_loopable_still(path, probe=None):
+    """``path`` itself when its picture opens with an image demuxer, else a PNG of its one frame beside it (the same
+    picture), so every still the product stores can be laid with ``-loop 1``. Returns ``path`` unchanged when the
+    conversion cannot be made (the file is then what it was)."""
+    try:
+        fmt = set(((probe or _ffprobe(path)).get("format") or {}).get("format_name", "").split(","))
+        if fmt & _LOOPABLE_STILL_FORMATS:
+            return path
+        out = os.path.splitext(path)[0] + "_still.png"
+        media.run(["ffmpeg", "-v", "error", "-y", "-i", path, "-frames:v", "1", "-an", out], timeout=120)
+        if os.path.getsize(out) > 0:
+            return out
+    except Exception as exc:  # noqa: BLE001 - the original file stays
+        print(f"[fetch_url] still conversion failed: {str(exc)[:160]}", flush=True)
+    return path
+
+
 def fetch(url, workdir, prefer=None):
     """Download `url` into `workdir` and say what it is.
 
@@ -1523,6 +1547,12 @@ def fetch(url, workdir, prefer=None):
         smaller = _shrink_image(path, limit)
         if smaller:
             path = smaller
+            kind, probed = classify(path)
+            nbytes = os.path.getsize(path)
+    if kind == KIND_IMAGE:
+        still = _as_loopable_still(path)
+        if still != path:
+            path = still
             kind, probed = classify(path)
             nbytes = os.path.getsize(path)
     if nbytes > limit:
@@ -1691,6 +1721,8 @@ def run_stock_acquire_job(worker_db, job):
             if not (info and info.get("width")):
                 return {"ok": False,
                         "error": "downloaded stock file is not readable video"}
+        else:
+            path = _as_loopable_still(path)   # a GIF or AVIF saved as stock.jpg is stored as the PNG of its picture
         try:
             with open(path, "rb") as handle:
                 digest = hashlib.file_digest(handle, "sha256").hexdigest()
