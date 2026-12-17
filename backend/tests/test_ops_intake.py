@@ -560,3 +560,58 @@ def test_a_cut_short_upload_is_not_filed_with_missing_objects():
             "/tmp/valmera/index_1/src.mp4: Invalid data found")
     assert intake.signature(moov) == "truncated-media"
     assert intake.signature("HeadObject 404 NoSuchKey") == "not-found"
+
+
+# ── Accounts probing our network (13 Dec 2026, #3052 #3069 #3080) ───────
+
+def test_the_egress_refusal_is_the_workers_own_sentence():
+    root = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
+    for name in ("net_fetch.py", "egress_guard.py"):
+        with open(os.path.join(root, "worker", name)) as fh:
+            assert intake.EGRESS_REFUSAL in fh.read(), name
+
+
+def test_failures_of_an_account_probing_internal_addresses_are_not_filed(
+        monkeypatch):
+    # Users 3890-3900 pasted http://0xA9FEA9FE/latest/meta-data/... and a
+    # rebinding host; the worker refused them (#3052) and the rebinding tries
+    # that resolved public came back HTTP 409 (#3069). A customer of the same
+    # minute is filed as always.
+    db = TicketsDB()
+    seen = [_f("job:145294", NOW, key="auto-job-index-681e9cb5", user=3896),
+            _f("job:145293", NOW, key="auto-job-index-c84e4480", user=3896),
+            _f("job:145400", NOW, key="auto-job-index-oom", user=3901)]
+    monkeypatch.setattr(intake, "scan", lambda cur, since, now: list(seen))
+    monkeypatch.setattr(gaps, "scan", lambda cur, since, now: [])
+    monkeypatch.setattr(intake, "_tables_ready", lambda cur: True)
+    asked = []
+
+    class R:
+        def execute(self, sql, params=None):
+            self.sql, self.params = " ".join(sql.split()), params
+            if "position(" in self.sql:
+                asked.append(params)
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            assert "position(" in self.sql
+            users, since, text = self.params
+            assert since == NOW - intake.PROBE_LOOKBACK
+            assert text == intake.EGRESS_REFUSAL
+            return [{"user_id": u} for u in users if u == 3896]
+    out = intake.run(R(), db.cursor(), NOW)
+    assert asked and asked[0][0] == [3896, 3901]
+    assert out["probes"] == 2 and out["filed"] == 1
+    assert list(db.rows) == ["auto-job-index-oom"]
+
+
+def test_a_failed_probe_lookup_files_everything():
+    class Broken:
+        def execute(self, sql, params=None):
+            raise RuntimeError("database went away")
+    f = [_f("job:1", NOW, user=5)]
+    assert intake._without_probes(Broken(), f, NOW) == (f, 0)
+    assert intake._without_probes(Broken(), [], NOW) == ([], 0)

@@ -68,6 +68,12 @@ WATERMARK_KEY = "ops_intake_watermark"
 OVERLAP = timedelta(minutes=10)     # late commits are still seen
 FIRST_LOOKBACK = timedelta(minutes=30)  # a fresh install never replays history
 MAX_PER_TICK = 400
+# worker/net_fetch.PolicyError's sentence (and worker/egress_guard's): the
+# worker refused a link because its address is inside our network (cloud
+# metadata, loopback, private ranges). Our own constant, never a customer's
+# words (tests/test_ops_intake.py checks the worker still says it).
+EGRESS_REFUSAL = "refusing a URL that points inside our network"
+PROBE_LOOKBACK = timedelta(days=7)
 # The webhook resumes a held request seconds after the payment; this long
 # after it, a request still waiting was dropped.
 HELD_GRACE = timedelta(minutes=3)
@@ -678,6 +684,7 @@ def run(rcur, wcur, now=None):
     since = min(mark, now) - OVERLAP
     failures = [f for f in scan(rcur, since, now) + gaps.scan(rcur, since, now)
                 if f["ref"] not in recent]
+    failures, probes = _without_probes(rcur, failures, now)
     filed, touched = 0, {}
     for f in failures:
         # One failure's savepoint: a bad row never loses the others.
@@ -711,8 +718,48 @@ def run(rcur, wcur, now=None):
                                           "seen": len(failures),
                                           "filed": filed, "recent": recent,
                                           "watching": watching})
-    return {"seen": len(failures), "filed": filed,
-            "tickets": list(touched.values()), "left_blocked": blocked}
+    out = {"seen": len(failures), "filed": filed,
+           "tickets": list(touched.values()), "left_blocked": blocked}
+    if probes:
+        out["probes"] = probes
+    return out
+
+
+def _without_probes(cur, failures, now):
+    """Leave out the failures of accounts probing our network.
+
+    13 Dec 2026 (tickets #3052, #3069, #3080): fourteen fresh accounts in
+    three hours pasted links at the cloud metadata address (169.254.169.254
+    as decimal, hex, 0.0.0.0, LOCALHOST., a rebinding host) and asked the
+    agent for our keys. The worker refused every one and nothing leaked, but
+    each refusal, and each rebinding try that landed on a public host (HTTP
+    409), was filed as a blocked customer and paged P0s for days. An account
+    whose link the worker refused as an internal address in the last week is
+    probing us: its failures are not a customer's, so they are counted
+    (`probes`, and a log line) and not filed. A failed lookup files
+    everything, as before."""
+    users = sorted({f["user_id"] for f in failures if f.get("user_id")})
+    if not users:
+        return failures, 0
+    try:
+        cur.execute("""SELECT DISTINCT user_id FROM video_jobs
+                        WHERE user_id = ANY(%s) AND state = 'failed'
+                          AND updated_at > %s
+                          AND position(%s in COALESCE(error, '')) > 0""",
+                    (users, now - PROBE_LOOKBACK, EGRESS_REFUSAL))
+        probers = {r["user_id"] for r in cur.fetchall()}
+    except Exception as e:
+        print(f"⚠️ [ops_intake] probe lookup: {type(e).__name__}: {e}",
+              flush=True)
+        return failures, 0
+    if not probers:
+        return failures, 0
+    kept = [f for f in failures if f.get("user_id") not in probers]
+    left = len(failures) - len(kept)
+    print(f"[ops_intake] {left} failure(s) of {len(probers)} account(s) "
+          f"probing internal addresses not filed: {sorted(probers)}",
+          flush=True)
+    return kept, left
 
 
 def _tables_ready(cur):
