@@ -419,6 +419,9 @@ HLS_REAL_SHARE = 0.75
 WORTH_CUTTING_HEIGHT = 720
 # Never change to less than this.
 LEAST_HEIGHT = 360
+# YouTube sometimes answers one request with its 360p stream alone and the
+# next one, seconds later, with every size (_sharper_answer).
+SMALL_ANSWER_HEIGHT = 480
 YOUTUBE_FRAGMENTS = 4
 
 
@@ -634,7 +637,7 @@ def _resume(cmd, workdir, deadline, stated_s, code, out, err, patient):
 
 def _extract(url, workdir, prefer=None, client_override=None,
              use_cookies=True, format_mode="adaptive", proxy=None,
-             impersonate=False):
+             impersonate=False, least_height=0):
     """Pull media out of a page with yt-dlp. Returns (path, info dict).
 
     Runs as a subprocess rather than through the python API so a hung or
@@ -647,6 +650,9 @@ def _extract(url, workdir, prefer=None, client_override=None,
     more aggressively than on the tv/mweb clients, so a bot-walled first
     attempt earns ONE retry with alternate clients (see fetch below). This
     is best-effort — when YouTube blocks both, the honest error stands.
+
+    least_height: only a picture at least this tall will do; yt-dlp answers
+    "Requested format is not available" before it downloads anything smaller.
 
     impersonate: browser impersonation for the generic extractor (curl-cffi,
     pinned in requirements.txt). Off by default, as in yt-dlp itself: some
@@ -661,6 +667,9 @@ def _extract(url, workdir, prefer=None, client_override=None,
     max_height = size[1] if size else config.FETCH_MAX_HEIGHT
     fmt = (f"bv*[height<={max_height}]+ba/"
            f"b[height<={max_height}]/bv*+ba/b")
+    if least_height:
+        tall = f"[height>={least_height}][height<={max_height}]"
+        fmt = f"bv*{tall}+ba/b{tall}"
     cmd = [sys.executable, "-m", "yt_dlp",
            # No on-disk config may influence this run. A user-level yt-dlp
            # config could otherwise inject --exec or a proxy into a process
@@ -783,6 +792,8 @@ def _extract(url, workdir, prefer=None, client_override=None,
         break
     if first_part:
         info["first_part_of_s"] = info.get("duration")
+    if pace is not None and pace.lighter:
+        info["lighter_for_time"] = True
 
     files = [p for p in glob.glob(os.path.join(workdir, "dl.*"))
              if not p.endswith(".info.json")]
@@ -1019,6 +1030,53 @@ def _extract_with_fallback(url, workdir, prefer=None):
     raise FetchMediaError("YouTube extraction ran out of retry budget")
 
 
+def _most_height():
+    from export_context import rendition_size
+    size = rendition_size()
+    return size[1] if size else config.FETCH_MAX_HEIGHT
+
+
+def _small_answer(info, prefer):
+    """A picture under SMALL_ANSWER_HEIGHT that we did not choose ourselves
+    to be on time."""
+    height = info.get("height") or 0
+    return (prefer != KIND_AUDIO and 0 < height < SMALL_ANSWER_HEIGHT
+            and _most_height() >= SMALL_ANSWER_HEIGHT
+            and not info.get("lighter_for_time")
+            and not info.get("first_part_of_s"))
+
+
+def _sharper_answer(url, workdir, prefer, got, attempt, deadline, via):
+    """Ask yt-dlp's own client selection once more for a taller picture, and
+    keep the small file when there is none.
+
+    17 Dec 2026, ticket 3292: K2csY1cMpfA arrived at 640x360 in silence; a
+    minute later the same request brought 1920x1080. A video that really is
+    small costs one more look at its page, no second download."""
+    path, info = got
+    print(f"[fetch_url] client {attempt.get('client') or 'default'} gave "
+          f"format {info.get('format_id')} at {info.get('height')}p; asking "
+          "for a taller one", flush=True)
+    if time.monotonic() >= deadline:
+        return got
+    kept = os.path.join(workdir, "small" + os.path.splitext(path)[1])
+    os.replace(path, kept)
+    _clear_partials(workdir)
+    try:
+        taller = _extract(url, workdir, prefer=prefer, client_override=None,
+                          use_cookies=False, format_mode="adaptive",
+                          least_height=SMALL_ANSWER_HEIGHT, **via)
+    except FetchMediaError as err:
+        print(f"[fetch_url] no taller one: {str(err)[:160]}", flush=True)
+        _clear_partials(workdir)
+        os.replace(kept, path)
+        return got
+    print(f"[fetch_url] the taller one is {taller[1].get('height')}p",
+          flush=True)
+    os.remove(kept)
+    return taller
+
+
 def _walk_route(url, workdir, prefer, route):
     """One route's whole client ladder: (result, wall, route failure).
 
@@ -1035,11 +1093,15 @@ def _walk_route(url, workdir, prefer, route):
             break
         _clear_partials(workdir)
         try:
-            return _extract(url, workdir, prefer=prefer,
-                            client_override=attempt.get("client"),
-                            use_cookies=attempt.get("cookies", False),
-                            format_mode=attempt.get("format", "adaptive"),
-                            **via), None, None
+            got = _extract(url, workdir, prefer=prefer,
+                           client_override=attempt.get("client"),
+                           use_cookies=attempt.get("cookies", False),
+                           format_mode=attempt.get("format", "adaptive"),
+                           **via)
+            if _small_answer(got[1], prefer):
+                got = _sharper_answer(url, workdir, prefer, got, attempt,
+                                      deadline, via)
+            return got, None, None
         except FetchMediaError as err:
             said = str(err)
             if ytaccess.route_down(said):

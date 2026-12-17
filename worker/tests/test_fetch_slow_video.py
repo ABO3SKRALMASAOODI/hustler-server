@@ -49,6 +49,48 @@ def test_a_private_video_is_still_the_answer_at_once(monkeypatch, tmp_path):
     assert len(asked) == 1 and not ytaccess.embed_refused("Private video")
 
 
+def _answers(monkeypatch, tmp_path, *heights, **first_info):
+    """YouTube's answers in order; 0 = nothing that tall. Returns the asks."""
+    asked, todo = [], list(heights)
+
+    def extract(url, workdir, client_override=None, least_height=0, **kw):
+        asked.append((client_override, least_height))
+        height = todo.pop(0)
+        if not height:
+            raise url_media.FetchMediaError("Requested format is not "
+                                            "available")
+        path = tmp_path / "dl.mp4"
+        path.write_text(str(height))
+        info = {"height": height, "format_id": "x"}
+        return str(path), {**info, **(first_info if len(asked) == 1 else {})}
+    monkeypatch.setattr(url_media, "_extract", extract)
+    return asked
+
+
+def test_a_360p_answer_is_asked_again_for_a_taller_one(monkeypatch, tmp_path):
+    """K2csY1cMpfA: 640x360, then 1920x1080 a minute later."""
+    asked = _answers(monkeypatch, tmp_path, 360, 1080)
+    path, info = url_media._extract_with_fallback(YT, str(tmp_path))
+    assert info["height"] == 1080 and open(path).read() == "1080"
+    assert asked == [("web_embedded", 0), (None, 480)]
+    assert [p.name for p in tmp_path.iterdir()] == ["dl.mp4"]
+
+
+def test_a_video_that_is_small_arrives_as_it_is(monkeypatch, tmp_path):
+    asked = _answers(monkeypatch, tmp_path, 360, 0)
+    path, info = url_media._extract_with_fallback(YT, str(tmp_path))
+    assert info["height"] == 360 and open(path).read() == "360"
+    assert len(asked) == 2
+
+
+def test_a_picture_made_lighter_for_time_is_not_asked_again(
+        monkeypatch, tmp_path):
+    asked = _answers(monkeypatch, tmp_path, 360, lighter_for_time=True)
+    assert url_media._extract_with_fallback(
+        YT, str(tmp_path))[1]["height"] == 360
+    assert len(asked) == 1
+
+
 def _hls(name, height, tbr):
     return {"format_id": name, "height": height, "tbr": tbr, "ext": "mp4",
             "vcodec": "avc1", "acodec": "mp4a", "protocol": "m3u8_native"}

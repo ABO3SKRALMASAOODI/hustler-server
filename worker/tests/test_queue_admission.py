@@ -340,6 +340,22 @@ def test_an_ahead_analysis_waits_for_everybodys_own(queue_db):
     assert [_claimed_asset(queue_db) for _ in range(4)] == [9, 1, 2, None]
 
 
+def test_ahead_claims_at_one_moment_keep_to_the_limit(queue_db):
+    """The box and Cloudflare lanes take lock_claim before they count, so
+    claims that overlap cannot pass the limit together. (16 Dec 2026: three
+    ran at once on the Mac's own stack, which has no such lanes.)"""
+    with queue_db() as conn, conn.cursor() as cur:
+        for aid in (1, 2, 3):
+            _asset(cur, aid, 10)
+        _index(cur, 1, ahead=True, state='running')
+        _index(cur, 2, ahead=True)
+        _index(cur, 3, ahead=True)
+    with queue_db() as one, queue_db() as two:
+        assert db.claim_job(one, ('index',), 3)['payload']['asset_id'] == 2
+        assert db.claim_job(two, ('index',), 3) is None
+    assert _claimed_asset(queue_db) is None
+
+
 def test_ahead_analyses_take_no_share_from_their_account(queue_db):
     with queue_db() as conn, conn.cursor() as cur:
         for aid in (1, 2):
