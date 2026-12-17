@@ -76,6 +76,20 @@ def test_a_pass_names_no_count_the_customer_did_not_give():
     assert "only when the customer gave it" in item
 
 
+def test_open_zoom_and_sound_asks_are_named_with_their_tools_not_told_to_recut():
+    # p5756 (gate R2): open zoom and sound asks got the "cut again" note; the editor re-ran
+    # keep_segments and stopped with neither added.
+    led = {"asks": [_ask("film", id="a1", cut="new", said="Elimina los momentos aburridos"),
+                    _ask("edit", id="a3", said="añade zooms en momentos importantes", write_tool="add_zoom"),
+                    _ask("edit", id="a4", said="efectos de sonido divertidos", write_tool="add_sfx")]}
+    verdict = {"asks": [{"id": "a1", "state": "done", "seen": "dull stretches cut"},
+                        {"id": "a3", "state": "not_done", "seen": "no zoom"},
+                        {"id": "a4", "state": "not_done", "seen": "no sound effect"}]}
+    note = asks.repair_note(led, verdict)
+    assert "Build it with add_zoom." in note and "Build it with add_sfx." in note
+    assert "cutting again on the current version" not in note
+
+
 def test_a_new_cut_is_told_to_cut_and_only_a_kept_upload_hears_keep_the_performance():
     cut = {"asks": [_ask("film", id="a1", cut="new", said="Elimina los momentos aburridos"),
                     _ask("edit", id="a2", said="añade zooms en momentos importantes", write_tool="add_zoom")]}

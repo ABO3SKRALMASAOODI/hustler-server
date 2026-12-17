@@ -1697,8 +1697,25 @@ def _open_rows(ledger, verdict, film_label):
                         f"now: {r['seen']} Write it in the reply itself, from the film and your tools' "
                         "results.")
         else:
-            rows.append(f"- {r['id']} ({r['state']}): {a['want']}. {film_label}: {r['seen']}")
+            tool = a.get("write_tool")
+            rows.append(f"- {r['id']} ({r['state']}): {a['want']}. {film_label}: {r['seen']}"
+                        + (f" Build it with {tool}." if tool else ""))
     return rows
+
+
+# The writes that re-cut the programme. The ledger names a write per ask (its model's field); the
+# "cut again" guidance belongs only to an open ask whose write is one of these (p5756, gate R2: a
+# repair note told a gameplay edit to cut again while its open asks were zooms and sound effects,
+# and the editor re-ran keep_segments and stopped with neither added).
+CUT_WRITES = frozenset({"keep_segments", "cut_range", "cut_output_range", "cut_silences",
+                        "remove_filler_words", "restore_range"})
+
+
+def _open_cut_ask(ledger, verdict):
+    want = {a["id"]: a for a in ledger["asks"]}
+    def recut(a):
+        return a.get("write_tool") in CUT_WRITES or (a.get("kind") == "film" and a.get("cut") == "new")
+    return any(recut(want.get(r["id"]) or {}) for r in open_asks(verdict))
 
 
 def repair_note(ledger, verdict, extra=""):
@@ -1718,6 +1735,7 @@ def repair_note(ledger, verdict, extra=""):
     preserve = ("\nA source-length ask keeps the upload's own performance. An edit-created repeat can "
                 "be repaired at the join. Source restarts belong to the original unless the customer "
                 "requested speech cleanup." if preserves_upload(ledger) or length_asks(ledger, verdict) else
+                "" if not _open_cut_ask(ledger, verdict) else
                 "\nAn open ask about the cut itself (dull stretches left, a slow pace, cuts that are not lively "
                 "enough) is done by cutting again on the current version (keep_segments or cut_range: shorter, "
                 "busier pieces, the slow stretches out), within any length the customer gave; camera moves and "
