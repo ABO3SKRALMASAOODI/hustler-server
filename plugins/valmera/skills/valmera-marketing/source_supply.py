@@ -34,7 +34,7 @@ PODCAST_PY = os.path.join(SKILLS, "valmera-podcast-shorts", "scripts", "podcast.
 V = "/Users/masaoodi/Documents/Valmera"
 VV = f"{V}/.valmera"
 CACHE_ROOT = os.environ.get("WF2_SOURCE_CACHE", f"{VV}/workflow/marketing/source_cache")
-CACHE_MAX_SOURCES = 2
+CACHE_MAX_SOURCES = 6            # a batch of five films draws from five different sources (9 Dec: all five from one)
 CACHE_MAX_BYTES = 8 << 30
 MIN_BYTES = 50e6                  # proof.sources(): a smaller file is not a source film
 LENGTH_S = (600, 9000)            # a source an interview can be cut from, and one that fits the disk
@@ -209,15 +209,17 @@ SYSTEM_RANK = (
     "Never one the delivered ledger lists. Return the best first.")
 
 
-def supply(ask, delivered_has, delivered_prompt="", today=None, log=print, root=None, P=None):
+def supply(ask, delivered_has, delivered_prompt="", today=None, log=print, root=None, P=None, fresh=False):
     """One source, fetched and cached. ask(system, content, what=...) -> (json, usage) is the workflow's model call;
-    delivered_has(video_id) says a workflow already delivered it. Raises only when every route has been tried."""
+    delivered_has(video_id) says a workflow already delivered it (or the batch already has it). `fresh`: fetch a new
+    source even when the cache has one (a batch drawing its films from different sources). Raises only when every
+    route has been tried."""
     root = root or CACHE_ROOT
     today = today or time.strftime("%d %B %Y")
     P = P or _load_podcast()
     with _lock(root):
         have = cached(root)
-        if have:
+        if have and not fresh:
             return have[0]
         got, _ = ask(SYSTEM_QUERIES,
                      f"Today is {today}.\n{delivered_prompt}\nReturn JSON only: {{\"queries\": [{SEARCHES} search strings]}}.",
@@ -255,3 +257,36 @@ def cached(root=None):
         if os.path.exists(v) and os.path.getsize(v) > MIN_BYTES and os.path.exists(c):
             out.append(dict(id=d, file=v, captions=c))
     return out
+
+
+def source_credit(src):
+    """The source recording's credit from its file ({file, t0, t1}): channel, title, URL (the platform's info.json beside
+    the file, else the video id in its path) and the stretch used. SOURCES.md always names it (9 Dec 2026: the five
+    films' SOURCES.md never said they were cut from The Diary Of A CEO's Neil deGrasse Tyson interview)."""
+    src = src or {}
+    path = str(src.get("file") or "")
+    d = os.path.dirname(path)
+    info = {}
+    with contextlib.suppress(OSError, ValueError):
+        info = json.load(open(os.path.join(d, "info.json")))
+    vid = info.get("id") or next((p for part in path.split(os.sep) for p in part.split("-") if len(p) == 11
+                                  and all(ch.isalnum() or ch in "_-" for ch in p)), None)
+    url = info.get("webpage_url") or (f"https://www.youtube.com/watch?v={vid}" if vid else None)
+    return dict(id=vid, channel=info.get("channel") or info.get("uploader"), title=info.get("title"), url=url,
+                uploaded=info.get("upload_date"), t0=src.get("t0"), t1=src.get("t1"))
+
+
+def _clock(s):
+    s = int(round(float(s)))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
+def source_line(credit):
+    """One line for SOURCES.md: who, what, where, and the stretch used."""
+    c = credit or {}
+    who = c.get("channel") or "the channel that published it"
+    what = f"\"{c['title']}\"" if c.get("title") else (f"video {c['id']}" if c.get("id") else "the source recording")
+    stretch = ""
+    if c.get("t0") is not None and c.get("t1") is not None:
+        stretch = f", the stretch {_clock(c['t0'])}-{_clock(c['t1'])} ({float(c['t0']):.1f}-{float(c['t1']):.1f} s)"
+    return f"- {who}, {what}: {c.get('url') or 'link not recorded'}{stretch}"

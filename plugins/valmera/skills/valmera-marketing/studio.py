@@ -106,6 +106,99 @@ def write_session(row):
     return clip
 
 
+# ----------------------------------------------------------------- the product's own work time, never the queue's
+#
+# Marketing batch of 9 Dec 2026: the Studio beat printed "23 / 35 / 27 MIN LATER" for 30-s clips and showed "Waiting in
+# line to be analyzed". Five recordings shared one local analysis queue, so the time from upload to the first result was
+# the queue's (first_result_s 1356-2112 s), not the product's. The recorder now clocks the product's work itself: a job
+# clock samples the project's jobs and counts only the seconds in which one of them is running (a queued job does no
+# work). The film labels that time; and the Studio is photographed once the product has taken the clip in hand.
+
+RUNNING_STATES = ("running",)
+
+
+class JobClock:
+    """Samples one project's jobs and keeps the spans (seconds on the recording's clock) in which any of them runs.
+    `jobs(pid)` returns the job rows (each with a `state`); `clock()` is the recording's clock."""
+
+    def __init__(self, jobs, clock, every_s=1.0):
+        self.jobs, self.clock, self.every_s = jobs, clock, float(every_s)
+        self.spans, self._open, self._stop, self._thread = [], None, False, None
+
+    def sample(self, pid):
+        if not pid:
+            return
+        t = self.clock()
+        try:
+            busy = any((r.get("state") in RUNNING_STATES) for r in self.jobs(pid) or ())
+        except Exception:  # noqa: BLE001   a missed sample is a gap in the clock, never a failed recording
+            return
+        if busy and self._open is None:
+            self._open = t
+        elif not busy and self._open is not None:
+            self.spans.append([self._open, t])
+            self._open = None
+
+    def close(self):
+        if self._open is not None:
+            self.spans.append([self._open, self.clock()])
+            self._open = None
+        return self.spans
+
+    def start(self, pid_of):
+        import threading
+
+        def loop():
+            while not self._stop:
+                self.sample(pid_of())
+                time.sleep(self.every_s)
+        self._thread = threading.Thread(target=loop, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop = True
+        if self._thread:
+            self._thread.join(timeout=5)
+        return self.close()
+
+
+def work_seconds(spans, lo, hi):
+    """Seconds of [lo, hi] in which the product was working (the union of the running spans)."""
+    if lo is None or hi is None:
+        return None
+    total, end = 0.0, float(lo)
+    for a, b in sorted((float(a), float(b)) for a, b in spans or ()):
+        a, b = max(a, end), min(b, float(hi))
+        if b > a:
+            total += b - a
+            end = b
+    return round(total, 1)
+
+
+def wait_out_queue(jobs, pid, clock, sleep, limit_s, ui_queued=None, ui_limit_s=20.0):
+    """Wait until the product has taken the clip in hand: no index job of the project is still queued, and the Studio no
+    longer shows its queued screen (`ui_queued()`, the product's own state on the page). Returns the seconds waited.
+    The sentence is then typed and photographed on the product working, never on "Waiting in line"."""
+    t0 = clock()
+    while clock() - t0 < limit_s:
+        try:
+            queued = any(r.get("type") == "index" and r.get("state") == "queued" for r in jobs(pid) or ())
+        except Exception:  # noqa: BLE001
+            queued = False
+        if not queued:
+            break
+        sleep(1.0)
+    t1 = clock()
+    while ui_queued and clock() - t1 < ui_limit_s:
+        try:
+            if not ui_queued():
+                break
+        except Exception:  # noqa: BLE001
+            break
+        sleep(0.5)
+    return round(clock() - t0, 1)
+
+
 # ----------------------------------------------------------------- one browser, one session
 
 def drive(run, sid, browser="chrome"):
@@ -122,6 +215,13 @@ def drive(run, sid, browser="chrome"):
             p = self.page
             if not os.path.exists(os.path.join(self.out, "shots", "site.png")):
                 self.site_shot()
+            if self.pid and not getattr(self, "sends", 0):
+                # the first sentence is typed on the product working, never on its queue (9 Dec: "Waiting in line")
+                waited = wait_out_queue(self.project_jobs, self.pid, D.awake, lambda s: p.wait_for_timeout(int(s * 1000)),
+                                        D.TIME_LIMITS["first"],
+                                        ui_queued=lambda: p.get_by_text("Waiting in line to be analyzed").count() > 0)
+                self.log.doc["queue_waited_s"] = waited
+            self.sent_at = getattr(self, "sent_at", []) + [D.awake()]
             ta = p.locator("textarea").first
             ta.click(timeout=15000)
             self.sends = getattr(self, "sends", 0) + 1
@@ -371,16 +471,45 @@ def drive(run, sid, browser="chrome"):
             if (self.log.doc.get("delivered") or {}).get("file") == "delivered.mp4":
                 self.log.doc["delivered"]["edl_version"] = v and v["version"]
 
+        def project_jobs(self, pid):
+            # the project and its Shorts children (a board's editors work on the children)
+            return self.stack.q("""SELECT id, type, state FROM video_jobs WHERE project_id=%s
+                                   OR project_id IN (SELECT id FROM projects WHERE parent_project_id=%s)""", (pid, pid))
+
         def run(self):
+            clock = JobClock(self.project_jobs, D.awake)
+            clock.start(lambda: self.pid)
             try:
                 super().run()
             finally:
+                try:
+                    # the product's own work time (queue excluded): to the first result, and per typed sentence
+                    spans = clock.stop()
+                    t_up, fr = getattr(self, "t_upload", None), self.log.doc.get("first_result_s")
+                    work = dict(spans=[[round(a, 1), round(b, 1)] for a, b in spans], t_upload=t_up)
+                    if t_up is not None and fr is not None:
+                        work["first_result_s"] = work_seconds(spans, t_up, t_up + float(fr))
+                    sends = list(getattr(self, "sent_at", []))
+                    if sends:                      # from Send to the end (a Shorts board's finished films included)
+                        work["after_send_s"] = work_seconds(spans, sends[0], D.awake())
+                    prompts = [s for s in self.log.doc.get("steps") or [] if s.get("prompt")]
+                    for s, at in zip(prompts, sends):
+                        if s.get("seconds") is not None:
+                            s["work_s"] = work_seconds(spans, at, at + float(s["seconds"]))
+                    self.log.doc["work"] = work
+                    self.log.save()
+                except Exception as e:  # noqa: BLE001   a record without its work clock shows no time label
+                    self.log.doc["work_error"] = str(e)[:200]
                 try:
                     out = os.path.join(self.out, "edl")
                     os.makedirs(out, exist_ok=True)
                     for r in self.stack.q("SELECT version, json FROM edls WHERE project_id=%s ORDER BY version", (self.pid,)):
                         with open(os.path.join(out, f"v{int(r['version']):03d}.json"), "w") as f:
                             json.dump(r["json"], f, ensure_ascii=False)
+                    # every asset's provenance (a stock picture's provider, author, licence and page) for SOURCES.md
+                    assets = self.stack.q("SELECT id, kind, storage_key, meta FROM assets WHERE project_id=%s ORDER BY id", (self.pid,))
+                    with open(os.path.join(self.out, "assets.json"), "w") as f:
+                        json.dump([dict(r) for r in assets], f, default=str, indent=1)
                     jobs = self.stack.q("""SELECT id, type, state, created_at, updated_at FROM video_jobs
                                            WHERE project_id=%s ORDER BY id""", (self.pid,))
                     with open(os.path.join(self.out, "jobs.json"), "w") as f:
@@ -571,7 +700,7 @@ def collect_one(run, sid):
     asks = []
     for s in j.get("steps") or []:
         if s.get("prompt"):
-            asks.append(dict(text=s["prompt"], phase=s.get("typed_phase"), seconds=s.get("seconds"), result=s.get("result"), reply=s.get("reply"),
+            asks.append(dict(text=s["prompt"], phase=s.get("typed_phase"), seconds=s.get("seconds"), work_s=s.get("work_s"), result=s.get("result"), reply=s.get("reply"),
                              edl_before=s.get("edl_before"), edl_after=s.get("edl_after"), changed=s.get("edit_changed"),
                              follow_up=bool(s.get("follow_up")), written_from=s.get("written_from")))
     rec = dict(sid=sid, run=run, be_sha=j.get("be_sha"), fe_sha=j.get("fe_sha"), account=dict(plan=j.get("plan"), cls=j.get("account_class")),
@@ -579,8 +708,10 @@ def collect_one(run, sid):
                models=j.get("settings"), recorded_at=j.get("started_at"), state=j.get("state"), failures=j.get("failures"),
                source=dict(file=sess["studio"]["source"], t0=sess["studio"]["t0"], t1=sess["studio"]["t1"]),
                upload=dict(file=os.path.join(out, "upload.mp4"), sha256=sha256(os.path.join(tmp, "upload.mp4")), **probe(os.path.join(tmp, "upload.mp4"))),
-               first_result_s=j.get("first_result_s"), seconds=j.get("seconds"), cost_usd=j.get("cost_usd"), asks=asks, exports=kept, previews=previews,
+               first_result_s=j.get("first_result_s"), first_result_work_s=(j.get("work") or {}).get("first_result_s"),
+               after_send_work_s=(j.get("work") or {}).get("after_send_s"), queue_waited_s=j.get("queue_waited_s"), seconds=j.get("seconds"), cost_usd=j.get("cost_usd"), asks=asks, exports=kept, previews=previews,
                turns=j.get("turns"),
+               assets=json.load(open(os.path.join(sdir, "assets.json"))) if os.path.isfile(os.path.join(sdir, "assets.json")) else [],
                edl_versions={str(k): v for k, v in sorted(edls.items())}, journey=os.path.join(out, "journey.json"),
                shorts=dict(plan=sh.get("plan"), children=sh.get("children"), edited=sh.get("edited"), finals=sh.get("finals"),
                            seconds=sh.get("seconds"), error=sh.get("error"), films=shorts) if sh else None,

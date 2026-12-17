@@ -104,11 +104,12 @@ def test_cached_source_is_reused_and_cache_stays_small(tmp_path, monkeypatch):
     first = SUP.supply(ask, lambda v: False, log=lambda m: None, P=fake)
     again = SUP.supply(ask, lambda v: False, log=lambda m: None, P=fake)
     assert again == first and fake.fetched == ["ccccccccccc"]                   # no second fetch, no second model call
-    for v in ("d", "e", "f"):
+    extra = "defghijkl"[:SUP.CACHE_MAX_SOURCES + 1]                          # two over the bound with "c"
+    for v in extra:
         fake_source(SUP.CACHE_ROOT, v * 11)
-    gone = SUP.prune(keep_dir=os.path.join(SUP.CACHE_ROOT, "f" * 11))
+    gone = SUP.prune(keep_dir=os.path.join(SUP.CACHE_ROOT, extra[-1] * 11))
     left = [d for d in os.listdir(SUP.CACHE_ROOT) if os.path.isdir(os.path.join(SUP.CACHE_ROOT, d))]
-    assert len(left) == SUP.CACHE_MAX_SOURCES and "f" * 11 in left and len(gone) == 2
+    assert len(left) == SUP.CACHE_MAX_SOURCES and extra[-1] * 11 in left and len(gone) == 2
 
 
 def test_existing_podcast_sources_still_work_without_a_fetch(tmp_path, monkeypatch):

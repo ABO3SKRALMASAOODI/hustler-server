@@ -181,6 +181,50 @@ def sources():
     return out
 
 
+BATCH_SOURCES = 5         # a batch's films come from this many different sources at most (one per film)
+
+
+def batch_sources(ctx, srcs, want, supply=None):
+    """A batch's pool of sources: at least `want` different ones, fetched as needed (9 Dec 2026: five films for five
+    editors' pains all came from one Tyson clip and read as one clip five times). A fetch that fails leaves the pool
+    as it is; the batch goes on with the sources it has."""
+    srcs = list(srcs)
+    supply = supply or SUP.supply
+    tries = 0
+    while len({s["id"] for s in srcs}) < want and tries < want:
+        tries += 1
+        have = {s["id"] for s in srcs}
+
+        def taken(vid, have=have):
+            return vid in have or DL.find([f"yt:{vid}"])[0] is not None
+        try:
+            got = supply(ask, taken, DL.prompt_block(ctx.workflow), log=print, fresh=True)
+        except Exception as e:  # noqa: BLE001   the batch carries on with the sources it already has
+            ctx.log(f"batch source supply: {repr(e)[:200]}")
+            break
+        if got and got.get("id") not in have:
+            srcs = [s for s in sources() if s["id"] in have | {got["id"]}] or srcs + [got]
+    return srcs
+
+
+def spread_by_source(ideas):
+    """The ideas in rank order, taken round-robin across their sources: the first films of a batch each come from a
+    different source while one is unused."""
+    by, order = {}, []
+    for i in ideas:
+        k = i.get("source")
+        if k not in by:
+            by[k] = []
+            order.append(k)
+        by[k].append(i)
+    out = []
+    while any(by.values()):
+        for k in order:
+            if by[k]:
+                out.append(by[k].pop(0))
+    return out
+
+
 def supply_source(ctx):
     """No source on this Mac (the podcast workflow deletes its work folder, the janitor its old sources): marketing
     fetches one itself through the podcast workflow's fetch stage, a recent high-interest interview a model chooses
@@ -485,12 +529,35 @@ def idea_frames(menu, files, per=IDEA_FRAMES, w=384):
     return out
 
 
+# The film's body is the export as the product delivered it, so the typed sentence asks for the whole edit a creator
+# wants, not one element. 9 Dec 2026: each sentence asked for one thing ("title the term", "show what he describes with
+# pictures"), the product delivered that thing only, and 4 of 5 films played 11-21 s of an uncaptioned crop with a 2.6 s
+# dead pause kept. The sentence now asks for the whole edit, and the export check holds the product to the captions and
+# the cut pauses like any asked element (a result short of them gets a follow-up in the same session; the export stays
+# exactly as the product delivered it).
+ASK_MAX_CHARS = 130
+WHOLE_EDIT_ASK = ("the whole edit a creator wants from this clip, in one sentence: a vertical short with captions on his "
+                  "speech, the dead pauses cut, and the one technique this idea shows (e.g. 'Make it a vertical short with "
+                  "bold captions, cut the pauses, and show the black hole as he names it')")
+WHOLE_EDIT_SEE = ("Captions on the speech for the whole export, word for word as he says it",
+                  "No dead pause: the silences between his sentences are cut")
+
+
+def whole_edit_must_see(must_see, n_asks):
+    """Every ask's must-see list, with the whole edit a creator wants (captions, no dead pause) always in it."""
+    rows = [list(m or []) for m in (must_see or [])]
+    rows += [[] for _ in range(max(int(n_asks) - len(rows), 1 if not rows else 0))]
+    return [m + [x for x in WHOLE_EDIT_SEE if x not in m] for m in rows]
+
+
 def ideas(ctx):
     able = able_cards(ctx)
     srcs = sources() or supply_source(ctx)
     if not srcs:
         raise RuntimeError(f"no source clip with captions under {SRC_ROOT} or {SUP.CACHE_ROOT}")
     count = ctx.args.get("batch_candidates")
+    if count:                 # a batch: its films from different sources (candidates = films + 3)
+        srcs = batch_sources(ctx, srcs, min(max(int(count) - 3, 1), BATCH_SOURCES))
     recordings = {} if count else recorded_pool(srcs)
     rows = ledger_rows(ctx)
     used = {}
@@ -536,9 +603,9 @@ def ideas(ctx):
                "does about it, one sentence a viewer can check in the film, \"source\": a clip id, \"t0\": seconds, \"t1\": seconds (25 to 45 s "
                "of one speaker making one complete point, starting and ending on a sentence; the before is that clip as the camera "
                "recorded it, unedited, and its picture is clean and sharp so the export looks premium), \"asks\": [two different "
-               "sentences to type, each under 80 characters, plain words as an editor types "
-               "them, each asking for a vertical short], \"must_see\": [for each ask, the list of things that must be visible in the "
-               "export for the film to show it honestly], \"hook\": the first spoken line, under 12 words, a pain or a stake, never a "
+               "sentences to type, each under " + str(ASK_MAX_CHARS) + " characters, plain words as an editor types "
+               "them, each asking for " + WHOLE_EDIT_ASK + "], \"must_see\": [for each ask, the list of things that must be visible in the "
+               "export for the film to show it honestly, the captions and the cut pauses included], \"hook\": the first spoken line, under 12 words, a pain or a stake, never a "
                "greeting, \"style\": one style id, \"format\": one of " + FORMAT_MENU + ", \"device\": for a tutorial, the editing device that shows "
                "Valmera's real edit happening, one of " + DEVICE_MENU + ", \"why\": one line}. Whatever the format, "
                "the film tells ONE story a stranger follows from its first two seconds: one continuous thought of the "
@@ -548,10 +615,13 @@ def ideas(ctx):
         content += "\nChoose new pains or techniques beyond these already researched for this collection: " + json.dumps(ctx.args["batch_previous"])
     if count:
         content = content.replace("three items, best first", f"{count} items, each a different editing pain or technique, best first")
+        content += ("\nThis is a collection: spread its films over the clips, each from a different clip while one is unused, "
+                    "so the films never read as one clip again and again.")
     if recordings:
         content += ("\n# Existing REAL synthetic Studio recordings\n" + json.dumps(recordings, ensure_ascii=False)
                     + "\nFor each idea select recording_id from this menu. Build a NEW editing-pain argument around "
-                    "that actual result, not a story about the speaker. Use its typed sentence verbatim as the first "
+                    "that actual result, not a story about the speaker. Prefer the recordings whose typed sentence asked for "
+                    "the whole edit (captions on the speech, the pauses cut, a technique). Use its typed sentence verbatim as the first "
                     "ask and its source window unchanged. Its export will still undergo the full visual check. "
                     "Choose different recordings across the ranked ideas. Do not claim it was recorded today.")
     if seen:
@@ -568,11 +638,14 @@ def ideas(ctx):
             i.update(source=prior["source"], t0=prior["t0"], t1=prior["t1"],
                      asks=[prior["typed"]], recording=prior["record"])
         if i.get("source") in by and len(i.get("asks") or []) >= 1:
+            i["must_see"] = whole_edit_must_see(i.get("must_see"), len(i["asks"]))
             i["style"] = i.get("style") if i.get("style") in ids else able[0]["id"]
             i["file"] = by[i["source"]]["file"]
             out.append(i)
     if not out:
         raise RuntimeError(f"the ideas call returned nothing usable: {json.dumps(got)[:400]}")
+    if count:
+        out = spread_by_source(out)
     return dict(source=dict(kind="the owner's podcast sources and the marketing references", sources=[s["file"] for s in srcs]),
                 ideas=out, chosen=out[0].get("title"), spend=[use])
 
@@ -1023,7 +1096,8 @@ def receipts(rec, chk, ask_text):
     return dict(typed=asks[0]["text"], **extra, asks=[dict(text=a["text"], phase=a.get("phase"), follow_up=bool(a.get("follow_up"))) for a in asks],
                 exports=[dict(tag=e.get("tag"), sha256=e.get("sha256"), edl_version=e.get("edl_version"), seconds=e.get("dur"))
                          for e in rec.get("exports") or []],
-                upload_says=up_words, export_says=ex_words, phase="before the first result", first_result_s=rec.get("first_result_s"), session_s=rec.get("seconds"),
+                upload_says=up_words, export_says=ex_words, phase="before the first result", first_result_s=rec.get("first_result_s"),
+                first_result_work_s=rec.get("first_result_work_s"), session_s=rec.get("seconds"),
                 upload=dict(seconds=rec["upload"]["dur"], w=rec["upload"]["w"], h=rec["upload"]["h"], sha256=rec["upload"]["sha256"]),
                 export=dict(seconds=ex["dur"], w=ex["w"], h=ex["h"], sha256=ex["sha256"], edl_version=ex.get("edl_version")),
                 visible=[dict(asked=e.get("asked"), how=e.get("how"), seconds=e.get("seconds"),
@@ -1031,7 +1105,49 @@ def receipts(rec, chk, ask_text):
                 looks=chk.get("looks"), product=dict(name="Valmera", url="valmera.io", be_sha=rec.get("be_sha"), fe_sha=rec.get("fe_sha"),
                                                      edit_model=rec.get("models"), recorded_at=rec.get("recorded_at"),
                                                      stack="local Gauntlet stack, synthetic account", account=rec.get("account")),
-                source=rec.get("source"), cost_usd=rec.get("cost_usd"), reused_from=rec.get("reused_from"))
+                source=rec.get("source"), source_credit=SUP.source_credit(rec.get("source")), pictures=export_pictures(rec, ex),
+                cost_usd=rec.get("cost_usd"), reused_from=rec.get("reused_from"))
+
+
+def export_pictures(rec, ex):
+    """Every picture and clip the product placed in the export shown (its edit list's media), with the credit the
+    product kept for it (the edit item's own credit, else the project's asset row: provider, author, licence, page).
+    SOURCES.md credits them all (9 Dec 2026: the stock pictures of the exports carried no credits)."""
+    d = os.path.dirname(str(rec.get("journey") or ""))
+    v = (ex or {}).get("edl_version")
+    edl = jload(os.path.join(d, "edl", f"v{int(v):03d}.json"), {}) if (d and v is not None) else {}
+    rows = {a.get("storage_key"): a for a in rec.get("assets") or [] if a.get("storage_key")}
+    own = ("original", "proxy", "audio", "thumb", "sheet", "render")      # the upload and what the product made of it
+    assets = {k: (a.get("meta") or {}) for k, a in rows.items() if a.get("kind") not in own}
+    out, seen = [], set()
+
+    def walk(o):
+        if isinstance(o, dict):
+            key = o.get("asset_key")
+            cr = o.get("credit") if isinstance(o.get("credit"), dict) else {}
+            if (key or cr) and (key not in seen or not key):
+                meta = assets.get(key) or {}
+                row = rows.get(key)
+                own_pic = bool(key) and ((row or {}).get("kind") in own if row else
+                                         not str(key).startswith(("fetched/", "generated/", "library/", "stock/")))
+                if own_pic and not cr:
+                    pass                                         # the project's own upload: the source recording
+                elif key or cr:
+                    seen.add(key)
+                    out.append(dict(asset=key, start=o.get("start"), seconds=o.get("duration_s"),
+                                    what=cr.get("title") or meta.get("description"),
+                                    credit=cr.get("line") or cr.get("author") or meta.get("credit"),
+                                    licence=cr.get("license") or meta.get("license") or meta.get("license_note"),
+                                    provider=cr.get("provider") or meta.get("provider"),
+                                    page=cr.get("page_url") or meta.get("page_url") or meta.get("source_url")))
+            for k, x in o.items():
+                if k != "credit":
+                    walk(x)
+        elif isinstance(o, list):
+            for x in o:
+                walk(x)
+    walk(edl)
+    return [p for p in out if not str(p.get("asset") or "").endswith((".cube", ".lut"))]
 
 
 def norm_words(s):
@@ -1936,8 +2052,12 @@ def player_rect(png, upload):
 
 
 def later_label(rec):
-    """The recording's own time from the upload to its first result, as the push's label ("3 MIN"), or None."""
-    s = rec.get("first_result_s")
+    """The product's own work time to its first result, as the push's label ("3 MIN"), or None.
+
+    It is the recorder's job clock (studio.JobClock: the seconds a job of the project was running), never the time from
+    upload to result: on 9 Dec five recordings shared one local queue and the films printed "23 / 35 MIN LATER" for
+    30-s clips. A record without the clock shows no wait text: its only time is the queue's."""
+    s = rec.get("first_result_work_s")
     try:
         s = float(s)
     except (TypeError, ValueError):
@@ -2022,10 +2142,10 @@ def scale_supply(ctx, script, sup_dir, pk, rec, plan):
     mins = int(round(float(rec["upload"]["dur"]) / 60.0))
     pack = dict(sid=ctx.sid, words=words, narration=voice, ffmpeg=PX.FF, sounds=PX.sound_facts(), pictures={}, credits=[], footage=[], voices=[],
                 work=os.path.join(sup_dir, "finish"), fit=[],
-                # the label over the push is the recording's own time from Send to the finished films (the board's turn and the editors)
+                # the label over the push is the product's own work from Send to the finished films (the board's turn and the
+                # editors; the job clock, never the queue's wait)
                 product=dict(paths=[plan["hero"]["file"]], window=win, marks=mk, ui=ui, variant="scale", tiles=tiles,
-                             later=later_label(dict(first_result_s=float((rec.get("asks") or [{}])[0].get("seconds") or 0)
-                                                    + float((rec.get("shorts") or {}).get("seconds") or 0))),
+                             later=later_label(dict(first_result_work_s=rec.get("after_send_work_s"))),
                              hero=tiles[0], sub=f"from a {mins}-min podcast", upload_at=0.0, cta_s=D.SITE_S, cta_said=None))
     rec_ = dict(narration_s=None, voice=None, gate=None, pictures=0, subjects=0, missing=[], spend=[], product=pack["product"], footage=None,
                 format="showcase", variant="scale", shorts=len(tiles), hero=dict(project_id=plan["hero"].get("project_id"),

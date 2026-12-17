@@ -916,7 +916,8 @@ def cta(l1, *, f0, f1, export, lib, src0=0.0):
 #   site    the real valmera.io front page (the recording's own photograph) under the website as the largest line
 
 SPLIT_LABELS = ("RAW CLIP", "1 SENTENCE IN VALMERA")
-SPLIT_S = 2.8                  # the hook: the split reads in two seconds, its picture lands in the third
+SPLIT_S = 3.4                  # the hook: both versions, labelled, long enough to read the pair and see the picture land
+                               # (9 Dec: 2.8 s with the raw clip hidden; film 05's stacked 3.3 s read)
 STUDIO_IN_F = 16               # the Studio arriving: 6 frames whole (the clip in its player, the composer), then onto the composer
 WORD_F = 5                     # a typed word every 5 frames: a fast typist, every word still seen
 READ_F = 12                    # the whole sentence held before Send
@@ -1042,6 +1043,45 @@ def matched_grade(l1, *, f0, f1, upload, export, edl, export_at, region, lib, wi
                 labels=labels, export_crop=detail)
 
 
+SPLIT_TOP = TOP_Y              # the raw clip's top, under the watermark's band
+SPLIT_GAP = 0.02               # between the raw clip's bottom and the export's top
+SPLIT_BOTTOM = 0.975
+SPLIT_MAX_W = 0.93
+SPLIT_RAW_H = 0.20             # the raw clip's height at most: the export, the larger, takes the rest
+SPLIT_PAD = 0.018              # a label's inset from its card's corner
+
+
+def split_boxes(upload, export):
+    """The split's two cards, stacked, never overlapping: the raw clip as uploaded on top, Valmera's export below it,
+    each whole and under its own label (9 Dec 2026: the raw card was a ~135 px sliver behind the export in 4 of 5
+    films, covered from 0.5 s in 02 and 1.0 s in 04; the references keep both versions side by side, labelled, for the
+    whole opening, and the stacked opening of film 05 read at once)."""
+    ua = float(upload["h"]) / float(upload["w"])            # height over width
+    rw = SPLIT_MAX_W
+    rh = rw * W * ua / H
+    if rh > SPLIT_RAW_H:
+        rh = SPLIT_RAW_H
+        rw = rh * H / (W * ua)
+    up_box = [r4(0.5 - rw / 2), r4(SPLIT_TOP), r4(0.5 + rw / 2), r4(SPLIT_TOP + rh)]
+    ea = float(export["h"]) / float(export["w"])
+    ey0 = up_box[3] + SPLIT_GAP
+    eh = SPLIT_BOTTOM - ey0
+    ew = eh * H / (W * ea)
+    if ew > SPLIT_MAX_W:
+        ew = SPLIT_MAX_W
+        eh = ew * W * ea / H
+    ex_box = [r4(0.5 - ew / 2), r4(ey0), r4(0.5 + ew / 2), r4(ey0 + eh)]
+    return up_box, ex_box
+
+
+def proof_room(up_box, ex_box):
+    """How far the export card may grow about its centre and stay inside the frame, below the raw clip's label."""
+    cx, cy = (ex_box[0] + ex_box[2]) / 2, (ex_box[1] + ex_box[3]) / 2
+    hw, hh = (ex_box[2] - ex_box[0]) / 2, (ex_box[3] - ex_box[1]) / 2
+    lim = min((cx - 0.02) / hw, (0.98 - cx) / hw, (cy - (up_box[3] + SPLIT_GAP)) / hh, (SPLIT_BOTTOM - cy) / hh)
+    return max(1.0, min(lim, PROOF_W / (2 * hw)))
+
+
 def split(l1, *, f0, f1, upload, export, edl_b, export_at, lib, focus=(0.5, 0.42), land_f=None, proof_f=None, caption_proof=None):
     """The hook: the clip as uploaded and Valmera's export of it side by side at the same instant (the export's own
     edit list maps every frame), each under its label; the export is the larger, in front. `land_f`: the frame the
@@ -1084,34 +1124,39 @@ def split(l1, *, f0, f1, upload, export, edl_b, export_at, lib, focus=(0.5, 0.42
                    export_at=r4(export_at), upload_at=r4(src_at(tlb, export_at)), labels=labels,
                    caption_proof=caption_proof, export_crop=[0., top, 1., top+crop_h])
         return rec
-    ew = 0.55
-    eh = ew * W * export["h"] / export["w"] / H
-    ex_box = [r4(0.955 - ew), r4(0.255), r4(0.955), r4(0.255 + eh)]
-    rw = 0.50
-    rh = rw * W * upload["h"] / upload["w"] / H
-    ry0 = 0.50 - rh / 2
-    up_box = [r4(0.035), r4(ry0), r4(0.035 + rw), r4(ry0 + rh)]
+    up_box, ex_box = split_boxes(upload, export)
+    ew = ex_box[2] - ex_box[0]
     n = f1 - f0
     land = [r4(v) for v in MF.settle(8, 0.94)] + [1.0] * max(n - 8, 0)     # frame 0 already reads: both cards whole, both labels set
     P.synced("up", [f0, f1], tlb, export_at, up_key, up_box, z=2, radius=0.008, shadow=dict(a=0.40, blur=0.03, dx=0, dy=0.012))
     push = None
-    if proof_f is not None and f0 + 6 <= f0 + int(proof_f) <= f1 - PROOF_PUSH_F - 6:
+    # the export may push in onto its proof only where it grows without covering the raw clip (stacked: it already
+    # fills the lower pane, so the before and the after stay side by side, whole, for the whole split)
+    room = proof_room(up_box, ex_box)
+    if room > 1.0 + 1e-3 and proof_f is not None and f0 + 6 <= f0 + int(proof_f) <= f1 - PROOF_PUSH_F - 6:
         p0 = f0 + int(proof_f) + 2
         ease = MF.ease_io(PROOF_PUSH_F)
         u = [0.0] * (p0 - f0) + list(ease) + [1.0] * max(f1 - p0 - PROOF_PUSH_F, 0)
         u = u[:n]
-        k = PROOF_W / ew
+        k = room
         cx, cy = (ex_box[0] + ex_box[2]) / 2, (ex_box[1] + ex_box[3]) / 2
         land = [r4(a * (1 + (k - 1) * q)) for a, q in zip(land, u)]
-        push = dict(f=[p0, p0 + PROOF_PUSH_F], x=[r4(cx + (0.5 - cx) * q) for q in u], y=[r4(cy + (0.5 - cy) * q) for q in u],
+        push = dict(f=[p0, p0 + PROOF_PUSH_F], x=[r4(cx) for q in u], y=[r4(cy) for q in u],
                     fade=[r4(1.0 - min(1.0, q * 2.5)) for q in u])
     P.card("ex", [f0, f1], ex_key, ex_box, t0=export_at, z=3, radius=0.012, shadow=dict(a=0.5, blur=0.035, dx=0, dy=0.014), s=land,
            **(dict(x=push["x"], y=push["y"]) if push else {}))
     R.voices[L.k("dv_l")]["px"] = 44
     lab_cap = R.cap(L.k("dv_l")) / H
-    labs = [L.text("lab_up", [f0, f1], SPLIT_LABELS[0], L.k("dv_l"), up_box[0] + 0.01, up_box[1] - 0.014, DIM, 1.0)]
-    R.voices[L.k("dv_u")]["px"] = R.fit_px(L.k("dv_u"), SPLIT_LABELS[1], (ex_box[2] - ex_box[0]) * W, 46)
-    labs.append(L.text("lab_ex", [f0, f1], SPLIT_LABELS[1], L.k("dv_u"), ex_box[0], ex_box[1] - 0.014, INK, 1.0))
+    # each label on its own dark pill at its card's top-left corner, inside the card: both read from frame 0, under the
+    # watermark's band and clear of the other card
+    R.voices[L.k("dv_u")]["px"] = R.fit_px(L.k("dv_u"), SPLIT_LABELS[1], (ex_box[2] - ex_box[0]) * W - 2 * SPLIT_PAD * W, 46)
+    labs = []
+    for name, label, voice, ink, box in (("up", SPLIT_LABELS[0], L.k("dv_l"), INK, up_box), ("ex", SPLIT_LABELS[1], L.k("dv_u"), INK, ex_box)):
+        cap, wid = R.cap(voice) / H, R.width(voice, label) / W
+        x0, y_b = box[0] + SPLIT_PAD, box[1] + SPLIT_PAD + cap + 0.012
+        P.block(f"lab_{name}.pill", [f0, f1], [r4(x0 - 0.012), r4(y_b - cap - 0.012), r4(x0 + wid + 0.012), r4(y_b + 0.012)], "#07080B",
+                z=4, op=0.72)
+        labs.append(L.text("lab_" + name, [f0, f1], label, voice, x0, y_b, ink, 1.0))
     if push:                                   # the labels step back as the proof fills the frame
         for it in labs:
             if isinstance(it, dict):
@@ -1120,7 +1165,7 @@ def split(l1, *, f0, f1, upload, export, edl_b, export_at, lib, focus=(0.5, 0.42
         L.hit("impact_1", land_f, "impact")
     rec = L.lay([f0, f1])
     rec.update(device="split", land_f=land_f, frames=[f0, f1], upload_box=up_box, export_box=ex_box, export_at=r4(export_at),
-               proof_push=push["f"] if push else None, proof_w=PROOF_W if push else r4(ew),
+               proof_push=push["f"] if push else None, proof_w=r4(ew * room) if push else r4(ew),
                upload_at=r4(src_at(tlb, export_at)), labels=list(SPLIT_LABELS), label_cap=r4(lab_cap))
     return rec
 

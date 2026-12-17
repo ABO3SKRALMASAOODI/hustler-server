@@ -18,7 +18,11 @@ launcher and the local Studio replay use the proxy's local credentials. The Stud
 
 Run it in the background. One collection covers five different editing pains or techniques. One discovery pass uses the reference films and available source clips. The local stack stays up across the batch, and separate synthetic Studio accounts record each demonstration in the available agent slots. Each film keeps the export checks and follow-up requests of the individual recording path.
 
-The final JSON gives `delivered`, `films` and `cost`. The default destination is `/Users/masaoodi/Documents/Valmera/Marketing Films/`. Numbered MP4s, matching `clean/` copies, `records/`, `shorts.json`, `SOURCES.md` and the catalog-song instructions follow the podcast handoff. Rerunning the same words and output root resumes the batch. A separate Opus session rates the films. The workflow delivers once and never publishes.
+The final JSON gives `delivered`, `films` and `cost`. The default destination is `/Users/masaoodi/Documents/Valmera/Marketing Films/`. Numbered MP4s, matching `clean/` copies, `records/`, `shorts.json`, `SOURCES.md` (always the source recording: channel, title, URL and the stretch used, and every picture the product
+placed in the export with the credit it kept) and the catalog-song instructions (per platform, from that platform's
+proven catalog: `_shell/platform_song.by_platform`) follow the podcast handoff. The typed sentence asks for the whole edit
+a creator wants (captions, the dead pauses cut, the technique: `proof.WHOLE_EDIT_ASK`), and a batch draws its films from
+different sources (`proof.batch_sources`). Rerunning the same words and output root resumes the batch. A separate Opus session rates the films. The workflow delivers once and never publishes.
 
 What the run does (`proof.py` on the workflow shell, `market.py` the launcher):
 
@@ -41,13 +45,16 @@ narrated tutorial when none is named):
 - **showcase** (rebuilt 17 Nov after the owner's "How is this marketing the product? ... Where's the editing
   capability? Look at the references."; the references' answer is `.valmera/week-1112/films-1116/marketing-rebuild/SPEC.md`):
   no narrator, four beats (`devices.showcase`, frames in `devices.showcase_marks`):
-  1. **split** (0-2.8 s): the raw clip as uploaded (small, left, "RAW CLIP") and Valmera's export (big, right, "1 SENTENCE
-     IN VALMERA") at the same instant, both whole from frame 0, on the export's own sound. The seconds are the export's
+  1. **split** (0-3.4 s): the raw clip as uploaded (on top, "RAW CLIP") and Valmera's export (larger, below it, "1 SENTENCE
+     IN VALMERA") at the same instant, stacked and never overlapping (`devices.split_boxes`), both whole and labelled for
+     the whole split (9 Dec: the raw card was a sliver behind the export), on the export's own sound. The seconds are the export's
      most visible change, its longest picture or title, entered a breath before it lands (`proof.showcase_hook`).
   2. **studio** (~3.5 s): the real Valmera Studio on a phone: the recording's own photographs, one per typed word
      (`studio.py`, phone view), so the sentence lands in the composer while the frame pushes in on it (44-48 px); Send
      puts it in its bubble while the Studio's player plays the clip; the export grows out of the screen to full frame
-     under the recording's own time to the result ("3 MIN LATER"). Keys, Send and the push are its only sounds.
+     under the product's own work time to the result ("3 MIN LATER": the recorder's job clock, `studio.JobClock`, counts
+     only the seconds a job of the project runs, never the queue's wait; a record without it shows no time). The first
+     sentence is typed once the product has the clip in hand (`studio.wait_out_queue`), never on "Waiting in line". Keys, Send and the push are its only sounds.
   3. **export**: the export as delivered, full frame, on its own sound, from its first frame to the end of a spoken
      thought (`showcase_window`, the longest pause between 12 and 20 s outside its pictures; `direction.json`
      `"export_window"` / `"hook_window"` override).

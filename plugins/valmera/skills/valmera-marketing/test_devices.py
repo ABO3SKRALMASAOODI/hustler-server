@@ -311,9 +311,10 @@ def test_the_showcase_is_split_then_the_real_studio_then_the_edit_then_the_websi
 
 def test_the_hook_is_the_exports_longest_picture_entered_a_breath_before_it_lands(monkeypatch):
     monkeypatch.setattr(P, "quiet_snap", lambda path, t, span=0.45: round(t, 3))
-    assert P.showcase_hook(dict(file="/x/e.mp4"), 24.2, [(6.31, 2.2), (13.9, 2.6)]) == [13.6, 16.4]
-    assert P.showcase_hook(dict(file="/x/e.mp4"), 24.2, []) == [8.28, 11.08]          # no picture: two fifths of the way in
-    assert P.showcase_hook(dict(file="/x/e.mp4"), 24.2, [(23.9, 3.0), (2.0, 1.0)]) == [1.7, 4.5]   # one past the body is passed over
+    assert P.showcase_hook(dict(file="/x/e.mp4"), 24.2, [(6.31, 2.2), (13.9, 2.6)]) == [13.6, round(13.6 + D.SPLIT_S, 3)]
+    mid = 24.2 * 0.4                                                    # no picture: centred two fifths of the way in
+    assert P.showcase_hook(dict(file="/x/e.mp4"), 24.2, []) == [round(mid - D.SPLIT_S / 2, 3), round(mid + D.SPLIT_S / 2, 3)]          # no picture: two fifths of the way in
+    assert P.showcase_hook(dict(file="/x/e.mp4"), 24.2, [(23.9, 3.0), (2.0, 1.0)]) == [1.7, round(1.7 + D.SPLIT_S, 3)]   # one past the body is passed over
 
 
 def test_the_studio_photographs_are_read_from_the_recording(tmp_path):
@@ -330,7 +331,7 @@ def test_the_studio_photographs_are_read_from_the_recording(tmp_path):
     assert ui["typing"] == ["type_00_00.png", "type_00_01.png"] and ui["sent"] == "type_00_sent.png" and ui["site"]["w"] == 780
     assert abs(ui["player"][1] - 539 / 1688) < 2e-3 and abs(ui["player"][0] - (539 - 780 * 1080 / 1920) / 1688) < 2e-3
     assert P.ui_shots(dict(ui=None, upload=dict(file=str(tmp_path / "none" / "upload.mp4"), w=1920, h=1080))) is None
-    assert P.later_label(dict(first_result_s=198.2)) == "3 MIN" and P.later_label(dict(first_result_s=31)) == "31 SEC"
+    assert P.later_label(dict(first_result_work_s=198.2)) == "3 MIN" and P.later_label(dict(first_result_work_s=31)) == "31 SEC"
 
 
 def test_the_tutorial_closes_on_the_website_too_when_the_recording_has_it():
@@ -447,19 +448,21 @@ def test_the_split_opens_on_the_completed_proof_and_pushes_in_until_it_reads(mon
     assert hook[1] <= 12.966 - P.PROOF_LEAD_S + 1e-6 and abs(hook[1] - hook[0] - D.SPLIT_S) < 1e-6    # never held past the last sight
     old = [7.633, 10.433]                                                   # the delivered split: the third question never in it
     assert old[1] < 10.766 <= hook[1]
-    assert P.showcase_hook(dict(file="/x/e.mp4"), 24.2, [(6.31, 2.2), (13.9, 2.6)]) == [13.6, 16.4]  # no proof: as before
+    assert P.showcase_hook(dict(file="/x/e.mp4"), 24.2, [(6.31, 2.2), (13.9, 2.6)]) == [13.6, round(13.6 + D.SPLIT_S, 3)]  # no proof: as before
     at = P.proof_push_at(span, hook)
     assert span[0] <= at and at + (D.PROOF_PUSH_F + 8) / FPS <= hook[1] + 1e-6
     l1, beats = D.showcase(upload=UPLOAD, export=EXPORT, edl_b=EDL_B, typed=TYPED, window=[0.0, 18.58], hook=hook, ui=UI, page=UI["site"],
                            lib=LIB, lead_f=3, later="8 MIN", proof_at=at)
     split = beats["devices"][0]
     ex = next(it for it in l1["items"] if it["id"] == "sp.ex")
-    assert split["proof_push"] and ex["s"][-1] * ex["w"] >= D.PROOF_W - 1e-3 and abs(ex["x"][-1] - 0.5) < 1e-3
-    proof_f = int(round((at - hook[0]) * FPS))
-    assert all(v == 1.0 for v in ex["s"][8:proof_f])                      # the comparison holds until the proof is complete
+    # 9 Dec 2026: the push onto the proof covered the raw clip (film 02 from 0.5 s, 04 from 1.0 s). Stacked, the export
+    # already fills the lower pane: it never grows over the raw clip, and both stay whole for the whole split
+    up, exb = split["upload_box"], split["export_box"]
+    assert up[3] <= exb[1] and not split["proof_push"]
+    assert all(v == 1.0 for v in ex["s"][8:])                             # the comparison holds for the whole split
     assert not [s for s in l1["sound"] if s["event_f"] < 6]             # nothing sounds over a split already whole on f0
     for lab in (it for it in l1["items"] if it["id"] in ("sp.lab_up", "sp.lab_ex")):
-        assert lab["op"][-1] == 0.0
+        assert lab.get("op", 1.0) == 1.0                                 # the labels stay with their cards
 
 
 def test_a_checklist_drawn_as_one_title_lands_where_the_export_check_saw_it_whole(monkeypatch):
