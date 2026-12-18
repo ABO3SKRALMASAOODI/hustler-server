@@ -70,6 +70,8 @@ JUNCTION_DURATION = {"dissolve": 0.5, "slide": 0.7, "slide_left": 0.8,
                      "hit_flash": 0.4, "whip_up": 0.4, "whip_down": 0.4,
                      "zoom_blur": 0.5, "radial_blur": 0.5, "datamosh": 1.0}
 PUNCTUATION_TYPES = ("accent", "strobe", "junction")
+# What a dissolve becomes on a join inside one take (timeline.same_shot_gap).
+SAME_SHOT_DISSOLVE = "fade_black"
 # Minimum gap between automatic accents (sparse) and between any two.
 SPARSE_GAP_S = 2.0
 MIN_GAP_F = 3
@@ -435,7 +437,10 @@ def add_accent(ctx, kind, at=None, on=None, start=None, end=None, count=None,
     fps = _fps(ctx, edl)
     a = 0.0 if start is None else float(start)
     b = prog if end is None else float(end)
-    if not 0 <= a < b <= prog + 0.01:
+    # A window running past the programme means up to its end (p5711:
+    # end=466.6 on a 466.58 s film).
+    a, b = max(0.0, a), min(b, prog)
+    if not a < b:
         return _r(f"start/end must lie inside the program (0-{prog:.2f}s).")
     density = (density or "sparse").strip().lower()
     if density not in DENSITIES:
@@ -468,6 +473,12 @@ def add_accent(ctx, kind, at=None, on=None, start=None, end=None, count=None,
                           "none. Use at= or on='cut'.")
         elif on == "cut":
             moments = _cut_moments(edl, tl)
+            # p5711 (gate R2): one kept talk with 66 cutaways laid as
+            # overlays has every change of picture at a cutaway's entrance
+            # or exit, and on='cut' found "no cut moment" there.
+            moments += [(t, st, {"on": "time", "ref": round(t, 3)})
+                        for t, st, _b in _overlay_seams(edl, prog)
+                        if not any(abs(t - m[0]) < 0.05 for m in moments)]
         else:
             moments, why = _music_moments(ctx, edl, tl, on)
             if moments is None:
@@ -845,6 +856,7 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
                         f"{', ...' if len(ids) > 10 else ''}); those cuts "
                         "are hard cuts again")
     keep_ops, baked = [], _baked_cuts(ctx)
+    inside_note = ""
     if not edl.get("split_keep_boundaries"):
         # An upload that is already a montage (p5520, a slideshow) arrives as
         # one kept span, so its cuts were invisible here and a cross-dissolve
@@ -902,9 +914,13 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
             targets = (_scene_cuts(ctx, edl, all_cuts, baked)
                        if all_cuts else []) + list(seams)
             if not targets:
-                return _r("no scene change in this program (every cut is a "
-                          "jump cut inside one shot, which stays bare). Name "
-                          "a cut with at=, or cuts='every' for a montage.")
+                # p5725, p5728 (gate R2): every cut here is a join the edit
+                # made inside one shot, and the editor asked for transitions
+                # on them. They get one (a same-shot join takes a device that
+                # works there, below), and the result says which joins.
+                targets = list(every)
+                inside_note = (f"; no scene change here, so the {len(every)} "
+                               "cut(s) inside one shot carry it")
         else:
             return _r("cuts is 'scene', 'every' or a list of program "
                       "seconds.")
@@ -942,13 +958,20 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
                  if a["kind"] == b["kind"] == "footage" and timeline.same_shot_gap(
                      getattr(ctx, "index", {}), a["src_end"], b["src_start"])}
     jump_count = 0
+    jump_ats = []
     for t, _s, bind in targets:
+        here = style
         if round(t, 3) in jumps:
+            # A dissolve between two moments of one take reads as a morph
+            # (the renderer draws none there). The join gets the soft device
+            # that works on it: a dip through black, same window (p5725,
+            # p5728: refused, the joins stayed bare jump cuts).
+            here = SAME_SHOT_DISSOLVE
             jump_count += 1
-            continue
+            jump_ats.append(round(t, 2))
         item = {"id": _new_id(edl, "jn", taken), "type": "junction",
-                "stage": "junction", "at": round(t, 2), "style": style,
-                "duration_s": round(d, 3), "device": JUNCTION_CARDS[style],
+                "stage": "junction", "at": round(t, 2), "style": here,
+                "duration_s": round(d, 3), "device": JUNCTION_CARDS[here],
                 "bind": bind}
         if _past_a_baked_cut(tl, t, d, baked):
             # the footage past this cut is the next picture, not a handle
@@ -981,15 +1004,17 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
         edl, seam_targets, style, direction, d) if seam_targets \
         else ([], [], "")
     if not items and not ops and not keep_ops and not seam_ops:
-        if jump_count:
-            return f"Kept {jump_count} same-shot junction(s) as clean jump cuts."
         return (f"NO CHANGE: {style} is already on those cuts. If a preview "
                 "is rendering, wait for it. Do NOT tell the user you changed "
                 "anything.")
     # the cuts that flash (hit_flash, box_steps, and matte_cut, whose
     # substitute is a flash on the cut) are kept as written; past the
     # photosensitivity limit the result says how fast the film flashes
-    note = f"; {jump_count} same-shot junction(s) play as jump cuts" if jump_count else ""
+    note = inside_note + (
+        f"; {jump_count} join(s) inside one shot ({', '.join(f'{a:g}' for a in jump_ats[:10])}s) "
+        f"got a {SAME_SHOT_DISSOLVE} dip instead of a dissolve (a dissolve "
+        "between two moments of one take reads as a morph)"
+        if jump_count else "")
     if style in ("hit_flash", "box_steps", "matte_cut"):
         note = _flash_note(ctx, edl, items, replaced=removed)
     ops = keep_ops + ops + [w.upsert_fx(it) for it in items] + seam_ops

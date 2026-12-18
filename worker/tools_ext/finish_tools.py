@@ -589,6 +589,16 @@ def add_finish(ctx, kind, start=None, end=None, strength=None, scale=None,
         region = _obj(region, "region")
     except ValueError as x:
         return _rejected(str(x))
+    fitted = _fit_finish(kind, strength=strength, scale=scale,
+                         palette=palette, matte_weighted=matte_weighted,
+                         origin=origin, direction=direction,
+                         ramp_in_f=ramp_in_f, ramp_out_f=ramp_out_f)
+    notes = fitted.pop("_notes")
+    strength, scale, palette = (fitted["strength"], fitted["scale"],
+                                fitted["palette"])
+    matte_weighted, origin, direction = (fitted["matte_weighted"],
+                                         fitted["origin"], fitted["direction"])
+    ramp_in_f, ramp_out_f = fitted["ramp_in_f"], fitted["ramp_out_f"]
     item = {"id": id or _new_id(edl, f"fi_{kind}_"), "type": "finish",
             "stage": stage or "pre_captions", "start": s, "end": e,
             "kind": kind, "strength": strength, "scale": scale,
@@ -600,7 +610,60 @@ def add_finish(ctx, kind, start=None, end=None, strength=None, scale=None,
     if gone:
         return gone
     return _commit(ctx, [_upsert(item)], f"{kind} finish {item['id']} "
-                   f"{s:g}-{e:g}s")
+                   f"{s:g}-{e:g}s" + (f" ({'; '.join(notes)})" if notes else ""))
+
+
+def _clamp(v, lo, hi, name, notes, cast=float):
+    if v is None:
+        return None
+    try:
+        x = cast(v)
+    except (TypeError, ValueError):
+        notes.append(f"{name} {v!r} is not a number, left at its default")
+        return None
+    if x != x:                                   # NaN
+        notes.append(f"{name} is not a number, left at its default")
+        return None
+    y = min(max(x, lo), hi)
+    if y != x:
+        notes.append(f"{name} {v:g} is past the finish's range, set to {y:g} "
+                     f"(the {'strongest' if y == hi else 'weakest'} it goes)")
+    return y
+
+
+def _fit_finish(kind, *, strength, scale, palette, matte_weighted, origin,
+                direction, ramp_in_f, ramp_out_f):
+    """The finish's fields inside FinishFx's ranges, with a note for each
+    one moved. p5873 (gate R2): strength=1.5 ("more grain") was refused
+    whole; the strongest film finish is what the editor asked for."""
+    from fx_schemas.finish import FINISH_PALETTES
+    notes = []
+    out = {"strength": _clamp(strength, 0.0, 1.0, "strength", notes),
+           "scale": _clamp(scale, 0.1, 10.0, "scale", notes),
+           "ramp_in_f": _clamp(ramp_in_f, 0, 48, "ramp_in_f", notes, int),
+           "ramp_out_f": _clamp(ramp_out_f, 0, 48, "ramp_out_f", notes, int),
+           "palette": palette, "matte_weighted": matte_weighted,
+           "origin": _clamp(origin, 0.0, 1.0, "origin", notes),
+           "direction": direction}
+    allowed = FINISH_PALETTES.get(kind) or ()
+    if palette is not None and palette not in allowed:
+        out["palette"] = None
+        notes.append(f"a {kind} finish has " + (
+            f"the palettes {', '.join(allowed)}; {palette!r} left at its "
+            "default" if allowed else f"no palette; {palette!r} not used"))
+    if matte_weighted and kind not in ("thermal", "xray"):
+        out["matte_weighted"] = False
+        notes.append("matte_weighted belongs to thermal and xray; not used")
+    if kind != "pixel_stretch" and (out["origin"] is not None
+                                    or direction is not None):
+        out["origin"], out["direction"] = None, None
+        notes.append("origin and direction belong to pixel_stretch; not used")
+    if direction is not None and direction not in ("left", "right", "up",
+                                                   "down"):
+        out["direction"] = None
+        notes.append(f"direction {direction!r} left at its default")
+    out["_notes"] = notes
+    return out
 
 
 # ── make_variant_set ────────────────────────────────────────────────────

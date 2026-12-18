@@ -103,13 +103,21 @@ def _clock(ctx, edl, music_id=None, clock="auto"):
     except Exception as e:  # noqa: BLE001
         return None, None, (f"REJECTED: the track could not be analysed "
                             f"({str(e)[:140]}).")
+    label = item.get("id")
     if not rmap.get("beats"):
-        return None, None, ("REJECTED: no confident beat grid in the user's "
-                            "track (rubato or beatless); cut to the speech "
-                            "(clock='speech') or place the cuts by hand.")
+        # A slowed or rubato track keeps its hits when the tempo grid goes
+        # (p5737, gate R2): the cuts land on those.
+        grid = rhythm_types.onset_grid(rmap)
+        if not grid:
+            return None, None, ("REJECTED: the user's track has no beat and "
+                                "no hit to cut on (it is beatless); cut to "
+                                "the speech (clock='speech') or place the "
+                                "cuts by hand.")
+        rmap = dict(rmap, beats=grid)
+        label = f"{label}, on its hits (no steady beat grid)"
     prog = rhythm_types.to_program(rmap, _tl(edl), item,
                                    rmap.get("duration"))
-    return prog, item, item.get("id")
+    return prog, item, label
 
 
 # ── the shot pool ────────────────────────────────────────────────────────
@@ -636,6 +644,34 @@ def _payoff_time(ctx, edl, payoff):
     return float(hit[0]["t0"]), None
 
 
+def landings(rmap, after=None, n=6):
+    """Track seconds where a payoff can land when the track has no
+    structural drop: the openings the analysis found, then section lines,
+    then its strongest kicks and snares, strongest first (at most ``n``,
+    at least a second apart), sorted by time."""
+    cands = []
+    for o in rmap.get("openings") or []:
+        t = o.get("t") if isinstance(o, dict) else o
+        if t is not None:
+            cands.append((float(t), 3.0))
+    for s in (rmap.get("sections") or [])[1:]:
+        if isinstance(s, dict) and s.get("t0") is not None:
+            cands.append((float(s["t0"]), 2.0))
+    for o in rmap.get("onsets") or []:
+        if isinstance(o, dict) and o.get("t") is not None and \
+                o.get("cls") in ("kick", "snare", "transient"):
+            cands.append((float(o["t"]), float(o.get("strength") or 0.5)))
+    picked = []
+    for t, _w in sorted(cands, key=lambda c: -c[1]):
+        if after is not None and t < after:
+            continue
+        if all(abs(t - p) >= 1.0 for p in picked):
+            picked.append(t)
+        if len(picked) >= n:
+            break
+    return sorted(round(t, 3) for t in picked)
+
+
 def shape_music(ctx, payoff=None, music_id=None, hold_s=None,
                 intro_filter=None, stutter_at=None, stutter_slice="1/16",
                 stutter_beats=1, dry_run=False):
@@ -652,23 +688,44 @@ def shape_music(ctx, payoff=None, music_id=None, hold_s=None,
         rmap = _track_map(ctx, item)
     except Exception as e:  # noqa: BLE001
         return f"REJECTED: the track could not be analysed ({str(e)[:140]})."
+    # p5725 (gate R2): a track with no confident bar grid was refused, and
+    # the customer was told the music could not be tied to the story. The
+    # fit lands a DROP, which needs no bars: without a confident grid the bed
+    # simply ends at the programme's end instead of on a bar line, and a
+    # track with no structural drop lands its strongest rise (landings()).
+    lines_pre = []
     if not rmap.get("downbeats") or float(rmap.get(
             "downbeat_confidence", rmap.get("confidence", 0))) < \
             rhythm_types.DOWNBEAT_MIN_CONF * 0.5:
-        return ("REJECTED: no confident bar grid in this track, so a "
-                "bar-aligned edit would land off the bar; shape it by hand "
-                "(set_music_fit) or pick the drop moment by ear.")
+        rmap = dict(rmap, downbeats=[])
+        lines_pre.append("no confident bar grid in this track, so the bed "
+                         "ends at the programme's end, not on a bar line")
+    if not rmap.get("drops"):
+        land = landings(rmap)
+        if land:
+            rmap = dict(rmap, drops=land)
+            lines_pre.append("the track has no structural drop; its "
+                             f"strongest rises ({', '.join(f'{t:.2f}' for t in land[:4])}s"
+                             " of the track) serve as the landing")
     tl = _tl(edl)
     prog = float(tl.out_duration or 0.0)
     fps = _fps(ctx, edl)
     ops, lines = [], []
     fields = dict(item)
     pay = None
+    lines += lines_pre
     if payoff is not None:
         pay, err = _payoff_time(ctx, edl, payoff)
         if err:
             return err
         f, rep = arrangement.fit(item, rmap, pay, prog, fps=fps)
+        if f is None:
+            # the drops sit too early in the track to be reached from the
+            # bed's start: a later rise of the track can land there
+            later = landings(rmap, after=0.0)
+            if later:
+                f, rep = arrangement.fit(item, dict(rmap, drops=later), pay,
+                                         prog, fps=fps)
         if f is None:
             return f"REJECTED: {rep}."
         fields.update(f)
@@ -716,8 +773,12 @@ def shape_music(ctx, payoff=None, music_id=None, hold_s=None,
         lines.append(f"{stutter_slice} stutter {st:.2f}s for "
                      f"{stutter_beats} beat(s)")
     if not ops:
+        offer = arrangement.drop_on_program(fields, rmap)
         return ("NO CHANGE — name a payoff (program seconds or the words), "
-                "a hold_s, an intro_filter or a stutter_at.")
+                "a hold_s, an intro_filter or a stutter_at."
+                + (f" This track: {'; '.join(lines_pre)}." if lines_pre else "")
+                + (f" Its landings sound at {', '.join(f'{t:.2f}' for t in offer[:6])}s "
+                   "of the programme as placed now." if offer else ""))
     ops.append({"action": "upsert", "layer": "fx", "id": base + "_fit",
                 "value": {"id": base + "_fit", "type": "arrange",
                           "stage": "music_bus", "kind": "fit_intent",

@@ -354,3 +354,30 @@ def nearest(seq, t, max_dist=None):
     if max_dist is not None and abs(float(seq[best]) - float(t)) > max_dist:
         return None
     return best
+
+
+def onset_grid(rmap, min_gap=0.3):
+    """The track's hits a cut can land on, sorted (the map's own clock): its kicks and snares and
+    any onset at least ONSET_GRID_STRENGTH strong, with the beats when it has them, at least
+    ``min_gap`` apart (the stronger hit wins). A slowed or rubato song keeps a weak tempo grid but
+    strong hits (p5737, gate R2: LUZ ROJA (Slowed)); this is the grid it has. [] when the map holds
+    no hit at all."""
+    pts = []
+    for o in rmap.get("onsets") or []:
+        if not isinstance(o, dict) or o.get("t") is None:
+            continue
+        strength = float(o.get("strength") or 0.5)
+        if o.get("cls") in ("kick", "snare") or strength >= ONSET_GRID_STRENGTH:
+            pts.append((float(o["t"]), strength + (0.5 if o.get("cls") in ("kick", "snare") else 0.0)))
+    if not pts:
+        pts = [(float(o["t"]), float(o.get("strength") or 0.5))
+               for o in rmap.get("onsets") or [] if isinstance(o, dict) and o.get("t") is not None]
+    pts += [(float(b), 0.6) for b in rmap.get("beats") or []]
+    picked = []
+    for t, _s in sorted(pts, key=lambda p: -p[1]):
+        if all(abs(t - q) >= min_gap - 1e-9 for q in picked):
+            picked.append(t)
+    return sorted(round(t, 3) for t in picked)
+
+
+ONSET_GRID_STRENGTH = 0.6
