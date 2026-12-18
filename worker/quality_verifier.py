@@ -26,6 +26,7 @@ advisory ``flash_rate_exceeded`` finding and the program is flagged
 from __future__ import annotations
 
 import hashlib
+import os
 import json
 import math
 import re
@@ -1303,7 +1304,7 @@ def build_verification_record(project_id, version, manifest, edl, index,
             {"preview": {key: preview.get(key) for key in
                          ("edl_version", "scope", "storage_key", "asset_id")}},
             "render one complete preview and review it"))
-    if edl.get("captions") and not _captions_all_muted(edl, preview) and not (
+    if edl.get("captions") and not _captions_all_muted(edl, preview, index) and not (
             preview.get("caption_pages") or preview.get("caption_sheet_key")):
         findings.append(_finding(
             "caption_render_evidence_missing", "captions",
@@ -1385,9 +1386,15 @@ def _has_transition(edl):
     return False
 
 
-def _captions_all_muted(edl, preview):
+def _captions_all_muted(edl, preview, index=None):
     """Captions muted for the whole programme render no page, so a missing
-    caption page is no finding (#390): it could never clear."""
+    caption page is no finding (#390): it could never clear. With the index,
+    "muted" is what the render draws: the compiled caption track has no event
+    (p6714, 18 Dec replay: the film's own subtitle line covered all its
+    speech, so own_print muted every word; the finding stayed open on 26
+    renders and the turn stopped for no progress)."""
+    if index is not None and _no_caption_event(edl, index):
+        return True
     spans = []
     for span in edl.get("caption_mutes") or []:
         try:
@@ -1406,6 +1413,22 @@ def _captions_all_muted(edl, preview):
             return False
         reach = max(reach, end)
     return bool(spans) and reach >= total - 0.05
+
+
+def _no_caption_event(edl, index):
+    """True when the caption track the renderer compiles for this EDL draws
+    nothing (every word muted). False when it draws or cannot be compiled."""
+    try:
+        import captions as caplib
+        from timeline import Timeline
+        if not edl.get("captions"):
+            return False
+        tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [],
+                      edl.get("speed") or [])
+        events, _style = caplib.compiled_events(edl, index, tl, caplib.BASE_PLAY_RES)
+        return not events
+    except Exception:  # noqa: BLE001 - unknown: the finding stands
+        return False
 
 
 def _quoted_finding(row, requested):
