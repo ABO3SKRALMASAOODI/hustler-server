@@ -2307,6 +2307,61 @@ def story_partners(l1):
 
 
 STORY_MOMENTS = ("hook", "turn", "payoff", "figure")
+STORY_MOST = 4            # the hook, the turn, the number and the payoff: a sound each, never a density target
+# what each story moment sounds as when the Director gave it no sound of its own: a tight impact on the hook, a clean
+# whoosh through the turn's cut, a UI tick on the number's type, a soft sub-drop under the payoff (film-fixes-1122)
+MOMENT_SOUND = {"hook": "impact", "turn": "air", "figure": "tick", "payoff": "sub"}
+
+
+def _screen_changes(l1):
+    """The real changes on screen a sound may sit on: device landings the compositor verified, a new picture arriving
+    on a shot, and a card that lands over a quarter of the frame or more (a picture window, a type card)."""
+    events = [dict(e, kind="display" if e.get("kind") == "type" else "device") for e in l1.get("composed_events") or []
+              if e.get("items") and e.get("strength", 0.) >= DEVICE_MIN and e.get("kind") not in DEVICE_QUIET
+              and isinstance(e.get("f"), int)]
+    shots = sorted((i for i in l1.get("items") or [] if i.get("k") == "shot"), key=lambda i: i["f"][0])
+    for prev, nxt in zip(shots, shots[1:]):
+        if nxt["f"][0] > 0 and nxt.get("pic") != prev.get("pic"):
+            events.append(dict(f=int(nxt["f"][0]), kind="picture", id=nxt.get("id"), items=[nxt["id"]] if nxt.get("id") else [],
+                               what="a new picture arrives", strength=0.6))
+    for card in l1.get("items") or []:
+        if card.get("k") != "card" or card.get("behind") or str(card.get("pic", "")).startswith(("palette_", "alien")):
+            continue
+        try:
+            area = float(card.get("w") or 0) * float(card.get("h") or 0)
+        except (TypeError, ValueError):
+            continue
+        if area >= .25 and int(card["f"][0]) > 0:
+            events.append(dict(f=int(card["f"][0]), kind="card", id=card.get("id"), items=[card["id"]] if card.get("id") else [],
+                               what="a card lands", strength=0.6))
+    return events
+
+
+def _story_moment_cues(l1, cues, bindings):
+    """The story's own moments (l1 story_moments: the hook, the turn, the number, the payoff) each take a sound on the
+    real change on screen nearest them within a second, when no cue of the Director's already sounds there (17 Dec
+    rating: films 13 and 14 had one sound across 40 and 32 cuts, because only beats the Director gave a sound were
+    heard). A moment with no change on screen near it stays silent: a sound never plays over nothing."""
+    fps = float(l1["fps"])
+    reach = round(1.0 * fps)
+    cues, bindings = list(cues), list(bindings)
+    heard = [b["f"] for b in bindings if b] + [c["f"] for c in cues]
+    changes = _screen_changes(l1)
+    for m in sorted(l1.get("story_moments") or [], key=lambda m: int(m.get("f") or 0)):
+        role = "payoff" if m.get("role") == "close" else m.get("role")
+        if role not in MOMENT_SOUND or not isinstance(m.get("f"), int):
+            continue
+        if any(abs(f - m["f"]) < 2 * fps for f in heard):
+            continue
+        near = [e for e in changes if abs(e["f"] - m["f"]) <= reach and all(abs(e["f"] - f) >= 2 * fps for f in heard)
+                and (role != "figure" or e["kind"] in ("display", "card", "picture"))]
+        if not near:
+            continue
+        got = min(near, key=lambda e: (abs(e["f"] - m["f"]), e["f"]))
+        cues.append(dict(f=got["f"], role=role, sound=MOMENT_SOUND[role], why=f"the {role} on {got.get('what') or got['kind']}"))
+        bindings.append(dict(got, moment=role))
+        heard.append(got["f"])
+    return cues, bindings
 
 
 def _rebind_unmatched(l1, partners):
@@ -2319,14 +2374,7 @@ def _rebind_unmatched(l1, partners):
         return partners
     fps = float(l1["fps"])
     reach = round(1.0 * fps)
-    events = [dict(e, kind="display" if e.get("kind") == "type" else "device") for e in l1.get("composed_events") or []
-              if e.get("items") and e.get("strength", 0.) >= DEVICE_MIN and e.get("kind") not in DEVICE_QUIET
-              and isinstance(e.get("f"), int)]
-    shots = sorted((i for i in l1.get("items") or [] if i.get("k") == "shot"), key=lambda i: i["f"][0])
-    for prev, nxt in zip(shots, shots[1:]):
-        if nxt["f"][0] > 0 and nxt.get("pic") != prev.get("pic"):
-            events.append(dict(f=int(nxt["f"][0]), kind="picture", id=nxt.get("id"), items=[nxt["id"]] if nxt.get("id") else [],
-                               what="a new picture arrives", strength=0.6))
+    events = [e for e in _screen_changes(l1) if e["kind"] != "card"]
     taken = {p["f"] for p in partners if p}
     out = list(partners)
     for i, cue in enumerate(cues):
@@ -2355,6 +2403,7 @@ def composed_accents(l1):
     """Sound a landed visual gesture when none of the requested partners survived composition."""
     cues = list(l1.get("story_cues") or [])
     bindings = story_partners(l1)
+    cues, bindings = _story_moment_cues(l1, cues, bindings)
     if any(bindings):
         return cues, bindings
     # These events carry item IDs that the compositor verified are visible on the hit frame.
@@ -2378,7 +2427,7 @@ def story_accents(cues, events, voice, fps, bindings=None):
     placed, sounds = [], []
     for i, cue in enumerate(cues):
         sid = STORY_SOUNDS.get(cue.get("sound"))
-        if len(sounds) == 2 or sid not in library() or cue.get("role") not in ("hook", "figure", "turn", "payoff", "contrast", "picture"):
+        if len(sounds) == STORY_MOST or sid not in library() or cue.get("role") not in ("hook", "figure", "turn", "payoff", "contrast", "picture"):
             continue
         if bindings is None:
             partners = [e for e in events if abs(e["f"] - cue["f"]) <= max(2, round(.12 * fps))

@@ -294,11 +294,32 @@ def test_a_freeze_holds_and_the_take_keeps_its_sync(film):
     l1, work = film
     if "main" not in l1["assets"]:
         pytest.skip("no ffmpeg: no take")
+    # he pauses from 240 to 270: his picture may hold there (17 Dec: never while he speaks)
+    l1["said"] = [["words", 10, 236, 0], ["again", 272, 340, 0]]
     out, patch = lay(l1, work, {"dev": "freeze", "id": "fz", "at": 240, "frames": 18})
     fz = next(s for s in shots(out) if s["f"][0] == 240)
     after = next(s for s in shots(out) if s["f"][0] == 258)
     assert fz["src"][0] == fz["src"][1] == pytest.approx(8.0, abs=1e-3)
     assert after["src"][0] == pytest.approx(6.0 + 78 / FPS, abs=1e-3)
+
+
+def test_the_speaker_is_never_frozen_while_he_talks(film):
+    """Ghodsi 30 (17 Dec rating): the take froze under the payoff for 2.9 s while his voice ran on. On the take a
+    freeze holds only on a quiet run of frames; while he talks the ask lands as its fallback and his picture moves."""
+    l1, work = film
+    if "main" not in l1["assets"]:
+        pytest.skip("no ffmpeg: no take")
+    l1["said"] = [["the", 200, 230, 0], ["payoff", 230, 262, 0], ["line", 262, 300, 0]]
+    patch = palette.plan(l1, work, {"dev": "freeze", "id": "fz", "at": 240, "frames": 60})
+    out = palette.merge(l1, patch) if not patch.get("skip") else l1
+    frozen = [s for s in shots(out) if s["pic"] == "main" and s.get("src") and s["src"][0] == s["src"][1]]
+    assert not [s for s in frozen if s["f"][0] < 300 and 200 < s["f"][1]]
+    # a pause inside the ask: the hold stays inside it
+    l1["said"] = [["the", 200, 236, 0], ["line", 250, 300, 0]]
+    patch = palette.plan(l1, work, {"dev": "freeze", "id": "fz", "at": 236, "frames": 60})
+    out = palette.merge(l1, patch)
+    frozen = [s for s in shots(out) if s["pic"] == "main" and s["src"][0] == s["src"][1]]
+    assert frozen and all(236 <= s["f"][0] and s["f"][1] <= 250 for s in frozen)
 
 
 # ------------------------------------------------------------------ layouts

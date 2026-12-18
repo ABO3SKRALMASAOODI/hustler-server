@@ -142,15 +142,18 @@ def test_cues_need_both_a_story_decision_and_a_picture_landing(monkeypatch):
         ]
     ]
     placed, report = sound.story_accents(cues, events, voice, 30)
+    # every story moment that lands on a picture is heard, up to the hook, turn, number and payoff (17 Dec: the old
+    # cap of two left 32-40 cut films with one or two sounds)
     assert [(s["s"], s["event_f"]) for s in placed] == [
         (ids["sub"], 60),
         (ids["air"], 150),
+        (ids["impact"], 270),
     ]
     assert all(-25 < s["db"] < -14 for s in placed)  # -23 dBFS voice, -14 dB hit master
     assert all(
         abs((p["voice_db"] - p["peak_db"]) - 10.7) < 0.2 for p in report["placed"]
     )
-    assert report["sounds"] == 2
+    assert report["sounds"] == 3
 
 
 def test_wang_payoff_hands_the_spoken_word_to_its_live_cutout():

@@ -1004,6 +1004,25 @@ def freeze(l1, work, ask, sense_=None, pool=None):
         return {"skip": "no moving picture under the moment to freeze"}
     lo, hi = sh["f"]
     n = min(int(args.get("frames", 18)), hi - f)
+    if K.is_take(sh.get("pic")):
+        # The speaker never stops while his voice runs (Ghodsi 30, 17 Dec rating: the take froze under the payoff for
+        # 2.9 s while he kept talking). On his own picture the freeze holds only on frames where no word is said: the
+        # quiet run that starts within a few frames of the moment, else the ask lands as its fallback (a snap on the
+        # stressed word), which keeps him moving.
+        from .kit import said
+        spoken = [(int(a0), int(a1)) for _, a0, a1, _ in said(l1)]
+
+        def quiet(q):
+            return not any(a0 <= q < a1 for a0, a1 in spoken)
+        start = next((q for q in range(f, min(f + 9, hi)) if quiet(q)), None)
+        if start is None:
+            return {"skip": "the speaker is talking at the moment: his picture is never frozen under his voice"}
+        run = 0
+        while start + run < min(hi, start + n) and quiet(start + run):
+            run += 1
+        if run < 4:
+            return {"skip": "the speaker's pause is too short to freeze his picture without stopping him mid-word"}
+        f, n = start, run
     if n < 4:
         return {"skip": "the shot ends before a freeze could hold"}
     push = float(args.get("push", 0.04))
