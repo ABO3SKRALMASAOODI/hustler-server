@@ -1951,7 +1951,8 @@ def _premium_chunks_v2(out_words, max_w, chunk_chars, p):
     chunks = []
     for region in regions:
         chunks.extend(_chunk_region_v2(region, max_w, chunk_chars, p))
-    return _merge_orphans(chunks, max_w)
+    return _merge_orphans(chunks, max_w,
+                          room=0 if p.get("strict_cap") else 1)
 
 
 # A one-word page of a connector ('and', 'that', 'on') is no caption: it
@@ -1974,9 +1975,15 @@ def _orphan(chunk):
     return str(chunk[0].get("w") or "").rstrip("\"'”’) ")[-1:] not in "?!"
 
 
-def _joinable(a, b, max_w):
-    """May page ``a`` and the page ``b`` right after it become one?"""
-    if not a or not b or len(a) + len(b) > max_w:
+def _joinable(a, b, max_w, room=1):
+    """May page ``a`` and the page ``b`` right after it become one?
+
+    One word over the cap is allowed: a lone connector riding on a full
+    card reads as one line, where on its own it flashes. p6728 (2-word
+    first-cut captions): 'y', 'de' and 'Que' stood alone because every
+    neighbour already held two words."""
+    cap = max_w + room if max_w >= 2 else max_w   # a one-word design stays one
+    if not a or not b or len(a) + len(b) > cap:
         return False
     last, first = a[-1], b[0]
     if last.get("place") != first.get("place") or _cut_between(last, first):
@@ -1990,7 +1997,7 @@ def _joinable(a, b, max_w):
     return gap < ORPHAN_JOIN_GAP_S
 
 
-def _merge_orphans(chunks, max_w):
+def _merge_orphans(chunks, max_w, room=1):
     """Join every orphan connector page to a neighbour (see ORPHAN_WORDS):
     forward when it opens the next thought ('and | the next level'),
     backward when it trails the last ('it's | not'), whichever is allowed
@@ -2006,9 +2013,9 @@ def _merge_orphans(chunks, max_w):
         # never across a sentence end: a word that ends its sentence ('on.')
         # trails the last page only, one that opens a sentence leads the next
         fwd = nxt is not None and not _ends_sentence(out[i][0]) and \
-            _joinable(out[i], nxt, max_w)
+            _joinable(out[i], nxt, max_w, room)
         back = prv is not None and not _ends_sentence(prv[-1]) and \
-            _joinable(prv, out[i], max_w)
+            _joinable(prv, out[i], max_w, room)
         if fwd and back:
             gf = float(nxt[0]["t0"]) - float(out[i][0]["t1"])
             gb = float(out[i][0]["t0"]) - float(prv[-1]["t1"])
