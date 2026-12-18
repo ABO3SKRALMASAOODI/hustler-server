@@ -57,6 +57,7 @@ import plate
 import screening
 import sheets
 import stitch
+import steady_source
 import storage
 import timeline as timeline_mod
 import travel
@@ -91,6 +92,9 @@ HOLD_TONE_FADE_S = 0.05
 HOLD_DIM_EASE_S = 0.3
 _RENDER_DETAIL = ContextVar("render_detail", default=None)
 _RENDER_JOB_TYPE = ContextVar("render_job_type", default=None)
+# True while a render reads the two-pass steadied copy of its source (#2469):
+# the stabilize stylize is then already in the picture.
+_STEADY_SOURCE = ContextVar("steady_source", default=False)
 CANVAS_MAX_DIRECT_INPUTS = 8
 
 
@@ -364,13 +368,21 @@ def vignette_filter(intensity, aspect=None, en=""):
         i_ = max(0.0, min(1.0, float(intensity)))
     except (TypeError, ValueError):
         i_ = 0.5
-    asp = ""
-    if aspect:
-        try:
-            asp = f":aspect={max(0.2, min(5.0, float(aspect))):.4f}"
-        except (TypeError, ValueError):
-            asp = ""
-    return f"vignette=a={0.30 + 0.55 * i_:.3f}{asp}{en}"
+    try:
+        r = float(aspect) if aspect else 1.0
+    except (TypeError, ValueError):
+        r = 1.0
+    # #1880 (p6634, p6636: a hard black oval, black corners on every 16:9
+    # frame): ffmpeg's ``aspect`` scales only the VERTICAL distance and
+    # zeroes every pixel past the half-diagonal, so W/H > 1 on a landscape
+    # frame turned the corners pure black (flat grey 1920x1080 at 0.35:
+    # mean 0.72, corners 0.00). A portrait frame takes its W/H (< 1: the
+    # falloff follows the frame); landscape and square take the circle, with
+    # the angle capped so full strength keeps the corners at 0.33 or more.
+    if r < 0.999:
+        return (f"vignette=a={0.30 + 0.55 * i_:.3f}"
+                f":aspect={max(0.2, r):.4f}{en}")
+    return f"vignette=a={0.30 + 0.33 * i_:.3f}{en}"
 
 
 def takes_tone(item):
@@ -6517,6 +6529,10 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             parts.append(f"[{vlabel}]{zp}[{out_lab}]")
             _pm_chain(zp, f"sk{si}")
         elif kind == "stabilize":
+            if styl.get("method") == "vidstab" and _STEADY_SOURCE.get():
+                # #2469: the two-pass stabilizer already steadied the source
+                # this render reads (steady_source.materialize).
+                continue
             # deshake performs temporal block matching and has no timeline
             # `enable`; schema/tool validation therefore make it whole-video
             # only instead of silently pretending a window works. `mirror`
@@ -12375,6 +12391,25 @@ def _run_render_job(worker_db, job):
             raise dbx.JobLeaseLost(
                 "job was cancelled or handed to another worker")
         _mark("download_s")
+        _STEADY_SOURCE.set(False)
+        _steady = steady_source.edl_pass(edl_row["json"]) if src_local \
+            else None
+        if _steady and steady_source.available():
+            # #2469: render from the two-pass steadied copy of the source
+            # (made once per source and smoothing, stored by content key).
+            try:
+                src_local = steady_source.materialize(
+                    src_local, (src_asset or {}).get("storage_key"),
+                    _steady["smoothing_s"], workdir,
+                    final=(variant != "preview"), storage=storage,
+                    log=lambda m: print(f"[render {job_id}] {m}",
+                                        flush=True))
+                _STEADY_SOURCE.set(True)
+            except Exception as se:  # noqa: BLE001 - deshake this render
+                print(f"[render {job_id}] two-pass stabilizer failed "
+                      f"({str(se)[:200]}); this render steadies with the "
+                      "in-graph deshake pass", flush=True)
+            _mark("steady_s")
 
         out_local = os.path.join(workdir, f"{asset_variant}_v{version}.mp4")
 
@@ -13263,6 +13298,7 @@ def _run_render_job(worker_db, job):
         artifact_uploads.close()
         timings.update(detail)
         _RENDER_DETAIL.reset(detail_token)
+        _STEADY_SOURCE.set(False)
         motion_layer.stop_collecting(motion_token)
         fxgraph.stop_collecting(fx_token)
         matte_track.RENDER_LAUNCH.reset(launch_token)

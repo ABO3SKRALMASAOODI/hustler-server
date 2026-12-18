@@ -129,6 +129,18 @@ def measure(ctx, worker_db, label):
                 os.remove(file)
 
 
+def _post_held(ctx):
+    """Post the comparison cut's progress lines, now that it is the film
+    the customer gets (#2887)."""
+    held = getattr(ctx, 'first_cut_held_says', None) or []
+    ctx.first_cut_held_says = None
+    if not held:
+        return
+    import first_cut
+    for step, label in held:
+        first_cut._say(ctx, step, label)
+
+
 def choose(ctx, worker_db, started, start_edl, steps, applied, picked, render, build):
     """Compare a missing-footage Director film with today's chain before delivery.
 
@@ -175,6 +187,7 @@ def choose(ctx, worker_db, started, start_edl, steps, applied, picked, render, b
                                  (ctx.latest_edl() or {}).get('version')):
                 raise RuntimeError('comparison was not eligible for publication')
             rec['decision'] = 'before_style'
+            _post_held(ctx)
             ctx.director_version = None
             # No delayed footage upgrade may overwrite the winning floor.
             for name in ('director_upgrade', 'director_state'):
@@ -189,6 +202,9 @@ def choose(ctx, worker_db, started, start_edl, steps, applied, picked, render, b
         rec['unavailable'] = f'{type(exc).__name__}: {str(exc)[:120]}'
     finally:
         ctx.first_film_comparison = False
+        # the comparison's lines that were not posted describe a cut the
+        # customer does not get: they are dropped (#2887)
+        ctx.first_cut_held_says = None
         phases = dict(getattr(ctx, 'first_cut_phases', None) or {})
         phases['never_below'] = rec
         ctx.first_cut_phases = phases

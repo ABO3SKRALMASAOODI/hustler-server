@@ -1194,7 +1194,41 @@ def _layout_width_ink(params, row, k, dx, y, frame):
     return (0.5 + dx - (0.5 - x0) * k, y0, 0.5 + dx + (x1 - 0.5) * k, y0 + h)
 
 
+# #2474 (p6596, 6 Dec 2026): NOMINAL_INK is measured on 1080x1920. Off portrait the templates draw
+# at (about) the same pixel size, so as a share of a 1080-tall frame they are much taller: probes of
+# every template's own example on 1920x1080 against its estimate (motion_engine.probe, 6 Dec):
+# bar_compare 0.875 tall vs 0.416 estimated, stat_card 0.888 vs 0.314, hook_title 0.395 vs 0.125.
+# The keep-out then cleared the face by a box half the height of what rendered. Height factors
+# measured there (never below 1: an estimate only grows); templates already sized from the frame
+# (headline, cover_headline, typewriter, list_build, quote_card, chapter_title, glow_title, the
+# counter's own pixel model) are not in the table.
+LANDSCAPE_H = {
+    "bar_compare": 2.1, "chat_bubbles": 1.44, "checklist": 2.26, "comment_cta": 1.74,
+    "emoji_pop": 1.92, "follow_cta": 2.63, "glass_card": 3.13, "hook_title": 3.16,
+    "image_card": 2.33, "line_chart": 1.91, "lower_third": 1.72, "marker_text": 2.29,
+    "notification": 1.39, "photo_stack": 1.91, "phrase_build": 1.93, "post_card": 2.16,
+    "progress_ring": 2.05, "save_cta": 2.66, "search_bar": 1.7, "stat_card": 2.83,
+    "text_scramble": 1.58, "timeline_steps": 2.48, "versus_split": 2.25, "word_slam": 1.9,
+}
+LANDSCAPE_BAND = (0.02, 0.98)
+
+
 def nominal_ink(template, spec, params, frame=None):
+    """The estimated ink box of a library template at these params, or None.
+    Off portrait, a template in LANDSCAPE_H grows about its centre by its measured factor."""
+    box = _nominal_ink(template, spec, params, frame)
+    if not box or not frame or portrait(*frame) or template not in LANDSCAPE_H:
+        return box
+    if template == "word_slam" and (params or {}).get("tier") in ("hook", "payoff"):
+        return box
+    x0, y0, x1, y1 = box
+    c, h = (y0 + y1) / 2.0, (y1 - y0) * LANDSCAPE_H[template]
+    h = min(h, LANDSCAPE_BAND[1] - LANDSCAPE_BAND[0])
+    top = min(LANDSCAPE_BAND[1] - h, max(LANDSCAPE_BAND[0], c - h / 2.0))
+    return (x0, top, x1, top + h)
+
+
+def _nominal_ink(template, spec, params, frame=None):
     """The estimated ink box of a library template at these params, or None.
     ``frame`` = (W, H) lets the box follow a template's own clamp into the
     9:16 safe band (the counter and the lower third keep y 0.08-0.80)."""
@@ -1234,6 +1268,8 @@ def nominal_ink(template, spec, params, frame=None):
         return (0.5 + dx - (0.5 - x0) * kw, y + top * kw, 0.5 + dx + (x1 - 0.5) * kw,
                 y + bottom * kw)
     if template in ("lower_third", "counter"):
+        if template == "counter" and frame and not portrait(*frame):
+            return _counter_ink_frame(params or {}, y, k, frame)
         box = (_lower_third_ink if template == "lower_third" else _counter_ink)(params or {}, y, k)
         if frame and portrait(*frame) and box[3] - box[1] <= CLAMP_BAND[1] - CLAMP_BAND[0]:
             dy = max(0.0, CLAMP_BAND[0] - box[1]) - max(0.0, box[3] - CLAMP_BAND[1])
@@ -1519,6 +1555,46 @@ def _counter_ink(params, y, k):
     if params.get("align") == "left":
         return (0.056, y - half, 0.056 + w, y + half)
     return (0.5 - w / 2.0, y - half, 0.5 + w / 2.0, y + half)
+
+
+# #2474 (p6596, 5 Dec 2026): counter.html sizes its figure in PIXELS, min(400 px, 0.42 of the safe
+# height, the safe width) times size, and clamps the block into the safe band. _counter_ink's
+# fractions are measured on a 1080x1920 frame; on a 1920x1080 film the same figure is ~1.8x taller
+# as a share of the frame, and the clamp pushes a block asked for at y 0.14 down from the top
+# edge. The estimate said "above the head, y 0.02-0.26" while the probe of the same item draws
+# y 0.10-0.57, over the speaker's face for 4 s, twice in one film. Off portrait, the estimate is
+# made in pixels the way the template makes it.
+PORTRAIT_REF = (1080.0, 1920.0)
+COUNTER_SAFE = (0.09, 0.95)          # the band counter.html keeps the block in, off portrait
+COUNTER_MAX_FS = 400.0
+
+
+def _counter_ink_frame(params, y, k, frame):
+    W, H = float(frame[0]), float(frame[1])
+    rw, rh = PORTRAIT_REF
+    n = len(str(params.get("value") or "").strip())
+    label = str(params.get("label") or "").replace("*", "").strip()
+    hn = 0.162 if n <= 3 else 0.15 if n <= 5 else 0.115 if n <= 7 else 0.08
+    wn = min(COUNTER_W, 0.12 + 0.19 * n) * k
+    hl = ((0.09 if n <= 5 else 0.05) + (0.035 if len(label) > 30 else 0.0)) if label else 0.0
+    wl = min(0.75, 0.02 + 0.035 * len(label)) if label else 0.0
+    num_h, num_w = hn * k * rh, min(COUNTER_W, wn) * rw
+    lab_h, lab_w = hl * k * rh, min(wl * rw, 940.0)
+    if 0.12 + 0.19 * n >= COUNTER_W * 0.98:
+        # a width-bound figure grows with the wider safe width, up to the 400 px cap (size
+        # scales the fitted figure, so the growth holds at every size)
+        fs = hn * rh / 0.75
+        g = max(1.0, min(W / rw, COUNTER_MAX_FS / max(fs, 1.0)))
+        num_h, num_w = num_h * g, num_w * g
+    h, w = num_h + lab_h, max(num_w, lab_w)
+    band = (COUNTER_SAFE[1] - COUNTER_SAFE[0]) * H
+    if h > band:
+        w, h = w * band / h, band
+    hf, wf = h / H, min(COUNTER_W, w / W)
+    top = min(COUNTER_SAFE[1] - hf, max(COUNTER_SAFE[0], y - hf / 2.0))
+    if params.get("align") == "left":
+        return (0.056, top, 0.056 + wf, top + hf)
+    return (0.5 - wf / 2.0, top, 0.5 + wf / 2.0, top + hf)
 
 
 def _headline_ink(params, y):

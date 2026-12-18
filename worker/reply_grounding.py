@@ -57,8 +57,23 @@ def _get(edl, key, sub):
     return v.get(sub) if isinstance(v, dict) else None
 
 
+def _bare(v):
+    """The value with absent, null and empty treated as one: a first cut saved with no `effects`
+    and the next version's `effects.zooms: []` hold the same zero zooms (#2455, p6587: a grade-only
+    edit was reported as "changed the zooms" to the customer)."""
+    if isinstance(v, dict):
+        out = {k: _bare(x) for k, x in v.items()}
+        out = {k: x for k, x in out.items() if x is not None}
+        return out or None
+    if isinstance(v, (list, tuple)):
+        out = [_bare(x) for x in v]
+        return out or None
+    return v
+
+
 def _same(a, b):
-    return json.dumps(a, sort_keys=True, default=str) == json.dumps(b, sort_keys=True, default=str)
+    return json.dumps(_bare(a), sort_keys=True, default=str) == \
+        json.dumps(_bare(b), sort_keys=True, default=str)
 
 
 def layer_changed(before, after, layer):

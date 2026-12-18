@@ -125,6 +125,44 @@ def read_span(track, start, end, shots=(), floor=None):
             "why": "; ".join(why)}
 
 
+STILL_PICTURE = 0.01       # changed share of the frame: a still screen, a held slide
+STILL_SPLIT_S = 4.0        # a live gap at least this long is read part by part
+STILL_KEEP_S = 0.4         # of each still part kept on either side, so a cut never clips a change
+
+
+def still_parts(track, start, end, min_s, floor=None):
+    """[(a, b)] source spans inside [start, end] where nothing happens: the
+    picture holds still (under STILL_PICTURE of the frame changes) and no
+    sound rises over the room's floor, for at least ``min_s``, trimmed by
+    STILL_KEEP_S each side. #2357 (p6543): a 708 s screen recording with 8
+    words was one 'gap' read as a single block, so it was either all cut or
+    all kept; its waits are the stretches where the screen does not change."""
+    if end - start < min_s or not covers(track, start, end):
+        return []
+    fps, t0, motion, level = _arrays(track)
+    a, b = _window(track, start, end)
+    if b <= a:
+        return []
+    thr = None
+    if level is not None:
+        floor = floor_db(track) if floor is None else floor
+        thr = min(floor + SOUND_OVER_FLOOR_DB, LOUD_DBFS) \
+            if floor is not None else LOUD_DBFS
+    out, run = [], None
+    for i in range(a, b + 1):
+        quiet = i < b and motion[i] < STILL_PICTURE and (
+            thr is None or level is None or i >= level.size or level[i] < thr)
+        if quiet and run is None:
+            run = i
+        elif not quiet and run is not None:
+            ra = t0 + run / fps + STILL_KEEP_S
+            rb = t0 + i / fps - STILL_KEEP_S
+            if rb - ra >= min_s:
+                out.append((round(max(start, ra), 2), round(min(end, rb), 2)))
+            run = None
+    return out
+
+
 def annotate(gaps, track, shots=()):
     """Add the measured reading to each gap dict in place (keys "live",
     "why", "picture", "sound", "level_db"); a gap the track does not cover
@@ -136,6 +174,9 @@ def annotate(gaps, track, shots=()):
         if r is None:
             continue
         g.update(r)
+        if float(g["end"]) - float(g["start"]) >= STILL_SPLIT_S:
+            g["still_parts"] = still_parts(track, float(g["start"]),
+                                           float(g["end"]), 1.0, floor)
         n += 1
     return n
 

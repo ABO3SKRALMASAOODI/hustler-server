@@ -545,6 +545,7 @@ def _parse_act(raw):
     return "", False
 
 
+
 def _concierge_reply(stage, history, attachments, index_error=None,
                      can_act=False, tray_count=0):
     """LLM-authored reply for chat while no indexed main video exists yet.
@@ -973,27 +974,33 @@ def _concierge_claude(msgs, want_act):
         turns.pop(0)
     if not turns:
         turns = [{"role": "user", "content": "(no message)"}]
-    r = requests.post(
-        CONCIERGE_CLAUDE_URL,
-        headers={"x-api-key": provider_creds.key("ANTHROPIC_API_KEY"),
-                 "anthropic-version": "2023-06-01",
-                 "content-type": "application/json"},
-        json=_concierge_claude_body(system, turns),
-        timeout=(3.05, CONCIERGE_TIMEOUT_S))
-    if r.status_code == 400 and ("thinking" in r.text or "effort" in r.text):
-        # A model that refuses the thinking-off / effort fields still answers
-        # with its defaults and the full token room.
+    # p6660 (#2687): an answer the token ceiling cut is asked once more with
+    # twice the room; a model that refuses the thinking-off / effort fields
+    # still answers with its defaults and the full token room.
+    limit = max(CONCIERGE_MAX_TOKENS, 1500)
+    plain = False
+    body = {}
+    for _attempt in range(3):
+        payload = _concierge_claude_body(system, turns, plain=plain)
+        payload["max_tokens"] = limit
         r = requests.post(
             CONCIERGE_CLAUDE_URL,
             headers={"x-api-key": provider_creds.key("ANTHROPIC_API_KEY"),
                      "anthropic-version": "2023-06-01",
                      "content-type": "application/json"},
-            json=_concierge_claude_body(system, turns, plain=True),
+            json=payload,
             timeout=(3.05, CONCIERGE_TIMEOUT_S))
-    if not r.ok:
-        raise RuntimeError(f"claude concierge HTTP {r.status_code}: "
-                           f"{r.text[:200]}")
-    body = r.json()
+        if (r.status_code == 400 and not plain
+                and ("thinking" in r.text or "effort" in r.text)):
+            plain = True
+            continue
+        if not r.ok:
+            raise RuntimeError(f"claude concierge HTTP {r.status_code}: "
+                               f"{r.text[:200]}")
+        body = r.json()
+        if body.get("stop_reason") != "max_tokens":
+            break
+        limit *= 2
     raw = "".join(block.get("text", "") for block in body.get("content") or []
                   if block.get("type") == "text").strip()
     usage = body.get("usage") or {}
@@ -6105,7 +6112,7 @@ def _text_backing_ids(edl, removed_id):
 
 
 def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
-                  speech_spans=None):
+                  speech_spans=None, src_wh=None):
     """Apply one UI operation to an EDL dict. Returns (new_edl, desc) or
     raises ValueError with a user-facing message. Mirrors the agent tools'
     snapping semantics (worker/agent_tools.py).
@@ -6117,9 +6124,17 @@ def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
     if op == "set_frame":
         ratio = str(args.get("ratio") or "source")
         mode = str(args.get("mode") or "crop")
+        old_frame = edl.get("frame")
+        # p6728 (#2886): zooms made for the old frame's aspect follow it, so
+        # a wider frame never crops the heads the old frame showed
+        refit = (wschemas.reframe_zooms(edl, old_frame,
+                                        {"ratio": ratio, "mode": mode},
+                                        *src_wh) if src_wh else 0)
+        refit_note = (f"; {refit} zoom(s) refitted to the new frame"
+                      if refit else "")
         if ratio == "source":
             edl["frame"] = None
-            return edl, "output frame back to source"
+            return edl, "output frame back to source" + refit_note
         frame = {"ratio": ratio, "mode": mode}
         # Subject-aware crop focus (round 36) — same field the agent's
         # auto_reframe writes. Round 54 gave the STUDIO a way to send one too:
@@ -6134,7 +6149,7 @@ def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
         if mode == "crop" and ("focus_x" in frame or "focus_y" in frame):
             aim = (f", aimed at {round(frame.get('focus_x', 0.5) * 100)}%"
                    f"/{round(frame.get('focus_y', 0.5) * 100)}%")
-        return edl, f"output frame {ratio} ({mode}{aim})"
+        return edl, f"output frame {ratio} ({mode}{aim}){refit_note}"
 
     if op == "split_keep":
         # Split the take under the playhead into two clips — the CapCut
@@ -7397,7 +7412,9 @@ def user_edl_write(user_id, project_id):
             new_edl, desc = _apply_edl_op(edl_row["json"], op, args,
                                           assets_by_id,
                                           src_dur=source_duration,
-                                          speech_spans=speech_spans)
+                                          speech_spans=speech_spans,
+                                          src_wh=((original or {}).get("width"),
+                                                  (original or {}).get("height")))
             if op != "split_keep":
                 new_edl, desc = _reanchor_after_op(edl_row["json"], new_edl, desc)
             normalized = wschemas.validate_edl(

@@ -1315,6 +1315,18 @@ def _keep_out_estimated(ctx, edl, item):
                                    require_clear=face_bad, **kw)
         if face_bad and not cands:
             cands = keepout.candidates(template, spec, params0, box, variants, zones, W, H, **kw)
+        if face_bad and track:
+            # #2474: the solver predicts a moved box by scaling the first one; the template's own
+            # clamp into its safe band can still land that spot on the chin. Each candidate is
+            # estimated again at its own params, and the ones clear of the face go first.
+            def _clear(c):
+                try:
+                    nb = _bridged(keepout.nominal_ink(template, spec, dict(params0, **c[1]),
+                                                      frame=(W, H)), item)
+                except Exception:  # noqa: BLE001 - its own prediction stands
+                    nb = c[2]
+                return 0 if nb and not keepout.assess(nb, track)["hit"] else 1
+            cands = sorted(cands[:24], key=_clear)
         moved = False
         for _cost, patch, pred in cands[:3]:
             try:

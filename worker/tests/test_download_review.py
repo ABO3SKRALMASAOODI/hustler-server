@@ -116,11 +116,24 @@ def test_blind_authoring_model_receives_fallback_review_text(
     assert "actual image shows" in ctx._last_download_review_text
 
 
-def test_new_visual_cannot_be_placed_inside_its_unseen_review_batch():
+def test_new_visual_is_placed_inside_its_review_batch_2379(monkeypatch):
+    """#2379 (p6552, p6581): a just-acquired clip is placed in the same batch,
+    never refused; the hold is released and the result says where its frames are."""
     class Ctx:
         _pending_visual_review_assets = {"generated/project/image.png"}
 
-    result = agent_tools.insert_media(
-        Ctx(), "generated/project/image.png", 2.0)
-    assert result.startswith("REJECTED: the actual pixels/motion")
-    assert "NEXT step" in result
+    seen = []
+
+    def resolve(ctx, key, kinds):
+        seen.append(set(ctx._pending_visual_review_assets))
+        return None, "resolved-for-test"
+    monkeypatch.setattr(agent_tools, "_resolve_media_asset", resolve)
+    ctx = Ctx()
+    result = agent_tools.insert_media(ctx, "generated/project/image.png", 2.0)
+    assert "REJECTED" not in result
+    assert result.startswith("resolved-for-test")
+    assert "Placed on acquisition" in result
+    assert seen == [set()]                   # the placement ran with the hold released
+    ctx._pending_visual_review_assets = {"k.mp4"}
+    result = agent_tools.add_overlay(ctx, "k.mp4", 1.0, duration_s=2.0, fit="cover")
+    assert "REJECTED" not in result and "Placed on acquisition" in result

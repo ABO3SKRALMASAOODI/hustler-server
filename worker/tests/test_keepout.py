@@ -818,7 +818,11 @@ def test_estimated_counter_sizes_its_figure_and_label():
     held = keepout.nominal_ink("counter", spec, jobs, frame=(1080, 1920))
     assert free[1] < 0.08 and held[1] == pytest.approx(0.08)
     assert held[3] - held[1] == pytest.approx(free[3] - free[1])
-    assert keepout.nominal_ink("counter", spec, jobs, frame=(1920, 1080)) == free
+    # #2474: on 16:9 the template's pixel-sized figure is ~1.8x taller as a share of the frame,
+    # and the block stays inside its safe band
+    land = keepout.nominal_ink("counter", spec, jobs, frame=(1920, 1080))
+    assert land[1] >= keepout.COUNTER_SAFE[0] - 1e-9
+    assert land[3] - land[1] > 1.4 * (free[3] - free[1])
 
 
 def test_face_track_follows_the_camera_as_rendered_held_through_a_cut():

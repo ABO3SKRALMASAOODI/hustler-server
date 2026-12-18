@@ -61,14 +61,36 @@ def _phrase_w(phrase, params):
     return max(total, 1.0)
 
 
-def _cap(n, ls):
-    return min((210 if n == 1 else 170 if n == 2 else 140) * ls, 150 * ls) * ls
+def _cap(n, ls, u=1.0):
+    return min((210 if n == 1 else 170 if n == 2 else 140) * ls, 150 * ls) * ls * u
 
 
-def _auto(lines, params, max_w, ls):
+def _base_room(params, W, H):
+    """The height the base layout may fill: the frame's safe band around y
+    (#2927: the template now holds the block to it)."""
+    portrait = H > W
+    lo, hi = H * (0.08 if portrait else 0.06), H * (0.86 if portrait else 0.92)
+    try:
+        c = H * float(params.get("y", 0.42))
+        bt, bb = float(params.get("band_top") or 0), float(params.get("band_bottom") or 0)
+    except (TypeError, ValueError):
+        c, bt, bb = H * 0.42, 0.0, 0.0
+    centred = 2.0 * min(c - lo, hi - c)
+    if bb > bt and bb > 0:
+        return max(H * (bb - bt), centred)
+    return max(H * 0.2, centred)
+
+
+def _auto(lines, params, max_w, ls, u=1.0, room=None):
     def fit(cand):
-        return max(40.0, min(_cap(len(cand), ls),
-                             max_w * 100.0 / max(_phrase_w(c, params) for c in cand)))
+        f = max(40.0 * u, min(_cap(len(cand), ls, u),
+                              max_w * 100.0 / max(_phrase_w(c, params) for c in cand)))
+        if room:
+            n = len(cand)
+            h = n * LINE_H * f + GAP_PX * u * (n - 1)
+            if h > room:
+                f *= room / h
+        return f
     if len(lines) != 1:
         return lines, fit(lines)
     ws = lines[0].split()
@@ -134,8 +156,9 @@ def estimate(params, W, H):
         return None
     ls = min(base or size, 1.6)
     gain = size / base if base else 1.0
-    max_w = W - 140.0
-    ls0, f0 = _auto(lines, params, max_w, ls)
+    u = min(W, H) / 1080.0
+    max_w = W - 140.0 * u
+    ls0, f0 = _auto(lines, params, max_w, ls, u, _base_room(params, W, H))
     out = {"type_px": round(f0, 1), "lines": len(ls0), "base_px": round(f0, 1),
            "base_lines": len(ls0)}
     if not base or abs(gain - 1.0) < 0.005:
@@ -144,7 +167,7 @@ def estimate(params, W, H):
     if gain < 1.0:
         out["type_px"] = round(target, 1)
         return out
-    h0 = len(ls0) * LINE_H * f0 + GAP_PX * (len(ls0) - 1)
+    h0 = len(ls0) * LINE_H * f0 + GAP_PX * u * (len(ls0) - 1)
     portrait = H > W
     lo, hi = H * (0.08 if portrait else 0.06), H * (0.86 if portrait else 0.92)
     c0 = H * y
@@ -161,7 +184,7 @@ def estimate(params, W, H):
                    else 2.0 * min(c0 - lo, hi - c0))
 
     def fit_h(n):
-        return (room - GAP_PX * (n - 1)) / (n * LINE_H)
+        return (room - GAP_PX * u * (n - 1)) / (n * LINE_H)
 
     def f_of(cand):
         return min(target, max_w * 100.0 / max(_phrase_w(c, params) for c in cand),

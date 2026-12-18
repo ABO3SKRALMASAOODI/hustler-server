@@ -234,6 +234,32 @@ def _shot_boundaries_line(index):
             f"transitions may land): {', '.join(starts)}.")
 
 
+def _noise_line(words):
+    """#2825 #2832 (p6699, p6700): the recogniser's measured noise
+    (transcript_noise), said where the editor plans. Handed a noise
+    transcript as speech, the editor stopped and offered options instead of
+    building the brief from the pictures."""
+    import transcript_noise
+    try:
+        spans = transcript_noise.noise_spans(words)
+    except Exception:  # noqa: BLE001 - the transcript is shown as it is
+        return ""
+    if not spans:
+        return ""
+    where = ", ".join(f"{a:.1f}-{b:.1f}s ({why})" for a, b, why in spans[:6])
+    if transcript_noise.unusable(words):
+        return ("TRANSCRIPT IS NOISE (measured on the recogniser's output: "
+                + where + "): this upload has no usable speech. Plan from "
+                "the pictures (the filmstrips, look_at, the shot boundaries) "
+                "and the customer's brief, and build every part of the brief "
+                "they asked for — cutaways, callouts and titles written in "
+                "their language, music, SFX. Captions leave the noise out. "
+                "Build first; say in the reply what the pictures decided.")
+    return ("TRANSCRIPT NOISE (measured, not speech): " + where + ". Captions "
+            "leave these spans out; read the speech around them and build "
+            "the brief as asked.")
+
+
 def _index_summary(index):
     """The main footage's text senses: the transcript (complete when it
     fits), speakers, fillers, shot boundaries, silences, language. The
@@ -275,6 +301,9 @@ def _index_summary(index):
     else:
         lines.append("TRANSCRIPT: none (no speech detected or no audio "
                      "track).")
+    nl = _noise_line(words)
+    if nl:
+        lines.append(nl)
 
     sl = _speaker_line(index)
     if sl:
@@ -2370,6 +2399,14 @@ def run_agent_job(worker_db, job):
                 _claude_trial_settle(ctx, result)
             return result
         attachment_note = _attachment_context(worker_db, ctx, user_message)
+        try:
+            # #2330: audio the user uploaded with the project (not attached
+            # to this message) is theirs to use; say so where they ask.
+            own_audio = agent_tools.project_audio_line(ctx)
+        except Exception:  # noqa: BLE001 - the turn runs as before
+            own_audio = ""
+        if own_audio:
+            attachment_note = (attachment_note or "") + "\n\n[" + own_audio + "]"
         import request_contract as semantic_request
         prior_chat = worker_db.run(dbx.recent_chat, ctx.session_id, 24, user_message["id"])
         ctx.request_contract_history = semantic_request.history(prior_chat, user_message["id"])
@@ -2395,6 +2432,7 @@ def run_agent_job(worker_db, job):
                 "off mid-work on our side. Everything you already changed "
                 "is saved in the project state — do NOT redo it; finish "
                 "what remains of the request and reply.]")
+        attachment_note += _continuation_note(ctx, continuation_state)
         if ctx.claude_trial is not None and not continuation_state \
                 and not (job.get("payload") or {}).get("death_resume"):
             attachment_note += _trial_head_start(ctx, worker_db, session_id,
@@ -2807,6 +2845,82 @@ def _tighten_checkpoint(ctx):
             "trial_prep_note": str(prep.get("note") or "")[:4000]}
 
 
+def _continuation_note(ctx, continuation_state):
+    """The next slice of a request learns what THIS request already changed,
+    measured from the EDL diff ("" on a first slice or when nothing changed).
+    p6665 (#2745 family): the zooms were rebuilt in one slice (v16 -> v17);
+    the next slice rendered, saw them, and replied "I didn't change anything
+    further, because this part of your request is already done"."""
+    if not continuation_state:
+        return ""
+    try:
+        import reply_grounding
+        start = getattr(ctx, "turn_start_edl", None) or {}
+        latest = ctx.latest_edl()
+        if not start or start.get("version") == latest.get("version"):
+            return ""
+        changes = reply_grounding.edl_changes(start.get("json"),
+                                              latest.get("json"))
+        if not changes:
+            return ""
+        return ("\n[system: this continues the same request in a new slice. "
+                f"Earlier in THIS request you already changed (EDL v"
+                f"{start.get('version')} -> v{latest.get('version')}): "
+                + reply_grounding.change_list_text(changes)
+                + ". That is this request's work, done for them now: report it "
+                "in your reply as what you did, never as already done before "
+                "or as nothing changed. Finish what remains of the request.]")
+    except Exception as exc:  # noqa: BLE001 - the slice runs as before
+        print(f"[agent] continuation note skipped: {str(exc)[:160]}",
+              flush=True)
+        return ""
+
+
+def _truth_repair(ctx, client, model, draft, allow=True):
+    """#2685 (p6658, a payer): with no ask ledger, the rendered film
+    contradicted the draft (a 'cream' end card that rendered near-white, a
+    title over the collar) and reply_truth only rewrote the reply into an
+    admission; the turn ended with the misses. While time is left, the
+    contradicted claims go back to the editor as work on the film, once per
+    film state (a pass that changes nothing keeps its honest reply). None
+    otherwise. Never raises."""
+    if not allow or not draft or getattr(ctx, "ask_verdict", None) is not None:
+        return None
+    try:
+        import llm
+        import reply_truth
+        row = ctx.latest_edl()
+        preview = getattr(ctx, "last_preview", None) or {}
+        if str(preview.get("edl_version")) != str(row.get("version")):
+            return None          # no render of this version to check against
+        mark = [row.get("version"), preview.get("storage_key")
+                or preview.get("asset_id")]
+        if getattr(ctx, "truth_repair_mark", None) == mark:
+            return None
+        h_client, h_model = llm.helper_lane(ctx, client)
+        rows = reply_truth.check(ctx, h_client, h_model or model,
+                                 quality_verifier.request_text_for(ctx),
+                                 draft) or []
+    except dbx.JobLeaseLost:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the reply settles as before
+        print(f"[reply-truth] repair check skipped: {type(exc).__name__}: "
+              f"{str(exc)[:160]}", flush=True)
+        return None
+    bad = [r for r in rows if r.get("status") == "contradicted"]
+    ctx.truth_repair_mark = mark
+    if not bad:
+        return None
+    lines = "\n".join(f"- you wrote: \"{str(r.get('quote') or '')[:200]}\"; "
+                      f"the rendered film shows: {str(r.get('seen') or '')[:240]}"
+                      for r in bad[:6])
+    return ("THE RENDERED FILM DOES NOT SHOW WHAT YOUR REPLY SAYS (checked on "
+            "this version's frames):\n" + lines + "\nThese are part of the "
+            "customer's request: fix each one on the film now (the tool that "
+            "sets it, then render and look), and reply after. Only what truly "
+            "cannot be done goes in the reply, with the reason.")
+
+
 def _tighten_continue_note(cont):
     """The long-form trial request's prepared note, again on its next slice
     ("" for every other continuation)."""
@@ -2849,7 +2963,16 @@ def _typed_asks_start(ctx, worker_db, job, session_id, user_message, cont):
         ctx.ask_verdict = cont.get("ask_verdict")
         ctx.ask_model = (ctx.ask_ledger.get("cfg") or {}).get("model")
         ctx.ask_check_required = (ctx.ask_ledger.get("cfg") or {}).get("check", True)
-        return ""
+        # A slice starts a fresh conversation: the first slice's checklist is not in it. p6740
+        # (#2071): slices 2-4 of a 13-ask brief worked without it, polished titles and junctions,
+        # and voice-over and subtitles were never attempted. Each slice reads the ledger again,
+        # with what the last check saw on the film.
+        try:
+            from score import asks
+            return asks.slice_note(ctx.ask_ledger, ctx.ask_verdict) if ctx.ask_ledger.get("asks") else ""
+        except Exception as exc:  # noqa: BLE001 - the slice runs without it, as before
+            print(f"[asks] slice note skipped: {type(exc).__name__}: {str(exc)[:160]}", flush=True)
+            return ""
     if cont:
         return ""
     try:
@@ -5380,7 +5503,16 @@ def _semantic_progress_marker(ctx):
         None: 0, "pending": 0, "repair_required": 1,
         "justified": 2, "passed": 3,
     }.get(verification.get("status"), 0)
+    # p6740 (#2071, 11 Dec): asks closing on the rendered film are the
+    # request's own completion evidence. Without them a slice that added the
+    # voice-over the check then saw counted as "no progress" while the editor
+    # was repairing, and three slices of polish on other asks ended the turn.
+    verdict_rows = (getattr(ctx, "ask_verdict", None) or {}).get("asks") or []
+    asks_done = frozenset(
+        str(row.get("id")) for row in verdict_rows
+        if isinstance(row, dict) and row.get("state") == "done")
     return {
+        "asks_done": asks_done,
         "has_write": bool(getattr(ctx, "versions_written", None)),
         "write_tools": frozenset(getattr(ctx, "write_calls", None) or []),
         "has_render": bool(getattr(ctx, "rendered_versions", None)),
@@ -5422,8 +5554,9 @@ def _semantic_progressed(before, after):
     # criteria or improving measured evidence. Trying another setter, making
     # another decision or collecting another asset isn't completion progress.
     repairing = int(before.get("verification_rank") or 0) > 0
-    keys = (("resolved_steps", "resolved_checks") if repairing else
-            ("write_tools", "resolved_steps", "resolved_checks", "decisions", "inspected_assets"))
+    keys = (("asks_done", "resolved_steps", "resolved_checks") if repairing else
+            ("asks_done", "write_tools", "resolved_steps", "resolved_checks", "decisions",
+             "inspected_assets"))
     for key in keys:
         old, new = _hashable_rows(before.get(key)), \
             _hashable_rows(after.get(key))
@@ -5569,7 +5702,8 @@ def _merge_progress_frontier(before, after):
     out = dict(before or {})
     for key, value in (after or {}).items():
         old = out.get(key)
-        if key in {"write_tools", "resolved_steps", "resolved_checks", "decisions", "inspected_assets"}:
+        if key in {"asks_done", "write_tools", "resolved_steps", "resolved_checks", "decisions",
+                   "inspected_assets"}:
             rows = list(old or []) + list(value or [])
             out[key] = list({json.dumps(row, sort_keys=True): row for row in rows}.values())
         elif key in {"assets", "review_verdicts", "review_findings"}:
@@ -7495,6 +7629,17 @@ def _run_loop(ctx, worker_db, job, session_id, user_message,
                 if body:
                     messages.append({"role": "assistant", "content": body})
                 messages.append({"role": "system", "content": ask_repair})
+                continue
+            truth_repair = _truth_repair(
+                ctx, client, model, draft,
+                allow=turn_deadline - time.monotonic() > 150)
+            if truth_repair:
+                print(f"[job {job['id']}] reply truth: the film contradicts "
+                      f"the draft on v{latest['version']}; repair pass",
+                      flush=True)
+                if body:
+                    messages.append({"role": "assistant", "content": body})
+                messages.append({"role": "system", "content": truth_repair})
                 continue
             final = _enforce_honesty(ctx, client, messages, tools, draft,
                                      start_version, honesty,

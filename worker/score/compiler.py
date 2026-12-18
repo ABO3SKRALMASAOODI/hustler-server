@@ -3077,7 +3077,10 @@ def build_captions(ctx):
         # Words the transcript itself doubts are not set on screen: a firework clip came back captioned "tämä on hän"
         # in Finnish, eight words at 0.64 confidence (p5571). Measured on the index, never on what the words say.
         conf = transcript_confidence.mean(ctx.index.get("words") or [])
-        if not asked and ctx.words and ((conf is not None and conf < CAPTION_CONFIDENCE) or len(ctx.words) < CAPTION_WORDS):
+        import transcript_noise
+        noise = transcript_noise.unusable(ctx.index.get("words") or [])
+        if not asked and ctx.words and ((conf is not None and conf < CAPTION_CONFIDENCE) or len(ctx.words) < CAPTION_WORDS
+                                        or noise):
             confidence_label = f"{conf:.2f}" if conf is not None else "unknown"
             ctx.taste_rows.append({"id": "cap", "did": "thinned", "dept": "caption",
                                    "why": f"{len(ctx.words)} words at a measured transcript confidence of {confidence_label}: not speech a caption can be trusted with"})
