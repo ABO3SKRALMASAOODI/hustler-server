@@ -3783,7 +3783,9 @@ def _captions_render(ctx, edl):
     """Does the delivered EDL show any caption word? Measured with the
     renderer's own word plan (captions.caption_words: fillers, noise, mutes
     and graphics' words already removed). True when it cannot tell."""
-    if not isinstance(edl, dict) or not edl.get("captions"):
+    if not isinstance(edl, dict):
+        return True             # no delivered EDL to read: cannot tell
+    if not edl.get("captions"):
         return False
     caps = edl.get("captions")
     if isinstance(caps, list):

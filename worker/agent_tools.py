@@ -6210,6 +6210,24 @@ def add_captions(ctx, mode=None, items=None, style=None,
                 result += ("\nAUTO-CORRECTED CAPTION SPANS (end was not "
                            "after start): " + "; ".join(span_repairs) + ".")
         return result
+    if str(mode or "").strip().lower() in ("items", "manual", "custom") \
+            and not items:
+        # #2360 (p6545): mode='items' with no items was refused. The
+        # captions on screen become editable items (their own text and
+        # times); with none on screen, transcript captions are laid below.
+        got = _captions_as_items(ctx)
+        if got:
+            res = add_captions(ctx, items=got, style=style,
+                               max_words_per_caption=max_words_per_caption,
+                               emphasis_words=emphasis_words,
+                               motion_motif=motion_motif,
+                               min_words_per_caption=min_words_per_caption)
+            if isinstance(res, str) and res.startswith("EDL v"):
+                res += (f"\nCONVERTED the {len(got)} captions on screen to "
+                        "manual items (same text and times); change any one "
+                        "with add_captions(items=[...]).")
+            return res
+        # none on screen: the transcript path below lays captions and says so
     mode_note = ""
     if mode not in (None, "", "from_transcript", "off"):
         # e.g. mode="items" sent without items: the caller wants captions
@@ -6556,30 +6574,6 @@ def add_captions(ctx, mode=None, items=None, style=None,
         if result.startswith("EDL v"):
             _trace_caption_state(ctx, None, "captions_off")
         return result
-    if str(mode or "").strip().lower() in ("items", "manual", "custom") \
-            and not items:
-        # #2360 (p6545): mode='items' with no items was refused. The
-        # captions on screen become editable items (their own text and
-        # times); with none on screen, transcript captions are laid.
-        got = _captions_as_items(ctx)
-        if got:
-            res = add_captions(ctx, items=got, style=style,
-                               max_words_per_caption=max_words_per_caption,
-                               emphasis_words=emphasis_words,
-                               motion_motif=motion_motif,
-                               min_words_per_caption=min_words_per_caption)
-            if isinstance(res, str) and res.startswith("EDL v"):
-                res += (f"\nCONVERTED the {len(got)} captions on screen to "
-                        "manual items (same text and times); change any one "
-                        "with add_captions(items=[...]).")
-            return res
-        res = add_captions(ctx, mode="from_transcript", style=style,
-                           max_words_per_caption=max_words_per_caption,
-                           emphasis_words=emphasis_words,
-                           motion_motif=motion_motif,
-                           min_words_per_caption=min_words_per_caption)
-        return res + ("\nNOTE: mode='items' came without items and no "
-                      "captions were on screen; laid transcript captions.")
     return ("REJECTED: mode must be 'from_transcript' or 'off', or pass "
             "items=[{text,start,end}].")
 
@@ -15760,7 +15754,7 @@ def _overlay_box(ctx, edl, asset, rect, start, fitv):
 
 
 def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
-                scale=0.4, opacity=None, entrance=None, exit=None,
+                scale=None, opacity=None, entrance=None, exit=None,
                 source_start_s=None, fit=None, allow_repeat=False,
                 motion_motif=None, source_crop=None, z_index=None, rect=None):
     """Draw an asset OVER the program picture for a program-time window —
@@ -15856,7 +15850,9 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
     # #2331 (p6535): a clip asked INTO a box (a designed placeholder card)
     # fills that box, cover or contain, at its position and size. A cover
     # that names its own scale keeps that scale instead of losing it to a
-    # full-frame cutaway.
+    # full-frame cutaway. Only a scale the caller named counts: the PIP
+    # default (None -> 0.4 below) never turns a plain fit='cover' b-roll
+    # into a small picture.
     box_note = ""
     if rect is not None:
         got = _overlay_box(ctx, edl, asset, rect, s, fitv)
@@ -34638,22 +34634,17 @@ TOOLS = {
                          "max_transitions": {
                              "type": "integer", "minimum": 1,
                              "description":
-                                 "Optional cap for a restrained treatment. "
-                                 "The tool distributes the effect across at "
-                                 "most this many eligible scene changes; use "
-                                 "2-4 when the user asks for subtle or not "
-                                 "excessive transitions."},
+                                 "Cap for a restrained treatment: at most "
+                                 "this many scene changes (2-4 for subtle)."},
                          "start": {"type": "number"},
                          "end": {"type": "number"},
                          "scope": {"type": "string",
                                    "enum": list(TRANSITION_SCOPES_PUBLIC),
                                    "description":
-                                       "'scene' (default) = only where the "
-                                       "footage changes shot or an insert "
-                                       "splices in. 'every_cut' = every "
-                                       "junction including silence-removal "
-                                       "jump cuts; use it whenever that is "
-                                       "the intended treatment."},
+                                       "'scene' (default): shot changes and "
+                                       "spliced inserts only. 'every_cut': "
+                                       "every junction, silence-removal jump "
+                                       "cuts included."},
                          "motion_motif": _MOTION_MOTIF_PROP}),
     "blur_region": (blur_region, "Put a VISIBLE censor over a fixed "
                     "RECTANGLE of the original footage — blur, mosaic or a "
@@ -36452,13 +36443,12 @@ _COMPACT_CONTRACTS = {
         "phrases=[{text,start,end}] (program s)."),
     "set_transitions": (
         "One style at real scene changes (scope='scene' skips jump cuts); "
-        "report its count. start/end: only that stretch. style='matched' "
-        "chooses PER CUT from each cut's measured energy: cuts on the beat or "
-        "in a fast run stay hard, the loud beats take a short whip/glitch/"
-        "zoom blur, mid-length shots a quick whip, only slow long shots a "
-        "dissolve; the fit for 'improve/elevate the transitions'. Styles dissolve, "
-        "slide_left/right, dip_black, dip_white, whip_left/right, zoom_punch, "
-        "glitch, flash (fast: 0.15-0.4s). Silent: a real turn may take one "
+        "report its count. start/end: that stretch only. style='matched' "
+        "picks per cut by measured energy (beat/fast cuts stay hard, "
+        "loud beats a short whip, long shots a dissolve): the fit for "
+        "'improve the transitions'. Styles dissolve, slide_left/right, "
+        "dip_black/white, whip_left/right, zoom_punch, glitch, flash "
+        "(0.15-0.4s). Silent: a real turn may take one "
         "add_sfx sound:swish_1 at the cut unless a look placed one. "
         "One cut: a motion template."),
     "set_picture_card": (

@@ -670,6 +670,10 @@ def test_first_cut_renders_again_after_the_look_and_falls_back_to_the_first_film
         return ["captions"]
     monkeypatch.setattr(film_, "last_look", look)
     monkeypatch.setattr(film_, "restore_first", lambda ctx: calls.append("restore") or True)
+    # the fake EDL does not hold the look's captions; the reply's claim is
+    # measured on the delivered EDL (first_cut._captions_render, p6726)
+    import first_cut
+    monkeypatch.setattr(first_cut, "_captions_render", lambda ctx, edl: True)
     renders = [True, True]
     result, said, reads, chain_args = _run(monkeypatch, tmp_path, '{"mode": "on"}', film_attempt=attempt, scope=scope, renders=renders)
     assert calls == ["look"] and renders == [] and not chain_args

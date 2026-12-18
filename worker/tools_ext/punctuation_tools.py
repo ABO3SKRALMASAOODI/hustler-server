@@ -1303,23 +1303,21 @@ TOOL_SPECS = {
          "as_insert": {"type": "boolean"}}),
     "set_junction": (
         set_junction,
-        "Transitions at real cuts in ONE call, every change of picture "
-        "baked into an upload included: never per cut. Length and sound "
-        "never move. matched (each cut its own device from its measured "
-        "energy: beat and fast-run cuts stay hard, the loud beats a short "
-        "whip/glitch/zoom blur, mid-length shots a quick whip, slow long "
-        "shots a dissolve; the fit for 'improve the transitions'), dissolve (both pictures "
-        "at once; 0.2-0.5 s on moving footage), slide (direction left|right|up|down), film_strip "
-        "(both pictures travel as one), fade_black (through black), fadegrays, "
+        "Transitions at real cuts (baked-in ones too) in ONE call, never "
+        "per cut; length and sound never move. matched: a device per cut "
+        "by measured energy (rhythm cuts hard, loud beats a short whip, "
+        "long shots a dissolve), for 'improve the transitions'. dissolve "
+        "(0.2-0.5 s on motion), slide ("
+        "left|right|up|down), film_strip, fade_black, fadegrays, "
         "pixelize, radial, slices, "
         "wipe_left/right/up/down, iris, columns, staircase, box_steps, bands, "
-        "letter_window (origin = a motion item id), matte_cut, "
+        "letter_window (origin=motion id), matte_cut, "
         "double_exposure, pixel_stretch, hit_flash, whip_up/down, zoom_blur, "
         "radial_blur, datamosh; 'none' removes. Whole film by default; "
-        "start/end (program seconds) for a range; at= one cut; cuts='scene' "
+        "start/end (program s) a range; at= one cut; cuts='scene' "
         "(default: real picture changes; jump cuts bare)|'every'|"
         "[seconds]. Again on those cuts replaces them; "
-        "style='none' with a range or only=<style> takes some off. origin: "
+        "'none' with a range or only=<style> takes some off. origin: "
         "centre|face|point:x,y|<motion id>. Craft: read_skill transitions.",
         {"style": {"type": "string"},
          "at": {"type": ["number", "array"], "items": {"type": "number"}},

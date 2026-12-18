@@ -364,11 +364,17 @@ def test_the_hook_tier_owns_its_zone_the_captions_wait_until_it_exits():
     assert caplib.effective_caption_mutes(_edl([dict(hook, start=6.0, end=8.0)])) == []
 
 
+_SPEECH = ("we wanted the future and they sold us a phone instead, which is fine "
+           "until you notice nobody builds rockets in the garage anymore ")
+
+
 def test_a_word_mostly_said_after_the_hook_appears_as_it_exits():
     words = [{"w": "1960s", "t0": 0.2, "t1": 1.2}, {"w": "technology", "t0": 1.22, "t1": 1.7},
              {"w": "meant", "t0": 1.7, "t1": 1.92}, {"w": "computers", "t0": 1.92, "t1": 2.36},
              {"w": "but", "t0": 2.36, "t1": 2.64}, {"w": "also", "t0": 2.64, "t1": 2.9}]
-    words += _words("and then " * 20, start=3.0)
+    # varied speech: a two-word loop ("and then" x20) is a transcript
+    # hallucination the noise-loop check hides (noise-loops-1211)
+    words += _words(_SPEECH, start=3.0)
     hook = _mg("hook", "word_slam", 0.0, 2.04, text="They promised us / *flying cars*", tier="hook")
     edl = _edl([hook])
     tl = Timeline(edl["keep"])
@@ -380,7 +386,7 @@ def test_a_word_mostly_said_after_the_hook_appears_as_it_exits():
 
 
 def test_words_under_the_hook_tier_are_not_a_sound_off_gap():
-    words = _words("1960s technology meant computers but also rockets " + "and then " * 40)
+    words = _words("1960s technology meant computers but also rockets " + _SPEECH * 2)
     hook = _mg("hook", "word_slam", 0.0, 2.04, text="They promised us / *flying cars*", tier="hook")
     edl = _edl([hook])
     tl = Timeline(edl["keep"])

@@ -31,7 +31,7 @@ def test_first_cut_claims_captions_only_when_drawn(monkeypatch):
         index = {"words": []}
 
     assert first_cut._captions_render(_Ctx(), {"keep": [[0, 5]]}) is False
-    assert first_cut._captions_render(_Ctx(), None) is False
+    assert first_cut._captions_render(_Ctx(), None) is True     # cannot tell
     edl = {"keep": [[0, 5]], "captions": {"style": "bold"}}
     monkeypatch.setattr(captions, "caption_words", lambda e, i, t: [])
     assert first_cut._captions_render(_Ctx(), edl) is False

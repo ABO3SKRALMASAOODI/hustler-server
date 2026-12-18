@@ -166,7 +166,9 @@ def test_haiku_purposes_are_the_films_needs_only():
         "vision_index", "search_descriptions",
         # #1278: the looks a customer's search or edit reads
         "vision_visual_search", "commons_ai_items", "broll_rendition_review", "vision_look",
-        "vision_screen"}
+        "vision_screen",
+        # #2470: erase_region(object=...) locating the named object
+        "object_locate"}
 
 
 def test_stock_search_descriptions_look_with_haiku_while_openai_is_out(eyes, gate):
