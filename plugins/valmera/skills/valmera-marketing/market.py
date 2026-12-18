@@ -153,6 +153,16 @@ def sources_md(folder):
     if arc:                         # the film's opening, turn and payoff, from its saved script and recording (STORY.md)
         out += ["## Story", "", *arc, ""]
     rc = ((rec.get("checks") or {}).get("marketing") or {}).get("receipts") or (script.get("receipts") or {})
+    if not rc.get("pictures") and os.path.isfile(str(script.get("record") or "")):
+        # the receipts were written before the export's edit list was restored: the pictures are read again now
+        try:
+            sys.path.insert(0, HERE)
+            import proof as _P
+            srec = jload(script["record"], {}) or {}
+            ex = next((e for e in srec.get("exports") or [] if e.get("tag") == "final"), (srec.get("exports") or [None])[-1])
+            rc = dict(rc, pictures=_P.export_pictures(srec, ex))
+        except Exception:  # noqa: BLE001 - SOURCES keeps what the receipts hold
+            pass
     sys.path.insert(0, HERE)
     import source_supply as SUP
     out += ["## Source recording (the clip every before and after is cut from)", "",

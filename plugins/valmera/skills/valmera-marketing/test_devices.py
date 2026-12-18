@@ -577,7 +577,8 @@ def test_the_showcase_completes_the_comparison_the_diagram_illustrates_before_th
     over = P.site_handover(ex, win, D.SITE_OVER_S)
     site = win[1] - over
     assert site > 22.266 and site > FILM03_WORDS["another."][1]              # the comparison is said and seen before the site
-    assert 23.98 <= site <= 24.4                                             # and the site arrives between "time" and "for"
+    assert site >= FILM03_WORDS["it."][1]                                    # and the site arrives after his last word (17 Dec
+                                                                             # rating: landing between "time" and "for" cut him off)
     mk = D.showcase_marks([22.533, 25.333], win, 13, over_s=over)
     assert (mk["export"][1] - mk["export"][0]) / D.FPS >= site - win[0] - 0.05
     # film 02's stretch is unchanged by the export's own close (its export runs on 4.6 s past the PC)
@@ -611,9 +612,11 @@ def test_showcase_supply_plays_the_checked_caption_on_both_recorded_clocks(tmp_p
     monkeypatch.setattr(P.PX, "sound_facts", lambda *args: {})
     out = P.showcase_supply(SimpleNamespace(sid="caption"), script, str(tmp_path), str(tmp_path / "pack.json"))
     prod = out["product"]
-    assert 8.90 <= prod["hook"][0] <= 9.05 and 11.85 <= prod["hook"][1] <= 12.16
+    # the split opens on the checked line and holds for SPLIT_S (17 Dec: one caption phrase, 0.57-3.4 s); the export
+    # then starts where the split stopped, so the line is not played twice
+    assert 8.90 <= prod["hook"][0] <= 9.05 and prod["hook"][1] - prod["hook"][0] >= D.SPLIT_S - 0.3
     assert prod["upload_at"] == prod["hook"][0]
-    assert 7.68 <= prod["window"][0] <= 8.08 and prod["window"][1] >= 28.8
+    assert prod["window"][0] == prod["hook"][1] and prod["window"][1] >= 28.8
     assert prod["caption_proof"]["seen_s"] == 11.633
     l1 = reel()
     split = D.split(l1, f0=0, f1=120, upload=UPLOAD, export=EXPORT, edl_b=edl,

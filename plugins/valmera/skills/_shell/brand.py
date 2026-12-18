@@ -754,14 +754,32 @@ def encode_finish_audio(programme, wav, cut, total, has_audio, out):
             "[h][t]concat=n=2:v=0:a=1,aresample=192000,")
     ceiling = TP_CEIL_DB
     trim_db = 0.
-    while True:
+
+    def encode(ceiling, trim_db, path):
         limiter = (f"alimiter=limit={10**(ceiling/20):.8f}:attack=5:release=80:level=0:latency=1,"
                    f"aresample={SR},volume={trim_db:.3f}dB[a]")
         subprocess.run([FF, "-v", "error", "-y", "-i", programme, "-i", wav, "-filter_complex", join+limiter,
-                        "-map", "[a]", "-c:a", "aac", "-b:a", "192k", out], capture_output=True, check=True)
-        levels = encoded_levels(out)
+                        "-map", "[a]", "-c:a", "aac", "-b:a", "192k", path], capture_output=True, check=True)
+        return encoded_levels(path)
+
+    while True:
+        levels = encode(ceiling, trim_db, out)
         excess = levels["true_peak_dbtp"] + 1.
         if excess <= 0:
+            # 17 Dec, film 02: the codec's overshoot was corrected past the ceiling (true peak -4.9 dBTP) and the film
+            # played 1.6 LU under its own programme. The level a trim took is given back while the peak still holds.
+            for _ in range(3):
+                room = -GIVE_BACK_TP_DB - levels["true_peak_dbtp"]
+                if trim_db >= 0. or room <= 0.25:
+                    break
+                back = min(-trim_db, room)
+                trial = out + ".give.m4a"
+                got = encode(ceiling, trim_db + back, trial)
+                if got["true_peak_dbtp"] > -1.:
+                    os.remove(trial)
+                    break
+                os.replace(trial, out)
+                trim_db, levels = trim_db + back, got
             return levels
         # First give the transient more room. For a persistent codec overshoot
         # scale the limited signal itself so each correction lowers its peak.
@@ -769,6 +787,73 @@ def encode_finish_audio(programme, wav, cut, total, has_audio, out):
             ceiling = max(-20., ceiling - excess - .5)
         else:
             trim_db -= excess + .5
+
+
+GIVE_BACK_TP_DB = 1.2          # a trimmed finish comes back up until its true peak is this near the -1 dBTP ceiling
+MARK_FACE_SHARE = 0.15        # the mark leaves its seat when it covers a face (a head) in more than this share of frames
+MARK_SAMPLES = 12
+
+
+def mark_seats(R, W, H):
+    """The mark's allowed seats on this output, in the renderer's order of preference: the brand slot, the admin's lower
+    placement, the v6 corner. [(name, geometry)]."""
+    import config
+    _right, top = R.watermark_slot(W, H)
+    lower = top + max(10, int(round(H * config.WATERMARK_LOWER_STEP_FRAC)))
+    out, seen = [], set()
+    for name, anchor in (("slot", None), ("corner", R.WATERMARK_CORNER), ("lower", lower)):
+        geo = R.watermark_geometry(W, H, anchor)
+        if tuple(geo["image"]) not in seen:
+            seen.add(tuple(geo["image"]))
+            out.append((name, geo))
+    return out
+
+
+def _head(face):
+    """A face box (fractions) grown to the head it belongs to: the hair above it, a little either side."""
+    x0, y0, x1, y1 = [float(v) for v in face[:4]]
+    w, h = x1 - x0, y1 - y0
+    return [x0 - 0.15 * w, y0 - 0.6 * h, x1 + 0.15 * w, y1 + 0.1 * h]
+
+
+def seat_over_faces(seats, faces_by_frame, W, H, share=MARK_FACE_SHARE):
+    """(name, geometry, shares): the first allowed seat whose ink covers a head in no more than `share` of the measured
+    frames, else the seat covering the fewest. 17 Dec: the fixed slot sat on the speaker's head in 4 of 5 films.
+    faces_by_frame: [face boxes (fractions)] per sampled frame; None for a frame that could not be measured."""
+    measured = [f for f in faces_by_frame if f is not None]
+    shares = {}
+    for name, geo in seats:
+        x0, y0, x1, y1 = geo["ink"]
+        box = [x0 / W, y0 / H, x1 / W, y1 / H]
+        hit = sum(1 for faces in measured
+                  if any(min(box[2], h[2]) > max(box[0], h[0]) and min(box[3], h[3]) > max(box[1], h[1])
+                         for h in map(_head, faces)))
+        shares[name] = round(hit / len(measured), 3) if measured else 0.0
+    for name, geo in seats:
+        if shares[name] <= share:
+            return name, geo, shares
+    name, geo = min(seats, key=lambda sg: shares[sg[0]])
+    return name, geo, shares
+
+
+def faces_in(programme, prog_s, workdir, n=MARK_SAMPLES):
+    """Face boxes on n frames spread over the programme (keepout.detect_faces), None where unmeasured."""
+    _renderer()
+    import keepout
+    out = []
+    for k in range(n):
+        t = prog_s * (k + 0.5) / n
+        fp = os.path.join(workdir, f"markseat_{k:02d}.jpg")
+        try:
+            subprocess.run([FF, "-v", "error", "-y", "-ss", f"{t:.3f}", "-i", programme, "-frames:v", "1", "-vf", "scale=480:-2", fp],
+                           check=True, capture_output=True, timeout=60)
+            out.append(keepout.detect_faces(fp))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            out.append(None)
+        finally:
+            if os.path.exists(fp):
+                os.remove(fp)
+    return out
 
 
 def finish(programme, out, workdir, used=(), accent=True, last_word_s=None, card_bed=None):
@@ -787,7 +872,11 @@ def finish(programme, out, workdir, used=(), accent=True, last_word_s=None, card
     mark = R.watermark_image(workdir, W, H)
     if not card or not mark:
         raise RuntimeError("brand asset missing: the end card and the mark are not optional here")
-    geo = R.watermark_geometry(W, H)
+    seats = mark_seats(R, W, H)
+    try:
+        seat, geo, seat_shares = seat_over_faces(seats, faces_in(programme, prog_s, workdir), W, H)
+    except Exception:  # noqa: BLE001 - unmeasured: the brand slot, as always
+        (seat, geo), seat_shares = seats[0], None
     x, y = geo["image"][:2]
     parts, j = R.outro_card_parts(2, W, H, fps, outro_s, "", motion=not card.lower().endswith(R.IMAGE_EXTS), program_s=prog_s)
     n_prog = p["frames"] or math.ceil(prog_s * fps - 1e-6)
@@ -815,7 +904,8 @@ def finish(programme, out, workdir, used=(), accent=True, last_word_s=None, card
                 "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p", "-r", str(fps),
                 "-c:a", "copy", "-movflags", "+faststart", out]
         subprocess.run(cmd, check=True, capture_output=True, text=True)
-    res = dict(programme_s=round(prog_s, 3), outro_s=outro_s, join_frames=j, mark_xy=[x, y], card=os.path.basename(card),
+    res = dict(programme_s=round(prog_s, 3), outro_s=outro_s, join_frames=j, mark_xy=[x, y], mark_seat=seat, mark_face_share=seat_shares,
+               card=os.path.basename(card),
                mark_ink=dict(dark_spans=spans))
     res.update(levels)
     res["voice"] = info["voice"]
@@ -862,10 +952,12 @@ def check(programme, final, workdir):
     want = prog_s + card_duration(config)
     out = dict(final_s=round(f["dur"], 3), want_s=round(want, 3), length_ok=abs(f["dur"] - want) <= 0.1,
                programme_s=round(prog_s, 3), outro_s=round(f["dur"] - prog_s, 3))
-    ix0, iy0, iw, ih = R.watermark_geometry(W, H)["image"]
     t = min(prog_s * 0.5, max(0.5, prog_s - 1.0))
     a, b = _frame(programme, t, W, H), _frame(final, t, W, H)
-    roi = np.abs(a[iy0:iy0 + ih, ix0:ix0 + iw] - b[iy0:iy0 + ih, ix0:ix0 + iw]).mean()
+    roi = 0.0
+    for _name, geo in mark_seats(R, W, H):           # the mark sits in one of its allowed seats (finish: clear of faces)
+        ix0, iy0, iw, ih = geo["image"]
+        roi = max(roi, float(np.abs(a[iy0:iy0 + ih, ix0:ix0 + iw] - b[iy0:iy0 + ih, ix0:ix0 + iw]).mean()))
     rest = np.abs(a - b).mean()
     out.update(mark_roi_diff=round(float(roi), 2), outside_diff=round(float(rest), 2), mark_ok=bool(roi > 4 * max(rest, 0.5)))
     card = R.endcard_path()

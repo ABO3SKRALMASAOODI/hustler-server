@@ -1279,7 +1279,38 @@ def export_pictures(rec, ex):
             for x in o:
                 walk(x)
     walk(edl)
+    if not edl:
+        # 17 Dec (8a4af3, film 01): no copy of the export's edit list anywhere, and SOURCES said "every picture is the
+        # source recording" over three stock pictures. Every picture the project fetched or made is credited then.
+        for key, a in rows.items():
+            if a.get("kind") in own or key in seen or str(key).endswith((".cube", ".lut")):
+                continue
+            meta = a.get("meta") or {}
+            if not (meta or str(key).startswith(("fetched/", "generated/", "library/", "stock/"))):
+                continue
+            seen.add(key)
+            out.append(dict(asset=key, start=None, seconds=None, what=meta.get("description") or meta.get("title"),
+                            credit=meta.get("credit") or meta.get("author"), licence=meta.get("license") or meta.get("license_note"),
+                            provider=meta.get("provider"), page=meta.get("page_url") or meta.get("source_url"), placed="fetched for the edit"))
+    for p in out:
+        p["licence"] = p.get("licence") or provider_licence(p.get("provider"), p.get("page"))
     return [p for p in out if not str(p.get("asset") or "").endswith((".cube", ".lut"))]
+
+
+# The licence every picture of a stock library carries (its own terms page), for a placed picture whose row kept the
+# provider or its page but not the licence (17 Dec, film 05: a Pexels render, "licence not recorded").
+PROVIDER_LICENCES = {"pexels": "Pexels License (pexels.com/license)", "pixabay": "Pixabay Content License (pixabay.com/service/license-summary)",
+                     "unsplash": "Unsplash License (unsplash.com/license)", "mixkit": "Mixkit License (mixkit.co/license)",
+                     "coverr": "Coverr License (coverr.co/license)", "videvo": "Videvo License (videvo.net/terms)"}
+
+
+def provider_licence(provider, page=None):
+    """The licence of a picture from its library: its provider's name, else its page's host. None when unknown."""
+    from urllib.parse import urlparse
+    names = [str(provider or "").strip().lower()]
+    host = urlparse(str(page or "")).netloc.lower()
+    names += [part for part in host.split(".") if part]
+    return next((PROVIDER_LICENCES[n] for n in names if n in PROVIDER_LICENCES), None)
 
 
 def norm_words(s):
@@ -1951,6 +1982,34 @@ def showcase_lines(words, hook, win, marks, fps=None, lead_f=None):
     return out
 
 
+def showcase_spoken(words, win, marks, fps=None, lead_f=None):
+    """The speaker's own words where the export plays full frame (from the push's end to the website), as the
+    Director reads a narrated film's: {words: [{w, start, end, seg}] on the voice's clock (the film's less LEAD_F),
+    segments: [sentence text], duration}. 17 Dec: the showcase handed the Director no words ("no spoken words were
+    supplied") and every film got 0 devices; the speaker's words are the film's words."""
+    fps = float(fps or F.FPS)
+    lead_f = int(marks.get("lead_f", F.LEAD_F) if lead_f is None else lead_f)
+    lead = lead_f / fps
+    a, n = float(win[0]), (marks["export_voice"][1] - marks["export_voice"][0]) / fps
+    lo, hi = marks["push"][1] / fps, marks["site"][0] / fps
+    timed = sorted((marks["export"][0] / fps + float(t) - a, str(w)) for t, w in words if a <= float(t) < a + n)
+    timed = [(t, w) for t, w in timed if lo <= t < hi]
+    out, segs, cur = [], [], []
+    for k, (t, w) in enumerate(timed):
+        nxt = timed[k + 1][0] if k + 1 < len(timed) else hi
+        if cur and (t - out[-1]["end"] - lead > 0.7 or len(cur) >= 16):
+            segs.append(" ".join(cur))
+            cur = []
+        out.append(dict(w=w, start=round(t - lead, 3), end=round(min(nxt, t + 0.6) - lead, 3), seg=len(segs)))
+        cur.append(w)
+        if w[-1:] in ".?!":
+            segs.append(" ".join(cur))
+            cur = []
+    if cur:
+        segs.append(" ".join(cur))
+    return dict(words=out, segments=segs, duration=round((marks["dur_f"] - lead_f) / fps, 3))
+
+
 def showcase_script(idea, card, rec, rc, chk, stt, tag, spend):
     """A showcase has no narrator: its words are the typed sentence (on the Studio's own screen) and the website."""
     sc = dict(title=idea.get("title"), format="showcase", segments=[], named=[], hook_line=None, close_line="valmera.io",
@@ -2010,16 +2069,17 @@ SENTENCE_PAUSE_S = 0.3          # a pause this long between two words ends a sen
 
 
 def site_handover(ex, win, over_s):
-    """Seconds before the export's stretch ends at which the website takes the picture: SITE_OVER_S, moved into the
-    nearest pause between words within 0.6 s of it, so the picture never gives way inside a word (27 Nov, film 03: the
-    site cut in on "look at the"). The voice runs on to the stretch's end either way."""
-    t = float(win[1]) - over_s
-    near = [p for p in pauses(ex["file"], max(float(win[0]), t - 1.5), min(float(win[1]), t + 1.5), min_s=0.1)
-            if p[1] >= t - 0.6 and p[0] <= t + 0.6]
+    """Seconds before the export's stretch ends at which the website takes the picture: in the pause after the
+    speaker's last word, never inside his last line (17 Dec: the card landed SITE_OVER_S before the stretch's end, so in
+    all five films it took the picture mid-sentence, in 03 over the joke's punchline). The stretch ends inside a pause
+    (showcase_window); the site lands 0.12 s into that pause, at most `over_s` before the end. No pause measured near the
+    end: it lands where the voice ends."""
+    end = float(win[1])
+    near = [p for p in pauses(ex["file"], max(float(win[0]), end - 1.5), end + 0.3, min_s=0.1) if p[0] <= end + 0.05]
     if not near:
-        return over_s
-    a, b = min(near, key=lambda p: abs((p[0] + p[1]) / 2 - t))
-    return round(min(max(float(win[1]) - (a + min(0.1, (b - a) / 2)), 1.0), over_s + 0.6), 3)
+        return 0.0
+    a, _b = max(near, key=lambda p: p[0])
+    return round(min(max(end - (a + 0.12), 0.0), float(over_s)), 3)
 
 
 def showcase_window(ex, body, pics=(), lo=SHOWCASE_S[0], hi=SHOWCASE_S[1], reach=4.0, asked=()):
@@ -2180,6 +2240,34 @@ def caption_example(edl, words, visible, body):
                 examples.append(dict(hook=hook, context_start=context_start, seen_s=seen, caption_y=row.get("caption_y"),
                                      words=" ".join(w["w"] for w in spoken[i:j+1])))
     return min(examples, key=lambda e: e["seen_s"]) if examples else None
+
+
+def held_hook(hook, win, body, span=None, snap=None):
+    """(hook, window): the split held for the whole opening and the export's stretch that follows it without replaying
+    it. 17 Dec: the split lasted one caption phrase (2.47, 1.27, 3.4, 0.57, 1.97 s; film 04's was the single word
+    "possibilities") and the export then started from its own first frame, so every hook played again 9-24 s later.
+    The references hold both versions side by side for the opening thought. The hook keeps its start and lasts
+    D.SPLIT_S at least (pulled back when the export ends first); the export's stretch, when it holds the hook's seconds,
+    starts where the hook stopped and keeps its length where the export has it. snap(t) -> t moves a new end between
+    words."""
+    span = float(span or D.SPLIT_S)
+    h0, h1 = float(hook[0]), float(hook[1])
+    if h1 - h0 < span:
+        h1 = min(float(body), h0 + span)
+        h0 = max(0.0, min(h0, h1 - span))
+        if snap:
+            t = float(snap(h1))
+            if span - 0.3 <= t - h0 <= span + 0.4 and t <= float(body):
+                h1 = t
+    w0, w1 = float(win[0]), float(win[1])
+    if w0 < h1 and w1 > h0:
+        keep = max(w1 - w0, SHOWCASE_S[0])
+        w0 = h1
+        if w1 - w0 < SHOWCASE_S[0] and w1 < float(body):
+            w1 = min(float(body), w0 + keep)
+            if snap and w1 < float(body):
+                w1 = min(float(snap(w1)), float(body))
+    return [round(h0, 3), round(h1, 3)], [round(w0, 3), round(w1, 3)]
 
 
 def showcase_hook(ex, body, pics, span=None, visible=()):
@@ -2460,9 +2548,12 @@ def showcase_supply(ctx, script, sup_dir, pk):
             a, b = thought
             gaps = pauses(ex["file"], a+1.5, min(a+5., b-2.5), min_s=.15) if b-a >= 5. else []
             if gaps:
-                gap = min(gaps, key=lambda g: abs(sum(g)/2 - (a+D.SPLIT_S)))
+                gap = min([g for g in gaps if sum(g)/2 >= a + D.SPLIT_S - 0.3] or gaps, key=lambda g: abs(sum(g)/2 - (a+D.SPLIT_S)))
                 cut_at = round(sum(gap)/2*F.FPS)/F.FPS
                 hook, win = [a, cut_at], [cut_at, b]
+    if not D.tone_region(edl, *hook):
+        # the stacked pair held for the opening, and the export picks up where it stopped (no replay)
+        hook, win = held_hook(hook, win, body, snap=lambda t: quiet_snap(ex["file"], t, span=0.25))
     grade = D.tone_region(edl, *hook)
     win, hook = list(map(float, win)), list(map(float, hook))
     if caption and not hook[0] <= caption["seen_s"] < hook[1]:
@@ -4138,9 +4229,14 @@ def showcase_score(ctx, script, pack):
     jsave(l1_audio, dict(F.audio_scene(l1, pack), lines=showcase_lines(export_words(rec, ex, edl), prod["hook"], prod["window"],
                                                                        beats["marks"])))
     jsave(os.path.join(ctx.supply, "beats.json"), beats)
+    # the Director's words: the speaker's own, where the export plays (wf3.with_director lays its devices there)
+    sp = showcase_spoken(export_words(rec, ex, edl), prod["window"], beats["marks"])
+    spoken = os.path.join(ctx.supply, "words_spoken.json")
+    jsave(spoken, dict(voice="the recording", duration=sp["duration"], words=sp["words"]))
     taste = dict(ok=True, problems=[], min_text_px=min(d["min_text_px"] for d in beats["devices"] if d.get("min_text_px")), sounds=len(l1["sound"]))
     devices = dict(device="studio", format="showcase", laid=beats["devices"], faults=[], typed_line="studio")
     return dict(l1=out, l1_audio=l1_audio, turn_s=round(beats["reveal"][1] / F.FPS, 3), beats={k: v for k, v in beats.items() if k != "look"},
+                spoken=dict(words=spoken, segments=sp["segments"]),
                 taste=taste, frames=l1["dur_f"], items=len(l1["items"]), direction=dict(format="showcase"), pace=beats["pace"],
                 recording_spans=[beats["export"]], instruction_panel=dict(typed=typed_line(script["receipts"]), device="studio"), devices=devices,
                 picture_check=dict(model=None, rounds=[], misfits_left=[], note="showcase: every picture is the recording's own"), spend=[])
