@@ -15714,7 +15714,7 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         notes.append("overlays render above the footage but BELOW captions, "
                      "and do not track objects in the footage")
         res += "\nNote: " + "; ".join(notes) + "."
-        if cover.get("note") and (item.get("fill") or cover.get("frame")):
+        if cover.get("note") and (item.get("fill") or cover.get("frame") or cover.get("main")):
             res += "\n" + cover["note"]
         if keep_out_notes:
             res += "\n" + "\n".join(keep_out_notes)

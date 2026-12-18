@@ -100,6 +100,48 @@ def test_the_subject_is_the_segmented_people_with_their_heads(tmp_path, monkeypa
     assert tall[1] < 0.06 and tall[3] < 0.95, "the head is the top of the figure"
 
 
+def test_no_crop_holds_everyone_so_the_frame_fills_with_the_main_person_head_and_hair_whole(
+        photo, tmp_path, monkeypatch):
+    """Round 3 (p5740): Valentina (the largest person, x 0.17-0.61, her head and hair x 0.23-0.55)
+    and the child across the table (x 0.69-0.88) do not fit one 9:16 crop of the 1392x736 photo.
+    The film was a 16:9 band over a blur; the crop centred on her head fills the frame instead,
+    whether the photo replaces all of the film or part of it."""
+    head = [0.2284, 0.0476, 0.546, 0.5543]             # measured on the photo (u2net_human_seg)
+    monkeypatch.setattr(frame_fit, "picture_subject", lambda path, faces=None: {
+        "box": [0.1667, 0.0476, 0.8836, 0.9171], "heads": [head, [0.6861, 0.3682, 0.8836, 0.7038]],
+        "main": {"box": [0.1667, 0.0476, 0.6128, 0.9171], "head": head}})
+    for whole in (True, False):
+        plan = frame_fit.cover_plan(NS(workdir=str(tmp_path / str(whole))), SUPPLIED, [720, 1280],
+                                    margin=1.04, whole=whole, source_ar=16 / 9)
+        assert not plan.get("fill") and not plan.get("frame"), plan
+        l, t, r, b = plan["source_crop"]
+        assert (t, b) == (0.0, 1.0) and abs((r - l) - (720 / 1280) / (1392 / 736)) < 1e-3
+        mid = (head[0] + head[2]) / 2
+        assert abs((l + r) / 2 - mid) < 1e-3, "centred on her head"
+        assert min(r, head[2]) - max(l, head[0]) >= 0.85 * (head[2] - head[0])
+        assert abs(plan["focus"][0] - mid) < 1e-3 and plan["margin"] == 1.0
+        assert "main person" in plan["note"]
+
+
+def test_the_main_person_is_the_largest_one_segmented(tmp_path, monkeypatch):
+    import cv2
+    import personseg
+    path = tmp_path / "still.png"
+    cv2.imwrite(str(path), np.zeros((100, 200, 3), np.uint8))
+    prob = np.zeros((100, 200), np.float32)
+    prob[5:95, 30:90] = 1.0
+    prob[40:90, 140:170] = 1.0
+    monkeypatch.setattr(personseg, "available", lambda: True)
+    monkeypatch.setattr(personseg, "segment", lambda img, cv: cv2.resize(prob, (320, 320)))
+    got = frame_fit.picture_subject(path, faces=[])
+    l, t, r, b = got["main"]["box"]
+    assert abs(l - 0.15) < 0.02 and abs(r - 0.45) < 0.02
+    assert got["main"]["head"] == got["heads"][0]
+    # one person: the subject is that person, no separate main
+    prob[40:90, 140:170] = 0.0
+    assert "main" not in frame_fit.picture_subject(path, faces=[])
+
+
 def test_a_found_picture_slides_to_its_heads_or_is_shown_whole_when_they_do_not_fit(photo, tmp_path, monkeypatch):
     ctx = NS(workdir=str(tmp_path))
     monkeypatch.setattr(frame_fit, "picture_faces", lambda path: [[0.05, 0.2, 0.15, 0.5]])
