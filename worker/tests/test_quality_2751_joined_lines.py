@@ -117,3 +117,17 @@ def test_a_crop_that_leaves_the_film_s_line_out_keeps_our_captions():
     assert captions.own_print_spans(edl)                   # the line is in the picture: muted there
     edl["frame"] = {"mode": "pad_blur", "ratio": "9:16"}
     assert captions.own_print_spans(edl)
+
+
+def test_captions_the_film_s_own_line_mutes_everywhere_need_no_caption_pages():
+    """18 Dec replay of p6714: every word sat under the film's own line, nothing was drawn, and
+    'Captions have no rendered risk-state review pages' stayed open over 26 renders."""
+    import quality_verifier as qv
+    index = {"words": [{"w": "Eu", "t0": 1.0, "t1": 1.3}, {"w": "não", "t0": 1.35, "t1": 1.7},
+                       {"w": "consigo!", "t0": 1.75, "t1": 2.3}],
+             "video": {"duration": 10.0, "width": 576, "height": 1024}}
+    edl = {"keep": [[0.0, 10.0]], "captions": {"mode": "from_transcript", "own_print": [[0.5, 3.0]]}}
+    assert qv._no_caption_event(edl, index)
+    assert qv._captions_all_muted(edl, {"duration_s": 10.0}, index)
+    edl["captions"]["own_print"] = [[0.5, 1.2]]
+    assert not qv._no_caption_event(edl, index)
