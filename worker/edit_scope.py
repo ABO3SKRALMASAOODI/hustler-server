@@ -36,7 +36,8 @@ def disclose(ctx, reply):
     baseline = (getattr(ctx, 'turn_start_edl', None) or {}).get('json')
     if not isinstance(baseline, dict):
         return reply
-    current = ctx.latest_edl()['json']
+    row = ctx.latest_edl()
+    current = row['json']
     delta = changes(baseline, current)
     # A tool that met a request it could not do names a real alternative (edit_alternatives). Its
     # result already gives that alternative to the editor, who offers it in its own words and in
@@ -47,4 +48,22 @@ def disclose(ctx, reply):
     measured = reply_grounding.change_list_text(reply_grounding.edl_changes(baseline, current))
     offer = alternatives[0].get('offer') if alternatives and isinstance(alternatives[0], dict) else None
     _remember_disclosure(ctx, delta, measured, offer)
+    # Gate R2 (p5717, p5591): the frame the render measured and what this request added, so a reply
+    # claiming a 9:16 film, a move nobody sees or an upload's own photo as new reads against them.
+    facts = reply_grounding.request_facts(baseline, current, _this_render(ctx, row))
+    if facts:
+        ctx.retained_reply_facts['description'] += ' ' + facts
+        ctx.retained_reply_facts['render'] = facts
     return reply
+
+
+def _this_render(ctx, row):
+    """The last render's measured result when it is of the version the reply describes."""
+    preview = getattr(ctx, 'last_preview', None)
+    if not isinstance(preview, dict):
+        return None
+    rendered = preview.get('edl_version')
+    if rendered is not None and isinstance(row, dict) and row.get('version') is not None \
+            and str(rendered) != str(row.get('version')):
+        return None
+    return preview

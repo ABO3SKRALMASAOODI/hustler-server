@@ -12574,19 +12574,23 @@ def set_transitions(ctx, style, duration_s=0.3, scope="scene",
     eligible_count = hit
     jump_skipped = max(0, n_cuts - hit)
 
+    inside_only = False
     if sc == "scene" and hit == 0 and n_cuts > 0:
-        # Every junction is a jump cut inside one shot. Applying the transition
-        # anyway is exactly the failure this scope exists to prevent, so don't
-        # — and say why, with the two real options.
-        return (f"NOT APPLIED: this edit has {n_cuts} junctions and every one "
-                "of them is a jump cut INSIDE a single continuous shot (the "
-                "cuts cut_silences left behind), not a scene change. A "
-                f"{d}s {p} on each would fire a full-screen effect every "
-                "couple of seconds through footage that never changes scene, "
-                "which reads as broken. The EDL was NOT changed. Tell the "
-                "user that, and offer either: leave the jump cuts clean (they "
-                "are meant to be invisible), or set_transitions(scope="
-                "'every_cut') if they really do want one on every cut.")
+        # Every junction is a join the edit made inside one continuous shot,
+        # and the editor asked for transitions: they land on those joins
+        # (p5728, gate R2: a sparring film from one wide shot was left with
+        # hard cuts only, where the customer asked for energetic
+        # transitions). The result says what they are and the cadence below
+        # measures how often they fire.
+        sc = "every_cut"
+        transition["scope"] = sc
+        inside_only = True
+        try:
+            eligible = set(timeline_mod.transition_junctions(edl, ctx.index))
+        except Exception:
+            eligible = set(range(n_cuts))
+        hit = eligible_count = len(eligible)
+        jump_skipped = 0
 
     if window is not None:
         # The customer named a stretch: every change inside it, none outside.
@@ -12635,6 +12639,9 @@ def set_transitions(ctx, style, duration_s=0.3, scope="scene",
         hit = len(chosen)
 
     notes = []
+    if inside_only:
+        notes.append("this edit has no scene change: every cut is a join "
+                     "inside one continuous shot, so these joins carry it")
     if sc == "scene" and jump_skipped:
         notes.append(f"the other {jump_skipped} junction"
                 f"{'s are' if jump_skipped != 1 else ' is'} a jump cut inside one "
@@ -30280,6 +30287,148 @@ def _beat_align_to_music(ctx, edl, beats, label, tol):
     return res
 
 
+# Re-cut to the track (p5737, gate R2). A fireworks montage arrives with its
+# own 36 shots, exposed as touching keep spans. The slide above can move a
+# junction only inside the gap after it, and between touching spans there is
+# none, so "edit it to LUZ ROJA" kept every source cut where it was, in both
+# arms. A cut whose picture changes is moved onto the track's nearest earlier
+# hit by trimming the end of the shot before it: the order stays, every shot
+# keeps at least RECUT_MIN_SHOT_S, and the film shortens by the trims only.
+RECUT_MIN_SHOT_S = 0.4
+RECUT_MAX_TRIM_S = 0.75
+
+
+def recut_to_grid(keep, grid, baked=(), words=(), inserts=(), speeds=(),
+                  min_shot=RECUT_MIN_SHOT_S, max_trim=RECUT_MAX_TRIM_S):
+    """(new keep, report) with every visible cut of ``keep`` moved onto the
+    nearest hit of ``grid`` (program seconds) at or before it.
+
+    A visible cut is a jump between keep spans or a change of shot baked into
+    the source (``baked``: source seconds; a span is split there first, which
+    changes no frame). A split that is neither is not a cut and stays. Each
+    cut is moved by trimming the end of the shot before it, left to right on
+    the renderer's Timeline, so a moved cut shifts every later one. A trim
+    that would land inside a spoken word, leave a shot under ``min_shot`` or
+    take more than ``max_trim`` is not made; the cut stays where it was."""
+    hits = sorted(float(t) for t in grid or [])
+    cur = []
+    for span in keep or []:
+        a, b = float(span[0]), float(span[1])
+        pts = [a] + [float(c) for c in sorted(baked or ())
+                     if a + 0.05 <= float(c) <= b - 0.05] + [b]
+        cur += [[pts[k], pts[k + 1]] for k in range(len(pts) - 1)]
+    rep = {"moved": 0, "on_hit": 0, "in_word": 0, "no_room": 0,
+           "trimmed_s": 0.0, "cuts": 0}
+
+    def visible(i):
+        jump = cur[i + 1][0] - cur[i][1] > 0.02
+        return jump or any(abs(cur[i][1] - float(c)) <= 0.02
+                           for c in baked or ())
+    prev = 0.0
+    for i in range(len(cur) - 1):
+        if not visible(i):
+            continue
+        rep["cuts"] += 1
+        tl = Timeline(cur, inserts, speeds)
+        p = tl.offsets[i] + tl.seg_out_len[i]
+        near = [h for h in hits if abs(h - p) < 0.02]
+        if near:
+            rep["on_hit"] += 1
+            prev = p
+            continue
+        floor = max(prev + min_shot, p - max_trim,
+                    p - tl.seg_out_len[i] + 0.05)
+        cands = [h for h in hits if floor - 1e-6 <= h < p][::-1][:3]
+        if not cands:
+            rep["no_room"] += 1
+            prev = p
+            continue
+        f = _speed_factor_at(tl, i, cur[i][1])
+        placed = False
+        for h in cands:
+            end = round(cur[i][1] - (p - h) * f, 3)
+            if words and audit.word_at_boundary(words, end):
+                continue
+            rep["trimmed_s"] += p - h
+            cur[i][1] = end
+            rep["moved"] += 1
+            prev = h
+            placed = True
+            break
+        if not placed:
+            rep["in_word"] += 1
+            prev = p
+    rep["trimmed_s"] = round(rep["trimmed_s"], 2)
+    # touching pieces of one shot that no cut separates are one span again
+    out = []
+    for a, b in cur:
+        if out and abs(a - out[-1][1]) <= 1e-6 and not any(
+                abs(a - float(c)) <= 0.02 for c in baked or ()):
+            out[-1][1] = b
+        else:
+            out.append([a, b])
+    return out, rep
+
+
+def _music_onset_grid(ctx, edl):
+    """(the hits of the longest music item in PROGRAM seconds, label), from
+    the rhythm engine's onsets (which a slowed song keeps when its tempo grid
+    is weak), or (None, why)."""
+    import rhythm_types
+    from tools_ext import montage_tools
+    items = [m for m in edl.get("music") or [] if isinstance(m, dict)
+             and (m.get("storage_key") or m.get("asset_key"))
+             and float(m.get("end") or 0) > float(m.get("start") or 0)]
+    if not items:
+        return None, "no music in this edit"
+    item = max(items, key=lambda m: float(m["end"]) - float(m["start"]))
+    try:
+        rmap = montage_tools._track_map(ctx, item)
+    except Exception as exc:  # noqa: BLE001 - the tempo grid then serves
+        return None, f"the track's hits could not be read ({str(exc)[:120]})"
+    prog = rhythm_types.to_program(
+        rmap, Timeline(edl.get("keep") or [], edl.get("inserts") or [],
+                       edl.get("speed") or []), item, rmap.get("duration"))
+    grid = rhythm_types.onset_grid(prog)
+    if not grid:
+        return None, "the track has no hit to cut on"
+    return grid, f"the hits of {item.get('id') or 'the track'} ({len(grid)} kicks, snares and strong onsets)"
+
+
+def _recut_to_track(ctx, edl, fallback, fallback_label):
+    """Re-cut the film's visible cuts onto the track's hits; None when no
+    cut moved (the caller's own answer stands)."""
+    grid, label = _music_onset_grid(ctx, edl)
+    if not grid:
+        grid, label = fallback, fallback_label
+    if not grid:
+        return None
+    baked = sorted(float(s["start"]) for s in (ctx.index or {}).get("shots") or []
+                   if isinstance(s, dict) and s.get("start") is not None
+                   and float(s["start"]) > 0)
+    before = program_duration(edl)
+    new_keep, rep = recut_to_grid(
+        edl.get("keep") or [], grid, baked, ctx.index.get("words") or [],
+        edl.get("inserts") or [], edl.get("speed") or [])
+    if not rep["moved"]:
+        return None
+    res = _write_keep(
+        ctx, new_keep,
+        f"re-cut {rep['moved']} cut{'' if rep['moved'] == 1 else 's'} onto "
+        f"{label}, footage order kept", snap_to_words=False)
+    if res.startswith("EDL v"):
+        after = program_duration(dict(edl, keep=new_keep))
+        res += (f"\nRe-cut to the track: {rep['moved']} of {rep['cuts']} "
+                f"cuts moved onto a hit by trimming the end of the shot "
+                f"before them ({rep['trimmed_s']:.2f} s in all; the film is "
+                f"{after:.2f} s, was {before:.2f} s); {rep['on_hit']} already "
+                f"on one; {rep['no_room']} left where they were (a shot "
+                f"would fall under {RECUT_MIN_SHOT_S:g} s or no hit within "
+                f"{RECUT_MAX_TRIM_S:g} s before them); {rep['in_word']} left "
+                "where a trim would cut into a spoken word.")
+    return res
+
+
 def _tempo_grid(p):
     """A beat grid from a MEASURED tempo whose confidence was too low for the
     analysis to lay its own grid (perception keeps beats only at >= 0.3):
@@ -30325,9 +30474,17 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
     if want == "music" or bpm or every_s or (
             want is None and (edl.get("music") or [])):
         beats, label, err = _music_program_beats(ctx, edl, bpm, every_s)
-        if err:
-            return err
-        return _beat_align_to_music(ctx, edl, beats, label, tol)
+        if err and (bpm or every_s):
+            return err             # a stated tempo the units do not allow
+        res = err or _beat_align_to_music(ctx, edl, beats, label, tol)
+        if not res.startswith(("NO CHANGE", "REJECTED", "Could not",
+                               "The music's")) or not (edl.get("music") or []):
+            return res
+        # Nothing slid onto the grid (touching source shots, a single span
+        # with cuts baked in, or a slowed song whose tempo grid is weak):
+        # the cuts are re-made on the track's hits instead.
+        recut = _recut_to_track(ctx, edl, beats, label)
+        return recut or res
     try:
         p = _get_perception(ctx)
     except Exception as e:

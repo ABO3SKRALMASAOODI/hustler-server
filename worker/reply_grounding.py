@@ -511,3 +511,142 @@ def drop_sentences(draft, bad):
         if kept:
             paragraphs.append(" ".join(kept))
     return "\n\n".join(paragraphs)
+
+
+# ── What this request added, and the frame the render measured ─────────
+# Gate R2 (18 Dec 2026). p5717's reply called a 1280x720 film "a vertical 9:16 edit" with "a slow
+# push-in on the final seconds" that sat under a full-frame still; p5591's presented the upload's
+# own photo as something the edit now shows. The facts the reply is checked against said only
+# "added 1 zoom; added 1 overlay": no frame, no time, no picture, nothing about what was there
+# before. These give the measured frame and each item this request added, where it sits and what
+# it is, so a claim about anything else reads against them.
+
+def _ratio_name(w, h):
+    from fractions import Fraction
+    r = Fraction(int(w), int(h)).limit_denominator(20)
+    shape = "vertical" if h > w * 1.02 else ("square" if abs(w - h) <= max(w, h) * 0.02 else "landscape")
+    named = {(16, 9): "16:9", (9, 16): "9:16", (1, 1): "1:1", (4, 5): "4:5", (5, 4): "5:4",
+             (4, 3): "4:3", (3, 4): "3:4", (21, 9): "21:9"}
+    return shape, named.get((r.numerator, r.denominator), f"{w / h:.2f}:1")
+
+
+def render_frame_text(preview):
+    """'The rendered film is 1280x720, landscape 16:9.' from a render's measured raster, or ''."""
+    try:
+        w, h = int((preview or {}).get("width") or 0), int((preview or {}).get("height") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if w <= 0 or h <= 0:
+        return ""
+    shape, ratio = _ratio_name(w, h)
+    return f"The rendered film is {w}x{h}, {shape} {ratio}."
+
+
+def _span(start, end):
+    try:
+        return f"{float(start):.1f}-{float(end):.1f} s"
+    except (TypeError, ValueError):
+        return "the whole film"
+
+
+def _item_span(item):
+    if item.get("start") is not None and item.get("end") is not None:
+        return float(item["start"]), float(item["end"])
+    if item.get("start") is not None and item.get("duration_s") is not None:
+        return float(item["start"]), float(item["start"]) + float(item["duration_s"])
+    if item.get("at_output_s") is not None and item.get("duration_s") is not None:
+        return float(item["at_output_s"]), float(item["at_output_s"]) + float(item["duration_s"])
+    return None
+
+
+def _full_frame_pictures(edl):
+    """[(start, end, id)] of pictures that fill the frame: a cover/picture overlay at full scale
+    and full opacity, or a b-roll fx laid over the whole frame."""
+    out = []
+    for o in edl.get("overlays") or []:
+        if not isinstance(o, dict) or o.get("fit") not in ("cover", "picture"):
+            continue
+        if float(o.get("scale") or 1.0) < 0.99 or float(o.get("opacity") or 1.0) < 0.99:
+            continue
+        sp = _item_span(o)
+        if sp:
+            out.append((sp[0], sp[1], o.get("id")))
+    for f in edl.get("fx") or []:
+        if isinstance(f, dict) and f.get("type") == "broll" and f.get("fit") in (None, "cover") \
+                and float(f.get("scale") or 1.0) >= 0.99:
+            sp = _item_span(f)
+            if sp:
+                out.append((sp[0], sp[1], f.get("id")))
+    return out
+
+
+def _what(item, layer):
+    credit = item.get("credit") if isinstance(item.get("credit"), dict) else {}
+    bits = [str(x) for x in (credit.get("title"), item.get("moment"), item.get("text"),
+                             item.get("title"), item.get("label")) if x]
+    if not bits:
+        key = str(item.get("asset_key") or item.get("storage_key")
+                  or ((item.get("source") or {}).get("asset_key") if isinstance(item.get("source"), dict) else "")
+                  or "")
+        if key.startswith("generated/") and "freeze" in key:
+            bits.append("a still frame of the film itself")
+        elif item.get("kind") or item.get("media"):
+            bits.append(f"a {item.get('kind') or item.get('media')}")
+    return f" ({'; '.join(b[:80] for b in bits[:2])})" if bits else ""
+
+
+_ADDED_LAYERS = (("overlays", None, "picture over the film"), ("inserts", None, "clip spliced in"),
+                 ("texts", None, "title"), ("vectors", None, "graphic"), ("motion", None, "motion graphic"),
+                 ("sfx", None, "sound effect"), ("music", None, "music track"),
+                 ("voiceover", None, "voiceover"), ("fx", None, "effect"),
+                 ("effects", "zooms", "camera move"), ("effects", "zoom_paths", "camera path"))
+
+
+def added_items(before, after):
+    """[text] for each item on the film that this request added (an id absent before it), with
+    where it sits and what it is. A camera move that a full-frame picture covers for its whole
+    window says so: nothing moves on screen there."""
+    if not isinstance(after, dict):
+        return []
+    before = before if isinstance(before, dict) else {}
+    covers = _full_frame_pictures(after)
+    out = []
+    for key, sub, word in _ADDED_LAYERS:
+        old = _get(before, key, sub) or []
+        new = _get(after, key, sub) or []
+        if not isinstance(new, list):
+            continue
+        had = {i.get("id") for i in old if isinstance(i, dict) and i.get("id")} if isinstance(old, list) else set()
+        for item in new:
+            if not isinstance(item, dict) or not item.get("id") or item["id"] in had:
+                continue
+            noun = word
+            if key == "fx":
+                kind = item.get("type") or "effect"
+                noun = {"broll": "picture over the film", "junction": "transition",
+                        "accent": "flash accent", "finish": "finish", "time": "time effect"}.get(kind, f"{kind} effect")
+            sp = _item_span(item)
+            where = f" at {_span(*sp)}" if sp else (f" at {float(item['at']):.1f} s" if item.get("at") is not None else "")
+            text = f"{noun} {item['id']}{where}{_what(item, key)}"
+            if key == "effects" and sp:
+                hidden = [c for c in covers if c[0] <= sp[0] + 0.05 and c[1] >= sp[1] - 0.05]
+                if hidden:
+                    text += (f", under the full-frame picture {hidden[0][2]} for its whole window, so "
+                             "nothing moves on screen there")
+            out.append(text)
+    return out
+
+
+def request_facts(before, after, preview=None):
+    """The measured frame and the items this request added, as sentences for the reply's facts."""
+    parts = []
+    frame = render_frame_text(preview)
+    if frame:
+        parts.append(frame)
+    added = added_items(before, after)
+    if added:
+        parts.append("Added by this request: " + "; ".join(added[:24])
+                     + (f"; and {len(added) - 24} more" if len(added) > 24 else "")
+                     + ". Every other picture, title and sound in the film was there before this "
+                       "request (the upload's own footage and earlier edits), not added now.")
+    return " ".join(parts)

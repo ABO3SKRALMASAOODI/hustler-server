@@ -234,8 +234,9 @@ def test_add_finish_and_remove(tmp_path):
           "value": {k: v for k, v in item.items()}}
     assert _batch(_base(), [op])["fx"][0] == item
     assert ft.add_finish(ctx, "hologram").startswith("REJECTED")
-    assert "palette for thermal" in ft.add_finish(ctx, "thermal", 1, 2,
-                                                  palette="sepia")
+    # gate R2: a palette the finish lacks is left at its default and said, never a refusal
+    out = ft.add_finish(ctx, "thermal", 1, 2, palette="sepia")
+    assert out.startswith("EDL") and "the palettes iron" in out, out
     ft.add_finish(ctx, "thermal", 4, 4.1, matte_weighted=True)
     ids = [i["id"] for i in ctx._edl["fx"]]
     before = list(ctx._edl["fx"])

@@ -1629,14 +1629,18 @@ _ins_edl = {"keep": [[0.0, 2.0], [5.0, 7.0]],
                                        "duration_s": 0.3}}}
 check("both sides of a spliced insert are scene changes",
       timeline_mod.transition_junctions(_ins_edl, _shots2) == {0, 1})
-# The tool must REFUSE rather than apply 45 whips to one continuous shot.
+# Gate R2 (p5728): an edit whose every cut is a join inside one shot, asked
+# for transitions, gets them on those joins and is told what they are; the
+# cadence line measures how often they fire. Never a refusal.
 _ctxj = ToolCtx({"keep": [[0.0, 2.0], [5.0, 7.0], [10.0, 12.0]]})
 _ctxj.index = _shots2
 _rj = agent_tools.set_transitions(_ctxj, "whip_left", 0.2)
-check("an all-jump-cut edit is NOT given transitions",
-      _rj.startswith("NOT APPLIED") and _ctxj.written is None)
-check("...and it says why, with both real options",
-      "jump cut" in _rj and "every_cut" in _rj)
+check("an all-jump-cut edit asked for transitions gets them",
+      _rj.startswith("EDL") and _ctxj.written is not None
+      and _ctxj.written["effects"]["transition"]["scope"] == "every_cut"
+      and "2 of 2 junctions" in _rj)
+check("...and it says the joins are inside one shot",
+      "inside one continuous shot" in _rj)
 _ctxs = ToolCtx(dict(_jump_edl, effects={}))
 _ctxs.index = _shots2
 _rs = agent_tools.set_transitions(_ctxs, "whip_left", 0.2)
