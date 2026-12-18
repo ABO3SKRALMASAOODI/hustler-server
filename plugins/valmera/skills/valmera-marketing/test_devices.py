@@ -277,7 +277,9 @@ def test_the_showcase_is_split_then_the_real_studio_then_the_edit_then_the_websi
     shots = sorted((it for it in l1["items"] if it["id"].startswith("st.ui") and it["id"] != "st.ui_sent"), key=lambda it: it["f"][0])
     assert [l1["assets"][it["pic"]]["path"] for it in shots] == [f"/x/ui/{n}" for n in UI["typing"]]
     assert shots[0]["f"][0] == mk["studio"][0] and shots[-1]["f"][1] == mk["send"]
-    assert all(b["f"][0] - a["f"][0] == D.WORD_F for a, b in zip(shots[1:], shots[2:]))
+    # a word every WORD_F frames, the whole typing within TYPE_F (18 Dec: the Studio beat is ~3.5 s for any sentence)
+    assert all(0 < b["f"][0] - a["f"][0] <= D.WORD_F for a, b in zip(shots[1:], shots[2:]))
+    assert shots[-1]["f"][0] - shots[1]["f"][0] <= D.TYPE_F
     sent = next(it for it in l1["items"] if it["id"] == "st.ui_sent")
     assert sent["f"][0] == mk["send"]
     player = next(it for it in l1["items"] if it["id"] == "st.player")
@@ -331,7 +333,7 @@ def test_the_studio_photographs_are_read_from_the_recording(tmp_path):
     assert ui["typing"] == ["type_00_00.png", "type_00_01.png"] and ui["sent"] == "type_00_sent.png" and ui["site"]["w"] == 780
     assert abs(ui["player"][1] - 539 / 1688) < 2e-3 and abs(ui["player"][0] - (539 - 780 * 1080 / 1920) / 1688) < 2e-3
     assert P.ui_shots(dict(ui=None, upload=dict(file=str(tmp_path / "none" / "upload.mp4"), w=1920, h=1080))) is None
-    assert P.later_label(dict(first_result_work_s=198.2)) == "3 MIN" and P.later_label(dict(first_result_work_s=31)) == "31 SEC"
+    assert P.later_label(dict(first_result_work_s=198.2, first_result_shared_s=0)) == "3 MIN" and P.later_label(dict(first_result_work_s=31, first_result_shared_s=0)) == "31 SEC"
 
 
 def test_the_tutorial_closes_on_the_website_too_when_the_recording_has_it():
@@ -487,7 +489,8 @@ def test_the_sent_prompt_stays_under_the_mark_and_clear_of_the_growing_result():
     ch = 1080 / 780 * 1688 / 1920
     for f in range(sent["f"][0], sent["f"][1]):
         y, s = sent["y"][f - sent["f"][0]], sent["s"][f - sent["f"][0]]
-        top, bot = y + (0.406 - 0.5) * ch * s, y + (0.485 - 0.5) * ch * s
+        # the card is the bubble's band alone (18 Dec): its centre is the bubble's, padded by COMPOSER_PAD
+        top, bot = y - (0.485 - 0.406) / 2 * ch * s, y + (0.485 - 0.406) / 2 * ch * s
         assert top > D.MARK[3] + 0.02, (f, top)                         # never under the watermark
         if res["f"][0] <= f:  # every frame where the prompt and result are both visible
             i = f - res["f"][0]

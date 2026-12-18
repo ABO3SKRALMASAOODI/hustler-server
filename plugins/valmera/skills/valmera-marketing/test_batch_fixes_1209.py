@@ -26,8 +26,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def test_the_label_is_the_products_work_time_never_the_queues():
     # film 03 (records/03.json): first_result_s 2112 s on a stack shared by five sessions; the old label said "35 MIN"
     assert P.later_label(dict(first_result_s=2112.0)) is None                    # no work clock: no wait text
-    assert P.later_label(dict(first_result_s=2112.0, first_result_work_s=171.0)) == "3 MIN"
-    assert P.later_label(dict(first_result_s=1356.4, first_result_work_s=38.0)) == "38 SEC"
+    assert P.later_label(dict(first_result_s=2112.0, first_result_work_s=171.0, first_result_shared_s=0.0)) == "3 MIN"
+    assert P.later_label(dict(first_result_s=1356.4, first_result_work_s=38.0, first_result_shared_s=2.0)) == "38 SEC"
 
 
 def test_the_job_clock_counts_only_running_seconds():

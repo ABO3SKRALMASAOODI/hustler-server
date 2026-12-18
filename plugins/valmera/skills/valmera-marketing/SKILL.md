@@ -49,12 +49,17 @@ narrated tutorial when none is named):
      IN VALMERA") at the same instant, stacked and never overlapping (`devices.split_boxes`), both whole and labelled for
      the whole split (9 Dec: the raw card was a sliver behind the export), on the export's own sound. The seconds are the export's
      most visible change, its longest picture or title, entered a breath before it lands (`proof.showcase_hook`).
-  2. **studio** (~3.5 s): the real Valmera Studio on a phone: the recording's own photographs, one per typed word
-     (`studio.py`, phone view), so the sentence lands in the composer while the frame pushes in on it (44-48 px); Send
-     puts it in its bubble while the Studio's player plays the clip; the export grows out of the screen to full frame
-     under the product's own work time to the result ("3 MIN LATER": the recorder's job clock, `studio.JobClock`, counts
-     only the seconds a job of the project runs, never the queue's wait; a record without it shows no time). The first
-     sentence is typed once the product has the clip in hand (`studio.wait_out_queue`), never on "Waiting in line". Keys, Send and the push are its only sounds.
+  2. **studio** (~3.5 s for any sentence): the real Valmera Studio on a phone: the recording's own photographs, one per typed
+     word (`studio.py`, phone view; a long sentence's photographs are sampled so the typing takes at most `devices.TYPE_F`),
+     shown only as the composer's band (`devices.composer_band`, from the field bounds studio.py writes per word), so the
+     sentence lands while the frame pushes in on it; Send puts it in its bubble (the bubble's band alone) while the Studio's
+     player plays the clip; the export grows out of the screen to full frame. The reply paragraphs, the analysis progress and
+     the download banners are never on screen (18 Dec: 9-12 s of tiny chat text), and a follow-up that changed nothing is
+     not shown (`proof.shown_asks`). A time label ("3 MIN LATER") is printed only when the recorder's job clock
+     (`studio.JobClock`) measured the product's own work with the machine to itself (`first_result_shared_s` at most
+     `proof.LATER_SHARED_MAX` of it); under contention no time is printed (17 Dec: "22 MIN LATER" beside four other
+     recordings). The first sentence is typed once the product has the clip in hand (`studio.wait_out_queue`), never on
+     "Waiting in line". Keys, Send and the push are its only sounds.
   3. **export**: the export as delivered, full frame, on its own sound, from its first frame to the end of a spoken
      thought (`showcase_window`, the longest pause between 12 and 20 s outside its pictures; `direction.json`
      `"export_window"` / `"hook_window"` override).

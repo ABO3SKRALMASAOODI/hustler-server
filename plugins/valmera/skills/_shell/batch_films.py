@@ -53,6 +53,18 @@ def candidates(plan, wf):
             seen.add(key)
 
 
+def next_job(todo, style, used):
+    """The next idea to make for a delivery position of `style`: one fixed to that style, else one not yet styled; among
+    those, the first in rank whose source no placed or running film uses (17 Dec: films 02/03 both from one Hassabis clip
+    and 04/05 from one Amodei clip while two sources went unused: the pick took the first idea of the style, whatever its
+    source). A batch takes a used source again only when no other is left."""
+    for fits in ((lambda j: j[2] == style), (lambda j: j[2] is None)):
+        rows = [j for j in todo if fits(j)]
+        if rows:
+            return next((j for j in rows if (j[1] or {}).get("source") not in used), rows[0])
+    return None
+
+
 def film_id(batch, index):
     return batch.name + "-" + hashlib.sha256(f"{batch.name}/{index}".encode()).hexdigest()[:6]
 
@@ -221,19 +233,23 @@ def build_wave(wf, root, batch, target, slots, tried, recorded_only=False):
     films = {}
     errors = (shell.jload(batch / "results.json") or {}).get("errors", {})
 
-    def place(folder, preferred=None):
+    sources = {}                     # delivery position -> the source of the film placed there
+
+    def place(folder, preferred=None, source=None):
         record = shell.jload(Path(folder) / "film.json")
         style = record["style"]["id"]
         matches = [n for n in range(target) if n not in films and order[n]["style"] == style]
         if record["checks"]["ok"] and matches:
-            films[preferred if preferred in matches else matches[0]] = str(folder)
+            pos = preferred if preferred in matches else matches[0]
+            films[pos] = str(folder)
+            sources[pos] = source
 
     todo = []
     for i, idea in items:
         rid = film_id(batch, i)
         saved = next((batch / "masters" / rid).glob("*/film.json"), None)
         if saved:
-            place(saved.parent)
+            place(saved.parent, source=idea.get("source"))
             continue
         if i in tried:
             continue
@@ -264,9 +280,8 @@ def build_wave(wf, root, batch, target, slots, tried, recorded_only=False):
                 if writing >= slots:
                     break
                 needed = order[pos]
-                job = next((j for j in todo if j[2] == needed["style"]), None)
-                if job is None:
-                    job = next((j for j in todo if j[2] is None), None)
+                used = set(sources.values()) | {idea_.get("source") for _, idea_, _, _ in pending.values()}
+                job = next_job(todo, needed["style"], used)
                 if job is None:
                     continue
                 todo.remove(job)
@@ -290,7 +305,7 @@ def build_wave(wf, root, batch, target, slots, tried, recorded_only=False):
                         future = editors.submit(make_film, wf, root, batch, i, idea)
                         pending[future] = (i, idea, "finish", pos)
                     elif finished(result):
-                        place(result, pos)
+                        place(result, pos, idea.get("source"))
                         errors.pop(str(i), None)
                     else:
                         errors[str(i)] = "The private cut still has measured defects; continuing with the next source."

@@ -918,8 +918,11 @@ def cta(l1, *, f0, f1, export, lib, src0=0.0):
 SPLIT_LABELS = ("RAW CLIP", "1 SENTENCE IN VALMERA")
 SPLIT_S = 3.4                  # the hook: both versions, labelled, long enough to read the pair and see the picture land
                                # (9 Dec: 2.8 s with the raw clip hidden; film 05's stacked 3.3 s read)
-STUDIO_IN_F = 16               # the Studio arriving: 6 frames whole (the clip in its player, the composer), then onto the composer
+STUDIO_IN_F = 10               # the Studio arriving: 6 frames whole (the clip in its player, the composer), then onto the composer
 WORD_F = 5                     # a typed word every 5 frames: a fast typist, every word still seen
+TYPE_F = 42                    # the whole typing at most (17 Dec: 9-12 s of Studio for two long sentences; the beat is ~3.5 s:
+                               # arriving, typing, the line held, Send, the push), a long sentence's photographs sampled
+COMPOSER_PAD = 0.008           # the composer's band on a photograph: its field's own bounds and this much of the screen around
 READ_F = 12                    # the whole sentence held before Send
 SENT_F = 14                    # Send, the sentence in its bubble
 PUSH_F = 18                    # the result: seated under the sent sentence (SEAT_F), then growing out of the Studio to full frame
@@ -930,13 +933,38 @@ SITE_OVER_S = 2.0              # the website lands under the speaker's last line
 LATER_LABEL = "{} LATER"       # the recording's own time to the result, as a label over the push
 
 
+def typing_frames(n_words):
+    """The frames the typed words take: WORD_F a word, never more than TYPE_F in all."""
+    return min(WORD_F * max(int(n_words), 1), TYPE_F)
+
+
+def composer_band(ui, name):
+    """[top, bottom] (fractions of the photograph's height) of the composer on one Studio photograph: the typed field's
+    own measured bounds (studio.py writes them per typed word, type_NN_field.json, read into ui["fields"]), padded; a
+    photograph without them keeps a band around the composer's line. Only this band of a photograph is shown: the reply
+    paragraphs, the analysis progress and the download banners above it are the product's small print, unreadable at
+    phone size (17 Dec: 4-6 s of "Analyzing speech, silences & scenes" and the green "full-quality MP4 is ready" banner)."""
+    comp = float(ui.get("composer_y") or 0.942)
+    band = [comp - 0.04, comp + 0.04]
+    stem = os.path.splitext(os.path.basename(str(name)))[0]
+    parts = stem.split("_")
+    if len(parts) == 3 and parts[0] == "type":
+        rows = ((ui.get("fields") or {}).get(parts[1]) or {}).get("words") or []
+        k = int(parts[2]) if parts[2].isdigit() else len(rows)
+        row = rows[min(max(k - 1, 0), len(rows) - 1)] if rows else None
+        if isinstance(row, dict) and len(row.get("box") or []) == 4:
+            band = [float(row["box"][1]), float(row["box"][3])]
+    top, bottom = max(band[0] - COMPOSER_PAD, 0.0), min(band[1] + COMPOSER_PAD, 1.0)
+    return [r4(top), r4(bottom)] if bottom > top else [r4(comp - 0.04), r4(min(comp + 0.04, 1.0))]
+
+
 def showcase_marks(hook, window, n_words, lead_f=3, site_s=SITE_S, over_s=SITE_OVER_S, board_f=0):
     """The showcase's frames, shared by the sound (proof.showcase_supply cuts the voice to them) and the picture
     (showcase). hook / window: export seconds of the split and of the export's own stretch. The export's voice runs to
     the window's end; its picture gives way to the website `over_s` before, so the speaker's last line is said over it."""
     f_h = int(round((float(hook[1]) - float(hook[0])) * FPS))
     f_t = f_h + STUDIO_IN_F
-    f_send = f_t + WORD_F * max(int(n_words), 1) + READ_F
+    f_send = f_t + typing_frames(n_words) + READ_F
     f_b = f_send + (8 if board_f else SENT_F)   # a Shorts board: the sent screen gives way to the board
     f_p = f_b + int(board_f)                    # the export starts here, as a card, on its own voice
     f_x = f_p + PUSH_F                          # full frame
@@ -1199,7 +1227,10 @@ def studio_screen(l1, *, marks, ui, typed, export, lib, later=None, upload=None,
     shots = list(ui["typing"])
     words = typed.split()
     # where each photograph shows: the empty composer, then one per word, then the sent screen
-    spans = [(f0, f_t)] + [(f_t + WORD_F * k, f_t + WORD_F * (k + 1)) for k in range(len(words))]
+    n_w = max(len(words), 1)
+    t_f = typing_frames(n_w)
+    at = [f_t + int(round(t_f * k / n_w)) for k in range(n_w + 1)]
+    spans = [(f0, f_t)] + [(at[k], at[k + 1]) for k in range(len(words))]
     spans[-1] = (spans[-1][0], f_send)
     ys, ss = [], []
     for f in range(f0, f_p):
@@ -1222,13 +1253,21 @@ def studio_screen(l1, *, marks, ui, typed, export, lib, later=None, upload=None,
             s = 1.15
             ys.append(r4(seat(s, 0.74) + q * 0.30))
         ss.append(r4(s))
+    def band_card(iid, f, key, band, y_track, s_track):
+        """Only the photograph's band [top, bottom] (its composer, or the sent sentence's bubble), seated where it sits
+        on the whole screen: the frame shows the clip, the typed line and Send, never the product's small print."""
+        bc = (band[0] + band[1]) / 2
+        bh = (band[1] - band[0]) * ch
+        P.card(iid, f, key, [0.0, r4(0.5 - bh / 2), 1.0, r4(0.5 + bh / 2)], z=2, x=0.5, crop=[0.0, band[0], 1.0, band[1]],
+               y=[r4(y + (bc - 0.5) * ch * sc) for y, sc in zip(y_track, s_track)], s=s_track)
+
     keys = []
     for j, (a, b) in enumerate(spans[:len(shots)]):
         if b <= a:
             continue
         k = P.image(f"dv_ui{j:02d}", os.path.join(ui["dir"], shots[j]), int(iw), int(ih))
         keys.append(k)
-        P.card(f"ui{j:02d}", [a, b], k, box, z=2, x=0.5, y=ys[a - f0:b - f0], s=ss[a - f0:b - f0])
+        band_card(f"ui{j:02d}", [a, b], k, composer_band(ui, shots[j]), ys[a - f0:b - f0], ss[a - f0:b - f0])
     # The Studio reads at its own contrast the whole time: nothing is laid over the screen. The push in on the
     # composer (to 1.15, above) is what takes the eye to the typed line. (9 Dec: a dark veil at 72% over the screen above
     # the composer, laid for the whole typing span, left the recorded UI faded and its text grey: the viewer could not
@@ -1241,7 +1280,10 @@ def studio_screen(l1, *, marks, ui, typed, export, lib, later=None, upload=None,
     screen_end = f_p + PUSH_F
     if sent_b is not None and not (board and marks.get("board")):
         screen_end = f_sent_end = f_p + SEAT_F + 1
-    P.card("ui_sent", [f_send, f_sent_end], k, box, z=2, x=0.5, y=y_all[f_send - f0:f_sent_end - f0], s=s_all[f_send - f0:f_sent_end - f0])
+    sent_band = ([max(float(bub[0]) - COMPOSER_PAD, 0.0), min(float(bub[1]) + COMPOSER_PAD, 1.0)] if sent_b is not None
+                 else composer_band(ui, ui["sent"]))
+    band_card("ui_sent", [f_send, f_sent_end], k, [r4(v) for v in sent_band], y_all[f_send - f0:f_sent_end - f0],
+              s_all[f_send - f0:f_sent_end - f0])
     if board and marks.get("board"):            # the Shorts board the sentence made: the whole screen, a slow push in
         bw, bh = float(board["w"]), float(board["h"])
         bch = W / bw * bh / H

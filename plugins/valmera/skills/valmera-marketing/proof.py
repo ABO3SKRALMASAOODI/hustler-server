@@ -181,7 +181,13 @@ def sources():
     return out
 
 
-BATCH_SOURCES = 5         # a batch's films come from this many different sources at most (one per film)
+BATCH_SOURCES = 5         # a batch's pool holds at least this many different sources, and one more per film past five (one per film)
+
+
+def pool_size(count):
+    """The sources a batch of `count` candidates (films + 3) draws from: one per film, never fewer than BATCH_SOURCES
+    (17 Dec: the pool was capped at five whatever the batch, and the pick took two films from one clip twice)."""
+    return max(int(count) - 3, BATCH_SOURCES)
 
 
 def batch_sources(ctx, srcs, want, supply=None):
@@ -191,7 +197,7 @@ def batch_sources(ctx, srcs, want, supply=None):
     srcs = list(srcs)
     supply = supply or SUP.supply
     tries = 0
-    while len({s["id"] for s in srcs}) < want and tries < want:
+    while len({s["id"] for s in srcs}) < want and tries < want + 2:
         tries += 1
         have = {s["id"] for s in srcs}
 
@@ -535,12 +541,19 @@ def idea_frames(menu, files, per=IDEA_FRAMES, w=384):
 # dead pause kept. The sentence now asks for the whole edit, and the export check holds the product to the captions and
 # the cut pauses like any asked element (a result short of them gets a follow-up in the same session; the export stays
 # exactly as the product delivered it).
-ASK_MAX_CHARS = 130
+ASK_MAX_CHARS = 160
+# 17 Dec, film 04: a 45-s film whose export held one framing of one talking head from 2 s to 40 s (no picture, no
+# punch-in): the references change the picture 4.5-8.5 times in 10 s. The whole edit a creator wants includes the
+# camera moving with the speech, which the product has (punch_in_on_emphasis), so the sentence asks for it and the
+# export check holds the export to it.
 WHOLE_EDIT_ASK = ("the whole edit a creator wants from this clip, in one sentence: a vertical short with captions on his "
-                  "speech, the dead pauses cut, and the one technique this idea shows (e.g. 'Make it a vertical short with "
-                  "bold captions, cut the pauses, and show the black hole as he names it')")
+                  "speech, the dead pauses cut, punch-ins on the words he stresses, and the one technique this idea shows "
+                  "(e.g. 'Make it a vertical short with bold captions, cut the pauses, punch in on his key words, and show "
+                  "the black hole as he names it')")
 WHOLE_EDIT_SEE = ("Captions on the speech for the whole export, word for word as he says it",
-                  "No dead pause: the silences between his sentences are cut")
+                  "No dead pause: the silences between his sentences are cut",
+                  "The framing changes with his speech: punch-ins on the words he stresses, so no stretch of 5 s or more "
+                  "holds one unchanged framing")
 
 
 def whole_edit_must_see(must_see, n_asks):
@@ -557,7 +570,7 @@ def ideas(ctx):
         raise RuntimeError(f"no source clip with captions under {SRC_ROOT} or {SUP.CACHE_ROOT}")
     count = ctx.args.get("batch_candidates")
     if count:                 # a batch: its films from different sources (candidates = films + 3)
-        srcs = batch_sources(ctx, srcs, min(max(int(count) - 3, 1), BATCH_SOURCES))
+        srcs = batch_sources(ctx, srcs, pool_size(count))
     recordings = {} if count else recorded_pool(srcs)
     rows = ledger_rows(ctx)
     used = {}
@@ -885,7 +898,8 @@ def img(b64):
     return dict(type="image", source=dict(type="base64", media_type="image/jpeg", data=b64))
 
 
-CHECK_V = 9           # 9 (17 Dec): each element names the typed sentence it belongs to (best_delivered), and an export is judged
+CHECK_V = 10          # 10 (17 Dec, film 05): an asked colour match of the pictures is measured on the export (colourfulness)
+                      # 9 (17 Dec): each element names the typed sentence it belongs to (best_delivered), and an export is judged
                       # by what it shows, never refused for the jobs that failed beside it
                       # 8: the export check reads the spoken words too (EDL keep ranges on the source's captions); the end card is the brand's;
                       # 6 (20 Nov): its "looks" is read on 720 px frames beside the measured picture (it called a soft 4x VHS upscale
@@ -1060,6 +1074,52 @@ def review_times(ex, edl, words):
     return [math.floor(i * 1000 / fps) / 1000 for i in sorted(indices)]
 
 
+COLOUR_MATCH_MIN = 0.5     # a picture whose colourfulness is under half the footage's is not matched to it
+
+
+def colourfulness(path, spans, per=3):
+    """Hasler and Suesstrunk's colourfulness (0 grey, ~15 a sepia or tinted print, 30-60 full-colour footage) of a file's
+    frames in `spans` ([[start, end]] seconds), `per` frames a span; None when nothing could be read."""
+    import numpy as np
+    vals = []
+    for a, b in spans or ():
+        try:
+            a, b = float(a), float(b)
+        except (TypeError, ValueError):
+            continue
+        for k in range(per):
+            t = a + (b - a) * (k + 0.5) / per
+            r = subprocess.run([PX.FF, "-v", "error", "-ss", f"{max(t, 0.0):.3f}", "-i", path, "-frames:v", "1",
+                                "-vf", "scale=72:128", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, timeout=60)
+            x = np.frombuffer(r.stdout, np.uint8)
+            if len(x) < 72 * 128 * 3:
+                continue
+            x = x[: 72 * 128 * 3].reshape(-1, 3).astype(np.float32)
+            rg, yb = x[:, 0] - x[:, 1], 0.5 * (x[:, 0] + x[:, 1]) - x[:, 2]
+            vals.append(float(np.hypot(rg.std(), yb.std()) + 0.3 * np.hypot(rg.mean(), yb.mean())))
+    return round(sum(vals) / len(vals), 1) if vals else None
+
+
+def measure_colour_matches(file, elements):
+    """An element the check marked as a colour match of inserted pictures to the footage is measured on the export
+    (17 Dec, film 05: sepia lab and trial-room pictures and a pale tan protein render under full-colour footage were
+    called "matched" because both read warm): a picture far less colourful than the footage is not matched to it. The
+    element keeps the check's words and gains the measure; visible is the measure's."""
+    for e in elements:
+        cm = e.get("colour_match") if isinstance(e, dict) else None
+        if not isinstance(cm, dict):
+            continue
+        pics, foot = colourfulness(file, cm.get("pictures")), colourfulness(file, cm.get("footage"))
+        if pics is None or foot is None:
+            continue
+        e["colour_measured"] = dict(pictures=pics, footage=foot)
+        if foot > 0 and pics < COLOUR_MATCH_MIN * foot:
+            e["visible"] = False
+            e["how"] = (f"{e.get('how') or ''} Measured: the pictures' colourfulness is {pics} against the footage's {foot}: "
+                        "they are tinted or washed out beside full-colour footage, not matched to it.").strip()
+    return elements
+
+
 def export_check(ctx, rec, ask_text, must_see):
     """The export against the sentence, element by element, on its actual shot and word boundaries and the upload's frames."""
     ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1] if rec.get("exports") else None)
@@ -1120,7 +1180,7 @@ def export_check(ctx, rec, ask_text, must_see):
               "that is the brand, never a defect, and never part of the after you choose. You also choose the seconds the film will show.")
     content.append(dict(type="text", text=(
         "Return JSON only: {\"elements\": [{\"asked\": a part of the typed sentence, \"ask\": the number of the typed sentence it is part of (1 for the first; the latest one that asks it), \"visible\": true|false, \"seconds\": [export seconds where "
-        "it shows], \"how\": what is seen, \"caption_line\": for an asked caption change, transcribe one complete visible line verbatim, else null, \"caption_y\": its vertical centre as a fraction of frame height}], \"all_visible\": true|false, \"after\": [start, end] export seconds, 2 to 4 s, before the end card: "
+        "it shows], \"how\": what is seen, \"caption_line\": for an asked caption change, transcribe one complete visible line verbatim, else null, \"caption_y\": its vertical centre as a fraction of frame height, \"colour_match\": when this part asks inserted pictures to match the footage's colour or look, {\"pictures\": [[start, end] export seconds of each inserted picture], \"footage\": [[start, end] export seconds of the speaker's own footage]}, else null}], \"all_visible\": true|false, \"after\": [start, end] export seconds, 2 to 4 s, before the end card: "
         "the stretch that holds the most of the asked change landing (each picture, title, caption or cut the sentence asks for, "
         "entered a breath before the first one lands and ended once the last is seen; when not all fit in 4 s, the ones that read "
         "best), so the film's after shows every landing its narration will name, \"tease_s\": the export second of its most striking "
@@ -1132,7 +1192,9 @@ def export_check(ctx, rec, ask_text, must_see):
         "framing, unreadable or misspelled captions, a black frame; never the end card, never a planner's note]}")))
     got, use = ask(system, content, what="export check", effort="low", model=CHECK_MODEL, max_tokens=6000)
     got = got if isinstance(got, dict) else {}
-    vis = [e for e in got.get("elements") or [] if isinstance(e, dict)]
+    vis = measure_colour_matches(ex["file"], [e for e in got.get("elements") or [] if isinstance(e, dict)])
+    if any(e.get("colour_measured") and not e.get("visible") for e in vis):
+        got["all_visible"] = False
     ok = bool(vis) and all(e.get("visible") for e in vis) and bool(got.get("all_visible")) and not got.get("defects")
     return dict(ok=ok, v=CHECK_V, why=None if ok else ("not visible: " + "; ".join(str(e.get("asked")) for e in vis if not e.get("visible"))
                                              + ("; defects: " + "; ".join(map(str, got.get("defects") or [])) if got.get("defects") else "")),
@@ -1142,13 +1204,21 @@ def export_check(ctx, rec, ask_text, must_see):
 
 # ----------------------------------------------------------------- the script
 
+def shown_asks(rec):
+    """The typed sentences the film shows: the first, and each follow-up that changed the edit (17 Dec, film 04: a
+    follow-up the product answered without changing the export was typed out on screen for seconds; it made nothing the
+    film shows, so it is not shown)."""
+    asks = [a for a in rec.get("asks") or [] if a.get("text")]
+    return asks[:1] + [a for a in asks[1:] if a.get("changed") is not False]
+
+
 def receipts(rec, chk, ask_text):
     """The facts a film may state about its recording. Every sentence typed in the session is here: `typed` is the first
     (before the first result), `follow_ups` the ones typed after seeing a result, `asks` all of them with their phase,
     and `exports` every export the session kept with its sha256; the film says and shows them all (typed_line)."""
     ex = chk["export"]
     up_words, ex_words = spoken(rec, ex)
-    asks = [a for a in rec.get("asks") or [] if a.get("text")] or [dict(text=ask_text, phase="before_first_result")]
+    asks = shown_asks(rec) or [dict(text=ask_text, phase="before_first_result")]
     extra = {}
     if len(asks) > 1:
         extra = dict(follow_ups=[dict(typed=a["text"], phase="after seeing the result before it, in the same Studio session",
@@ -1158,7 +1228,8 @@ def receipts(rec, chk, ask_text):
                 exports=[dict(tag=e.get("tag"), sha256=e.get("sha256"), edl_version=e.get("edl_version"), seconds=e.get("dur"))
                          for e in rec.get("exports") or []],
                 upload_says=up_words, export_says=ex_words, phase="before the first result", first_result_s=rec.get("first_result_s"),
-                first_result_work_s=rec.get("first_result_work_s"), session_s=rec.get("seconds"),
+                first_result_work_s=rec.get("first_result_work_s"), first_result_shared_s=rec.get("first_result_shared_s"),
+                session_s=rec.get("seconds"),
                 upload=dict(seconds=rec["upload"]["dur"], w=rec["upload"]["w"], h=rec["upload"]["h"], sha256=rec["upload"]["sha256"]),
                 export=dict(seconds=ex["dur"], w=ex["w"], h=ex["h"], sha256=ex["sha256"], edl_version=ex.get("edl_version")),
                 visible=[dict(asked=e.get("asked"), how=e.get("how"), seconds=e.get("seconds"),
@@ -2154,6 +2225,8 @@ def ui_shots(rec):
         with Image.open(os.path.join(d, board)) as im:
             out["board"] = dict(path=os.path.join(d, board), w=im.size[0], h=im.size[1])
     out["field"] = jload(os.path.join(d, "type_00_field.json"), {})
+    # every typed sentence's field bounds, per word (devices.composer_band shows only the composer's band)
+    out["fields"] = {f[5:7]: jload(os.path.join(d, f), {}) for f in files if f.startswith("type_") and f.endswith("_field.json")}
     if "site.png" in files:
         with Image.open(os.path.join(d, "site.png")) as im:
             out["site"] = dict(path=os.path.join(d, "site.png"), w=im.size[0], h=im.size[1])
@@ -2163,20 +2236,22 @@ def ui_shots(rec):
 def showcase_ui(rec):
     """Play every submitted instruction in order, from the recording's own typing and Send photographs."""
     ui = ui_shots(rec)
-    asks = rec.get("asks") or []
-    if not ui or len(asks) <= 1:
+    asks = [a for a in rec.get("asks") or [] if a.get("text")]
+    shown = [i for i, a in enumerate(asks) if a in shown_asks(rec)]
+    if not ui or len(shown) <= 1:
         return ui
     folder = ui["dir"]
     sequence = []
-    for i, ask in enumerate(asks):
+    for n, i in enumerate(shown):
+        ask = asks[i]
         prefix = f"type_{i:02d}_"
         shots = [prefix + f"{word:02d}.png" for word in range(len(ask["text"].split()) + 1)]
         sent = prefix + "sent.png"
         if not all(os.path.isfile(os.path.join(folder, name)) for name in [*shots, sent]):
             return None
         # Between two instructions, typed_line's separator holds the real preceding Send screen.
-        sequence.extend(shots if i == 0 else shots[1:])
-        if i + 1 < len(asks):
+        sequence.extend(shots if n == 0 else shots[1:])
+        if n + 1 < len(shown):
             sequence.append(sent)
     return dict(ui, typing=sequence, sent=sent)
 
@@ -2230,16 +2305,24 @@ def player_rect(png, upload):
         return None
 
 
+LATER_SHARED_MAX = 0.10   # the share of the working seconds that may have shared the machine for a time to be printed
+
+
 def later_label(rec):
     """The product's own work time to its first result, as the push's label ("3 MIN"), or None.
 
     It is the recorder's job clock (studio.JobClock: the seconds a job of the project was running), never the time from
     upload to result: on 9 Dec five recordings shared one local queue and the films printed "23 / 35 MIN LATER" for
-    30-s clips. A record without the clock shows no wait text: its only time is the queue's."""
-    s = rec.get("first_result_work_s")
+    30-s clips. On 17 Dec the job clock itself still printed "22 MIN LATER": the jobs ran, but at a fraction of their
+    speed beside four other recordings, so the running time was made by contention. A time is printed only when the
+    clock also measured that the machine was the product's alone for nearly all of it (first_result_shared_s, at most
+    LATER_SHARED_MAX of the working seconds); a record without that measure shows no time: no honest measure supports it."""
+    s, shared = rec.get("first_result_work_s"), rec.get("first_result_shared_s")
     try:
-        s = float(s)
+        s, shared = float(s), float(shared)
     except (TypeError, ValueError):
+        return None
+    if s <= 0 or shared > LATER_SHARED_MAX * s:
         return None
     return f"{max(int(round(s / 60.0)), 1)} MIN" if s >= 45 else f"{int(round(s))} SEC"
 
@@ -2324,7 +2407,8 @@ def scale_supply(ctx, script, sup_dir, pk, rec, plan):
                 # the label over the push is the product's own work from Send to the finished films (the board's turn and the
                 # editors; the job clock, never the queue's wait)
                 product=dict(paths=[plan["hero"]["file"]], window=win, marks=mk, ui=ui, variant="scale", tiles=tiles,
-                             later=later_label(dict(first_result_work_s=rec.get("after_send_work_s"))),
+                             later=later_label(dict(first_result_work_s=rec.get("after_send_work_s"),
+                                                     first_result_shared_s=rec.get("after_send_shared_s"))),
                              hero=tiles[0], sub=f"from a {mins}-min podcast", upload_at=0.0, cta_s=D.SITE_S, cta_said=None))
     rec_ = dict(narration_s=None, voice=None, gate=None, pictures=0, subjects=0, missing=[], spend=[], product=pack["product"], footage=None,
                 format="showcase", variant="scale", shorts=len(tiles), hero=dict(project_id=plan["hero"].get("project_id"),

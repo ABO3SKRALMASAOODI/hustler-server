@@ -116,14 +116,44 @@ def write_session(row):
 
 RUNNING_STATES = ("running",)
 
+# Marketing batch of 17 Dec 2026: the label still printed "22 MIN LATER". The job clock counted the seconds a job of the
+# project ran, but five recordings shared the Mac and its one local stack, so a running job ran at a fifth of its speed:
+# a job's running time under contention is a number made by the other sessions, not by the product. The clock now also
+# samples the stack's other running jobs and the machine's load; a second in which anything else shared the machine is
+# counted as shared. The film prints a time only when nearly every working second was the product's alone.
+SHARED_LOAD = 1.0          # the machine's 1-minute load per core above which a second is shared with other work
+
+
+def host_busy():
+    """True when the machine's 1-minute load per core is over SHARED_LOAD (other work shares its cores)."""
+    try:
+        return os.getloadavg()[0] / float(os.cpu_count() or 1) > SHARED_LOAD
+    except (OSError, AttributeError):
+        return False
+
 
 class JobClock:
-    """Samples one project's jobs and keeps the spans (seconds on the recording's clock) in which any of them runs.
-    `jobs(pid)` returns the job rows (each with a `state`); `clock()` is the recording's clock."""
+    """Samples one project's jobs and keeps the spans (seconds on the recording's clock) in which any of them runs, and
+    the spans in which it ran while the machine was shared (`others(pid)`: the stack's running jobs of other projects;
+    `busy()`: the machine's own load). `jobs(pid)` returns the job rows (each with a `state`); `clock()` is the
+    recording's clock."""
 
-    def __init__(self, jobs, clock, every_s=1.0):
+    def __init__(self, jobs, clock, every_s=1.0, others=None, busy=None):
         self.jobs, self.clock, self.every_s = jobs, clock, float(every_s)
+        self.others, self.busy = others, busy
         self.spans, self._open, self._stop, self._thread = [], None, False, None
+        self.shared, self._open_shared = [], None
+
+    def _is_shared(self, pid):
+        try:
+            if self.others and any((r.get("state") in RUNNING_STATES) for r in self.others(pid) or ()):
+                return True
+        except Exception:  # noqa: BLE001   unmeasured: counted as shared, so no time is printed on a guess
+            return True
+        try:
+            return bool(self.busy and self.busy())
+        except Exception:  # noqa: BLE001
+            return True
 
     def sample(self, pid):
         if not pid:
@@ -133,16 +163,25 @@ class JobClock:
             busy = any((r.get("state") in RUNNING_STATES) for r in self.jobs(pid) or ())
         except Exception:  # noqa: BLE001   a missed sample is a gap in the clock, never a failed recording
             return
+        shared = busy and self._is_shared(pid)
         if busy and self._open is None:
             self._open = t
         elif not busy and self._open is not None:
             self.spans.append([self._open, t])
             self._open = None
+        if shared and self._open_shared is None:
+            self._open_shared = t
+        elif not shared and self._open_shared is not None:
+            self.shared.append([self._open_shared, t])
+            self._open_shared = None
 
     def close(self):
         if self._open is not None:
             self.spans.append([self._open, self.clock()])
             self._open = None
+        if self._open_shared is not None:
+            self.shared.append([self._open_shared, self.clock()])
+            self._open_shared = None
         return self.spans
 
     def start(self, pid_of):
@@ -498,8 +537,13 @@ def drive(run, sid, browser="chrome"):
             return self.stack.q("""SELECT id, type, state FROM video_jobs WHERE project_id=%s
                                    OR project_id IN (SELECT id FROM projects WHERE parent_project_id=%s)""", (pid, pid))
 
+        def other_jobs(self, pid):
+            # what else the stack is running (the other recordings' projects): their seconds are not the product's own
+            return self.stack.q("""SELECT id, state FROM video_jobs WHERE state='running' AND project_id<>%s
+                                   AND project_id NOT IN (SELECT id FROM projects WHERE parent_project_id=%s)""", (pid, pid))
+
         def run(self):
-            self.clock = JobClock(self.project_jobs, D.awake)
+            self.clock = JobClock(self.project_jobs, D.awake, others=self.other_jobs, busy=host_busy)
             self.clock.start(lambda: self.pid)
             try:
                 super().run()
@@ -519,11 +563,16 @@ def drive(run, sid, browser="chrome"):
                 spans = clock.stop()
                 t_up, fr = getattr(self, "t_upload", None), self.log.doc.get("first_result_s")
                 work = dict(spans=[[round(a, 1), round(b, 1)] for a, b in spans], t_upload=t_up)
+                shared = list(getattr(clock, "shared", []))
+                work["shared_spans"] = [[round(a, 1), round(b, 1)] for a, b in shared]
                 if t_up is not None and fr is not None:
                     work["first_result_s"] = work_seconds(spans, t_up, t_up + float(fr))
+                    work["first_result_shared_s"] = work_seconds(shared, t_up, t_up + float(fr))
                 sends = list(getattr(self, "sent_at", []))
                 if sends:                      # from Send to the end (a Shorts board's finished films included)
-                    work["after_send_s"] = work_seconds(spans, sends[0], D.awake())
+                    now = D.awake()
+                    work["after_send_s"] = work_seconds(spans, sends[0], now)
+                    work["after_send_shared_s"] = work_seconds(shared, sends[0], now)
                 prompts = [s for s in self.log.doc.get("steps") or [] if s.get("prompt")]
                 for s, at in zip(prompts, sends):
                     if s.get("seconds") is not None:
@@ -725,7 +774,7 @@ def collect_one(run, sid):
     ui = []                                  # the Studio's own screen: the typing, word by word, and the result (send, watch)
     shots = os.path.join(sdir, "shots")
     for n in sorted(os.listdir(shots)) if os.path.isdir(shots) else []:
-        if n == "type_00_field.json" or n.endswith(".png") and (n.startswith("type_") or n.startswith("result_") or n.startswith("01_uploaded") or n == "site.png"
+        if (n.startswith("type_") and n.endswith("_field.json")) or n.endswith(".png") and (n.startswith("type_") or n.startswith("result_") or n.startswith("01_uploaded") or n == "site.png"
                                   or n.startswith("board_")):
             os.makedirs(os.path.join(tmp, "ui"), exist_ok=True)
             shutil.copy2(os.path.join(shots, n), os.path.join(tmp, "ui", n))
@@ -766,7 +815,9 @@ def collect_one(run, sid):
                source=dict(file=sess["studio"]["source"], t0=sess["studio"]["t0"], t1=sess["studio"]["t1"]),
                upload=dict(file=os.path.join(out, "upload.mp4"), sha256=sha256(os.path.join(tmp, "upload.mp4")), **probe(os.path.join(tmp, "upload.mp4"))),
                first_result_s=j.get("first_result_s"), first_result_work_s=(j.get("work") or {}).get("first_result_s"),
-               after_send_work_s=(j.get("work") or {}).get("after_send_s"), queue_waited_s=j.get("queue_waited_s"), seconds=j.get("seconds"), cost_usd=j.get("cost_usd"), asks=asks, exports=kept, previews=previews,
+               first_result_shared_s=(j.get("work") or {}).get("first_result_shared_s"),
+               after_send_work_s=(j.get("work") or {}).get("after_send_s"),
+               after_send_shared_s=(j.get("work") or {}).get("after_send_shared_s"), queue_waited_s=j.get("queue_waited_s"), seconds=j.get("seconds"), cost_usd=j.get("cost_usd"), asks=asks, exports=kept, previews=previews,
                turns=j.get("turns"),
                assets=json.load(open(os.path.join(sdir, "assets.json"))) if os.path.isfile(os.path.join(sdir, "assets.json")) else [],
                edl_versions={str(k): v for k, v in sorted(edls.items())}, journey=os.path.join(out, "journey.json"),
