@@ -150,12 +150,64 @@ def test_black_under_speech_is_held_and_silent_black_is_trimmed():
     # no words and silent source sound: the black is cut
     acts = black_cover.plan(edl, RUN, [], [[54.0, 57.72]])
     assert [a["do"] for a in acts] == ["trim"] and acts[0]["src"] == [54.79, 57.72]
-    # no words but the source still sounds (a song's ending): held, not cut
-    assert [a["do"] for a in black_cover.plan(edl, RUN, [], [])] == ["hold"]
+    # no words but the source still sounds (a song's ending, p5717): the source's own, left as it is
+    assert black_cover.plan(edl, RUN, [], []) == []
     # already under a full-frame picture, or not in the cut: nothing to do
     covered = dict(edl, overlays=[{"id": "ov1", "fit": "cover", "start": 28.66, "duration_s": 2.93}])
     assert black_cover.plan(covered, RUN, WORDS, []) == []
     assert black_cover.plan({"keep": [[0.0, 28.66]]}, RUN, WORDS, []) == []
+
+
+@pytest.fixture(scope="module")
+def credit_source(tmp_path_factory):
+    """p5717's ending: picture, then 3 s of a small dim credit on black, 3 s of true black, picture."""
+    font = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "motion", "fonts", "Inter-Variable.ttf")
+    out = str(tmp_path_factory.mktemp("credit") / "src.mp4")
+    card = (f"drawtext=fontfile='{font}':text='SLIM MOSES':fontsize=18:fontcolor=0x8c8c8c:"
+            "x=(w-text_w)/2:y=(h-text_h)/2")
+    proc = subprocess.run(["ffmpeg", "-v", "error", "-y",
+                           "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=6",
+                           "-f", "lavfi", "-i", "color=c=black:size=640x360:rate=25:duration=3",
+                           "-f", "lavfi", "-i", "color=c=black:size=640x360:rate=25:duration=3",
+                           "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=2",
+                           "-filter_complex", f"[1:v]{card}[c];[0:v][c][2:v][3:v]concat=n=4:v=1:a=0[v]",
+                           "-map", "[v]", "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p", out],
+                          capture_output=True)
+    if proc.returncode:
+        pytest.skip("this ffmpeg cannot draw text: " + proc.stderr.decode()[-200:])
+    return out
+
+
+def test_a_credit_on_black_is_the_sources_own_and_only_true_black_is_a_run(credit_source):
+    samples = black_cover.measure(credit_source, 14.0)
+    card = [s for s in samples if 6.3 <= s[0] <= 8.7]
+    black = [s for s in samples if 9.3 <= s[0] <= 11.7]
+    assert card and black
+    # both are dark by the 2% rule; the credit lights a little of the frame in sharp edges
+    assert all(s[1] < black_cover.BLACK_SHARE for s in card + black)
+    assert not any(black_cover.blank(s) for s in card) and all(black_cover.blank(s) for s in black)
+    runs = black_cover.black_runs(samples, 14.0)
+    assert len(runs) == 1
+    assert abs(runs[0]["start"] - 9.0) <= 0.2 and abs(runs[0]["end"] - 12.0) <= 0.2
+
+
+def test_a_camera_move_under_a_held_frame_goes_on_the_held_frame():
+    edl = {"keep": [[0.0, 28.66], [54.79, 57.72]],
+           "overlays": [{"id": "ov1", "kind": "image", "fit": "cover", "start": 28.66, "duration_s": 2.93,
+                         "asset_key": "generated/1/freeze-x.png"}],
+           "effects": {"zooms": [{"id": "zm1", "mode": "push_in", "start": 29.0, "end": 31.59,
+                                  "strength": 0.08, "cx": None, "cy": None}]}}
+    (mv,) = black_cover.held_moves(edl, RUN, crop=[0.2, 0.0, 0.5, 1.0])
+    assert mv["id"] == "ov1" and mv["path"] == "push_in" and mv["amount"] == 0.08
+    assert abs(mv["focus_x"] - 0.35) < 1e-3 and abs(mv["focus_y"] - 0.5) < 1e-3
+    # no zoom there, or the still is not over black: nothing to move
+    assert black_cover.held_moves(dict(edl, effects={}), RUN) == []
+    assert black_cover.held_moves(dict(edl, overlays=[dict(edl["overlays"][0], start=5.0)]), RUN) == []
+    # once moving (a still_motion item) the black counts as covered: no second hold
+    moving = {"keep": edl["keep"], "motion": [{"id": "ov1", "template": "still_motion",
+                                               "start": 28.66, "end": 31.59}]}
+    assert black_cover.plan(moving, RUN, WORDS, []) == []
 
 
 def test_the_held_frame_sits_where_the_crop_showed_the_picture():
