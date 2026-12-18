@@ -3077,6 +3077,33 @@ def _is_black(frame):
     return float((frame > STALL_LIT).mean()) < STALL_BLACK_SHARE
 
 
+CARD_READ_W = 160          # black_cover's card read: a small credit averages away at DIFF_W
+CARD_TAIL_S = 0.5
+
+
+def _ends_on_card(path, prog, W, H, fps, deadline):
+    """True when the programme's last CARD_TAIL_S shows a card or credit on black: lit pixels in sharp
+    edges, read wide enough to see small type (black_cover.blank). Such an ending is the source's own
+    picture, not a black tail (p5717, gate R3: "SLIM MOSES" small on black read as 1.25 s of black, and
+    the editor cut the credit on the BLACK TAIL finding). Never raises; False when nothing is read."""
+    try:
+        import numpy as np
+        import black_cover
+        w, h = CARD_READ_W, _tiny_h(W, H, CARD_READ_W)
+        frames = [f for _t, f in _frames_with_times(path, max(0.0, prog - CARD_TAIL_S), prog, w, h, deadline)]
+        for f in frames:
+            g = np.asarray(f, dtype=np.int16)
+            lit = float((g > black_cover.LIT_LUMA).mean())
+            steps = int((np.abs(np.diff(g, axis=1)) >= black_cover.EDGE_STEP).sum()
+                        + (np.abs(np.diff(g, axis=0)) >= black_cover.EDGE_STEP).sum())
+            edge = steps / float(h * (w - 1) + (h - 1) * w)
+            if not black_cover.blank((0.0, lit, edge)):
+                return True
+    except Exception:  # noqa: BLE001 - an unread ending is judged as before
+        return False
+    return False
+
+
 def black_tail(path, plan_, deadline, stall_rows=None):
     """[t0, t1, exact] — the black run the PROGRAMME ends on, in programme
     seconds (t1 the programme's end), or None when its last frame shows
@@ -3094,6 +3121,8 @@ def black_tail(path, plan_, deadline, stall_rows=None):
     ends = [r for r in rows or [] if r[0] == "black"
             and float(r[1]) < prog - eps and float(r[2]) >= prog - eps]
     if not ends:
+        return None
+    if _ends_on_card(path, prog, W, H, fps, deadline):
         return None
     run_from = float(ends[0][1])
     w, h = DIFF_W, _tiny_h(W, H, DIFF_W)
