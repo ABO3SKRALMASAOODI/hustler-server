@@ -18259,7 +18259,6 @@ def _program_matte_request(ctx, edl, s, e, src=None):
             covs += [float(c) for c in curve]
     if covs:
         out["coverage"] = round(sum(covs) / len(covs), 4)
-        out["coverage_peak"] = round(max(covs), 4)
     return out
 
 
