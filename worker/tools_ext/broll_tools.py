@@ -179,33 +179,44 @@ def _moment_window(ctx, edl, m, prog, taken):
     try:
         dur = float(dur) if dur is not None else DEFAULT_SPAN
     except (TypeError, ValueError):
-        raise ValueError("duration_s must be seconds")
+        dur = DEFAULT_SPAN
     dur = max(MIN_SPAN, min(MAX_SPAN, dur))
     bind = None
+    start = None
     if m.get("word") not in (None, ""):
         got = _find_word(edl, getattr(ctx, "index", None) or {}, m["word"],
                          m.get("at"))
-        if not got:
-            raise ValueError(f"the word '{m['word']}' is not in the kept "
-                             "transcript")
-        start = float(got[0])
-        bind = {"on": "word", "ref": int(got[1]), "rhythm": "speech"}
-    elif m.get("at") is not None:
+        if got:
+            start = float(got[0])
+            bind = {"on": "word", "ref": int(got[1]), "rhythm": "speech"}
+    if start is None and m.get("at") is not None:
         try:
             start = float(m["at"])
         except (TypeError, ValueError):
-            raise ValueError("at must be program seconds")
-    else:
-        raise ValueError("name the moment by word or at")
-    start = max(0.0 if m.get('_required_picture') else HOOK_S, start)
-    end = min(prog, start + dur)
-    if end - start < MIN_SPAN:
-        raise ValueError(f"no room for a cutaway at {start:g}s (the program "
-                         f"ends at {prog:g}s)")
-    for a, b in taken:
-        if start < b - 0.01 and end > a + 0.01:
-            raise ValueError(f"{start:g}-{end:g}s overlaps a cutaway already "
-                             f"at {a:g}-{b:g}s")
+            start = None
+    # A moment the tool can place is placed (gate R3, p5591/p5737: overlaps and words outside the
+    # kept transcript came back REJECTED and the editor gave up on the picture). It lands at its
+    # word or time when free, else at the nearest free window, and the result shows where.
+    lo = 0.0 if m.get('_required_picture') else HOOK_S
+    want = lo if start is None else max(lo, start)
+    span = min(dur, max(0.0, prog - lo))
+    free, cursor = [], lo
+    for a, b in sorted(taken):
+        if a - cursor >= MIN_SPAN:
+            free.append((cursor, min(a, prog)))
+        cursor = max(cursor, b)
+    if prog - cursor >= MIN_SPAN:
+        free.append((cursor, prog))
+    if not free or span < MIN_SPAN:
+        raise ValueError(f"the program ({prog:g}s) has no free {MIN_SPAN:g}s window left for a cutaway")
+    def fit(gap):
+        a, b = gap
+        length = min(span, b - a)
+        s0 = min(max(want, a), b - length)
+        return abs(s0 - want), s0, s0 + length
+    _d, start, end = min(fit(g) for g in free)
+    if bind and abs(start - want) > 0.01:
+        bind = None                        # moved off its word: a timed placement now
     return round(start, 2), round(end, 2), bind
 
 

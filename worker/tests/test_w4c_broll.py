@@ -675,9 +675,11 @@ def test_moments_are_validated(project):
     from tools_ext import broll_tools
     ctx, _c, _s = project
     assert broll_tools.source_broll(ctx, moments=[]).startswith("REJECTED")
-    out = broll_tools.source_broll(ctx, moments=[
-        {"word": "zebra", "query": "x"}])
-    assert out.startswith("REJECTED") and "zebra" in out
+    # Gate R3: a moment whose word is not in the kept transcript is placed at the nearest free
+    # window instead of refused (the editor gave up on the picture when it was refused).
+    s0, _e, bind = broll_tools._moment_window(ctx, ctx._edl, {"word": "zebra", "query": "x"},
+                                              12.0, [])
+    assert s0 == broll_tools.HOOK_S and bind is None
 
 
 def test_remove_broll_and_the_batch_path(project):

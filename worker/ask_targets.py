@@ -14,6 +14,7 @@ devices fields); this module measures the film.
 # The writes whose ask is met by cutting the programme (asks.CUT_WRITES has the same set).
 CUT_WRITES = frozenset({"keep_segments", "cut_range", "cut_output_range", "cut_silences",
                         "remove_filler_words", "restore_range"})
+DEAD_AIR_WRITES = frozenset({"cut_silences", "remove_filler_words"})
 ZOOM_WRITES = frozenset({"add_zoom", "add_zoom_path", "punch_in_on_emphasis"})
 SFX_WRITES = frozenset({"add_sfx", "add_web_sfx", "fetch_sfx", "audition_sfx_candidates",
                         "search_sfx"})
@@ -112,7 +113,12 @@ def lanes(ask):
     tool = (ask or {}).get("write_tool")
     devices = set((ask or {}).get("devices") or [])
     out = []
-    if tool in CUT_WRITES or ((ask or {}).get("kind") == "film" and (ask or {}).get("cut") == "new"):
+    if tool in DEAD_AIR_WRITES:
+        # A silence or filler ask is met on measured dead air (still picture, quiet sound), never on
+        # a quiet-looking stretch the sound still carries (p5717, gate R3: told to cut the idle
+        # stretches, the editor cut 16 s out of a music video whose "pauses" were the song).
+        out.append("dead_air")
+    elif tool in CUT_WRITES or ((ask or {}).get("kind") == "film" and (ask or {}).get("cut") == "new"):
         out.append("cut")
     if tool in ZOOM_WRITES or "zoom" in devices:
         out.append("zoom")
@@ -121,12 +127,50 @@ def lanes(ask):
     return out
 
 
+def dead_air_in_film(ctx, edl, min_s=0.5, limit=LIMIT):
+    """[(src_start, src_end, out_start, out_end)]: speech gaps the film still plays that measure as dead
+    air (agent_tools' liveness: still picture and quiet sound). A gap the picture or the sound carries
+    is the film playing and is never a target."""
+    import agent_tools
+    from timeline import Timeline
+    gaps, basis = agent_tools._dead_air(ctx, min_s)
+    if basis != "speech" or not gaps:
+        return []
+    agent_tools._read_liveness(ctx, gaps, measure=True)
+    tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [], edl.get("speed") or [])
+    out = []
+    for g in gaps:
+        if g.get("live") is not False:
+            continue
+        for a, b in tl.span_to_out(float(g["start"]), float(g["end"])):
+            if b - a >= min_s:
+                out.append((round(float(g["start"]), 2), round(float(g["end"]), 2), round(a, 2), round(b, 2)))
+    return out[:limit]
+
+
+def dead_air_note(ctx, edl):
+    """The measured dead air for a silence ask, or the plain fact that there is none. Never raises."""
+    try:
+        rows = dead_air_in_film(ctx, edl)
+    except Exception as exc:  # noqa: BLE001 - a measurement fault leaves the plain dispatch
+        print(f"[asks] dead air unavailable: {type(exc).__name__}: {str(exc)[:120]}", flush=True)
+        return ""
+    if not rows:
+        return ("Measured dead air in the film: none. Every pause plays picture or sound, so the "
+                "silences are already cut: change nothing for this ask and say so with that measurement.")
+    return ("Dead air the film still plays (still picture, quiet sound; source seconds for cut_range, film "
+            "time in brackets): " + ", ".join(f"{a:g}-{b:g} s [film {o0:g}-{o1:g} s]" for a, b, o0, o1 in rows)
+            + ". Cut those, and nothing the picture or the sound carries.")
+
+
 def note(ctx, ask, edl, track=None):
     """One line of measured targets for this ask's write, or "" when it has none. track: the measured
     activity, None to read it here, False when it is known to be unmeasured. Never raises."""
     kinds = lanes(ask)
     if not kinds or not getattr(ctx, "has_main_video", True):
         return ""
+    if kinds == ["dead_air"]:
+        return dead_air_note(ctx, edl)
     if track is None:
         track = _track(ctx)
     if not track:
