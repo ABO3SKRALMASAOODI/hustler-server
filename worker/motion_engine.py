@@ -316,6 +316,53 @@ def font_families():
     return seen
 
 
+# The families every page's font stacks end on. A script face (a manifest
+# face marked script_fallback: Noto Sans Tamil) joins each of them for
+# exactly the characters Inter lacks, so a title in any template draws its
+# Tamil in a face that holds and shapes it, never in whatever the machine
+# has (p5737: a Tamil title drawn as dotted circles).
+SCRIPT_FALLBACK_BASES = ("Inter", "Inter Display", "Instrument Serif",
+                         "Playfair Display", "Bebas Neue")
+_SCRIPT_RANGES = {}
+
+
+def _script_fallbacks():
+    """[(family, file, weight, stretch)] of the manifest's script faces."""
+    try:
+        with open(os.path.join(MOTION_FONTS_DIR, "manifest.json"),
+                  encoding="utf-8") as f:
+            faces = json.load(f).get("faces") or []
+        return [(str(x["family"]), str(x["file"]), x["weight"], x.get("stretch"))
+                for x in faces if isinstance(x, dict) and x.get("script_fallback")
+                and os.path.exists(os.path.join(MOTION_FONTS_DIR, str(x["file"])))]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def _script_ranges(fn):
+    """(code points the script face adds to Inter, CSS unicode-range)."""
+    hit = _SCRIPT_RANGES.get(fn)
+    if hit is None:
+        try:
+            from fontTools.ttLib import TTFont
+            with TTFont(os.path.join(MOTION_FONTS_DIR, fn), lazy=True) as t:
+                own = set(t.getBestCmap())
+            with TTFont(os.path.join(MOTION_FONTS_DIR, "Inter-Variable.ttf"), lazy=True) as t:
+                own -= set(t.getBestCmap())
+        except Exception:  # noqa: BLE001 — no fontTools: no composite
+            own = set()
+        spans, cps = [], sorted(own)
+        for cp in cps:
+            if spans and cp == spans[-1][1] + 1:
+                spans[-1][1] = cp
+            else:
+                spans.append([cp, cp])
+        hit = (frozenset(own), ",".join(
+            f"U+{a:04X}" if a == b else f"U+{a:04X}-{b:04X}" for a, b in spans))
+        _SCRIPT_RANGES[fn] = hit
+    return hit
+
+
 def _font_css(page_text=None):
     rules = []
     for fam, path, weight, style, stretch in font_faces():
@@ -327,6 +374,18 @@ def _font_css(page_text=None):
             "font-weight:%s;font-style:%s;%sfont-display:block}" % (
                 fam, ORIGIN, path, weight, style,
                 f"font-stretch:{stretch};" if stretch else ""))
+    for fam, fn, weight, stretch in _script_fallbacks():
+        cps, ranges = _script_ranges(fn)
+        if not ranges or (page_text is not None
+                          and not any(ord(c) in cps for c in set(page_text))):
+            continue
+        for base in SCRIPT_FALLBACK_BASES:
+            for style in ("normal", "italic"):
+                rules.append(
+                    "@font-face{font-family:'%s';src:url('%s/mfonts/%s') format('truetype');"
+                    "font-weight:%s;font-style:%s;%sunicode-range:%s;font-display:block}" % (
+                        base, ORIGIN, fn, weight, style,
+                        f"font-stretch:{stretch};" if stretch else "", ranges))
     return "\n".join(rules)
 
 

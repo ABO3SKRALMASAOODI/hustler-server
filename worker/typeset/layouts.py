@@ -233,10 +233,9 @@ def measure_line(line, C, scale=1.0, extra_track=0.0):
         if not first:
             x += WORD_GAP * max(size, prev_size)
         pen = x - (sh.ink[0] if first else 0.0)
-        ink = (sh.ink[0], sh.ink[1], sh.ink[2] + tp * max(0, len(t.text) - 1),
-               sh.ink[3])
+        ink = (sh.ink[0], sh.ink[1], sh.ink[2] + tp * sh.gaps(), sh.ink[3])
         items.append((t, size, pen, tp, ink))
-        x = pen + sh.advance + tp * len(t.text)
+        x = pen + sh.advance + tp * (sh.gaps() + 1)
         first = False
         prev_size = size
     if not items:
@@ -265,11 +264,11 @@ def _fit_scale(m, width):
 def _justify_track(line, C, scale, width):
     """Extra tracking (em) that makes the line ``width`` wide, or None."""
     base = measure_line(line, C, scale)
-    chars = sum(max(0, len(t.text) - 1) for t in line)
     sizes = [t.size_at(C, scale) for t in line]
+    chars = sum(t.shaped(s).gaps() for s, t in zip(sizes, line))
     if chars <= 0:
         return None
-    em = sum(s * max(0, len(t.text) - 1) for s, t in zip(sizes, line))
+    em = sum(s * t.shaped(s).gaps() for s, t in zip(sizes, line))
     need = (width - base["w"]) / max(1e-6, em)
     lo, hi = TRACK_RANGE
     if need < lo or need > hi:
@@ -618,9 +617,10 @@ def arc(lines, C, region, space, opts):
         sh = t.shaped(size)
         glyphs = []
         boxes = []
-        for ci, ch in enumerate(t.text):
-            gx, gadv = sh.chars[ci]
-            s = pen + gx + tp * ci + gadv / 2
+        for ui, (ci, ci1, gx) in enumerate(shaping.units(sh)):
+            ch = t.text[ci:ci1]
+            gadv = sum(sh.chars[j][1] for j in range(ci, ci1))
+            s = pen + gx + tp * ui + gadv / 2
             a = a0 + s / ((rx + ry) / 2)
             px, py = cx + rx * math.cos(a), cy + ry * math.sin(a)
             rot = math.degrees(a + math.pi / 2)

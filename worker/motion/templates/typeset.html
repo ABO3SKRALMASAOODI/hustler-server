@@ -113,10 +113,12 @@
         });
         return { el: grp, chars: ts, path: true };
       }
-      const tx = mk('text', { x: r.chars_x.join(' '), y: r.y }, parent);
+      // one tspan per piece, each placed at its own x: a piece keeps a
+      // letter with its marks, so the browser shapes them together
+      const tx = mk('text', { x: r.chars_x[0], y: r.y }, parent);
       styleOf(tx);
       Object.assign(tx.style, extra || {});
-      const chars = Array.from(r.text).map((ch, i) => { const s = mk('tspan', {}, tx); s.textContent = ch; return s; });
+      const chars = MG.typefx.units(r).map((ch, i) => { const s = mk('tspan', { x: r.chars_x[i] }, tx); s.textContent = ch; return s; });
       return { el: tx, chars };
     };
     const echoes = [];
