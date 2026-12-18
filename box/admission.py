@@ -178,7 +178,15 @@ CPU_BOOST_BY_TYPE = {"index": 4.0}
 # CPUs encode it in 0.69x the time of 4, same settings. Only these job types
 # of a customer or trial user borrow, only cores outside every other running
 # call's set (borrowed_cpus), and they go back when another call starts.
-CPU_BORROWERS = ("final",)
+# A customer's upload analysis borrows too (#555, 18 Dec 2026): job 146258, a
+# 223 s 4K60 DJI clip, ran ALONE on batch4 at 20:28Z and spent 404 s of its
+# 610 s in the proxy decode on 4 CPUs while the box's other 4 idled; the
+# person watched the progress bar past the deadline. Measured on the box
+# (image 463e6e9b19bc, media.make_proxy on 4K60 HEVC with no B-frames, the
+# sliced path): 4 CPUs 28.6 s, 8 CPUs 17.4-20.2 s. When two calls could
+# borrow, the first type here goes first (an export, then an analysis),
+# then the call that started first; the others keep their own sets.
+CPU_BORROWERS = ("final", "index")
 
 
 def cgroup_v2_weight(shares):
@@ -828,7 +836,8 @@ class Box:
         """(slot, priority, job_type, child) of every call holding a slot."""
         rows = self.db.execute(
             "SELECT slot, priority, job_type, job FROM calls WHERE status IN "
-            "('starting','running','unknown','stopping')").fetchall()
+            "('starting','running','unknown','stopping') "
+            "ORDER BY COALESCE(started_at, created_at), call_id").fetchall()
         out = []
         for r in rows:
             if r["slot"] not in self.by_name:
@@ -885,17 +894,22 @@ class Box:
                 log(f"could not set cpu shares {value} on {slot.container}")
 
     def borrowed_cpus(self, occupying=None):
-        """{slot name: cpuset} for each export that may use more than its
-        own CPU set now: its set plus every core outside the sets of the
-        other running calls, less the ceiling of each running call that has
-        no set of its own (it runs anywhere, so room is left for it)."""
+        """{slot name: cpuset} for the one export or analysis that may use
+        more than its own CPU set now: its set plus every core outside the
+        sets of the other running calls, less the ceiling of each running
+        call that has no set of its own (it runs anywhere, so room is left
+        for it)."""
         occupying = self._occupying() if occupying is None else occupying
         every = set(range(os.cpu_count() or 1))
         out = {}
-        for slot, prio, jtype, _c in occupying:
-            if jtype not in CPU_BORROWERS or prio in POOLED_CLASSES \
-                    or not slot.cpuset:
-                continue
+        # One borrower at a time, so two calls never borrow the same core:
+        # the first type in CPU_BORROWERS, then the call that came first.
+        ranked = sorted(
+            (o for o in enumerate(occupying)
+             if o[1][2] in CPU_BORROWERS and o[1][1] not in POOLED_CLASSES
+             and o[1][0].cpuset),
+            key=lambda o: (CPU_BORROWERS.index(o[1][2]), o[0]))
+        for _i, (slot, prio, jtype, _c) in ranked[:1]:
             others = [o[0] for o in occupying if o[0] is not slot]
             idle = every - slot.cpuset
             for other in others:
@@ -905,8 +919,7 @@ class Box:
             if room > 0:
                 out[slot.name] = ",".join(str(c) for c in sorted(
                     slot.cpuset | set(sorted(idle)[:room])))
-        # Two exports never borrow the same core.
-        return out if len(out) == 1 else {}
+        return out
 
     def _apply_cpus(self):
         """Bring every slot's CPU set to borrowed_cpus(), or back to its

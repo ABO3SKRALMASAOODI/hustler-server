@@ -87,12 +87,45 @@ def test_a_call_without_a_cpu_set_keeps_room(box):
     assert box.borrowed_cpus() == {"batch1": "0,1,2,3,4,5"}
 
 
-def test_only_a_customers_export_borrows(box):
-    _start(box, "batch1", "index")
+def test_only_a_customers_export_or_analysis_borrows(box):
+    _start(box, "batch1", "preview")
     assert box.borrowed_cpus() == {}
     _end(box, "batch1")
     _start(box, "batch1", "final", priority="owner")
     assert box.borrowed_cpus() == {}
+    _end(box, "batch1")
+    _start(box, "batch1", "index", priority="owner")
+    assert box.borrowed_cpus() == {}
+
+
+def test_a_lone_customer_analysis_uses_the_whole_box_555(adm, box):
+    """#555, 18 Dec 2026: job 146258 (a 223 s 4K60 DJI clip) analysed alone
+    on 4 CPUs for 610 s while the other 4 idled; on 8 the proxy decode
+    takes about 0.65x the time (measured on the box)."""
+    _start(box, "batch1", "index", priority="trial")
+    box._apply_cpus()
+    assert adm.calls == [("vbox-batch1", 8, "0,1,2,3,4,5,6,7")]
+    _start(box, "interactive3", "preview")  # the person's preview on 4-5
+    box._apply_cpus()
+    assert adm.calls[-1] == ("vbox-batch1", 6, "0,1,2,3,6,7")
+    _end(box, "batch1")
+    box._apply_cpus()
+    assert adm.calls[-1] == ("vbox-batch1", 4.0, "0-3")
+
+
+def test_an_export_goes_before_an_analysis(box):
+    _start(box, "interactive3", "index")    # started first, on 4-5
+    _start(box, "batch1", "final")
+    assert box.borrowed_cpus() == {"batch1": "0,1,2,3,6,7"}
+    _end(box, "batch1")
+    assert box.borrowed_cpus() == {"interactive3": "0,1,2,3,4,5,6,7"}
+
+
+def test_the_analysis_that_came_first_borrows(box):
+    _start(box, "interactive3", "index")
+    time.sleep(0.01)
+    _start(box, "batch1", "index")          # 0-3 is its own: 6-7 are free
+    assert box.borrowed_cpus() == {"interactive3": "4,5,6,7"}
 
 
 def test_two_exports_keep_their_own_sets(box):
