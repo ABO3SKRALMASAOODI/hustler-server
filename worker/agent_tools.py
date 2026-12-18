@@ -4376,6 +4376,15 @@ def keep_segments(ctx, segments, snap_to_words=None):
         except ValueError as err:
             return f"REJECTED: segments[{i}]: {err}"
         cleaned.append([s, e])
+    script_note = ""
+    if getattr(ctx, "index", None) and not getattr(ctx, "_script_repairing", False):
+        # #3191 (p6845): a recorded line of the customer's script was left out without a word
+        try:
+            import script_cover
+            cleaned, script_note = script_cover.repair(ctx, cleaned)
+        except Exception as exc:  # noqa: BLE001 - the segments stand as written
+            print(f"[keep_segments] script cover skipped: {str(exc)[:120]}", flush=True)
+            script_note = ""
     merged, replays = _plan_keep_repeats(cleaned)
     merged, replays, shot_note = _replays_in_one_shot(ctx, merged, replays)
     kept = output_duration(merged)
@@ -4414,6 +4423,8 @@ def keep_segments(ctx, segments, snap_to_words=None):
         res += grid
     if str(res).startswith("EDL v"):
         res += _part_check_line(ctx, merged, replays)
+    if script_note and (str(res).startswith("EDL v") or str(res).startswith("NO CHANGE")):
+        res += script_note
     return res
 
 
@@ -14153,8 +14164,19 @@ def insert_media(ctx, asset_key, at_output_s, duration_s=None,
                           f"{clip_dur:.1f}s — used {dur}s)")
         else:
             dur = asked
+        if kind == "video":
+            # #3192 (p6845): the placed window is the one measured, not the
+            # seconds the editor happened to look at
+            import window_check
+            off, window_note = window_check.place(ctx, asset, off, dur, clip_dur, _asset_frames)
+            clamp_note += window_note
     edl = dict(ctx.latest_edl()["json"])
     inserts = [dict(i) for i in (edl.get("inserts") or [])]
+    if kind == "video":
+        import window_check
+        repeat = window_check.repeat_note(edl, asset_key, off, dur)
+    else:
+        repeat = ""
 
     if not ctx.has_main_video or is_canvas_program(edl):
         # Canvas program: there is no keep timeline to splice into — the clip/
@@ -14255,6 +14277,7 @@ def insert_media(ctx, asset_key, at_output_s, duration_s=None,
                    "media is not transcribed or captioned.")
         if remap_notes:
             result += "\n" + "\n".join(remap_notes)
+        result += repeat
     return result
 
 
@@ -15357,6 +15380,17 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
                           f"{off or 0:g}s — used {dur}s)")
     if dur < 0.2:
         return "REJECTED: the overlay window is shorter than 0.2s."
+    repeat = ""
+    if kind == "video" and clip_dur:
+        # #3192 (p6845): seconds 6-9 of a stock clip were placed unseen and
+        # hair covered the lens there; the placed window is measured
+        import window_check
+        moved_off, window_note = window_check.place(ctx, asset, off or 0.0, dur, clip_dur, _asset_frames)
+        if window_note:
+            clamp_note += window_note
+            if moved_off != (off or 0.0):
+                off = moved_off
+        repeat = window_check.repeat_note(ctx.latest_edl()["json"], asset_key, off, dur)
     dropped_anim = []
     if entrance is not None and entrance not in OVERLAY_ANIMS:
         dropped_anim.append(f"entrance={entrance}")
@@ -15446,6 +15480,7 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         notes.append("overlays render above the footage but BELOW captions, "
                      "and do not track objects in the footage")
         res += "\nNote: " + "; ".join(notes) + "."
+        res += repeat
     return res
 
 
