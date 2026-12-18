@@ -1977,7 +1977,13 @@ def with_director(ctx, script, sc):
             dict(f=item["frames"], text=text)
             for item in (sc.get("devices") or {}).get("laid") or [] if item.get("frames")
             for text in ([item.get("title")] + [row.get("t") for row in item.get("texts", [])]) if text])
-        rec = director_devices(ctx, script, script["script"], pack, l1, beats, around=hero)
+        story = script["script"]
+        spoken = sc.get("spoken") or {}
+        if not story.get("segments") and spoken.get("segments") and os.path.isfile(str(spoken.get("words"))):
+            # a showcase has no narrator: the speaker's own words, where the export plays, are the film's words
+            story = dict(story, segments=[dict(say=t) for t in spoken["segments"]])
+            pack = dict(pack, words=spoken["words"])
+        rec = director_devices(ctx, script, story, pack, l1, beats, around=hero)
         rec["heard"] = chain.hear_devices(ctx, l1, beats, lambda x: F.replan_sound(x, pack))     # the sound hears them
         json.dump(l1, open(out, "w"), ensure_ascii=False)
         ctx.log(f"director: {len(rec['asked'])} devices round the hero device ({rec.get('by')})")

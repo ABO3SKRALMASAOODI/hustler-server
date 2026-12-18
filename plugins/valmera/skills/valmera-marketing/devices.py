@@ -927,9 +927,11 @@ READ_F = 12                    # the whole sentence held before Send
 SENT_F = 14                    # Send, the sentence in its bubble
 PUSH_F = 18                    # the result: seated under the sent sentence (SEAT_F), then growing out of the Studio to full frame
 SEAT_F = 6                     # the sentence and its result read together before the result takes the frame (26 Nov)
+SENT_S = 1.0                   # the sent screen and the push at the frame's width: the right-aligned bubble and the player
+                               # whole (17 Dec: held at the typing's 1.15, the bubble's right edge left the frame in 4 films)
 SITE_S = 3.4                   # the website: its name and a page to recognise, with the landing
-SITE_OVER_S = 2.0              # the website lands under the speaker's last line (his payoff is said over valmera.io), and the
-                               # programme ends 1.4 s after his last word: no dead air before the brand's card
+SITE_OVER_S = 2.0              # the most the website may overlap the export's stretch: proof.site_handover lands it in the
+                               # pause after his last word (17 Dec: landing 2 s early cut every speaker off mid-sentence)
 LATER_LABEL = "{} LATER"       # the recording's own time to the result, as a label over the push
 
 
@@ -1221,8 +1223,8 @@ def studio_screen(l1, *, marks, ui, typed, export, lib, later=None, upload=None,
     bub = ui.get("bubble")
     sent_y = sent_b = None
     if bub and 0.0 <= float(bub[0]) < float(bub[1]) <= 1.0:
-        sent_y = TOP_Y + 0.03 - (float(bub[0]) - 0.5) * ch * 1.15
-        sent_b = sent_y + (float(bub[1]) - 0.5) * ch * 1.15
+        sent_y = TOP_Y + 0.03 - (float(bub[0]) - 0.5) * ch * SENT_S
+        sent_b = sent_y + (float(bub[1]) - 0.5) * ch * SENT_S
     P.page("ground", [f0, f_p + PUSH_F], "#0A0A0C", "#0A0A0C")     # the base picture under the screen (the screen covers it)
     shots = list(ui["typing"])
     words = typed.split()
@@ -1246,11 +1248,11 @@ def studio_screen(l1, *, marks, ui, typed, export, lib, later=None, upload=None,
             ys.append(seat(s, 0.74))
         elif sent_y is not None:                    # sent: the bubble settles up into its place under the mark
             q = MF.ease_io(8)[min(f - f_send, 7)]
-            s = 1.15
+            s = 1.15 + (SENT_S - 1.15) * q          # and the screen eases back to the frame's width: the bubble whole
             ys.append(r4(sent_y + 0.04 * (1.0 - q)))
         else:                                       # sent: the frame rises to the bubble
             q = MF.ease_io(8)[min(f - f_send, 7)]
-            s = 1.15
+            s = 1.15 + (SENT_S - 1.15) * q
             ys.append(r4(seat(s, 0.74) + q * 0.30))
         ss.append(r4(s))
     def band_card(iid, f, key, band, y_track, s_track):
