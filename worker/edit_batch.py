@@ -962,6 +962,84 @@ def _drop_refused_values(edl, message):
     return dropped
 
 
+def captions_on_programme(edl, duration, operations):
+    """Caption lines the batch wrote on the OUTPUT clock are placed where the
+    customer sees them, never refused.
+
+    A main video's captions live on the SOURCE clock, but a batch's authored
+    times describe the resulting timeline (this module's contract), so a model
+    that lengthens the film with tail clips in the same batch writes its
+    captions to the new end. Those lines failed the whole batch: 'captions[7]:
+    end 31.5 exceeds the limit 30.85s' (P0 #77, project 6871, 18 Dec 2026:
+    the film grew to 44.8 s, the last 14 s of narration captions were lost
+    and the request ended partial). A line that ends past the source is read on
+    the output clock: over kept footage it maps back to source
+    seconds (add_captions does the same); over a clip or a hold, where the
+    source has no picture, it becomes a subtitle on the text layer, which is
+    timed on the final programme. Lines inside the source are untouched.
+    Returns the notes."""
+    if "captions" not in {op.get("layer") for op in operations} \
+            or not isinstance(edl.get("captions"), list) or not edl.get("keep"):
+        return []
+    try:
+        try:
+            from timeline import Timeline
+        except ImportError:
+            from worker_timeline import Timeline
+        tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [],
+                      edl.get("speed") or [])
+        prog_end = float(program_duration(edl))
+    except Exception:  # noqa: BLE001 - validation names whatever is wrong
+        return []
+    src_end = float(duration) if isinstance(duration, (int, float)) else None
+    kept, carried, mapped = [], [], []
+    taken = {str(t.get("id")) for t in edl.get("texts") or []
+             if isinstance(t, dict)}
+    for item in edl["captions"]:
+        try:
+            s, e = float(item["start"]), float(item["end"])
+            text = str(item.get("text") or "").strip()
+        except (KeyError, TypeError, ValueError, AttributeError):
+            kept.append(item)
+            continue
+        # Only a line that runs past the source names output seconds for
+        # sure; a line on a cut stretch of the source stays as written.
+        past_source = src_end is not None and e > src_end + 0.01
+        if not past_source or not text or e <= s or s >= prog_end - 0.05:
+            kept.append(item)
+            continue
+        e = min(e, prog_end)
+        a, b = tl.out_to_src(s), tl.out_to_src(e)
+        if a is not None and b is not None and b - a > 0.05 \
+                and abs((e - s) - (b - a)) < 0.05:
+            kept.append({**item, "start": round(a, 3), "end": round(b, 3)})
+            mapped.append(f"{s:g}-{e:g}s")
+            continue
+        n = len(carried) + 1
+        while f"tx.cap.{n}" in taken:
+            n += 1
+        taken.add(f"tx.cap.{n}")
+        carried.append({"id": f"tx.cap.{n}", "text": text,
+                        "start": round(s, 3), "end": round(e, 3),
+                        "template": "subtitle"})
+    if not carried and not mapped:
+        return []
+    edl["captions"] = kept
+    if carried:
+        edl["texts"] = list(edl.get("texts") or []) + carried
+    notes = []
+    if mapped:
+        notes.append("captions written on the output clock, placed on the "
+                      "footage they sit over: " + ", ".join(mapped))
+    if carried:
+        notes.append(
+            "captions past the footage, over the clips at the end, set as "
+            "subtitles on the film's timeline: "
+            + ", ".join(f"{c['id']} {c['start']:g}-{c['end']:g}s"
+                        for c in carried))
+    return notes
+
+
 def _keep_inside_source(edl, duration):
     """A keep end past the source means up to its end."""
     if not isinstance(edl.get("keep"), list) or not duration:
@@ -1183,6 +1261,7 @@ def apply_batch(before, operations, duration, allowed_keys, notes=None,
             op["layer"] for op in operations}:
         near += _keep_inside_source(edl, float(duration))
     moved = end_with_programme(before, edl, operations)
+    moved += captions_on_programme(edl, duration, operations)
     if notes is not None:
         notes.extend(near_ops + near + moved)
     _check_new_motion_params(before, edl)
