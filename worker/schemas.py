@@ -774,8 +774,23 @@ class CaptionsFromTranscript(BaseModel):
     # while cut_range / keep_segments / set_speed moved the footage, and the
     # new captions landed on the burned Portuguese lines.
     own_print: Optional[List[List[float]]] = None
+    # Where that line sits in the SOURCE picture ([left, top, right, bottom]
+    # fractions) and the source's width over height: a crop that leaves the
+    # line out of the picture leaves our captions on (RATING-1218, p6709's
+    # vertical first cut showed no caption at all while he talked).
+    own_print_band: Optional[List[float]] = None
+    own_print_src_ar: Optional[float] = None
 
     _style = field_validator("style", mode="before")(_coerce_style)
+
+    @field_validator("own_print_band", mode="before")
+    @classmethod
+    def _own_print_band_norm(cls, v):
+        try:
+            b = [min(1.0, max(0.0, float(x))) for x in (v or [])[:4]]
+        except (TypeError, ValueError):
+            return None
+        return b if len(b) == 4 and b[2] > b[0] and b[3] > b[1] else None
 
     @field_validator("own_print", mode="before")
     @classmethod

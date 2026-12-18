@@ -104,3 +104,16 @@ def test_the_band_read_crops_odd_boxes_without_shearing(tmp_path):
     assert len(act) >= 8
     assert not any(on for t, on in act if t < 2.4)
     assert all(on for t, on in act if t > 2.6)
+
+
+def test_a_crop_that_leaves_the_film_s_line_out_keeps_our_captions():
+    import captions
+    cap = {"mode": "from_transcript", "own_print": [[0.0, 10.0]],
+           "own_print_band": [0.35, 0.05, 0.65, 0.15], "own_print_src_ar": 16 / 9}
+    edl = {"keep": [[0.0, 10.0]], "captions": cap,
+           "frame": {"mode": "crop", "ratio": "9:16", "focus_x": 0.82}}
+    assert captions.own_print_spans(edl) == []            # the 9:16 window sits on the webcam, right
+    edl["frame"]["focus_x"] = 0.5
+    assert captions.own_print_spans(edl)                   # the line is in the picture: muted there
+    edl["frame"] = {"mode": "pad_blur", "ratio": "9:16"}
+    assert captions.own_print_spans(edl)

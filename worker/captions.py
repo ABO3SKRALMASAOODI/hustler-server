@@ -3141,6 +3141,36 @@ def hook_zone_spans(edl):
     return out
 
 
+def own_print_cropped_out(edl, cap):
+    """True when the output crop leaves the film's own subtitle line out of the picture (less than
+    half of its band inside the crop window): our captions are then the only words on screen, so
+    they are not muted for it. A frame that moves (a focus track, a follow) keeps the mute."""
+    band, ar = cap.get("own_print_band"), cap.get("own_print_src_ar")
+    frame = edl.get("frame") if isinstance(edl.get("frame"), dict) else None
+    if not band or not ar or not frame or frame.get("mode") not in (None, "crop"):
+        return False
+    if frame.get("focus_track") or frame.get("follow"):
+        return False
+    try:
+        rw, rh = (float(x) for x in str(frame.get("ratio") or "").split(":"))
+        r, a = rw / rh, float(ar)
+        x0, y0, x1, y1 = (float(v) for v in band)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return False
+    if r < a - 1e-3:
+        w = r / a
+        cx = min(max(float(frame.get("focus_x") if frame.get("focus_x") is not None else 0.5), w / 2), 1 - w / 2)
+        win = (cx - w / 2, 0.0, cx + w / 2, 1.0)
+    elif r > a + 1e-3:
+        h = a / r
+        cy = min(max(float(frame.get("focus_y") if frame.get("focus_y") is not None else 0.5), h / 2), 1 - h / 2)
+        win = (0.0, cy - h / 2, 1.0, cy + h / 2)
+    else:
+        return False
+    inter = max(0.0, min(x1, win[2]) - max(x0, win[0])) * max(0.0, min(y1, win[3]) - max(y0, win[1]))
+    return inter < 0.5 * (x1 - x0) * (y1 - y0)
+
+
 def own_print_spans(edl):
     """PROGRAM spans of the film's own burned subtitle line, mapped from the
     SOURCE spans transcript captions carry (``captions.own_print``) through
@@ -3150,6 +3180,8 @@ def own_print_spans(edl):
     there."""
     cap = edl.get("captions")
     if not isinstance(cap, dict) or not cap.get("own_print"):
+        return []
+    if own_print_cropped_out(edl, cap):
         return []
     try:
         from timeline import Timeline
