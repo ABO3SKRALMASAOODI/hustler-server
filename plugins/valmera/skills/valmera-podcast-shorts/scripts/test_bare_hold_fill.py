@@ -115,3 +115,13 @@ def test_the_payoff_line_gets_its_own_type_moment_clear_of_the_face():
     assert len(cards) == 1 and 42.0 * FPS <= cards[0]["f"][0] < cards[0]["f"][1] <= 46.0 * FPS + 1
     # once laid, a film with nothing bare is done
     assert HF.next_step(step, [], pay_words, {}, llm, FPS, LEAD, payoff=[42.0, 46.0]) is None
+
+
+def test_the_payoff_close_up_is_never_a_panel_of_him_on_a_page():
+    """17 Dec rating, film 14: the payoff line shrank the speaker to a strip on grey (51.1-55.5)."""
+    import wf1_film
+    faces = [[.40, .20, .30, .45]]
+    medium = dict(who="speaker", punch=False)
+    assert wf1_film.live_panel(medium, .316, faces, None, None, False) is True
+    assert wf1_film.live_panel(dict(medium, punch=True), .316, faces, None, None, False) is False
+    assert wf1_film.live_panel(dict(medium, punch=True), .316, [[.4, .2, .1, .2]], (.1, .6), None, False) is False

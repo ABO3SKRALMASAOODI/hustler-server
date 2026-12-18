@@ -710,6 +710,15 @@ def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None, closes=()
     return out
 
 
+def live_panel(piece, cover, faces, head, active_panel, inserts):
+    """Whether the take's framing is shown as a fitted live panel on a page (a landscape single in close-up whose
+    shoulders and gestures do not fit the portrait cover). Never on the payoff's punch-in: the payoff is his face, full
+    bleed (17 Dec rating, film 14: the best line, "will pay you twice, at least 1.5x", shrank him to a strip on grey)."""
+    if piece.get("punch") or piece.get("who") != "speaker" or active_panel or inserts or cover >= .65:
+        return False
+    return any(face[2] > .82 * cover for face in faces or []) or bool(head and head[1] - head[0] > cover)
+
+
 def medium_face_h(faces, ph, up=TAKE_UP):
     """The medium framing's face share for a take whose faces (face_meta rows) sit in a picture ph pixels tall: the
     references' medium (TAKE_FACE_H), widened when the take's pixels would leave the punch-in less than PUNCH_STEP
@@ -2147,15 +2156,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                 cut_pts.append(fa)
                 continue
             stack = next((span for span in stacks if span[0] <= fa < span[1]), None)
-            active_panel = stack or (panel if panel and panel[0] <= fa < panel[1] else None)
+            # the payoff's punch-in is his face full bleed, never a panel of him on a page (17 Dec rating, film 14)
+            active_panel = stack or (panel if panel and panel[0] <= fa < panel[1] and not pieces[k].get("punch") else None)
             info = meta[pieces[k]["key"]]
             # A landscape single already in close-up cannot fit shoulders and gestures in
             # the portrait cover. Keep the camera's own composition in a fitted live panel.
             cover = min(1., (W/H) / (info["pw"]/info["ph"]))
             from scene.continuity import tracked_head_span
             head = None if any(lo < fb and fa < hi for lo,hi in depth_spans) else tracked_head_span(info.get("track", []), t0, t1)
-            if (cover < .65 and not active_panel and not any(not r.get("episode_excerpt") for r in reading.get("inserts", [])) and pieces[k]["who"] == "speaker" and
-                    (any(face[2] > .82*cover for face in info["faces"]) or (head and head[1]-head[0] > cover))):
+            if live_panel(pieces[k], cover, info["faces"], head, active_panel,
+                          any(not r.get("episode_excerpt") for r in reading.get("inserts", []))):
                 from scene.motion import fit_panel
                 face = max(info["faces"], key=lambda f:f[2]*f[3])
                 width = min(1., max(cover, 2*face[2]))
