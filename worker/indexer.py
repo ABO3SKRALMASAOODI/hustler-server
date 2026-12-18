@@ -1261,6 +1261,22 @@ def _ready_index(worker_db, asset):
     return None
 
 
+def _keep_clip_preview_proxy(job_id, asset, proxy, timings):
+    """Upload the perception proxy a heavy clip's index already made, at the
+    key previews look for (media.preview_proxy_key). Best effort: a preview
+    without it pre-scales from the original, only slower."""
+    key = media.preview_proxy_key(asset.get("storage_key"))
+    if not key:
+        return
+    t0 = time.monotonic()
+    try:
+        storage.upload_file(proxy, key, "video/mp4")
+        timings["preview_proxy_upload_s"] = round(time.monotonic() - t0, 2)
+    except Exception as exc:  # noqa: BLE001 - the index stands without it
+        print(f"[index {job_id}] clip preview proxy not kept "
+              f"({str(exc)[:160]})", flush=True)
+
+
 def _run_clip_index(worker_db, job, asset, ahead=False):
     """Perception for a NON-MAIN upload — a spliced clip or a music file.
 
@@ -1378,6 +1394,9 @@ def _run_clip_index(worker_db, job, asset, ahead=False):
             src = proxy
             timings["perception_proxy_s"] = round(time.monotonic() - t_proxy, 2)
             timings["perception_proxy"] = "heavy" if heavy else "streamed"
+            if not limit_s:
+                # Keep it: previews read it instead of the 4K clip (#419).
+                _keep_clip_preview_proxy(job_id, asset, proxy, timings)
         wav_local = None
         if info["has_audio"]:
             wav_local = os.path.join(workdir, "audio.wav")

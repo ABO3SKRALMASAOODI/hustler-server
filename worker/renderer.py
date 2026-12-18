@@ -8784,6 +8784,10 @@ PREVIEW_WINDOW_MARGIN_S = 1.0
 PREVIEW_WINDOW_WORKERS = 2
 PREVIEW_WINDOW_CACHE_BYTES = 3 * 1024 ** 3
 _PREVIEW_WINDOW_LOCK = threading.Lock()
+# A clip whose windows cover this share of it is cheaper to decode once into
+# its 540p proxy (kept in storage for every later preview, on any slot) than
+# window by window on every preview (P0 #419, p6872, 19 Dec 2026).
+CLIP_PROXY_MIN_SHARE = 0.4
 
 
 def _preview_window_dims(item, info, W, H):
@@ -8824,7 +8828,7 @@ def _preview_window_cache_dir():
 def _trim_preview_window_cache(cache_dir, keep):
     try:
         files = [os.path.join(cache_dir, f) for f in os.listdir(cache_dir)
-                 if f.endswith(".mkv")]
+                 if f.endswith((".mkv", ".mp4")) and ".part." not in f]
         files.sort(key=lambda f: os.stat(f).st_mtime, reverse=True)
         total = 0
         for f in files:
@@ -8835,10 +8839,87 @@ def _trim_preview_window_cache(cache_dir, keep):
         pass
 
 
+def _proxy_serves(item, pinfo, W, H):
+    """True when a 540p proxy holds every pixel the insert shows at the
+    preview's size (its crop included), so reading it loses nothing."""
+    try:
+        pw, ph = int(pinfo.get("width") or 0), int(pinfo.get("height") or 0)
+    except (TypeError, ValueError):
+        return False
+    if pw <= 0 or ph <= 0:
+        return False
+    crop = item.get("crop")
+    cw = ch = 1.0
+    if crop and len(crop) == 4:
+        try:
+            cw = max(0.05, min(1.0, float(crop[2]) - float(crop[0])))
+            ch = max(0.05, min(1.0, float(crop[3]) - float(crop[1])))
+        except (TypeError, ValueError):
+            cw = ch = 1.0
+    return max(W / (pw * cw), H / (ph * ch)) <= 1.05
+
+
+def _clip_preview_proxy(key, local, info, need_s, fetch_proxy, cache_dir,
+                        cancelled_cb=None):
+    """Local 540p proxy of a large clip, or None.
+
+    The clip's index keeps one in storage (media.preview_proxy_key). A clip
+    indexed before that, or analysed from a cached index, has none: when the
+    preview's windows cover most of the clip, decoding it once into the
+    proxy costs about what its windows cost, and every later preview of any
+    cut, on any slot, reads 540p instead of 4K. Otherwise None: the windows
+    are pre-scaled as before."""
+    pkey = media.preview_proxy_key(key)
+    if not pkey:
+        return None
+    try:
+        if storage.exists(pkey):
+            return fetch_proxy(pkey)
+    except Exception as exc:  # noqa: BLE001 - build or pre-scale instead
+        if isinstance(exc, dbx.JobLeaseLost):
+            raise
+        print(f"[render] clip proxy {pkey} not read ({str(exc)[:120]})",
+              flush=True)
+    dur = float(info.get("duration") or 0.0)
+    if dur <= 0 or need_s < CLIP_PROXY_MIN_SHARE * dur or info.get("limit_s"):
+        return None
+    out = os.path.join(cache_dir, pkey.rsplit("/", 1)[-1])
+    if os.path.exists(out):
+        os.utime(out, None)
+        return out
+    tmp = out + f".{uuid.uuid4().hex[:8]}.part.mp4"
+    t0 = time.monotonic()
+    try:
+        media.make_proxy(local, tmp, info.get("fps") or 30.0,
+                         bool(info.get("vfr")), bool(info.get("has_audio")),
+                         duration=dur, cancelled_cb=cancelled_cb)
+        os.replace(tmp, out)
+    except Exception as exc:  # noqa: BLE001 - windows pre-scaled instead
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        if cancelled_cb and cancelled_cb():
+            raise dbx.JobLeaseLost(
+                "job was cancelled or handed to another worker")
+        print(f"[render] clip proxy of {key} not made ({str(exc)[:160]}); "
+              "pre-scaling its windows", flush=True)
+        return None
+    try:
+        storage.upload_file(out, pkey, "video/mp4")
+    except Exception as exc:  # noqa: BLE001 - this render still reads it
+        print(f"[render] clip proxy {pkey} not stored ({str(exc)[:120]})",
+              flush=True)
+    print(f"[render] clip proxy of {key}: {dur:.0f}s decoded once in "
+          f"{time.monotonic() - t0:.0f}s, stored for later previews",
+          flush=True)
+    return out
+
+
 def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
     """{insert index: (local window file, item re-timed onto it)} for every
-    large video insert of a preview. An insert this cannot pre-scale keeps
-    its original read: the preview is still made, only slower."""
+    large video insert of a preview. A clip with a 540p proxy is read from
+    it (the item keeps its clock); the rest are pre-scaled window by window.
+    An insert neither can serve keeps its original read: the preview is
+    still made, only slower."""
     from concurrent.futures import ThreadPoolExecutor
     plans = []
     for n, item in enumerate(inserts or []):
@@ -8863,10 +8944,43 @@ def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
         tag = hashlib.sha1(
             f"{item['asset_key']}|{begin:.3f}|{span:.3f}|{dims[0]}x{dims[1]}|"
             f"{int(mute)}|v1".encode()).hexdigest()[:24]
-        plans.append((n, item, local, begin, start, span, dims, mute, tag))
+        plans.append((n, item, local, begin, start, span, dims, mute, tag,
+                      info))
     if not plans:
         return {}
     cache_dir = _preview_window_cache_dir()
+
+    # Clips first: one proxy per large clip serves all its windows.
+    need, first = {}, {}
+    for plan in plans:
+        n, item, local, begin, start, span = plan[:6]
+        key = item["asset_key"]
+        need[key] = need.get(key, 0.0) + span
+        first.setdefault(key, (n, local, plan[9]))
+
+    def clip_proxy(key):
+        n, local, info = first[key]
+        got = _clip_preview_proxy(
+            key, local, info, need[key],
+            lambda pk: fetch(pk, n), cache_dir, cancelled_cb)
+        return key, got
+
+    proxies = {}
+    with ThreadPoolExecutor(max_workers=PREVIEW_WINDOW_WORKERS) as pool:
+        for key, got in pool.map(clip_proxy, list(first)):
+            if got:
+                proxies[key] = (got, _render_probe(got))
+    out = {}
+    rest = []
+    for plan in plans:
+        n, item = plan[0], plan[1]
+        held = proxies.get(item["asset_key"])
+        if held and _proxy_serves(item, held[1], W, H):
+            out[n] = (held[0], item)
+        else:
+            rest.append(plan)
+    plans = rest
+    from_proxy = len(out)
 
     def stop_if_cancelled():
         # The preview was replaced: the windows still to come are for nobody.
@@ -8875,7 +8989,7 @@ def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
                 "job was cancelled or handed to another worker")
 
     def build(plan):
-        n, item, local, begin, start, span, (w, h), mute, tag = plan
+        n, item, local, begin, start, span, (w, h), mute, tag = plan[:9]
         stop_if_cancelled()
         out = os.path.join(cache_dir, f"{tag}.mkv")
         if not os.path.exists(out):
@@ -8910,7 +9024,6 @@ def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
             moved["mute"] = True
         return n, (out, moved)
 
-    out = {}
     with ThreadPoolExecutor(max_workers=PREVIEW_WINDOW_WORKERS) as pool:
         for n, got in pool.map(build, plans):
             if got:
@@ -8919,7 +9032,8 @@ def _prescale_preview_inserts(inserts, fetch, W, H, cancelled_cb=None):
         _trim_preview_window_cache(cache_dir, {p for p, _ in out.values()})
     if out:
         print(f"[render] preview: {len(out)} large insert window(s) read at "
-              f"the preview's size instead of the source's", flush=True)
+              f"the preview's size instead of the source's "
+              f"({from_proxy} from clip proxies)", flush=True)
     return out
 
 

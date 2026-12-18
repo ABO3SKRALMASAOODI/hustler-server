@@ -15,6 +15,16 @@ import media
 import renderer
 
 
+@pytest.fixture(autouse=True)
+def _no_store(monkeypatch):
+    """No clip proxy is stored unless a test says so; uploads are recorded."""
+    stored = {}
+    monkeypatch.setattr(renderer.storage, "exists", lambda k: k in stored)
+    monkeypatch.setattr(renderer.storage, "upload_file",
+                        lambda path, key, ct: stored.__setitem__(key, path))
+    return stored
+
+
 def _clip(path, w, h, seconds=4.0):
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error",
@@ -51,6 +61,7 @@ def test_anamorphic_source_keeps_its_original_read():
 
 def test_a_4k_insert_window_is_read_at_preview_size(monkeypatch, tmp_path):
     monkeypatch.setattr(renderer.config, "TMP_DIR", str(tmp_path))
+    monkeypatch.setattr(renderer, "CLIP_PROXY_MIN_SHARE", 2.0)  # windows
     src = _clip(str(tmp_path / "broll.mp4"), 3840, 2160, 5.0)
     inserts = [
         {"id": "ins1", "kind": "video", "asset_key": "clips/1/a.mp4",
@@ -223,3 +234,109 @@ def test_a_real_beat_records_the_lost_row(monkeypatch):
         dbx.heartbeat_forever()
     assert "RETURNING id" in Conn.sql[0]
     assert dbx.job_lost(7) and not dbx.job_lost(8)
+
+
+# --- #419 again (18 Dec 2026, p6872 job 146272): clip proxies ---------------
+# Ten 4K60 DJI clips placed whole (991 s): the draft spent 3,160 of its
+# 3,389 s pre-scaling 9 windows from the 4K originals on a 2-vCPU slot. A
+# clip's 540p proxy is now kept in storage and previews read it.
+
+def test_preview_proxy_key_is_derived_from_the_clip_key():
+    k = media.preview_proxy_key("clips/6872/96fbedbc4028ffc459937238.mp4")
+    assert k.startswith("proxies/6872/pv-") and k.endswith(".mp4")
+    assert k == media.preview_proxy_key(
+        "clips/6872/96fbedbc4028ffc459937238.mp4")
+    assert k != media.preview_proxy_key("clips/6872/other.mp4")
+    assert media.preview_proxy_key("stock/x.mp4").startswith("proxies/shared/")
+    assert media.preview_proxy_key("proxies/6872/abc.mp4") is None
+    assert media.preview_proxy_key(None) is None
+
+
+def _no_window_encodes(monkeypatch):
+    def run(cmd, timeout=None, cancelled_cb=None):
+        raise AssertionError("a window was pre-scaled from the 4K original")
+    monkeypatch.setattr(renderer, "_render_media_run", run)
+
+
+def test_a_clip_with_a_stored_proxy_is_read_from_it(monkeypatch, tmp_path,
+                                                    _no_store):
+    monkeypatch.setattr(renderer.config, "TMP_DIR", str(tmp_path))
+    src = _clip(str(tmp_path / "4k.mp4"), 3840, 2160, 3.0)
+    prox = _clip(str(tmp_path / "540.mp4"), 960, 540, 3.0)
+    key = "clips/6872/a.mp4"
+    _no_store[media.preview_proxy_key(key)] = prox
+    _no_window_encodes(monkeypatch)
+    inserts = [
+        {"id": "a", "kind": "video", "asset_key": key, "at_output_s": 0.0,
+         "duration_s": 0.5, "source_start_s": 1.0},
+        {"id": "b", "kind": "video", "asset_key": key, "at_output_s": 0.5,
+         "duration_s": 0.5, "source_start_s": 2.0},
+    ]
+    got = renderer._prescale_preview_inserts(
+        inserts, lambda k, n: prox if k.startswith("proxies/") else src,
+        854, 480)
+    assert sorted(got) == [0, 1]
+    for n in (0, 1):
+        assert got[n][0] == prox
+        assert got[n][1] == inserts[n]          # same clock, nothing moved
+
+
+def test_a_clip_used_mostly_is_decoded_once_and_stored(monkeypatch, tmp_path,
+                                                      _no_store):
+    monkeypatch.setattr(renderer.config, "TMP_DIR", str(tmp_path))
+    src = _clip(str(tmp_path / "4k.mp4"), 3840, 2160, 4.0)
+    key = "clips/6872/whole.mp4"
+    _no_window_encodes(monkeypatch)
+    inserts = [{"id": "a", "kind": "video", "asset_key": key,
+                "at_output_s": 0.0, "duration_s": 3.5, "source_start_s": 0.0}]
+    got = renderer._prescale_preview_inserts(
+        inserts, lambda k, n: _no_store.get(k, src), 854, 480)
+    local, item = got[0]
+    assert item == inserts[0]
+    info = media.probe(local)
+    assert info["height"] == renderer.config.PROXY_HEIGHT
+    assert info["duration"] == pytest.approx(4.0, abs=0.1)
+    assert media.preview_proxy_key(key) in _no_store      # kept for later
+
+
+def test_a_short_window_of_a_long_clip_is_still_prescaled(monkeypatch,
+                                                         tmp_path, _no_store):
+    monkeypatch.setattr(renderer.config, "TMP_DIR", str(tmp_path))
+    src = _clip(str(tmp_path / "4k.mp4"), 3840, 2160, 10.0)
+    inserts = [{"id": "a", "kind": "video", "asset_key": "clips/1/long.mp4",
+                "at_output_s": 0.0, "duration_s": 0.5, "source_start_s": 5.0}]
+    got = renderer._prescale_preview_inserts(
+        inserts, lambda k, n: src, 854, 480)
+    local, item = got[0]
+    assert local.endswith(".mkv")
+    assert item["source_start_s"] == pytest.approx(1.0, abs=0.01)
+    assert not _no_store                       # no proxy for a sliver
+
+
+def test_a_tight_crop_reads_the_original_not_the_proxy(monkeypatch, tmp_path,
+                                                       _no_store):
+    monkeypatch.setattr(renderer.config, "TMP_DIR", str(tmp_path))
+    src = _clip(str(tmp_path / "4k.mp4"), 3840, 2160, 3.0)
+    prox = _clip(str(tmp_path / "540.mp4"), 960, 540, 3.0)
+    key = "clips/1/crop.mp4"
+    _no_store[media.preview_proxy_key(key)] = prox
+    inserts = [{"id": "a", "kind": "video", "asset_key": key,
+                "at_output_s": 0.0, "duration_s": 1.0, "source_start_s": 1.0,
+                "crop": [0.25, 0.25, 0.75, 0.75]}]
+    got = renderer._prescale_preview_inserts(
+        inserts, lambda k, n: prox if k.startswith("proxies/") else src,
+        854, 480)
+    local, item = got[0]
+    assert local != prox and local.endswith(".mkv")
+
+
+def test_the_clip_index_keeps_its_proxy(monkeypatch, tmp_path):
+    import indexer
+    sent = {}
+    monkeypatch.setattr(indexer.storage, "upload_file",
+                        lambda path, key, ct: sent.__setitem__(key, path))
+    timings = {}
+    indexer._keep_clip_preview_proxy(
+        1, {"storage_key": "clips/9/x.mp4"}, "/tmp/p.mp4", timings)
+    assert sent == {media.preview_proxy_key("clips/9/x.mp4"): "/tmp/p.mp4"}
+    assert "preview_proxy_upload_s" in timings

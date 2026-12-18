@@ -1005,6 +1005,26 @@ def client_proxy_gap_tolerance(declared_duration):
                    CLIENT_PROXY_GAP_MAX_S))
 
 
+def preview_proxy_key(asset_key):
+    """Storage key of the 540p preview proxy of a placed clip or insert
+    (P0 #419, 19 Dec 2026), derived from the clip's own key so any process
+    finds it without a database read.
+
+    p6872: ten 4K60 DJI clips (up to 3.76 GB each) placed whole made a 991 s
+    programme; each 854x480 draft decoded ~15 minutes of 4K60 to pre-scale
+    its insert windows: 52.7 of the preview's 56.5 minutes on a 2-vCPU slot.
+    The clip's index already decodes it once into this proxy; keeping it lets
+    every later preview, on any slot, read 540p instead of 4K. Only the main
+    upload's proxy is an asset row (``latest_asset(..., "proxy")`` must keep
+    naming it), so a clip's proxy is found by this key alone."""
+    if not asset_key or asset_key.startswith("proxies/"):
+        return None
+    parts = asset_key.split("/")
+    scope = parts[1] if len(parts) >= 3 and parts[1].isdigit() else "shared"
+    tag = hashlib.sha1(asset_key.encode()).hexdigest()[:24]
+    return f"proxies/{scope}/pv-{tag}.mp4"
+
+
 def make_proxy(src, dst, fps, vfr, has_audio, duration=None, progress_cb=None,
                cancelled_cb=None, maxrate_kbps=None, limit_s=None):
     """Downscaled H.264 proxy, +faststart. VFR sources are normalized to CFR
