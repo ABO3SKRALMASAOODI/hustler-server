@@ -218,10 +218,28 @@ def look(src, duration, shots, workdir, ask_vision=None):
     return {}
 
 
+# A short upload with little speech may already be a finished piece (p6846's logo animation, p6844's fan edit
+# re-cut over itself): what it is decides the whole cut, so its frames are read.
+LOOK_SHORT_S = 120.0
+LOOK_SPOKEN_WPS = 1.2
+
+
+def unspoken_short(index, duration):
+    try:
+        duration = float(duration or 0)
+    except (TypeError, ValueError):
+        return False
+    if not 0 < duration <= LOOK_SHORT_S:
+        return False
+    words = [w for w in (index or {}).get("words") or [] if not w.get("filler")]
+    return len(words) / duration < LOOK_SPOKEN_WPS
+
+
 def with_frames(index, value, src, duration, shots, workdir, ask_vision=None):
-    """The text read, completed from the frames when its evidence was thin: the frames' finished_piece,
-    designed_layout and marks join it; its caption_track stays the text read's."""
-    if not thin(index) or not src:
+    """The text read, completed from the frames when its evidence was thin or the upload is short with little
+    speech: the frames' finished_piece, designed_layout and marks join it; its caption_track stays the text
+    read's."""
+    if not src or not (thin(index) or unspoken_short(index, duration)):
         return value or {}
     seen = look(src, duration, shots, workdir, ask_vision)
     if not seen:

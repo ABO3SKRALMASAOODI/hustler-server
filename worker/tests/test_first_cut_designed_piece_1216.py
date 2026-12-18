@@ -49,7 +49,8 @@ def test_rich_text_evidence_is_not_read_again():
     idx = _thin_index()
     for r in idx["visual_storyboard"]["evidence"]:
         r["semantic_description"] = "a person talking"
-    assert not st.thin(idx)
+    idx["words"] = [{"w": "palavra", "t0": i * 0.3, "t1": i * 0.3 + 0.25} for i in range(28)]
+    assert not st.thin(idx) and not st.unspoken_short(idx, 8.3)
     called = []
     out = st.with_frames(idx, {"designed_layout": False}, "x.mp4", 8.3, [], "/tmp",
                          lambda *a, **k: called.append(1))
@@ -89,3 +90,12 @@ def test_the_reply_counts_the_shots_a_viewer_sees():
              {"k": "shot", "f": [135, 224], "pic": "main", "src": [4.9, 7.86]}]       # the jump: a new shot
     assert film.picture_changes({"items": items, "fps": 30}) == 2
     assert film.picture_changes({"items": items[:3], "fps": 30}) == 1
+
+
+def test_a_short_wordless_upload_is_read_on_its_frames_even_when_described():
+    idx = _thin_index()
+    for r in idx["visual_storyboard"]["evidence"]:
+        r["semantic_description"] = "a fan edit of a match"
+    assert not st.thin(idx)
+    assert st.unspoken_short(idx, 25.0)
+    assert not st.unspoken_short(idx, 300.0)
