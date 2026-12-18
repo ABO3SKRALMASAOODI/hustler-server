@@ -3037,8 +3037,9 @@ def _upload_carrying_first_cut(edl, duration, keep_frame=True):
     clock; keep_frame False, the ledger's frame=upload, leaves the upload's own shape, #1837), the
     caption style and the mastering carry as they are; a sound effect moves to the source
     moment it sat on, so it lands on the same picture in the full upload; a zoom that spanned the whole
-    first cut spans the whole upload. What belonged to the first cut's own selection (titles on its
-    first seconds, a zoom inside one of its moments) is named in ``dropped``."""
+    first cut spans the whole upload. Its opening title keeps opening the film, a card moves to the
+    source moment it sat on, and a look over the whole first cut covers the whole upload (#2705). What
+    has no place in the upload (a zoom inside one of its moments, an overlay) is named in ``dropped``."""
     import copy
     import schemas
     from timeline import Timeline
@@ -3098,8 +3099,57 @@ def _upload_carrying_first_cut(edl, duration, keep_frame=True):
     if zooms:
         fresh["effects"] = dict(fresh.get("effects") or {}, zooms=zooms)
         carried.append(f"{len(zooms)} whole-film zoom{'s' if len(zooms) != 1 else ''}")
-    for layer, word in (("texts", "title"), ("vectors", "graphic"), ("motion", "motion graphic"),
-                        ("overlays", "overlay"), ("inserts", "insert"), ("music", "music track")):
+    # #2705 (p6845): the typed re-cut dropped the first cut's title, its cards and its look, and nothing
+    # replaced them. The opening title keeps opening the film; a card cued to a moment moves to that
+    # moment of the upload (the re-cut then keeps it with its words, or lets it go with them); a look
+    # over the whole first cut covers the whole upload.
+    import timeline as timeline_mod
+    titles = 0
+    for layer in ("motion", "texts"):
+        moved_items = []
+        for item in edl.get(layer) or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                s0, e0 = float(item["start"]), float(item["end"])
+            except (KeyError, TypeError, ValueError):
+                dropped.append(f"{'motion graphic' if layer == 'motion' else 'title'} {item.get('id')}")
+                continue
+            opening = s0 <= 0.05 and (e0 < program - 0.05 or program <= 0) and (
+                layer == "texts" or item.get("template") in timeline_mod.OPENING_TITLE_TEMPLATES
+                or item.get("template") in timeline_mod.PINNED_MOTION_TEMPLATES)
+            if opening:
+                moved_items.append(copy.deepcopy(item))
+                titles += 1
+                continue
+            src = tl.out_to_src(s0) if tl is not None else None
+            if src is None or src + (e0 - s0) > duration + 0.05:
+                dropped.append(f"{'motion graphic' if layer == 'motion' else 'title'} {item.get('id')}")
+                continue
+            moved_items.append(dict(copy.deepcopy(item), start=round(float(src), 2),
+                                    end=round(float(src) + (e0 - s0), 2)))
+            titles += 1
+        if moved_items:
+            fresh[layer] = moved_items
+    if titles:
+        carried.append(f"{titles} title{'s' if titles != 1 else ''} and card{'s' if titles != 1 else ''} "
+                       "(the opening title still opens the film; cards on the same picture moments)")
+    looks = []
+    for f in edl.get("fx") or []:
+        try:
+            whole = (isinstance(f, dict) and f.get("type") == "grade_window"
+                     and float(f.get("start") or 0.0) <= 0.05 and float(f.get("end")) >= program - 0.05)
+        except (TypeError, ValueError):
+            whole = False
+        if whole and program > 0:
+            looks.append(dict(copy.deepcopy(f), start=0.0, end=round(float(duration), 2)))
+        elif isinstance(f, dict):
+            dropped.append(f"effect {f.get('id')}")
+    if looks:
+        fresh["fx"] = looks
+        carried.append("the look over the whole film")
+    for layer, word in (("vectors", "graphic"), ("overlays", "overlay"), ("inserts", "insert"),
+                        ("music", "music track")):
         for item in edl.get(layer) or []:
             dropped.append(f"{word} {item.get('id') if isinstance(item, dict) else ''}".strip())
     return fresh, carried, dropped

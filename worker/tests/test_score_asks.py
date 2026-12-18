@@ -561,7 +561,9 @@ def test_a_request_about_the_upload_starts_from_it_over_an_untouched_first_cut(m
     # the frame (source clock) and the sound effect (moved to the source moment it sat on) carry over
     assert fresh["keep"] == [[0.0, 120.0]] and fresh["frame"]["ratio"] == "9:16"
     assert fresh["sfx"][0]["at"] == 32.0 and fresh["captions"] == EDL["captions"]
-    assert "title t1" in note and "9:16 frame" in note
+    # #2705: the first cut's opening title keeps opening the film (it was dropped, and nothing replaced it)
+    assert fresh["texts"][0]["id"] == "t1" and fresh["texts"][0]["start"] == 0.0
+    assert "title t1" not in note and "opening title still opens the film" in note and "9:16 frame" in note
     for kw in ({"since": 1}, {"start": "current"}, {"made_by": None}, {"main": False}):
         c, led = ctx_for(**kw)
         assert agent_loop._typed_start_from_upload(c, led, {"id": 1}) == "" and len(calls) == 1, kw

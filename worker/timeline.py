@@ -857,6 +857,33 @@ def remap_program_span(old_tl, new_tl, s, e):
     return round(pieces[0][0], 2), round(pieces[-1][1], 2)
 
 
+SOUND_ON_CUT_S = 0.15      # a sound this close to a cut of the old programme was placed on that cut
+SOUND_CUT_SPACING_S = 0.5  # a cut that already carries a sound this close keeps only that one
+
+
+def _sound_on_a_cut(item, at, old_tl, new_tl, placed):
+    """The new programme second of the cut a cut sound moves to when the footage it sat on is gone
+    (#2705): the cut of the new film nearest its old place along the film, that carries no sound yet.
+    None when it did not sit on a cut or the new film has no free cut."""
+    try:
+        old_cuts = cut_points(old_tl)
+        if not any(abs(at - c) <= SOUND_ON_CUT_S or abs(float(item["at"]) - c) <= SOUND_ON_CUT_S
+                   for c in old_cuts):
+            return None
+        new_cuts = cut_points(new_tl)
+        old_d, new_d = float(old_tl.out_duration), float(new_tl.out_duration)
+    except Exception:  # noqa: BLE001 - no clock: the sound goes, as before
+        return None
+    if not new_cuts or old_d <= 0:
+        return None
+    taken = [float(p.get("at") or 0) for p in placed]
+    want = at / old_d * new_d
+    for c in sorted(new_cuts, key=lambda c: abs(c - want)):
+        if not any(abs(c - t) <= SOUND_CUT_SPACING_S for t in taken):
+            return c
+    return None
+
+
 def cut_points(tl):
     """Program seconds where the picture cuts on the timeline alone: every
     keep join that skips source time and both edges of every spliced insert
@@ -907,7 +934,10 @@ def _cut_step_lost(z, ns, ne, old_tl, new_tl):
 PINNED_MOTION_TEMPLATES = ("headline",)
 # Opening titles cued to frame 0 rather than to the words under them: the
 # cover headline (worker/cover.py). Named here for the same reason.
-OPENING_TITLE_TEMPLATES = ("cover_headline",)
+# The film's opening title, cued to frame 0 rather than to the words under it. "hook_title" is the
+# first cut's poster title (#2705, p6845: a typed re-cut removed it with the footage it opened on,
+# and nothing replaced it).
+OPENING_TITLE_TEMPLATES = ("cover_headline", "hook_title")
 # An item ending this close to the programme's end ran to the end (a payoff,
 # the last card): after a re-cut it still ends on the new end.
 RUNS_TO_END_S = 0.05
@@ -1702,6 +1732,21 @@ def remap_program_items(edl, old_tl, new_tl):
                 if new_at is not None:
                     new_at += shift
             if new_at is None:
+                landed = _sound_on_a_cut(s, at, old_tl, new_tl, kept_sfx)
+                if landed is not None:
+                    # #2705: a sound designed for a cut stays on a cut of the
+                    # re-cut film; the moment it sat on is gone, the cut is not.
+                    region_notes.append(
+                        f"note: sound effect {s.get('id')} sat on a cut whose "
+                        f"footage is gone; it moved to the cut at "
+                        f"{round(landed, 2)}s.")
+                    if sounds:
+                        sounds.retime(s, landed, keep_length=True)
+                    else:
+                        s["at"] = round(landed, 2)
+                    if float(s["at"]) <= max(0.0, prog - 0.05):
+                        kept_sfx.append(s)
+                    continue
                 region_notes.append(
                     f"note: sound effect {s.get('id')} was removed — the "
                     "moment it was placed on is no longer in the edit.")
