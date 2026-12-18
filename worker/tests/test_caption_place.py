@@ -285,12 +285,7 @@ def test_a_one_word_connector_page_joins_its_line():
     chunks = captions._premium_chunks_v2(cut, 5, 26, p)
     assert any([w["w"] for w in c] == ["great", "companies", "and"] or
                [w["w"] for w in c] == ["and"] for c in chunks)
-    # p6728: a lone connector may ride one word over a 2-word cap rather
-    # than flash alone; nothing else passes the cap
-    two = captions._premium_chunks_v2(ws, 2, 26, dict(p, max_words=2))
-    assert max(len(c) for c in two) <= 3
-    assert all(len(c) <= 2 or any(captions._orphan([w]) for w in c)
-               for c in two)
+    assert max(len(c) for c in captions._premium_chunks_v2(ws, 2, 26, dict(p, max_words=2))) <= 2
 
 
 # ── review fixes (round 6) ────────────────────────────────────────────────

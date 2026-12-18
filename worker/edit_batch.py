@@ -1047,18 +1047,6 @@ def apply_batch(before, operations, duration, allowed_keys, notes=None,
             if "value" not in op:
                 raise ValueError("A set operation requires value.")
             edl[layer] = copy.deepcopy(op["value"])
-            if layer == "captions":
-                # The film's own burned subtitle line is measured from the
-                # footage (add_captions), not a style: a batch that rewrites
-                # the transcript captions keeps it (p6714, #2751).
-                old_caps = before.get("captions")
-                new_caps = edl.get("captions")
-                if isinstance(old_caps, dict) and old_caps.get("own_print") \
-                        and isinstance(new_caps, dict) \
-                        and new_caps.get("mode", "from_transcript") == \
-                        "from_transcript" and "own_print" not in new_caps:
-                    new_caps["own_print"] = copy.deepcopy(
-                        old_caps["own_print"])
             if layer == "keep":
                 edl.pop("split_keep_boundaries", None)
                 if not op["value"] and empty_keep_canvas and edl.get("inserts") \

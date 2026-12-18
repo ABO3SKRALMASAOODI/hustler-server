@@ -41,7 +41,6 @@ drop-in replacement for the source, which is exactly how the renderer uses it.
 import math
 import os
 import subprocess
-import time
 import warnings
 
 import cv2
@@ -295,59 +294,6 @@ def detect_text_regions(path, *, start=None, end=None, samples=DEFAULT_SAMPLES,
         })
     out.sort(key=lambda r: -(r["w"] * r["h"] * r["coverage"]))
     return out[:max_regions]
-
-
-BAND_SCAN_MAX_FRAMES = 1200
-
-
-def band_activity(path, box_px, *, start=0.0, end=None, fps=2.0,
-                  max_frames=BAND_SCAN_MAX_FRAMES):
-    """[(t, showing)] for a burned-caption band, read through the video.
-
-    ``box_px`` is detect_text_regions' box (display pixels). One ffmpeg pass
-    at ``fps`` (lowered so a long source stays within ``max_frames``); each
-    frame's line mask is taken on the band plus a margin, so its contrast
-    thresholds are the band's own. The full-frame mask blanks a frame whose
-    picture is busy (p6714: a leopard-print costume behind the Portuguese
-    subtitles) and saw the film's own line on half its spoken words; on the
-    band it sees 97%."""
-    info = media.probe(path)
-    W, H = int(info["width"]), int(info["height"])
-    dur = float(info["duration"])
-    s = max(0.0, float(start or 0.0))
-    e = dur if end is None else min(dur, float(end))
-    if e - s < 0.1:
-        return []
-    rate = max(0.1, min(float(fps), max_frames / (e - s)))
-    x0, y0, x1, y1 = (int(v) for v in box_px)
-    my, mx = int((y1 - y0) * 0.6), int((x1 - x0) * 0.1)
-    cy0, cy1 = max(0, y0 - my), min(H, y1 + my)
-    cx0, cx1 = max(0, x0 - mx), min(W, x1 + mx)
-    cmd = ["ffmpeg", "-v", "error", "-ss", f"{s:.3f}", "-t", f"{e - s:.3f}",
-           "-i", path, "-vf", f"fps={rate:.4f},scale={W}:{H}",
-           "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
-    proc = subprocess.Popen(http_inputs.resilient(cmd), stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL)
-    need, out, i = W * H * 3, [], 0
-    deadline = time.monotonic() + config.FFMPEG_TIMEOUT_S
-    try:
-        while time.monotonic() < deadline:
-            buf = proc.stdout.read(need)
-            if len(buf) < need:
-                break
-            f = np.frombuffer(buf, np.uint8).reshape(H, W, 3)
-            m = _line_mask(f[cy0:cy1, cx0:cx1])
-            band = m[y0 - cy0:y1 - cy0, x0 - cx0:x1 - cx0]
-            out.append((round(s + (i + 0.5) / rate, 3),
-                        bool(band.size and band.mean() > 12)))
-            i += 1
-    finally:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        proc.wait()
-    return out
 
 
 # --------------------------------------------------------------------------- #

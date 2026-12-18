@@ -758,32 +758,8 @@ class CaptionsFromTranscript(BaseModel):
     placement_track: Optional[List["CaptionPlacementSpan"]] = None
     # Which authored motion-language motif owns animated/reveal/karaoke type.
     motion_motif: Optional[MotionMotif] = None
-    # SOURCE-time spans where the film itself shows the speech as a burned
-    # subtitle line (measured, spatial.burned_caption_windows). Transcript
-    # captions hide there, mapped through the CURRENT cut at render time
-    # (captions.effective_caption_mutes), so the film's own line keeps its
-    # place after any later cut, trim or speed change. p6714 (#2751): the
-    # same spans stored as PROGRAM-time caption_mutes stayed where they were
-    # while cut_range / keep_segments / set_speed moved the footage, and the
-    # new captions landed on the burned Portuguese lines.
-    own_print: Optional[List[List[float]]] = None
 
     _style = field_validator("style", mode="before")(_coerce_style)
-
-    @field_validator("own_print", mode="before")
-    @classmethod
-    def _own_print_norm(cls, v):
-        if not v:
-            return None
-        out = []
-        for row in v:
-            try:
-                a, b = float(row[0]), float(row[1])
-            except (IndexError, KeyError, TypeError, ValueError):
-                continue
-            if b > a >= 0 and b - a < 1e6:
-                out.append([round(a, 3), round(b, 3)])
-        return sorted(out)[:400] or None
 
     @field_validator("corrections")
     @classmethod
