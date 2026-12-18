@@ -6128,6 +6128,7 @@ def _film_own_lines(ctx):
                  if not w.get("filler")]
         windows = []                # (start, end, [(t, True|False|None)])
         periods = []
+        chosen = []                 # the band read in each window
         for w0, w1, bands in _own_line_bands(path):
             # the band whose line follows the speech, strongest on a tie;
             # the others are read only when the strongest does not follow it
@@ -6138,14 +6139,25 @@ def _film_own_lines(ctx):
                 if _speech_agreement(reads[-1], words) >= \
                         OWN_LINE_FOLLOWS_SPEECH:
                     break
-            act = max(enumerate(reads), key=lambda kv: (
-                round(_speech_agreement(kv[1], words), 2), -kv[0]))[1]
+            k, act = max(enumerate(reads), key=lambda kv: (
+                round(_speech_agreement(kv[1], words), 2), -kv[0]))
             windows.append((w0, w1, act))
+            chosen.append(bands[k])
             if len(act) > 1:
                 periods.append((act[-1][0] - act[0][0]) / (len(act) - 1))
         if any(act for _a, _b, act in windows):
             period = max(periods) if periods else 0.5
             result = _own_line_spans(windows, words, period)
+            try:
+                boxes = [(float(b["x"]), float(b["y"]), float(b["x"]) + float(b["w"]),
+                          float(b["y"]) + float(b["h"])) for b in chosen]
+                info = media.probe(path)
+                ctx._own_line_band = (
+                    [round(min(b[0] for b in boxes), 4), round(min(b[1] for b in boxes), 4),
+                     round(max(b[2] for b in boxes), 4), round(max(b[3] for b in boxes), 4)],
+                    round(float(info["width"]) / float(info["height"]), 4))
+            except Exception:  # noqa: BLE001 - no band: the mute holds on any frame
+                pass
     except Exception as exc:  # noqa: BLE001 — placement help, never a stop
         print(f"[add_captions] caption band unreadable: {str(exc)[:120]}",
               flush=True)
@@ -6573,6 +6585,9 @@ def add_captions(ctx, mode=None, items=None, style=None,
             # On the SOURCE clock: the film's own line keeps its place
             # through every later cut, trim and speed change (p6714).
             cfg["own_print"] = own_print_src
+            band = getattr(ctx, "_own_line_band", None)
+            if band:
+                cfg["own_print_band"], cfg["own_print_src_ar"] = band
         edl["captions"] = cfg
         if kept_own_lines:
             shown = sum(b - a for a, b in kept_own_lines)
