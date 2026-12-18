@@ -156,16 +156,23 @@ def ink_mask(bgr, *, dilate=2, min_response=28):
 
 def _line_mask(bgr):
     """Mask of text LINES in a full frame — glyphs merged, noise dropped."""
+    return _line_mask_read(bgr)[0]
+
+
+def _line_mask_read(bgr):
+    """(line mask, busy). ``busy`` is True when the picture itself is so
+    full of strokes (p6714's leopard-print costume) that the mask is blanked:
+    the frame was not readable, which is not the same as showing no text."""
     H, W = bgr.shape[:2]
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     resp = _stroke_response(gray, _odd(H * 0.018))
     resp = cv2.GaussianBlur(resp, (3, 3), 0)
     if float(resp.max()) < 30:
-        return np.zeros((H, W), np.uint8)
+        return np.zeros((H, W), np.uint8), False
     _, b = cv2.threshold(resp, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     b[resp < 24] = 0
     if b.mean() > MAX_INK_FRAC * 255:
-        return np.zeros((H, W), np.uint8)
+        return np.zeros((H, W), np.uint8), True
     # Glyphs -> words -> lines. The kernel is wide and short on purpose: text
     # is a horizontal run of ink with vertical gaps between lines, and closing
     # with a tall kernel merges a caption into the picture above it.
@@ -195,7 +202,7 @@ def _line_mask(bgr):
         if not (0.08 <= dens <= 0.97):
             continue
         out[y:y + h, x:x + w] = 255
-    return out
+    return out, False
 
 
 def detect_text_regions(path, *, start=None, end=None, samples=DEFAULT_SAMPLES,
@@ -297,11 +304,34 @@ def detect_text_regions(path, *, start=None, end=None, samples=DEFAULT_SAMPLES,
     return out[:max_regions]
 
 
-BAND_SCAN_MAX_FRAMES = 1200
+# 2 fps through a 25-minute source. The scan decodes every frame whatever its
+# output rate and pipes only the band's own rows (crop in the graph), so the
+# rate costs little; at 1200 frames a joined 21-minute upload (p6714, 12
+# episodes) was read once every 1.04 s and lines shorter than that were
+# missed.
+def _centred_line(band):
+    """A short subtitle line in the band: one line box centred on the band
+    (within 12% of its width) and at least 6% of its width long. p6714's
+    one-word lines ("Vera!", "A esposa.") fill under 5% of the band, the
+    threshold a full line meets; the picture's own strokes that reach the
+    band are not centred on it."""
+    H, W = band.shape[:2]
+    if H < 2 or W < 2 or not band.any():
+        return False
+    cnts, _ = cv2.findContours((band > 0).astype(np.uint8),
+                               cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts:
+        x, y, w, h = cv2.boundingRect(c)
+        if w >= 0.06 * W and abs(x + w / 2.0 - W / 2.0) <= 0.12 * W:
+            return True
+    return False
+
+
+BAND_SCAN_MAX_FRAMES = 3000
 
 
 def band_activity(path, box_px, *, start=0.0, end=None, fps=2.0,
-                  max_frames=BAND_SCAN_MAX_FRAMES):
+                  max_frames=BAND_SCAN_MAX_FRAMES, states=False):
     """[(t, showing)] for a burned-caption band, read through the video.
 
     ``box_px`` is detect_text_regions' box (display pixels). One ffmpeg pass
@@ -310,7 +340,10 @@ def band_activity(path, box_px, *, start=0.0, end=None, fps=2.0,
     thresholds are the band's own. The full-frame mask blanks a frame whose
     picture is busy (p6714: a leopard-print costume behind the Portuguese
     subtitles) and saw the film's own line on half its spoken words; on the
-    band it sees 97%."""
+    band it sees 97%.
+
+    ``states``: each sample is (t, True | False | None), None where the
+    band's picture is too busy to read (see _line_mask_read)."""
     info = media.probe(path)
     W, H = int(info["width"]), int(info["height"])
     dur = float(info["duration"])
@@ -323,23 +356,33 @@ def band_activity(path, box_px, *, start=0.0, end=None, fps=2.0,
     my, mx = int((y1 - y0) * 0.6), int((x1 - x0) * 0.1)
     cy0, cy1 = max(0, y0 - my), min(H, y1 + my)
     cx0, cx1 = max(0, x0 - mx), min(W, x1 + mx)
+    cw, ch = cx1 - cx0, cy1 - cy0
+    if cw < 2 or ch < 2:
+        return []
+    # Only the band and its margin leave ffmpeg: the same pixels the mask
+    # read from the full frame, at a fraction of the pipe. The crop runs on
+    # bgr24, where an odd width or offset is kept exactly (a yuv420 crop
+    # rounds them to even and the rows shear).
     cmd = ["ffmpeg", "-v", "error", "-ss", f"{s:.3f}", "-t", f"{e - s:.3f}",
-           "-i", path, "-vf", f"fps={rate:.4f},scale={W}:{H}",
+           "-i", path, "-vf",
+           f"fps={rate:.4f},scale={W}:{H},format=bgr24,"
+           f"crop={cw}:{ch}:{cx0}:{cy0}",
            "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
     proc = subprocess.Popen(http_inputs.resilient(cmd), stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL)
-    need, out, i = W * H * 3, [], 0
+    need, out, i = cw * ch * 3, [], 0
     deadline = time.monotonic() + config.FFMPEG_TIMEOUT_S
     try:
         while time.monotonic() < deadline:
             buf = proc.stdout.read(need)
             if len(buf) < need:
                 break
-            f = np.frombuffer(buf, np.uint8).reshape(H, W, 3)
-            m = _line_mask(f[cy0:cy1, cx0:cx1])
+            f = np.frombuffer(buf, np.uint8).reshape(ch, cw, 3)
+            m, busy = _line_mask_read(f)
             band = m[y0 - cy0:y1 - cy0, x0 - cx0:x1 - cx0]
+            on = bool(band.size and (band.mean() > 12 or _centred_line(band)))
             out.append((round(s + (i + 0.5) / rate, 3),
-                        bool(band.size and band.mean() > 12)))
+                        None if (states and busy and not on) else on))
             i += 1
     finally:
         try:

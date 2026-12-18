@@ -5972,6 +5972,141 @@ def _auto_caption_emphasis(ctx, edl, limit=25):
     return out[:limit]
 
 
+# A joined upload (p6714: 12 episodes of one drama in one source) sets its
+# subtitle line at a different height, or on two lines, from one file to the
+# next; one band read over the whole source missed the others. The band is
+# found again in every window of this length and read inside that window.
+OWN_LINE_WINDOW_S = 150.0
+
+
+def _own_line_bands(path):
+    """[(start, end, [band, ...])]: the caption bands of each window of the
+    source, strongest first (detect_text_regions' order). A window where no
+    band shows is read with the whole source's bands, so a quiet stretch is
+    still read. [] when the film has no caption band at all."""
+    dur = float(media.probe(path).get("duration") or 0.0)
+    whole = [r for r in inpaint.detect_text_regions(
+                path, samples=config.CLEAN_DETECT_SAMPLES)
+             if r.get("kind") == "captions"]
+    if dur <= OWN_LINE_WINDOW_S * 1.5:
+        return [(0.0, None, whole[:OWN_LINE_CANDIDATES])] if whole else []
+    n = int(math.ceil(dur / OWN_LINE_WINDOW_S))
+    step = dur / n
+    out, found = [], bool(whole)
+    for k in range(n):
+        w0, w1 = k * step, (dur if k == n - 1 else (k + 1) * step)
+        bands = [r for r in inpaint.detect_text_regions(
+                    path, start=w0, end=w1,
+                    samples=max(12, config.CLEAN_DETECT_SAMPLES // 2))
+                 if r.get("kind") == "captions"]
+        found = found or bool(bands)
+        bands = (bands or whole)[:OWN_LINE_CANDIDATES]
+        if bands:
+            out.append((w0, w1, bands))
+    return out if found else []
+
+
+OWN_LINE_CANDIDATES = 3
+OWN_LINE_FOLLOWS_SPEECH = 0.3
+
+
+def _speech_agreement(act, words):
+    """How much a band's line follows the speech, -1..1: the share of
+    readable speaking samples that show it minus the share of readable
+    silent samples that do. A subtitle line is up while people talk and
+    gone between; a sign, a title or a game HUD shows either way (p6709's
+    churning HUD; p6714's window 278-417 s, where a top text block
+    outranked the subtitle line on area)."""
+    sp = [on for t, on in act if on is not None
+          and spatial._during_speech(t, words)]
+    si = [on for t, on in act if on is not None
+          and not spatial._during_speech(t, words)]
+    if not sp:
+        return -1.0
+    p_sp = sum(sp) / float(len(sp))
+    p_si = (sum(si) / float(len(si))) if si else 0.0
+    return p_sp - p_si
+
+
+def _utterances(words, gap=0.6):
+    """[(t0, t1)] runs of speech: words closer than ``gap`` seconds, split at
+    a sentence's end. A burned subtitle line is set per utterance."""
+    out = []
+    prev_end = False
+    for w in sorted(words or [], key=lambda w: float(w.get("t0") or 0)):
+        try:
+            t0, t1 = float(w["t0"]), float(w["t1"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if out and not prev_end and t0 - out[-1][1] <= gap:
+            out[-1][1] = max(out[-1][1], t1)
+        else:
+            out.append([t0, t1])
+        prev_end = str(w.get("w") or "").rstrip().endswith(
+            (".", "!", "?", "…"))
+    return [(a, b) for a, b in out]
+
+
+# A window whose readable speech shows the film's line this often subtitles
+# its speech: all of its speech is left to the film's own line.
+OWN_LINE_SUBTITLED_RATIO = 0.7
+
+
+def _own_line_spans(windows, words, period):
+    """SOURCE spans of the film's own subtitle line during speech, from the
+    band read through each window: [(start, end, [(t, True|False|None)])].
+
+    A sample the picture made unreadable (None: p6714's leopard-print
+    costume blanks the mask) takes the reading of its nearest readable
+    samples on either side within 1.5 s, or counts as showing in a window that subtitles its
+    speech. A readable empty sample always counts as empty. An utterance
+    whose readable samples all show the line is covered whole, so the words
+    between two samples are not printed over it. In a window that subtitles
+    its speech every utterance is the film's: its line comes up a beat
+    after the first word, and our caption flashed that word alone before it
+    (p6714 at 83.2 s "Filial?", 97.6 s "não"). Showing samples are
+    joined at the scan's own period: a fixed 1.0 s split every sample of
+    p6714's 21-minute join (read every 1.04 s) into its own 0.7 s span, and
+    the product's words printed over the film's line in the holes."""
+    utt = _utterances(words)
+    gap = max(1.0, 1.6 * period)
+    pad = max(0.35, 0.5 * period)
+    spans = []
+    for w0, w1, act in windows:
+        end = w1 if w1 is not None else float("inf")
+        known = [(t, on) for t, on in act if on is not None
+                 and spatial._during_speech(t, words)]
+        ratio = (sum(1 for _t, on in known if on) / len(known)
+                 if known else 0.0)
+        subtitled = len(known) >= 6 and ratio >= OWN_LINE_SUBTITLED_RATIO
+        readable = [(t, on) for t, on in act if on is not None]
+        filled = []
+        for t, on in act:
+            if on is None:
+                before = [o for tt, o in readable if t - 1.5 <= tt < t][-1:]
+                after = [o for tt, o in readable if t < tt <= t + 1.5][:1]
+                near = before + after
+                on = subtitled or (bool(near) and all(near))
+            filled.append((t, bool(on)))
+        for u0, u1 in utt:
+            mid = (u0 + u1) / 2.0
+            if not (w0 <= mid < end):
+                continue
+            inside = [on for t, on in filled if u0 - 0.15 <= t <= u1 + 0.15]
+            if subtitled or (inside and all(inside)):
+                spans.append([u0, u1])
+        spans += [[t, t] for t, on in filled
+                  if on and spatial._during_speech(t, words)]
+    spans.sort()
+    merged = []
+    for a, b in spans:
+        if merged and a - merged[-1][1] <= gap:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(max(0.0, a - pad), b + pad) for a, b in merged]
+
+
 def _film_own_lines(ctx):
     """SOURCE spans where the film shows its own burned subtitle line while
     someone speaks, measured: inpaint.detect_text_regions finds the film's
@@ -5989,27 +6124,28 @@ def _film_own_lines(ctx):
             path = ctx.proxy_path()
         except Exception:  # noqa: BLE001
             path = _original_local(ctx)
-        bands = [r for r in inpaint.detect_text_regions(
-                    path, samples=config.CLEAN_DETECT_SAMPLES)
-                 if r.get("kind") == "captions"]
-        if bands:
-            words = [w for w in (ctx.index.get("words") or [])
-                     if not w.get("filler")]
-            showing = []
-            # The strongest band only (area x coverage, detect_text_regions'
-            # order): p6709's top captions, not its churning gameplay HUD.
-            for band in bands[:1]:
-                showing += [t for t, on in inpaint.band_activity(
-                    path, band["box_px"]) if on]
-            showing = sorted(t for t in set(showing)
-                             if spatial._during_speech(t, words))
-            spans = []
-            for t in showing:
-                if spans and t - spans[-1][1] <= 1.0:
-                    spans[-1][1] = t
-                else:
-                    spans.append([t, t])
-            result = [(max(0.0, a - 0.35), b + 0.35) for a, b in spans]
+        words = [w for w in (ctx.index.get("words") or [])
+                 if not w.get("filler")]
+        windows = []                # (start, end, [(t, True|False|None)])
+        periods = []
+        for w0, w1, bands in _own_line_bands(path):
+            # the band whose line follows the speech, strongest on a tie;
+            # the others are read only when the strongest does not follow it
+            reads = []
+            for band in bands:
+                reads.append(inpaint.band_activity(
+                    path, band["box_px"], start=w0, end=w1, states=True))
+                if _speech_agreement(reads[-1], words) >= \
+                        OWN_LINE_FOLLOWS_SPEECH:
+                    break
+            act = max(enumerate(reads), key=lambda kv: (
+                round(_speech_agreement(kv[1], words), 2), -kv[0]))[1]
+            windows.append((w0, w1, act))
+            if len(act) > 1:
+                periods.append((act[-1][0] - act[0][0]) / (len(act) - 1))
+        if any(act for _a, _b, act in windows):
+            period = max(periods) if periods else 0.5
+            result = _own_line_spans(windows, words, period)
     except Exception as exc:  # noqa: BLE001 — placement help, never a stop
         print(f"[add_captions] caption band unreadable: {str(exc)[:120]}",
               flush=True)
