@@ -3063,6 +3063,12 @@ def write_ass(events, path, global_style=None, play_res=BASE_PLAY_RES):
 # border that follows its letterforms, on that caption event only, as strong
 # as the measured shortfall asks. Nothing else in the file changes.
 CAPTION_MIN_CONTRAST = 4.5          # WCAG's contrast ratio for body text
+# A plate busy with its own detail (a code listing, a page of text, a terminal) hides type even when its mean is dark
+# (18 Dec, marketing film 02: "LEVEL PROGRAMMING" read into the code of a full-frame assembler listing). The probe's
+# detail grid (plate.detail_grid: per-cell luma standard deviation) measures it; a caption whose plate is this busy is
+# firmed as a low-contrast one (CAPTION_BUSY_RATIO).
+CAPTION_BUSY_SD = 28
+CAPTION_BUSY_RATIO = 2.0
 
 
 def _rel_lum(v):
@@ -3135,6 +3141,47 @@ def _under(grid, cols, box, play_res):
             for c in range(max(0, c0), min(cols, max(c1, c0 + 1)))]
 
 
+def with_scrim(text, scrim):
+    r"""The event's text with the scrim's tags taking effect: inside its first override block, after its own tags (a
+    typed title's own \3c glow set in that block would otherwise win over a scrim set before it)."""
+    if text.startswith("{") and "}" in text:
+        end = text.index("}")
+        return text[:end] + scrim[1:-1] + text[end:]
+    return scrim + text
+
+
+def caption_regions(path, play_res):
+    """[{box: (x0, y0, x1, y1) px, start, end}] of every worded event of the caption .ass at `path`: the regions the
+    captions hold while they show, which a typed overlay keeps clear of (graphics.build_gfx_ass keep_out)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return []
+    fmt, sfmt, styles, out = None, None, {}, []
+    for ln in lines:
+        if ln.startswith("Format:") and sfmt is None:
+            sfmt = [x.strip() for x in ln[7:].split(",")]
+        elif ln.startswith("Style:") and sfmt:
+            st = dict(zip(sfmt, [x.strip() for x in ln[6:].split(",", len(sfmt) - 1)]))
+            styles[st.get("Name")] = st
+        elif ln.startswith("Format:"):
+            fmt = [x.strip() for x in ln[7:].split(",")]
+        elif ln.startswith("Dialogue:") and fmt:
+            vals = ln[9:].split(",", len(fmt) - 1)
+            e = dict(zip(fmt, [v.strip() if k != "Text" else v for k, v in zip(fmt, vals)]))
+            text = e.get("Text") or ""
+            if re.search(r"\\p[1-9]", text) or not re.sub(r"\{[^}]*\}", "", text).strip():
+                continue
+            st = styles.get(e.get("Style")) or styles.get("Default") or {}
+            try:
+                out.append(dict(box=tuple(caption_box(text, st, play_res)), start=_ass_secs(e["Start"]),
+                                end=_ass_secs(e["End"])))
+            except Exception:  # noqa: BLE001 — an event it cannot place holds no region
+                continue
+    return out
+
+
 def firm_contrast(path, measure, play_res, cols):
     """Give every caption event in the .ass at `path` that does not stand off
     the picture under it a soft glyph scrim. measure(times) -> one flat luma
@@ -3184,11 +3231,13 @@ def firm_contrast(path, measure, play_res, cols):
         grids = list(measure(times))
     except Exception:  # noqa: BLE001 — unmeasured captions stay as they are
         return []
+    details = list(getattr(measure, "last_details", None) or [])
     out, k = [], 0
     for i, e, box, ink_l, ts in todo:
         worst = None
         for _t in ts:
             g = grids[k] if k < len(grids) else None
+            d = details[k] if k < len(details) else None
             k += 1
             if not g:
                 continue
@@ -3199,6 +3248,9 @@ def firm_contrast(path, measure, play_res, cols):
             # under light type, the dark end under dark type
             q = cells[int(0.8 * (len(cells) - 1))] if ink_l >= 128 else cells[int(0.2 * (len(cells) - 1))]
             r = contrast_ratio(ink_l, q)
+            busy = sorted(_under(d, cols, box, play_res)) if d else []
+            if busy and busy[int(0.8 * (len(busy) - 1))] >= CAPTION_BUSY_SD:
+                r = min(r, CAPTION_BUSY_RATIO)
             worst = r if worst is None else min(worst, r)
         if worst is None or worst >= CAPTION_MIN_CONTRAST:
             continue
@@ -3211,7 +3263,7 @@ def firm_contrast(path, measure, play_res, cols):
         scrim = (r"{\3c&H" + ("000000" if dark else "FFFFFF") + r"&\3a&H" + f"{alpha:02X}"
                  + r"&\bord" + f"{max(2.0, fs * 0.2):.0f}" + r"\blur" + f"{max(2.0, fs * 0.16):.0f}" + "}")
         head = lines[i][:len(lines[i]) - len(e["Text"])]
-        lines[i] = head + scrim + e["Text"]
+        lines[i] = head + with_scrim(e["Text"], scrim)
         out.append(dict(t=round(_ass_secs(e["Start"]), 3), ratio=round(worst, 2), scrim=scrim))
     if out:
         with open(path, "w", encoding="utf-8") as f:

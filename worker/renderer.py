@@ -7384,6 +7384,26 @@ def _plate_probe(edl, tl, src_path, src_size, W, H, frame_mode, frame_focus,
                        insert_locals=insert_locals)
 
 
+def _gfx_keep_out(ass_path, W, H, want_wm, anchor_y=None):
+    """The regions a text of the graphics layer keeps clear of (graphics.build_gfx_ass keep_out): the brand mark's box
+    when this render burns it (keepout.watermark_zone, the box the mark is drawn in) and each caption while it shows
+    (captions.caption_regions of this render's caption .ass). None when there is neither."""
+    out = []
+    if want_wm:
+        try:
+            import keepout
+            z = keepout.watermark_zone(int(W), int(H), anchor_y)
+            out.append(dict(box=(z[0] * W, z[1] * H, z[2] * W, z[3] * H), start=0.0, end=1e9, kind="mark"))
+        except Exception as e:  # noqa: BLE001 — unmeasurable: the texts keep their places
+            print(f"[render] mark box unmeasured ({str(e)[:120]})", flush=True)
+    if ass_path:
+        try:
+            out += [dict(r, kind="caption") for r in caplib.caption_regions(ass_path, (W, H))]
+        except Exception as e:  # noqa: BLE001
+            print(f"[render] caption regions unmeasured ({str(e)[:120]})", flush=True)
+    return out or None
+
+
 def _firm_caption_contrast(ass_path, edl, tl, src_path, src_size, W, H,
                            frame_mode, frame_focus, insert_locals):
     """Every libass caption readable on the picture under it: the program
@@ -7450,7 +7470,10 @@ def _render_canvas_edl(edl_dict, out_path, workdir, preview, progress_cb=None,
                                 play_res=(W, H))
     gfx_path = graphics.build_gfx_ass(edl, layer_end,
                                       os.path.join(workdir, "graphics.ass"),
-                                      play_res=(W, H))
+                                      play_res=(W, H),
+                                      keep_out=_gfx_keep_out(
+                                          ass_path if cap_ass_override is None else None,
+                                          W, H, want_wm, wm_anchor_y))
 
     # A single graph opened all 62 inputs for a repeatedly failing 4K assembly.
     # Normalize one remote source at a time, assemble at most six local clips,
@@ -8473,10 +8496,12 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     # different depths, so they read as different planes anyway).
     behind_texts = [t for t in (edl.get("texts") or []) if t.get("behind")]
     front_texts = [t for t in (edl.get("texts") or []) if not t.get("behind")]
+    gfx_keep_out = _gfx_keep_out(ass_path if cap_ass_override is None else None,
+                                 W, H, want_wm, wm_anchor_y)
     gfx_path = graphics.build_gfx_ass(dict(edl, texts=front_texts),
                                       layer_end,
                                       os.path.join(workdir, "graphics.ass"),
-                                      play_res=(W, H))
+                                      play_res=(W, H), keep_out=gfx_keep_out)
 
     def _fetch(key, tag, idx):
         return _render_asset_source(key, tag, idx, workdir, asset_locals)
@@ -8891,7 +8916,8 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
                                           layer_end,
                                           os.path.join(workdir,
                                                        "graphics.ass"),
-                                          play_res=(W, H))
+                                          play_res=(W, H),
+                                          keep_out=gfx_keep_out)
 
     picture_card_inputs, next_idx = picture_cards.prepare_inputs(
         edl, workdir, W, H, fps, extra_inputs, next_idx)
@@ -9022,6 +9048,12 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     next_idx = fx_box[0].bind_inputs(extra_inputs, next_idx)
     if ass_path and cap_ass_override is None and not audio_only:
         _firm_caption_contrast(ass_path, edl, tl, src_path,
+                               (info["width"], info["height"]), W, H,
+                               frame_mode, frame_focus, insert_locals)
+    if gfx_path and cap_ass_override is None and not audio_only:
+        # a typed title reads on the picture under it as a caption does
+        # (18 Dec, film 02: a green prompt typed over a bright terminal)
+        _firm_caption_contrast(gfx_path, edl, tl, src_path,
                                (info["width"], info["height"]), W, H,
                                frame_mode, frame_focus, insert_locals)
 

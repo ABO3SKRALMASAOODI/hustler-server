@@ -1069,7 +1069,53 @@ def _overlaps(a, b, pad=0.0):
     return a["bottom"] + pad > b["top"] and b["bottom"] + pad > a["top"]
 
 
-def _stack_concurrent(items, out_dur, play_res, max_passes=4):
+KEEP_GAP_FRAC = 0.012      # clear space (of the frame's height) between a text and a region it keeps clear of
+
+
+def _hits(ev, region):
+    """Does a compiled event share a moment and a patch of frame with a keep-out region {box px, start, end}?"""
+    if ev["end"] <= float(region.get("start", 0.0)) + 0.04 or float(region.get("end", 1e9)) <= ev["start"] + 0.04:
+        return False
+    x0, y0, x1, y1 = region["box"]
+    return ev["right"] > x0 and x1 > ev["left"] and ev["bottom"] > y0 and y1 > ev["top"]
+
+
+def _clear_keep_out(items, events, shifts, keep_out, out_dur, play_res, passes=3):
+    """Move every text that meets a keep-out region (the burned brand mark's box, a caption while it shows) clear of it,
+    never dropping or shrinking it: below a region that sits above its middle, above one below. The region stays where
+    it is: the mark is fixed and the captions carry the speech, so the layout moves (18 Dec, marketing film 04: a two-line
+    title "I DON'T HAVE / THE SOLUTION" at y 0.16 ran up into the mark; film 02: a typed prompt and the captions shared
+    one region). Texts placed with motion are the motion layer's to place."""
+    if not keep_out:
+        return False
+    H = play_res[1]
+    gap = KEEP_GAP_FRAC * H
+    moved = False
+    for i, ev in enumerate(events):
+        if not ev or items[i].get("motion"):
+            continue
+        for _ in range(passes):
+            hit = next((r for r in keep_out if _hits(events[i], r)), None)
+            if hit is None:
+                break
+            ev = events[i]
+            x0, y0, x1, y1 = hit["box"]
+            centre = (ev["top"] + ev["bottom"]) / 2.0
+            down = (y1 + gap) - ev["top"]
+            up = (y0 - gap) - ev["bottom"]
+            room_down = ev["bottom"] + down <= H * 0.97
+            room_up = ev["top"] + up >= H * 0.03
+            delta = down if (centre >= (y0 + y1) / 2.0 and room_down) or not room_up else up
+            shifts[i] += delta
+            new = _compile_item(items[i], out_dur, play_res, y_shift=shifts[i])
+            if not new or abs(((new["top"] + new["bottom"]) - (ev["top"] + ev["bottom"])) / 2.0) < 0.5:
+                break                      # the frame's edge holds it: nothing further to gain
+            events[i] = new
+            moved = True
+    return moved
+
+
+def _stack_concurrent(items, out_dur, play_res, max_passes=4, keep_out=None):
     """Lay concurrent text items out so they cannot burn on top of each other.
 
     Every item used to be compiled in isolation, which is correct for its own
@@ -1096,6 +1142,7 @@ def _stack_concurrent(items, out_dur, play_res, max_passes=4):
     H = play_res[1]
     shifts = [0.0] * len(items)
     events = [_compile_item(tx, out_dur, play_res) for tx in items]
+    _clear_keep_out(items, events, shifts, keep_out, out_dur, play_res)
     # Round 79 — an item whose author PINNED both coordinates is deliberate
     # composition, not an accident to repair: two chunks set side by side (a
     # two-colour wordmark, "Valmera" white + ".io" red) are exactly what
@@ -1152,16 +1199,19 @@ def _stack_concurrent(items, out_dur, play_res, max_passes=4):
                 top += b["height"] + gap
         if not moved:
             break
+    _clear_keep_out(items, events, shifts, keep_out, out_dur, play_res)
     return events
 
 
-def build_gfx_ass(edl, out_duration_s, path, play_res=BASE_PLAY_RES):
+def build_gfx_ass(edl, out_duration_s, path, play_res=BASE_PLAY_RES, keep_out=None):
     """EDL text/vector fields -> a second .ass file for the graphics burn.
 
     Returns path, or None when the EDL has no graphics (or none of them lands
     inside the program window — an empty file would still cost a subtitles
     filter pass for nothing). out_duration_s bounds every event's end.
     play_res must be the output frame so positions are exact at any aspect.
+    keep_out: [{box: (x0, y0, x1, y1) px, start, end}] regions a text keeps
+    clear of (the burned brand mark, the captions while they show).
     """
     texts = edl.get("texts") or []
     vectors = edl.get("vectors") or []
@@ -1189,7 +1239,7 @@ def build_gfx_ass(edl, out_duration_s, path, play_res=BASE_PLAY_RES):
     # the output independent of dict-source ordering (determinism backstop).
     ordered = sorted(texts, key=lambda t: (float(t.get("start") or 0.0),
                                            str(t.get("id") or "")))
-    base_events = _stack_concurrent(ordered, float(out_duration_s), play_res)
+    base_events = _stack_concurrent(ordered, float(out_duration_s), play_res, keep_out=keep_out)
     for tx, ev in zip(ordered, base_events):
         if not ev:
             continue
