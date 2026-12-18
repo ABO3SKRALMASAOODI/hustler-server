@@ -126,3 +126,50 @@ def test_every_motion_page_with_tamil_carries_a_face_for_it():
     rule = next(r for r in css.split("\n") if "font-family:'Inter Display'" in r and "unicode-range" in r)
     assert "NotoSansTamil" in rule and "U+0B82" in rule and "U+0041" not in rule
     assert "unicode-range" not in motion_engine._font_css("{\"text\": \"plain words\"}")
+
+
+# ------------------------------------------------------------------ p5725: an idle trim keeps a title's hold
+
+def _titled_clip(path, text):
+    """5 s of moving picture, then 5 s of a still dark card (with a large printed title when ``text``)."""
+    import subprocess
+    font = os.path.join(os.path.dirname(HERE), "motion", "fonts", "Inter-Variable.ttf")
+    card = "color=c=0x201810:s=320x568:r=25:d=5"
+    draw = (f",drawtext=fontfile='{font}':text='{text}':fontsize=40:fontcolor=0xf0d090:"
+            "x=(w-text_w)/2:y=(h-text_h)/2") if text else ""
+    proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x568:r=25:d=5",
+         "-f", "lavfi", "-i", card, "-filter_complex", f"[1:v]null{draw}[c];[0:v][c]concat=n=2:v=1:a=0[v]",
+         "-map", "[v]", "-c:v", "libx264", "-g", "25", "-pix_fmt", "yuv420p", str(path)],
+        capture_output=True)
+    if proc.returncode:
+        pytest.skip("this ffmpeg cannot draw text: " + proc.stderr.decode()[-200:])
+    return str(path)
+
+
+def _keep_list(out):
+    import json
+    return json.loads(out.split("KEEP LIST", 1)[1].split(": ", 1)[1].split("\n", 1)[0])
+
+
+@pytest.mark.parametrize("text", ["THE BITTER TRUTH", ""])
+def test_an_idle_trim_keeps_a_printed_titles_hold(tmp_path, text):
+    """p5725: find_activity's keep list ended one second into the end title's still hold, and the
+    film showed "الحقيقة المرة" for 0.6 s. A keep that ends inside a measured title hold now carries
+    TITLE_HOLD_S of it; a still card with no title is cut as idle picture, as before."""
+    from types import SimpleNamespace as NS
+    import agent_tools
+    import spatial
+    src = _titled_clip(tmp_path / "src.mp4", text)
+    side = spatial.analyze_video(src, 10.0, str(tmp_path))
+    ctx = NS(proxy_path=lambda: src, workdir=str(tmp_path), job={}, db=None, project_id=None,
+             editing_metrics={}, index={"spatial": side})
+    out = agent_tools.find_activity(ctx)
+    keep = _keep_list(out)
+    assert keep and keep[0][0] <= 0.5
+    if text:
+        assert 7.5 <= keep[-1][1] <= 10.0, out
+        assert "TITLE HOLDS KEPT" in out
+    else:
+        assert keep[-1][1] <= 6.5, out
+        assert "TITLE HOLDS KEPT" not in out
