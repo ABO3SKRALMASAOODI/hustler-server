@@ -6925,6 +6925,14 @@ def _run_loop(ctx, worker_db, job, session_id, user_message,
                        + ". Any successful changes are saved. The remaining work "
                          "is unfinished; this run will not keep repeating it."
                        + _UNBILLED_NOTE)
+            # p6780 (#3004): every line the loop writes reaches the customer in their own language
+            try:
+                _h_client, _h_model = llm.helper_lane(ctx, client)
+                blocker = reply_language.in_customer_language(
+                    _h_client, _h_model or model,
+                    _customer_texts(ctx, quality_verifier.request_text_for(ctx)), blocker)
+            except Exception as exc:  # noqa: BLE001 - the note goes out as written
+                print(f"[job {job['id']}] stop note not localised: {str(exc)[:160]}", flush=True)
             if ctx.versions_written:
                 result = _finalize(
                     ctx, worker_db, session_id, blocker, "blocked",
