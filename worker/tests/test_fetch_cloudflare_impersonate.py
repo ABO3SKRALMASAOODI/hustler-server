@@ -1,6 +1,5 @@
-"""A non-YouTube link that fails retries once as a browser (ticket 10, 30 Oct
-2026: Cloudflare; ticket 3020, 14 Dec 2026: plain 403/406 and CDNs that cut a
-plain client's transfer short), and a site that works keeps its first call."""
+"""A Cloudflare-challenged page link retries once with browser impersonation
+(ticket 10, 30 Oct 2026), and nothing else changes for other sites."""
 
 import os
 import sys
@@ -48,7 +47,7 @@ def _run(monkeypatch, tmp_path, url, first_err):
 
 
 def _impersonates(cmd):
-    return "--impersonate" in cmd
+    return any(a == "generic:impersonate" for a in cmd)
 
 
 def test_cloudflare_challenge_retries_with_impersonation(monkeypatch,
@@ -61,30 +60,10 @@ def test_cloudflare_challenge_retries_with_impersonation(monkeypatch,
     assert path.endswith("dl.mp4")
 
 
-def test_plain_refusals_retry_as_a_browser(monkeypatch, tmp_path):
-    for err in ("ERROR: [generic] Unable to download webpage: HTTP Error 403:"
-                " Forbidden",
-                "ERROR: [generic] Unable to download webpage: HTTP Error 406:"
-                " Not Acceptable"):
-        for p in tmp_path.iterdir():
-            p.unlink()
-        calls, (path, _info) = _run(monkeypatch, tmp_path,
-                                    "https://example.com/clip", err)
-        assert len(calls) == 2 and _impersonates(calls[1])
-        assert path.endswith("dl.mp4")
-
-
-def test_retry_error_stands_when_both_fail(monkeypatch, tmp_path):
-    monkeypatch.setattr(config, "YTDLP_REMOTE_COMPONENTS", "")
-    monkeypatch.setattr(url_media.ytaccess, "prepare_run_jar",
-                        lambda *a, **k: None)
-    monkeypatch.setattr(url_media.ytaccess, "pot_args", lambda: [])
-    errs = iter(["ERROR: HTTP Error 404", "ERROR: Unsupported URL: x"])
-    monkeypatch.setattr(url_media.subprocess, "Popen",
-                        lambda cmd, **k: _Proc(next(errs)))
-    with pytest.raises(url_media.FetchMediaError, match="Unsupported"):
-        url_media._extract_with_fallback("https://example.com/clip",
-                                         str(tmp_path))
+def test_other_failures_are_not_retried(monkeypatch, tmp_path):
+    with pytest.raises(url_media.FetchMediaError, match="404"):
+        _run(monkeypatch, tmp_path, "https://example.com/clip",
+             "ERROR: [generic] Unable to download webpage: HTTP Error 404")
 
 
 def test_first_call_unchanged_for_working_sites(monkeypatch, tmp_path):

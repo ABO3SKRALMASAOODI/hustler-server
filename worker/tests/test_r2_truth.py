@@ -254,14 +254,13 @@ def test_a_failed_vimeo_page_retries_the_player_once(monkeypatch, tmp_path):
     path, info = url_media._extract_with_fallback("https://vimeo.com/76979871", str(tmp_path))
     assert seen == ["https://vimeo.com/76979871", "https://player.vimeo.com/video/76979871"]
     assert info["extractor_key"] == "VimeoPlayer"
-    # any other site keeps its own first call, then one browser retry of
-    # the same link (ticket 3020), never the Vimeo player
+    # any other site keeps its single call and its own error
     seen.clear()
     try:
         url_media._extract_with_fallback("https://soundcloud.com/a/b", str(tmp_path))
     except url_media.FetchMediaError:
         pass
-    assert seen == ["https://soundcloud.com/a/b"] * 2
+    assert seen == ["https://soundcloud.com/a/b"]
 
 
 # ── the zero-write guard reads every claim it was meant to ────────────────

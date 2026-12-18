@@ -109,9 +109,7 @@ def test_non_youtube_links_never_use_any_proxy_route(monkeypatch, calls):
     monkeypatch.setattr(url_media, "_extract", _fake(calls, outcome))
     with pytest.raises(url_media.FetchMediaError):
         url_media._extract_with_fallback("https://vimeo.com/1", "/tmp")
-    # The first call and its one browser retry (ticket 3020), neither on a
-    # proxy route.
-    assert calls == [(None, None, True, "adaptive")] * 2
+    assert calls == [(None, None, True, "adaptive")]
 
 
 class _Proc:
