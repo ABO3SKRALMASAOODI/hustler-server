@@ -1028,6 +1028,25 @@ def action_holds(rows, coverage, fps=30, lead=3, detail=None):
     return sorted(out, key=lambda r:r[0])
 
 
+def block_blemished(coverage, rows):
+    """A source whose blemish is on every frame (blemish_whole: a stock preview watermark over the whole clip) is left
+    out of every window, so no other slice of it is proposed; its words go to the next candidate and the research.
+    rows: the placement check's decisions ({source, blemish, blemish_whole}). Returns the rows it added."""
+    blocked = coverage.setdefault("blocked_sources", [])
+    have = {(b.get("window"), b.get("source")) for b in blocked}
+    added = []
+    for r in rows or []:
+        if not (r.get("blemish_whole") and r.get("source")):
+            continue
+        for i in range(len(coverage.get("windows") or [])):
+            if (i, r["source"]) not in have:
+                row = dict(window=i, source=r["source"], why=("blemish: " + str(r.get("blemish") or ""))[:200])
+                blocked.append(row)
+                have.add((i, r["source"]))
+                added.append(row)
+    return added
+
+
 def checked_proposals(coverage, footage, pictures, duration, checker, composed_stills=(), rejected=None,
                       originals=None, cut_dir=None, ffmpeg=None):
     """The picture check chooses among the local candidates before any acquisition; prior motion never approves a new
@@ -1066,6 +1085,7 @@ def checked_proposals(coverage, footage, pictures, duration, checker, composed_s
                         candidate["placement_focus"] = dict(input=focus, selected=selected)
                         candidate["x"] = selected
         attempts.append(report)
+        block_blemished(coverage,report['placements'])
         rejected.update((r[4]['window'],r[4]['path']) for r,d in zip(ins,report['placements']) if not d['ok'])
         # The next proposal follows the check's ranking; when it is the one just checked (nothing rejected, the order
         # already the ranking) the choice is made. A re-proposal reuses every verdict it already has.

@@ -1566,6 +1566,8 @@ def compose(ctx, script, pack, d, reviewed_clauses=()):
     # candidate, a crop through a face is framed again (never a global, permanent drop: round 1, 19 Nov).
     found = current_rejections(ctx.supply)
     knobs["reject"] = [r for r in found if r.get("fault") != "reframe"]
+    if pack.get("hold_fill"):
+        knobs["hold_fill"] = pack["hold_fill"]           # the bare holds' cards and framing changes (wf1_hold_fill)
     knobs["reframe"] = [r for r in found if r.get("fault") == "reframe"]
     knobs.setdefault("bed", chain.wants_music(ctx) or bool((ctx.args or {}).get("song")))      # the film gets music: the sounds are designed for a film with a bed
     os.environ["PATH"] = os.path.dirname(pack["ffmpeg"]) + os.pathsep + os.environ.get("PATH", "")
@@ -2005,6 +2007,10 @@ def render(ctx, script, sc):
                 refill(ctx,script,pack,shortage)
                 save_pack(ctx,pack)
             holds = before != repair_options(pack, wanted)
+        if not (changed or holds):
+            # research and the depiction ladder are spent: what the film check still names as a bare hold is filled
+            # from what is said there, then with real changes of framing (wf1_hold_fill), never delivered as it is
+            holds = _fill_bare_holds(ctx, script, sc, rd)
         if changed or holds:
             _rescore(ctx,script,sc)
             continue
@@ -2264,6 +2270,41 @@ def _rebuild_holds(ctx, script, sc, rd, defer=False):
     return True
 
 
+def _fill_bare_holds(ctx, script, sc, rd):
+    """The film check's own bare holds (film_check holds_over_bar, measured on the rendered programme) are the repair's
+    input once research and the ladder are spent (17 Dec rating: films 13 and 14 were delivered with film.ok false and
+    one face for 7.8 and 10.6 s). Each call lays the next level of wf1_hold_fill on the pack and returns True when the
+    film is to be built again; False when nothing is bare or every level is laid (then the measure is on record)."""
+    film = rd.get("film")
+    if not film or not os.path.isfile(film):
+        return False
+    measured = rd.get("measured_cuts") or measure_cuts(film, PX.FF)
+    rd["measured_cuts"] = measured
+    if not measured or not os.path.isfile(os.path.join(ctx.supply, "pack.json")):
+        return False
+    pack = wf3.load_pack(ctx)
+    b = sc.get("beats") or {}
+    cov = pack.get("coverage") or {}
+    bare = film_check(measured, b.get("pictures") or [], b.get("style"), cov.get("face_holds") or [],
+                      cov.get("words") or [])["holds_over_bar"]
+    import wf1_hold_fill
+    # the payoff line, from its cut to the last word: it gets the film's own type moment, clear of the face
+    payoff = None
+    if b.get("turn_f") is not None and b.get("voice_f"):
+        payoff = [float(b["turn_f"]) / F.FPS, float(b["voice_f"][1]) / F.FPS]
+    step = wf1_hold_fill.next_step(pack.get("hold_fill"), bare, cov.get("words") or [], cov.get("story"), _llm(),
+                                   F.FPS, wf1_film.LEAD_F, payoff=payoff)
+    if step is None:
+        if bare:
+            ctx.log(f"bare holds {bare} remain after every fill level (recorded)")
+        return False
+    pack["hold_fill"] = step
+    save_pack(ctx, pack)
+    ctx.log(f"bare holds {bare} and the payoff: level {step['level']} lays "
+            f"{len(step.get('cards') or [])} type cards from what is said and {len(step.get('breaks') or [])} framing changes")
+    return True
+
+
 def current_rejections(supply, active_only=True):
     """The composed review's findings in force: [{window, path, fault, reason}], each local to the window it was found
     in (window None: a picture placed outside every window). fault 'reframe': the picture is framed again; otherwise
@@ -2452,6 +2493,15 @@ def _rebuild_rejected(ctx, script, sc, report, defer=False):
             timing["framing_key"] = r["framing_key"]
         added.append(dict(window=step[0], path=step[1], fault=step[2], placed=p["path"],
                           reason=str(r.get("reason") or ""), **timing))
+    if pack:
+        # a blemish on every frame of a source (a preview watermark over the whole clip) leaves that source out of every
+        # window, so no other slice of it comes back (17 Dec rating, film 13: four watermarked slices of one clip)
+        import wf1_coverage
+        blemished = [dict(r, source=(pics[r["id"]].get("source") or {}).get("url") if isinstance(pics[r["id"]].get("source"), dict)
+                          else r.get("source")) for r in report["placements"] if r.get("blemish_whole") and 0 <= r["id"] < len(pics)]
+        if wf1_coverage.block_blemished(pack.setdefault("coverage", {}), blemished):
+            save_pack(ctx, pack)
+            ctx.log(f"composed picture check: {len(blemished)} blemished sources left out of every window")
     if not added:
         ctx.log("composed picture check: every finding has had each repair; the film is delivered with them on record")
         return False

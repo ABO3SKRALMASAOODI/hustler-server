@@ -970,13 +970,16 @@ def caption_build(P, clock, v, y, ink="#FFFFFF", f_end=None, skip=(), hold=(), z
                 if (start not in cue_starts and next_on-group[0]["t0"] < .7 and next_on-group[-1]["t1"] < .3
                         and not group[-1]["w"].endswith((".", "?", "!"))
                         and not any(Clock.f(group[0]["t0"])-1 < f <= Clock.f(next_on) for span in hold for f in span)
-                        and fit(group+following) >= 42):
+                        and fit(group+following) >= P.voices[v]["px"]):
                     pending = group
                     continue
             while group:
+                # one caption size a film: a page too wide for the seat is split into shorter pages at the film's own
+                # size, never shrunk page by page (17 Dec rating: film 14's captions changed height from page to page);
+                # only a single word wider than the seat is set smaller
                 count = len(group)
                 size = fit(group)
-                while count > 1 and size < 42:
+                while count > 1 and size < P.voices[v]["px"]:
                     count = (count+1)//2
                     size = fit(group[:count])
                 ws, group = group[:count], group[count:]
@@ -1063,11 +1066,14 @@ def caption_build(P, clock, v, y, ink="#FFFFFF", f_end=None, skip=(), hold=(), z
                 frame = min(b,max(on,frame))
                 if prefix and on < frame:
                     P.word([on,frame],prefix,v,.5-P.R.width(v,prefix)/(2*W),y,page_ink,1.,note=False,
-                           z=z,role="cap",stroke=dict(w=1.6,c="#0B0A09"))
+                           z=z,role="cap",stroke=dict(w=1.6,c="#0B0A09"),page=n_lines)
                 on = frame
             if on >= b:
                 continue
-            P.word([on, b], token, v, x, y, page_ink, 1.0, note=False, z=z, role="cap", stroke=dict(w=1.6, c="#0B0A09"))
+            # page: the caption page this word belongs to, so the layout seats a page's words as one line in reading
+            # order whatever frame each of them ends on (17 Dec rating: "the five / So", "is super / That")
+            P.word([on, b], token, v, x, y, page_ink, 1.0, note=False, z=z, role="cap", stroke=dict(w=1.6, c="#0B0A09"),
+                   page=n_lines)
         next_open = b
         n_lines += 1
     return n_lines

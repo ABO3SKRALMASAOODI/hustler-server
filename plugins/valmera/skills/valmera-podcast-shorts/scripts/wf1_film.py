@@ -88,6 +88,7 @@ TAKE_FACE_H = 0.30       # the speaker's face, a share of the frame's height, on
 PUNCH_FACE_H = 0.40      # the payoff's punch-in: a close-up, a third tighter than the medium (a distinct framing, >12%)
 TAKE_UP = 3.0            # the take may be pushed to the taste ceiling (TASTE 4.2: never past 3x)
 PUNCH_STEP = 1.3         # the punch-in is at least this much tighter than the medium, inside the take's own pixels
+TIGHT_FACE_H = 0.50      # a bare stretch's framing change once the close-up did not read as a cut (wf1_hold_fill level 2)
 TAKE_EASE = (0.12, 0.20)  # a motivated move on the take: 12-20% in or out
 TAKE_DRIFT = 0.01        # between moves the take keeps a slow push
 BREATH_F = 27            # the programme holds 0.9 s after the last word (the clip keeps 1 s): the end card joins after it
@@ -125,9 +126,11 @@ def seat_luma(rec, kind, y0, y1):
 
 
 def ink_by_ground(items, voices, bright):
-    """Type that stands on a bright picture is set in dark ink for as long as that picture is up (white on a white
-    page does not read): every caption and display word is cut at the bright spans and its part there takes dark
-    ink, a light edge and the dark-ink caption voice. Returns the items."""
+    """Type that stands on a bright picture stays readable for as long as that picture is up (white on a white page
+    does not read): every caption and display word is cut at the bright spans. A display word's part there takes dark
+    ink, a light edge and the dark-ink voice; a caption keeps the film's one caption ink and size and stands on a dark
+    plate there (17 Dec rating: film 14's captions switched between white, cyan and black, and film 13's went near-black
+    on dark grey). Returns the items."""
     if not bright:
         return items
     voices.setdefault("capd", dict(voices["cap"], shadow={"a": 0.0, "blur": 0.0}))
@@ -148,7 +151,9 @@ def ink_by_ground(items, voices, bright):
             for key in ("x", "y", "op", "blur", "s", "grow"):
                 if isinstance(it.get(key), list):
                     n[key] = it[key][fa - a:fb - a] or it[key][-1:]
-            if any(s0 <= fa < s1 for s0, s1 in bright):
+            if any(s0 <= fa < s1 for s0, s1 in bright) and it.get("role") == "cap":
+                n["backplate"] = DARK_INK
+            elif any(s0 <= fa < s1 for s0, s1 in bright):
                 n["ink"] = "#0B0A09"
                 n["stroke"] = dict(w=float((it.get("stroke") or {}).get("w", 1.6)), c="#F6F1E7")
                 if it["v"] in voices:
@@ -178,6 +183,8 @@ def contrast(a, b):
 
 
 DARK_INK = "#0B0A09"
+HOLD_CARD_GROUND = "#14171B"   # a bare stretch's type card: the dark ground the film's own pages use
+HOLD_CARD_Y = 0.40             # its lines stand centred here, clear above the caption seat
 INK_MIN = 3.0                 # the contrast a display word's ink keeps with the ground measured under it (large type)
 
 
@@ -636,7 +643,7 @@ def follow_seat(flash, shifts):
     return pieces
 
 
-def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None):
+def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None, closes=()):
     """The take as framings, in film frames: [{f: [a, b], faces, who, cut, punch}]. Each of the show's camera shots
     is split where the person speaking changes, each part framed on the one who speaks it (wf1_speaker: a two-shot
     is cut between its two people as an editor cuts it), and at each `punch` frame (the payoff's cut-in to a
@@ -687,6 +694,19 @@ def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None):
             k = next((k for k in range(i + 1, len(out)) if out[k]["who"] == "speaker" and p <= out[k]["f"][0] < end), None)
             if k is not None:
                 out[k]["punch"] = True
+    # A stretch the film check found bare (wf1_hold_fill.breaks): the framing changes there and back, a real cut, so
+    # one framing never holds through it (17 Dec rating: 7.8 and 10.6 s of one face). The change goes the other way on
+    # a framing that is already the close-up.
+    for x, y in sorted((int(a), int(b)) for a, b in closes or ()):
+        i = next((i for i, pc in enumerate(out) if pc["f"][0] <= x < pc["f"][1]), None)
+        if i is None:
+            continue
+        a, b = out[i]["f"]
+        y = min(y, b)
+        if y - x < 9:
+            continue
+        mid = dict(out[i], f=[x, y], punch=not out[i]["punch"], hold_break=True)
+        out[i:i + 1] = ([dict(out[i], f=[a, x])] if x > a else []) + [mid] + ([dict(out[i], f=[y, b])] if b > y else [])
     return out
 
 
@@ -1393,8 +1413,9 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     if story_turn_f and all(not (w["t0"] - 2 <= story_turn_f/FPS <= w["t1"] + 2)
                             for w in coverage["windows"]) and all(abs(f-story_turn_f)>3*FPS for f in punches):
         punches.append(story_turn_f)
+    hold_fill = d.get("hold_fill") or {}
     pieces = take_pieces(tshots, float(take["dur"]), punch=punches,
-                         until=f_voice_end)
+                         until=f_voice_end, closes=hold_fill.get("breaks") or ())
     # the opening and the payoff on the person who says them, by face (wf1_identity): the show's camera on a listener
     # there is reframed on the talker in a wide shot, or the cut to his own framing is retimed onto the line
     import wf1_identity
@@ -1413,7 +1434,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             fm = [f for f in fm if f[3] >= 0.5 * tall]
         up = float(d.get("take_up", TAKE_UP))
         meta[key] = dict(pw=int(take["w"]), ph=int(take["h"]), faces=fm, max_up=up,
-                         face_h=PUNCH_FACE_H if pc["punch"] else medium_face_h(fm, int(take["h"]), up))
+                         face_h=(TIGHT_FACE_H if pc.get("hold_break") and hold_fill.get("tight") else PUNCH_FACE_H)
+                         if pc["punch"] else medium_face_h(fm, int(take["h"]), up))
         pc["key"] = key
         if fm:
             meta[key]["track"] = next((f["samples"] for f in pc["faces"] if f.get("samples")), [])
@@ -3211,6 +3233,46 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             omit += F.said_span(clock, seg, text)
         P.events.append(a)
         shown.append((a, b, text))
+    # The bare stretches the film check named, filled with a designed type moment of what is said there
+    # (wf1_hold_fill): the film's dark ground over the take, the words in its display face, the key line in its accent.
+    hold_cards = []
+    for card in hold_fill.get("cards") or []:
+        a, b = max(int(card["f"][0]), 1), min(int(card["f"][1]), f_end - 1)
+        if b - a < 12:
+            continue
+        # a display row on the same frames keeps its words (its caption words were handed to it): the card moves to
+        # the stretch's frames clear of it when there are enough, else the layout pass seats both
+        busy = sorted((x, y) for x, y, _ in shown if x < b and a < y)
+        if busy:
+            free = [(lo, hi) for lo, hi in ((a, busy[0][0]), (busy[-1][1], b)) if hi - lo >= 24]
+            if free:
+                a, b = max(free, key=lambda r: r[1] - r[0])
+        lines = [cased(t) for t in card["lines"]]
+        key = min(int(card.get("key") or 0), len(lines) - 1)
+        P.block([a, b], [0.0, 0.0, 1.0, 1.0], HOLD_CARD_GROUND, z=6, hold_card=True)
+        rows = []
+        for k, t in enumerate(lines):
+            cap = float(P.voices["dsp"]["px"]) * (1.0 if k == key else 0.52)
+            P.R.voices["_fit"] = dict(P.voices["dsp"])
+            try:
+                px = max(CAP_PX * 1.05, min(cap, P.R.fit_px("_fit", t, DISPLAY_W * W, cap)))
+            finally:
+                P.R.voices.pop("_fit", None)
+            rows.append((t, px))
+        heights = [0.74 * px / H for _, px in rows]
+        gap = 0.022
+        total = sum(heights) + gap * (len(rows) - 1)
+        y = HOLD_CARD_Y - total / 2
+        for k, (t, px) in enumerate(rows):
+            y += heights[k]
+            vk = f"hold{a}_{k}"
+            P.voices[vk] = dict(P.voices["dsp"], px=float(px))
+            land(a, b, t, vk, r4(y), pal["accent"] if k == key else pal["ink"], delay=0 if k == key else min(2, b - a - 1),
+                 stroke="#0B0A09", on=a, hold_card=True)
+            y += gap
+        P.events.append(a)
+        shown.append((a, b, " ".join(card["lines"])))
+        hold_cards.append(dict(f=[a, b], lines=card["lines"], kind=card.get("kind")))
     shown.sort()
     for a, b, text, pic in labels:
         if demo_span and a < demo_span[1] and demo_span[0] < b:
@@ -3280,7 +3342,9 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     omit += [w for w in device_omit if id(w) not in kept]
     lines = F.caption_build(P, caption_clock, "cap", cap_y, f_end=min(f_voice_end + 8, f_end), z=5,
                             hold=caption_holds, omit=omit, phrase_ends=sorted(ends),
-                            accents=d.get("caption_accents") or (), accent_ink=pal["accent"], cue_starts=cue_starts, reveal_words=reveal_words)
+                            accents=d.get("caption_accents") or (), accent_ink=None, cue_starts=cue_starts, reveal_words=reveal_words)
+    # one caption style a film: the film's caption ink on every page (the display words carry the accent), never a page
+    # in the accent colour (17 Dec rating: film 13's yellow pages, film 14's cyan ones)
     for i,off in gaps:
         onset = Clock.f(caption_clock.words[i]["t0"])-1
         for cap in P.items:
@@ -3295,12 +3359,17 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         if captions:
             last_caption = max(captions,key=lambda it:it["f"][1])
             if last_caption["f"][1] >= f_voice_end-1:
-                if applied_close or closing:
-                    # The subtitle owns the complete sentence and its reading breath.
-                    # End it on the first card-join frame after the source word releases.
-                    last_caption["f"][1] = caption_handoff
-                else:
-                    last_caption["f"][1] = f_end
+                # every word of the closing page is held together, never its last item alone (17 Dec rating, film 13:
+                # "we're" stayed on the seat while the rest of the payoff line was seated over his brows)
+                page = [it for it in captions if it["f"][1] == last_caption["f"][1]
+                        or (isinstance(it.get("page"), int) and it.get("page") == last_caption.get("page"))]
+                for it in page:
+                    if applied_close or closing:
+                        # The subtitle owns the complete sentence and its reading breath.
+                        # End it on the first card-join frame after the source word releases.
+                        it["f"][1] = max(it["f"][1], caption_handoff)
+                    else:
+                        it["f"][1] = max(it["f"][1], f_end)
     take_keys = {pc["key"] for pc in pieces}
     live_shots = [it["f"] for it in P.items if it.get("k") == "shot" and it.get("pic") in take_keys]
     for word in list(P.items):
@@ -3319,7 +3388,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                 ground = ground_at(word["f"][0], cap_y-.06, cap_y+.02)
                 if plate := caption_plate(ground, word["ink"]):
                     word["backplate"] = plate
-            word["chunk"] = f'caption-{word["f"][1]}'
+            word["chunk"] = f'caption-p{word["page"]}' if isinstance(word.get("page"), int) else f'caption-{word["f"][1]}'
             for cue,(end,role,index) in live_beats.items():
                 a,b = word["f"]
                 if role == "figure" and a <= cue < b <= end and d.get("caption_ends"):
@@ -3361,6 +3430,17 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     l1["sound_beats"] = [dict(f=int(word_frame(b["w"])), role=b.get("role"), energy=b.get("energy"))
                          for b in (dr.get("beats") or []) if isinstance(b, dict) and isinstance(b.get("w"), int)
                          and b.get("role") in ("hook", "turn", "payoff", "close") and word_frame(b["w"]) is not None]
+    # the story's moments for the sound (worker/score/sound.py _story_moment_cues): the Director's hook, turn, number and
+    # payoff beats, and the film's own hook, turn and payoff where it has no Director; each is heard on the real change
+    # on screen nearest it (17 Dec rating: one sound across 32-40 cuts)
+    moments = [dict(f=int(word_frame(b["w"])), role=b.get("role")) for b in (dr.get("beats") or [])
+               if isinstance(b, dict) and isinstance(b.get("w"), int) and word_frame(b["w"]) is not None
+               and b.get("role") in ("hook", "turn", "payoff", "figure", "close")]
+    roles = {m["role"] for m in moments}
+    for role, f in (("hook", LEAD_F + 1), ("turn", story_turn_f), ("payoff", turn_f)):
+        if role not in roles and f is not None:
+            moments.append(dict(f=int(f), role=role))
+    l1["story_moments"] = sorted(moments, key=lambda m: m["f"])
     l1["workflow_text_layout"] = True
     l1["picture_bound_sound"] = True
     l1["story_cues"] = (d["retained_story_cues"] if "retained_story_cues" in d
@@ -3472,5 +3552,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                  alien=dict(asked=[a["dev"] for a in asks if a["dev"] in ("rhyme", "diecut", "lamp", "arc", "answer")]),
                  perform=[dict(dev=x["dev"], beat=x.get("beat"), at=x.get("at")) for x in devices],
                  sound_design=dict(l1.get("sound_design") or {}),       # with its dropped list: a refusal is measured, never guessed
+                 hold_fill=dict(level=hold_fill.get("level"), cards=hold_cards,
+                                breaks=[pc["f"] for pc in pieces if pc.get("hold_break")]) if hold_fill else None,
                  look=[f for f in look_f if 0 <= f < f_end])
     return l1, beats
