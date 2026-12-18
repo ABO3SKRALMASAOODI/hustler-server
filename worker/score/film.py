@@ -49,6 +49,18 @@ class Fall(Exception):
         self.stage, self.reason = stage, str(reason)[:300]
 
 
+
+def designed_marks_into(per, typography):
+    """The source's own designed elements (the frames' read: a logo, its tagline, a wordmark) as perception text
+    marks, held whole by every crop for the seconds they show. A mark read on the frames counts whatever its
+    share of the samples: p6846's logo shows for the last 1.8 s of 8.3 s, under text_clusters' 30% floor."""
+    marks = [m for m in (typography or {}).get("marks") or [] if isinstance(m, dict) and m.get("box") and m.get("t")]
+    if not marks or not isinstance(per, dict):
+        return per
+    text = list(per.get("text") or [])
+    text += [dict(read=str(m.get("what") or ""), box=list(m["box"]), t=list(m["t"]), seen=99, designed=True) for m in marks]
+    return {**per, "text": text}
+
 def _say(ctx, worker_db, step, label):
     try:
         import first_cut_speed
@@ -624,13 +636,38 @@ def _publish_bed(ctx, worker_db, edl):
     ctx.director_bed_fell = str(err)[:200]
 
 
+def picture_changes(l1):
+    """The shots a viewer sees: the film's shot items in output order, a new one only where the picture changes
+    (another picture, or a jump in its source time). p6846: nine shot items, re-crops of one continuous take of an
+    8.3 s logo animation, were told as "9 shots"; the film measures 2."""
+    rows = []
+    for i in l1.get("items") or []:
+        if i.get("k") != "shot" or not i.get("f"):
+            continue
+        try:
+            f0 = float(i["f"][0])
+        except (TypeError, ValueError, IndexError):
+            continue
+        rows.append((f0, i))
+    rows.sort(key=lambda r: r[0])
+    fps = float(l1.get("fps") or 30.0)
+    n, last = 0, None
+    for _f0, i in rows:
+        src = i.get("src") if isinstance(i.get("src"), (list, tuple)) and len(i.get("src")) >= 2 else None
+        pic = i.get("pic") or i.get("asset")
+        if last is None or pic != last[0] or src is None or last[1] is None or abs(float(src[0]) - float(last[1][1])) > 2.0 / fps:
+            n += 1
+        last = (pic, src)
+    return n
+
+
 def _applied(rep, l1, bin_doc):
     """What the reply names, from the film's own counts."""
     c = rep.get("counts") or {}
     out = []
-    cuts = sum(1 for i in l1.get("items") or [] if i.get("k") == "shot")
+    cuts = picture_changes(l1)
     if cuts:
-        out.append(f"{cuts} shots")
+        out.append(f"{cuts} shots" if cuts > 1 else "one continuous shot")
     if c.get("captions"):
         out.append("captions")
     found = len((bin_doc or {}).get("items") or [])
@@ -638,8 +675,8 @@ def _applied(rep, l1, bin_doc):
         out.append(f"{found} found pictures")
     if c.get("texts") or rep.get("script_type_stills"):
         out.append("titles")
-    if c.get("sfx"):
-        out.append("sound on its key moments")
+    # The sound effects are named one by one, with their times, from the delivered version
+    # (edit_provenance.sounds_added); a general "sound on its key moments" was said of one impact at 0.00 s.
     if rep.get("bed"):
         out.append("a music bed you can keep or remove")
     return out or ["a directed cut"]
@@ -1175,6 +1212,20 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
         index = dict(index, first_film_hook=hook.strip())
     if (sc or {}).get("source_typography"):
         index = {**index, "source_typography": sc["source_typography"]}
+    # p6846 (#1100): a wordless logo animation's storyboard had almost no descriptions, so the scout's
+    # typography (text evidence only) said no designed layout and the film was cropped through the logo.
+    # Thin evidence is completed from the frames; their marks join what every crop holds whole.
+    try:
+        seen = source_typography.with_frames(index, index.get("source_typography") or {},
+                                             os.path.join(work, "source.mp4"),
+                                             (index.get("video") or {}).get("duration"),
+                                             index.get("shots"), work)
+        if seen.get("read") == "frames":
+            index = {**index, "source_typography": seen}
+            rec["typography_frames"] = {k: seen.get(k) for k in ("finished_piece", "designed_layout", "marks")}
+        per = designed_marks_into(per, seen)
+    except Exception as exc:  # noqa: BLE001 - extra evidence, never a stop
+        rec["typography_frames_error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
     from . import source_slides
     try:
         choices = (sc or {}).get("portrait_slides")

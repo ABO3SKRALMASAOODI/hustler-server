@@ -720,6 +720,13 @@ def film_text(work, idx, sess, per, x, scout, styles, cards, bin_items=None, spe
         out.append("The upload already carries its spoken narrative in changing printed type. Preserve that reading track, without adding a second caption track or repeating its words as display titles. "
                    "Each printed line belongs under the voice that says it: a cut to another moment of the upload shows a moment that prints no line (drone, people, equipment), and each such moment is used once. "
                    "This does not replace the edit: develop its story, footage, sound and intentional visual design around the existing type. Evidence: " + evidence)
+    if typography.get("finished_piece"):
+        marks = "; ".join(f"{m.get('what')} at {m.get('box')} from {m['t'][0]:.1f} s to {m['t'][1]:.1f} s"
+                          for m in (typography.get("marks") or [])[:8] if m.get("box") and m.get("t"))
+        out.append("The upload is itself a finished designed piece (" + str(typography.get("frames_reason") or typography.get("reason") or "read on its frames")[:240] + "). "
+                   "Its own animation, type and sound are the film: play it through in its own time and order, and frame every second so its "
+                   "own marks stay whole" + (f" ({marks}, as fractions of the source picture)" if marks else "") + ". "
+                   "What you add frames and lifts the piece; it never covers, re-cuts or crops through its design.")
     if typography.get("designed_layout"):
         shape = (idx.get("first_film") or {}).get("frame")
         layout = (f"Compose it for the required {shape} canvas, giving its pictures and words readable space in a deliberate arrangement. "

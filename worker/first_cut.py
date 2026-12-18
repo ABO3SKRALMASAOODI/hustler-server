@@ -2489,6 +2489,11 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
             if not _ok(res):
                 early_bands = None
     finished = _music_piece(ctx.index, duration, robust=q1)
+    if not finished and typography.get("finished_piece") and duration <= 120:
+        # p6846 (#1100): an 8.3 s logo animation with no words and no sung voice was read as raw footage
+        # and cropped through its own logo; the frames' read says what the upload is.
+        print("[first_cut] the frames read a finished designed piece: kept whole", flush=True)
+        finished = True
     if not finished and not cut_speech and duration <= 120:
         finished = _edited_song_piece(ctx, duration)
     if finished and duration <= 120:
