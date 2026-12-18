@@ -1184,6 +1184,55 @@ def delivery_upscale(edl, out_path, workdir, cancelled_cb=None):
     return W2, H2
 
 
+def export_fps(edl):
+    """The frame rate the EDL's export asks for, or None (the source's own)."""
+    ex = (edl or {}).get("export") if isinstance(edl, dict) else None
+    try:
+        v = float((ex or {}).get("fps") or 0)
+    except (TypeError, ValueError):
+        return None
+    return v if v > 0 else None
+
+
+# Motion-compensated interpolation is the real thing but costs about a second of CPU per output frame at 1080p;
+# past this many output pixels a blend of the neighbouring frames carries the rate instead.
+INTERPOLATE_MAX_PIXELS = 1920 * 1080 * 60 * 90
+
+
+def frame_rate_filter(src_fps, target, W, H, duration):
+    """(filter, how) that turns a src_fps picture into target fps: 'interpolated' (motion-compensated new
+    frames), 'blended' (each new frame a mix of its neighbours) or 'decimated' (a faster source drops frames)."""
+    if target < src_fps:
+        return f"fps={target:.3f}", "decimated"
+    if W * H * target * max(duration, 0.1) <= INTERPOLATE_MAX_PIXELS:
+        return (f"minterpolate=fps={target:.3f}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1",
+                "interpolated")
+    return f"framerate=fps={target:.3f}", "blended"
+
+
+def conform_frame_rate(edl, out_path, workdir, preview=False, cancelled_cb=None):
+    """p6786 (#3009): "export 60 fps 4K". The rendered file is brought to the export's frame rate: new frames are
+    made between the source's own when it is slower, frames are dropped when it is faster, the sound is copied.
+    Returns {"from", "to", "how"} or None when nothing was asked or the file already runs at that rate."""
+    target = export_fps(edl)
+    if not target:
+        return None
+    info = media.probe(out_path)
+    src = float(info.get("fps") or 0.0)
+    if src <= 0 or abs(src - target) < 0.5:
+        return None
+    W, H = int(info["width"]), int(info["height"])
+    dur = float(info.get("duration") or 0.0)
+    vf, how = frame_rate_filter(src, target, W, H, dur)
+    tmp = os.path.join(workdir, f"fps_{uuid.uuid4().hex[:8]}.mp4")
+    enc = preview_video_encode() if preview else final_video_encode(W, H, target, export_video_kbps(edl, dur))
+    media.run(["ffmpeg", "-y", "-v", "error", "-i", out_path, "-map", "0:v:0", "-map", "0:a?",
+               "-vf", vf + ",format=yuv420p", "-r", f"{target:.3f}", *enc,
+               "-c:a", "copy", "-movflags", "+faststart", tmp], cancelled_cb=cancelled_cb)
+    os.replace(tmp, out_path)
+    return {"from": round(src, 3), "to": round(target, 3), "how": how}
+
+
 def delivery_canvas_current(asset, variant):
     """Keep HD/history caches, but never reuse a pre-fix tiny final picture."""
     if variant != "final":
@@ -12698,6 +12747,22 @@ def _run_render_job(worker_db, job):
                                  asset_locals=asset_locals)
             _verify_render(edl_row["json"], out_local, out_dur, job_id,
                            variant, src_path=src_local, src_dur=src_dur)
+        if not proof_only:
+            # p6786 (#3009): the export's frame rate, made before the upscale so new frames are drawn at the
+            # render's size; a preview shows the same motion the export will have
+            try:
+                rate = conform_frame_rate(edl_row["json"], out_local, workdir,
+                                          preview=(variant == "preview"),
+                                          cancelled_cb=lambda: _abandoned[0])
+            except dbx.JobLeaseLost:
+                raise
+            except Exception as re_:  # noqa: BLE001 - the rendered file at its own rate still ships
+                rate = None
+                print(f"[render {job_id}] frame rate not conformed "
+                      f"({str(re_)[:160]})", flush=True)
+            if rate:
+                print(f"[render {job_id}] frame rate {rate['from']:g} -> "
+                      f"{rate['to']:g} fps ({rate['how']})", flush=True)
         if variant == "final" and not proof_only:
             # #861: "enhance the video quality to 2k" exports a 2K file
             upscaled = delivery_upscale(edl_row["json"], out_local, workdir,

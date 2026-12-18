@@ -193,7 +193,7 @@ def export_ceiling_line(edl):
 
 
 def set_export_settings(ctx, max_size_gb=None, max_size_mb=None,
-                        video_kbps=None, clear=False):
+                        video_kbps=None, fps=None, clear=False):
     """The exported file's size or bitrate target (16 Nov 2026, p5857:
     "make the download less than 4.5GB so it can fit onto a DVD"; the editor
     looked for export_final, set_export_settings and set_bitrate and found
@@ -230,6 +230,12 @@ def set_export_settings(ctx, max_size_gb=None, max_size_mb=None,
     if kbps and kbps > 0:
         target["video_kbps"] = int(max(kbps,
                                        _schemas_mod.EXPORT_MIN_VIDEO_KBPS))
+    rate = _export_number(fps)
+    if rate:
+        # p6786 (#3009): "export 60 fps" — the renderer makes the frames a slower source lacks
+        target["fps"] = round(min(max(rate, _schemas_mod.EXPORT_MIN_FPS), _schemas_mod.EXPORT_MAX_FPS), 3)
+        if rate > _schemas_mod.EXPORT_MAX_FPS:
+            notes.append(f"{rate:g} fps was asked; {_schemas_mod.EXPORT_MAX_FPS:g} fps is the highest export rate")
     if not target:
         # Nothing to aim at was named: report what the export is today.
         cur = edl.get("export") or {}
@@ -237,10 +243,25 @@ def set_export_settings(ctx, max_size_gb=None, max_size_mb=None,
                if cur.get("max_size_mb") else "")
         if cur.get("video_kbps"):
             now += (", " if now else "") + f"video {cur['video_kbps']} kb/s"
+        if cur.get("fps"):
+            now += (", " if now else "") + f"{cur['fps']:g} fps"
         return ("NO CHANGE: name max_size_gb (e.g. 4.5 for a DVD), "
-                "max_size_mb or video_kbps. The export today: "
+                "max_size_mb, video_kbps or fps. The export today: "
                 + (now or "Valmera's normal quality, no size target") + ".")
+    # the fields not named keep their value (an fps ask leaves a size target in place)
+    target = {**{k: v for k, v in (edl.get("export") or {}).items() if v is not None}, **target}
     what = []
+    if target.get("fps"):
+        import media as _media
+        try:
+            src_fps = float((_media.probe(ctx.proxy_path()) or {}).get("fps") or 0)
+        except Exception:  # noqa: BLE001 - the rate is still set; only the note is missing
+            src_fps = 0.0
+        how = ("" if not src_fps or abs(src_fps - target["fps"]) < 0.5 else
+               f" (the source runs at {src_fps:g} fps: " +
+               ("new frames are made between its own by motion interpolation)" if target["fps"] > src_fps
+                else "frames are dropped evenly)"))
+        what.append(f"{target['fps']:g} fps{how}")
     if target.get("max_size_mb"):
         what.append(f"file at most {target['max_size_mb'] / 1000:g} GB")
     if target.get("video_kbps"):
@@ -309,10 +330,13 @@ TOOL_SPECS = {
         "under the bitrate that fits the film's length, measures the "
         "delivered file and re-encodes it in two passes until it fits. The "
         "result gives the measured ceiling for this film: report it. "
-        "clear=true removes the target. Previews are unchanged.",
+        "fps sets the delivered frame rate ('export at 60 fps'): a slower "
+        "source gets new frames made by motion interpolation, previews show "
+        "the same rate. clear=true removes the target.",
         {"max_size_gb": {"type": "number"},
          "max_size_mb": {"type": "number"},
          "video_kbps": {"type": "integer"},
+         "fps": {"type": "number", "description": "the export's frame rate, 12-60 (e.g. 60); a slower source gets motion-interpolated frames"},
          "clear": {"type": "boolean"}}),
 }
 REQUIRED_ARGS = {"retypeset_language": ["lang"]}
@@ -323,6 +347,6 @@ COMPACT = {
     "retypeset_language": "WRITE: another language from the user's "
                           "translation/SRT/mapping; timing kept.",
     "set_export_settings": "WRITE: the exported file's size (max_size_gb, "
-                           "e.g. 4.5 for a DVD) or video_kbps; measured and "
-                           "fitted on export.",
+                           "e.g. 4.5 for a DVD), video_kbps or fps (e.g. 60); "
+                           "measured and fitted on export.",
 }
