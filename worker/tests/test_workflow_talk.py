@@ -541,3 +541,17 @@ def test_a_tick_the_director_laid_is_a_tick_its_report_allows(monkeypatch):
     placed, report = sound.story_accents([cue], [], voice, 30, [partner])
     assert [s["tier"] for s in placed] == ["tick"]
     assert report["allow_ticks"] == 1          # the old report said 0 and the taste check failed the film
+
+
+def test_one_caption_seat_a_film_on_the_speaker_and_on_every_picture():
+    """17 Dec rating, film 14: captions sat at the layout's seat on pictures and dropped to the reading seat under his
+    face on the take, so their height changed at every cut. Every caption page now reads on the film's one seat."""
+    voice = {"cap": {"font": "InterDisplay-Bold.ttf", "px": 58}}
+    take = dict(k="shot", id="t", pic="main", f=[0, 30], src=[10., 11.])
+    picture = dict(k="shot", id="p", pic="v1", f=[30, 60], src=[0., 1.])
+    on_face = dict(word("c1", "As a creator you make", "cap", .2, .615, [0, 30], "cap"), chunk="caption-p1")
+    on_picture = dict(word("c2", "they undervalue saying no", "cap", .2, .665, [30, 60], "cap"), chunk="caption-p2")
+    meta = dict(pw=1920, ph=1080, faces=[[.4, .2, .2, .5]])
+    scene = dict(frame=[1080, 1920], fps=30, voices=voice, items=[take, picture, on_face, on_picture])
+    resolve(scene, {"main": meta})
+    assert on_face["y"] == on_picture["y"] >= .79

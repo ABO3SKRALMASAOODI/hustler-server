@@ -223,6 +223,10 @@ def resolve(scene, speaker_layout=None):
         frames = [frame for _,frame in run]
         baseline = min(.91, max(.79, max(faces[f][3] for f in frames)+.045))
         reading_seat.update(dict.fromkeys(frames, baseline))
+    # One caption seat a film: every caption page reads on the lowest seat the speaker's take needs, on his face and on
+    # every picture between (17 Dec rating, film 14: captions jumped between the layout's seat on pictures and the
+    # reading seat on his face at every cut). A page on a source document keeps that document's reading seat.
+    film_seat = max(reading_seat.values()) if reading_seat else None
 
     # A caption may start on the face and finish on the source document. Carry
     # the whole page to the document's reading seat, including its earlier words.
@@ -252,8 +256,8 @@ def resolve(scene, speaker_layout=None):
             lo, hi = layer["f"]
             if layer["chunk"] in document_pages:
                 layer["y"] = document_pages[layer["chunk"]]
-            elif lo in reading_seat:
-                layer["y"] = reading_seat[lo]
+            elif film_seat is not None:
+                layer["y"] = film_seat
             group = ("caption", layer["chunk"])
         if caption and group is None:
             # The authored line types on word by word. All of its words leave on
@@ -267,7 +271,7 @@ def resolve(scene, speaker_layout=None):
             key, {"id": str(key), "role": "cap" if caption else "registered", "layers": [], "boxes": {}}
         )
         g["layers"].append(layer)
-        if caption and "chunk" in layer and (layer["chunk"] in document_pages or layer["f"][0] in reading_seat):
+        if caption and "chunk" in layer and (layer["chunk"] in document_pages or film_seat is not None):
             g["reading"] = True
         lo, hi = layer["f"]
         measure = (
