@@ -3030,6 +3030,10 @@ def boundary_stall(path, plan_, deadline):
             i = j + 1
         else:
             i += 1
+    if any(r[0] == "black" for r in rows) and _ends_on_card(path, prog, W, H, fps, deadline):
+        # The programme ends on the source's own card or credit on black (p5717, gate R3): its black
+        # run before the card is that card's designed entrance, not a stall to cut.
+        rows = [r for r in rows if not (r[0] == "black" and float(r[1]) < prog - eps)]
     return rows
 
 
@@ -3097,7 +3101,8 @@ def _ends_on_card(path, prog, W, H, fps, deadline):
             steps = int((np.abs(np.diff(g, axis=1)) >= black_cover.EDGE_STEP).sum()
                         + (np.abs(np.diff(g, axis=0)) >= black_cover.EDGE_STEP).sum())
             edge = steps / float(h * (w - 1) + (h - 1) * w)
-            if not black_cover.blank((0.0, lit, edge)):
+            # a card on black: dark overall, yet lit in sharp edges (plain picture is not a card)
+            if lit < black_cover.BLACK_SHARE and not black_cover.blank((0.0, lit, edge)):
                 return True
     except Exception:  # noqa: BLE001 - an unread ending is judged as before
         return False

@@ -29,3 +29,12 @@ def test_a_small_credit_on_black_is_not_a_black_tail(tmp_path):
     rows = [("black", 2.0, 4.0)]
     assert render_qc.black_tail(credit, plan_, deadline, stall_rows=rows) is None
     assert render_qc.black_tail(black, plan_, deadline, stall_rows=rows) is not None
+
+
+def test_the_black_before_a_source_credit_is_not_a_stall(tmp_path):
+    credit = _clip(tmp_path / "credit.mp4", "credit")
+    black = _clip(tmp_path / "black.mp4", "black")
+    deadline = time.monotonic() + 120
+    plan_ = {"fps": 25.0, "W": 1920, "H": 1080, "program_s": 4.0}
+    assert not [r for r in render_qc.boundary_stall(credit, plan_, deadline) if r[0] == "black"]
+    assert [r for r in render_qc.boundary_stall(black, plan_, deadline) if r[0] == "black"]
