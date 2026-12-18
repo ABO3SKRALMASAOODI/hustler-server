@@ -439,6 +439,56 @@ def fill_holes(ins, coverage, footage, pics, script, seg_f, f_first, f_last, str
     return ins, report
 
 
+STRETCH_S = 4.0           # a stretch of the take this long outside every planned window takes a spare picture that fits it
+
+
+def fill_stretches(ins, coverage, footage, pics, script, seg_f, f_first, f_last, stress, checker, rejected=(), composed_stills=()):
+    """(Ported from the coherence line, 0e8674e2b, for the 17 Dec rating's empty supply.) Long stretches of the take
+    that no planned window covers take the film's spare pictures, each checked on the
+    words actually under it (coherence round 4: Ghodsi 14 held one framing 19 s and the three films showed a picture
+    on 13-25% of their seconds, while found pictures sat unused: the planner had given those lines no window, and
+    fill_holes fills only inside windows). Spares are offered nearest-window first; the placement check reads the
+    picture against the stretch's own words, so a picture that does not fit them is not placed. (ins, report)."""
+    from wf1_coverage import shared_candidates, same_picture
+    report = dict(proposed=0, accepted=0, rejected=0, spend=[], placements=[])
+    windows = coverage.get("windows") or []
+    pool = shared_candidates(coverage, footage)
+    skip = set(rejected)
+    unused = lambda r: r["path"] not in skip and not any(same_picture(r, x[4]) for x in ins)
+    clips = {i: [c for c in lst if unused(c) and c.get("seconds")] for i, lst in pool.items()}
+    photos = {n: [r for r in lst if unused(r)] for n, lst in pics.items()}
+    if not any(clips.values()) and not any(photos.values()):
+        return ins, report
+    key_f = {i: (round(w["t0"] * FPS) + round(w["t1"] * FPS)) // 2 + LEAD_F for i, w in enumerate(windows)}
+    # placed pictures and planned windows (their own holes are fill_holes' to fill) are covered; the rest is bare take
+    spans = sorted([[r[0], r[1]] for r in ins] + [[max(f_first, round(w["t0"] * FPS) + LEAD_F),
+                                                    min(f_last, round(w["t1"] * FPS) + LEAD_F)] for w in windows])
+    merged = []
+    for a, b in spans:
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    blocks = [[a, b, "covered", None, {"path": f"covered:{k}"}] for k, (a, b) in enumerate(merged)]
+    filled = fill_gaps(blocks, clips, photos, script, seg_f, f_first, f_last, stress,
+                       gap_s=STRETCH_S, hold_s=1.4, rest_s=1.0, key_f=key_f)
+    new = [r for r in filled if r[2] != "covered"]
+    if not new:
+        return ins, report
+    for r in new:
+        r[4] = dict(r[4], window=None, gap_fill=True, stretch_fill=True, clause=None, clause_t=None, illustration=None,
+                    claim=None, example=None)
+    accepted, result = checker(new)
+    for row in accepted:
+        if row[4]["path"] in composed_stills:
+            row[4]["verified_motion"] = False
+    report.update(proposed=len(new), accepted=len(accepted), rejected=len(new) - len(accepted),
+                  spend=list(result.get("spend") or []), placements=list(result.get("placements") or []))
+    return sorted([*ins, *accepted], key=lambda r: r[0]), report
+
+
 def clip_cover_up(rec):
     """The upscale a clip needs to fill the phone (cover): its height or its width onto the frame's, whichever binds."""
     pw, ph = float(rec.get("w") or W), float(rec.get("h") or H)
@@ -1470,6 +1520,12 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                                ffmpeg=sup["ffmpeg"])
         placement_report["gap_fill"] = {k: v for k, v in fill.items() if k != "spend"}
         placement_report["spend"].extend(fill["spend"])
+        # the film's unused pictures, each checked on the words under it, fill bare take outside every window before any
+        # designed card (wf1_hold_fill) does
+        ins, stretch = fill_stretches(ins, coverage, footage, pics, script, seg_f, LEAD_F+FPS, f_last, stress, checker,
+                                      placement_report.get("rejected_paths") or [], composed_stills)
+        placement_report["stretch_fill"] = {k: v for k, v in stretch.items() if k != "spend"}
+        placement_report["spend"].extend(stretch["spend"])
     from wf1_coverage import action_holds
     from placement_check import legacy_detail
     def detail(row, action):
