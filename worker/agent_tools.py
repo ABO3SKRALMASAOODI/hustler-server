@@ -2724,6 +2724,112 @@ def _activity_track(ctx, cached_only=False):
     return track, None
 
 
+# A printed title (an end card, a chapter title) holds still on purpose: the
+# picture is idle while the words are read. A keep that ends inside such a
+# hold keeps this much more of it, or the rest of it when shorter (p5725: the
+# idle trim kept 0.6 s of "الحقيقة المرة"). Reading time plus the spacing of
+# the spatial samples that date the title's first sight.
+TITLE_HOLD_S = 2.0
+TITLE_MIN_H = 0.06       # printed lines at least this tall (all together) are a title, not a caption line
+TITLE_MIN_W = 0.10       # ...and each line at least this wide
+TITLE_EDGE = 0.02        # lines on the frame's top or bottom edge are a ticker or a scoreboard
+TITLE_MAX_SHARE = 0.6    # text over more of the source than this is a persistent overlay
+TITLE_SCAN_W = 0.3       # the line-structure scan confirms a title at least this wide...
+TITLE_SCAN_H = 0.04      # ...and this tall (frame shares)...
+TITLE_SCAN_COVER = 0.3   # ...in at least this share of its sampled frames
+TITLE_SCANS = 12         # keep ends confirmed per call (each scan reads ~4 s of proxy)
+
+
+def title_holds(samples, duration):
+    """[(start, first_t, end)] source spans where a printed title holds: runs
+    of two or more consecutive spatial samples (the index's text boxes) that
+    show title-sized printed lines, ``first_t`` the first sample that shows
+    them, edges half-way to the neighbouring samples. Geometry only (the
+    boxes of animated lettering move from sample to sample)."""
+    from score.source_guard import printed_lines
+
+    def title(row):
+        lines = [l for l in printed_lines(row) if l[2] - l[0] >= TITLE_MIN_W
+                 and l[1] >= TITLE_EDGE and l[3] <= 1.0 - TITLE_EDGE]
+        if not lines:
+            return None
+        u = (min(l[0] for l in lines), min(l[1] for l in lines),
+             max(l[2] for l in lines), max(l[3] for l in lines))
+        return u if u[3] - u[1] >= TITLE_MIN_H else None
+
+    rows = sorted((s for s in samples or [] if isinstance(s, dict) and s.get("t") is not None),
+                  key=lambda s: float(s["t"]))
+    boxes = [title(r) for r in rows]
+    duration = float(duration or (float(rows[-1]["t"]) if rows else 0.0))
+    out, i = [], 0
+    while i < len(rows):
+        if boxes[i] is None:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(rows) and boxes[j + 1] is not None:
+            j += 1
+        t0, t1 = float(rows[i]["t"]), float(rows[j]["t"])
+        a = (float(rows[i - 1]["t"]) + t0) / 2.0 if i > 0 else 0.0
+        b = (t1 + float(rows[j + 1]["t"])) / 2.0 if j + 1 < len(rows) else duration
+        # held: seen again in the next sample (one sample can be a texture's
+        # edges); not over most of the source (a scoreboard, a watermark)
+        if j > i and (duration <= 0 or b - a <= TITLE_MAX_SHARE * duration):
+            out.append((round(a, 3), round(t0, 3), round(b, 3)))
+        i = j + 1
+    return out
+
+
+def title_at(path, end, hold):
+    """The title's first sight (source seconds) when the line-structure scan
+    (inpaint.detect_text_regions, the burned-text measure) finds a title-sized
+    line visible at the keep's ``end`` inside ``hold``; None when it finds
+    none there (the index's text boxes also fire on textures)."""
+    import inpaint
+    a, _first, b = hold
+    regions = inpaint.detect_text_regions(path, start=max(a, end - 1.0), end=min(b, end + 4.0),
+                                          samples=8)
+    hits = [r for r in regions if float(r["w"]) >= TITLE_SCAN_W and float(r["h"]) >= TITLE_SCAN_H
+            and float(r["coverage"]) >= TITLE_SCAN_COVER and float(r["first_s"]) <= end + 1.0
+            and float(r["last_s"]) >= end - 0.5]
+    return min(float(r["first_s"]) for r in hits) if hits else None
+
+
+def keep_title_holds(keep, holds, hi, confirm=None):
+    """``keep`` ([[a, b], ...] source seconds) with every entry that ends
+    inside a title hold carried TITLE_HOLD_S past the later of its end and
+    the title's first sight (to the hold's end at most), joined where they
+    now touch. ``confirm(end, hold)`` (optional) measures the title at that
+    end on the pixels and returns its first sight, None for no title.
+    Returns (keep, [(old_end, new_end), ...])."""
+    moved = []
+    out = [list(k) for k in keep]
+    scans = 0
+    for k in out:
+        for hold in holds:
+            a, first, b = hold
+            if a - 1e-6 <= k[1] < b - 0.05:
+                if confirm is not None:
+                    if scans >= TITLE_SCANS:
+                        break
+                    scans += 1
+                    first = confirm(k[1], hold)
+                    if first is None:
+                        break
+                end = round(min(b, hi, max(k[1], first) + TITLE_HOLD_S), 2)
+                if end > k[1] + 0.01:
+                    moved.append((k[1], end))
+                    k[1] = end
+                break
+    joined = []
+    for k in sorted(out):
+        if joined and k[0] <= joined[-1][1]:
+            joined[-1][1] = max(joined[-1][1], k[1])
+        else:
+            joined.append(k)
+    return joined, moved
+
+
 def find_activity(ctx, start=0.0, end=None, min_active_s=2.0, min_idle_s=1.5,
                   sensitivity=0.5, pad_before_s=1.5, pad_after_s=1.0):
     """Measured active / idle stretches of the main video (source seconds)."""
@@ -2764,6 +2870,23 @@ def find_activity(ctx, start=0.0, end=None, min_active_s=2.0, min_idle_s=1.5,
             keep[-1][1] = round(kb, 2)
         else:
             keep.append([round(ka, 2), round(kb, 2)])
+    titled = ""
+    try:
+        import frame_fit
+        holds = title_holds(frame_fit._samples(ctx), dur)
+        if holds:
+            path = ctx.proxy_path()
+            keep, moved = keep_title_holds(keep, holds, span_hi,
+                                           confirm=lambda end, hold: title_at(path, end, hold))
+        else:
+            moved = []
+        if moved:
+            titled = ("\nTITLE HOLDS KEPT (printed titles measured in the source's text "
+                      "boxes; a title on idle picture is there to be read): "
+                      + ", ".join(f"{_fmt_t(o)} -> {_fmt_t(n)}" for o, n in moved)
+                      + ". Keep them when you cut.")
+    except Exception as exc:  # noqa: BLE001 - the measured keep list stands
+        print(f"[activity] title holds not read: {type(exc).__name__}: {str(exc)[:120]}", flush=True)
     act_s = sum(b - a for a, b, _p, _m in act)
     keep_s = sum(b - a for a, b in keep)
     rows = [f"{_fmt_t(a)}-{_fmt_t(b)} ({b - a:.1f}s, peak {pk:.2f}, "
@@ -2783,7 +2906,7 @@ def find_activity(ctx, start=0.0, end=None, min_active_s=2.0, min_idle_s=1.5,
         + (f"\nLONGEST IDLE: {idle_line}" if idle_line else "")
         + f"\nKEEP LIST (active stretches with {pb:g}s before and {pa:g}s "
           f"after, joined where they touch; {keep_s:.0f}s of "
-          f"{span_hi - lo:.0f}s): {json.dumps(keep)}"
+          f"{span_hi - lo:.0f}s): {json.dumps(keep)}" + titled
         + "\nThese are measurements, not meanings: verify what the active "
           "stretches are with ONE batched look_at at a few stretch starts "
           "(e.g. is each one a rally/play?), adjust sensitivity or "
@@ -15721,7 +15844,7 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         notes.append("overlays render above the footage but BELOW captions, "
                      "and do not track objects in the footage")
         res += "\nNote: " + "; ".join(notes) + "."
-        if cover.get("note") and (item.get("fill") or cover.get("frame")):
+        if cover.get("note") and (item.get("fill") or cover.get("frame") or cover.get("main")):
             res += "\n" + cover["note"]
         if keep_out_notes:
             res += "\n" + "\n".join(keep_out_notes)

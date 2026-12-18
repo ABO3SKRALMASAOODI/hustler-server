@@ -113,7 +113,7 @@ def raster(doc, frame_rgb):
         except OSError:
             continue
         col = str(r.get("colour") or "#FFFFFF")
-        for ch_, x in zip(r["text"], r.get("chars_x") or []):
+        for ch_, x in zip(r.get("units") or r["text"], r.get("chars_x") or []):
             draw.text((x, r["y"]), ch_, font=font, fill=col, anchor="ls")
     return np.asarray(img)
 

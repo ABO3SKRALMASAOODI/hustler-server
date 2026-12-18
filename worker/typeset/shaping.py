@@ -18,6 +18,7 @@ import json
 import math
 import os
 import threading
+import unicodedata
 
 try:                                    # the shaping engine Chromium uses
     import uharfbuzz as _hb
@@ -163,20 +164,31 @@ class FontSpec:
         return (self.face["path"], tuple(sorted(self.variations.items())))
 
     def covering(self, text):
-        """Use the same installed face for measurement, outlines and the browser."""
-        def covers(spec):
-            font = _font(spec)
-            if _hb is not None:
-                return all(c.isspace() or font.font.get_nominal_glyph(ord(c)) for c in text)
-            return all(c.isspace() or ord(c) in _cmap(spec.face["path"]) for c in text)
-        if covers(self):
+        """Use the same installed face for measurement, outlines and the browser: this one when its
+        cmap holds every character, else the nearest family in the voice's class that does, else
+        any installed family that does (a script face such as Noto Sans Tamil: p5737's Tamil title
+        was set in a Latin display face and drawn as dotted circles), else the one holding most."""
+        need = [c for c in text if not c.isspace() and unicodedata.category(c) != "Cf"]
+
+        def held(spec):
+            cmap = _cmap(spec.face["path"])
+            return sum(1 for c in need if ord(c) in cmap)
+        if held(self) == len(need):
             return self
         serif = "serif" in family_classes().get(self.family, ())
-        for family in (("Playfair Display", "Inter") if serif else ("Montserrat", "Inter", "Manrope")):
-            spec = FontSpec(family, self.weight, self.style, self.stretch, self.extra)
-            if covers(spec):
+        named = ("Playfair Display", "Inter") if serif else ("Montserrat", "Inter", "Manrope")
+        best, most = self, held(self)
+        for family in named + tuple(f for f in families() if f not in named and f != self.family):
+            try:
+                spec = FontSpec(family, self.weight, self.style, self.stretch, self.extra)
+            except KeyError:
+                continue
+            n = held(spec)
+            if n == len(need):
                 return spec
-        return self
+            if n > most:
+                best, most = spec, n
+        return best
 
     def css(self):
         """The page's font properties for this spec (dict of CSS props)."""
@@ -234,7 +246,7 @@ class Shaped:
     """One shaped string at one size: per-glyph positions and the ink."""
 
     __slots__ = ("text", "size", "advance", "glyphs", "ink", "ascender",
-                 "descender", "cap", "xh", "chars")
+                 "descender", "cap", "xh", "chars", "_units")
 
     def __init__(self, text, size, advance, glyphs, ink, ascender,
                  descender, cap, xh, chars):
@@ -248,12 +260,17 @@ class Shaped:
         self.cap = cap
         self.xh = xh
         self.chars = chars              # per CHARACTER: (x, adv) pen offsets
+        self._units = None
+
+    def gaps(self):
+        """Tracking gaps inside the word: one after every placed piece but the last."""
+        return max(0, len(units(self)) - 1)
 
     def width(self, tracking_px=0.0):
-        """Ink-to-ink width with tracking between characters (the page's
-        letter-spacing adds after every character; the last one's is
-        trailing space, never ink)."""
-        n = max(0, len(self.text) - 1)
+        """Ink-to-ink width with tracking between the pieces the page places
+        (characters; a letter with its marks is one): the last one's is
+        trailing space, never ink."""
+        n = self.gaps()
         return (self.ink[2] - self.ink[0]) + tracking_px * n
 
 
@@ -408,6 +425,47 @@ def _char_positions(text, glyphs, s):
             out[j] = (last[0] + last[1], 0.0)
         last = out[j]
     return out
+
+
+def _clings(ch):
+    """A character drawn on the letter before it: a combining or spacing mark (a Tamil vowel sign or
+    virama), or a zero-width joiner."""
+    return unicodedata.category(ch).startswith("M") or ch in "\u200c\u200d"
+
+
+def _units_of(shaped):
+    """[(i0, i1, x)]: the pieces of ``shaped.text`` the page may position on their own, each with its
+    pen x. A piece never splits a shaped cluster that holds a mark (a Tamil consonant with its vowel
+    sign or virama, a conjunct) or a mark from its letter: positioning a mark apart from its base
+    makes the browser shape it alone, as a dotted circle. A word with right-to-left letters is one
+    piece (its letters join). Latin and Cyrillic stay one piece per character."""
+    text, n = shaped.text, len(shaped.text)
+    if n == 0:
+        return []
+    if any(unicodedata.bidirectional(c) in ("R", "AL") for c in text):
+        return [(0, n, min(x for x, _a in shaped.chars))]
+    starts = sorted({c for _g, c, _x, _a in shaped.glyphs if 0 <= c < n}) or [0]
+    cluster, k = [0] * n, 0
+    for j in range(n):
+        while k + 1 < len(starts) and starts[k + 1] <= j:
+            k += 1
+        cluster[j] = starts[k]
+    marked = {cluster[j] for j in range(n) if _clings(text[j])}
+    out, i0 = [], 0
+    for j in range(1, n + 1):
+        if j < n and (_clings(text[j]) or (cluster[j] == cluster[j - 1] and cluster[j] in marked)
+                      or text[j - 1] == "\u200d"):
+            continue
+        out.append((i0, j, min(shaped.chars[i][0] for i in range(i0, j))))
+        i0 = j
+    return out
+
+
+def units(shaped):
+    """``_units_of``, kept on the shaped string (shapes are cached, so is this)."""
+    if shaped._units is None:
+        shaped._units = _units_of(shaped)
+    return shaped._units
 
 
 def metrics(spec, size_px):

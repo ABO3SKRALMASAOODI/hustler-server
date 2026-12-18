@@ -205,10 +205,15 @@ def build_doc(params, *, W, H, fps=30.0, duration=3.0, onsets=None,
         else:
             t_out = dur
         sh = t.shaped(p.size)
-        chars = [round(p.x + cx + p.track_px * ci, 2)
-                 for ci, (cx, _a) in enumerate(sh.chars)]
+        # one position per piece the page may place on its own: a letter
+        # with its marks stays whole (a Tamil vowel sign placed apart from
+        # its consonant is shaped alone, as a dotted circle: p5737)
+        pieces = shaping.units(sh)
+        chars = [round(p.x + cx + p.track_px * k, 2)
+                 for k, (_i0, _i1, cx) in enumerate(pieces)]
         run = {
             "id": f"r{t.i}", "text": t.text, "shows_words": [t.i],
+            "units": [t.text[i0:i1] for i0, i1, _x in pieces],
             "font": t.spec.as_dict(), "css": t.spec.css(),
             "size_px": round(p.size, 2),
             "tracking_em": round(p.track_px / max(1e-6, p.size), 4),

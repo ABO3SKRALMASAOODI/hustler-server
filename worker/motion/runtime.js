@@ -113,6 +113,11 @@
     if (parent) parent.appendChild(e);
     return e;
   };
+  /** The user-perceived characters of `s` (grapheme clusters): a Tamil
+   *  consonant with its vowel sign or virama, a letter with its accents. A
+   *  mark in a span of its own is shaped alone and drawn as a dotted circle. */
+  const SEG = (typeof Intl !== 'undefined' && Intl.Segmenter) ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+  MG.graphemes = s => SEG ? Array.from(SEG.segment(String(s)), x => x.segment) : Array.from(String(s));
   /** Split an element's text into word (and optionally char) spans.
    *  Returns [{el, chars:[el...]}...]. Whitespace is preserved between words. */
   MG.split = (el, mode = 'words') => {
@@ -125,7 +130,7 @@
       const w = MG.el('span', 'mg-w', null, el);
       const chars = [];
       if (mode === 'chars') {
-        Array.from(tok).forEach(ch => chars.push(MG.el('span', 'mg-c', ch, w)));
+        MG.graphemes(tok).forEach(ch => chars.push(MG.el('span', 'mg-c', ch, w)));
       } else w.textContent = tok;
       words.push({ el: w, text: tok, chars });
     });
@@ -194,7 +199,7 @@
   /** Typewriter: visible prefix of `text` at chars-per-second from start. */
   MG.typed = (text, t, start, cps = 28) => {
     const n = Math.floor(Math.max(0, t - start) * cps);
-    return Array.from(text).slice(0, n).join('');
+    return MG.graphemes(text).slice(0, n).join('');
   };
   /** Small hand-held camera wiggle (px / deg) from smooth noise. */
   MG.wiggle = (t, amp = 4, freq = 1.3, seed = 1) => ({

@@ -34,7 +34,7 @@
   const GL = mono ? 'ABCDEFGHJKLMNPQRSTUVWXYZ0123456789#$%&@*+=<>/\\?!'
                   : 'ABCDEFGHJKLMNOPRSTUVXYZ0123456789#%&@$*+=?';
   // each letter: a fixed-width cell holding the final glyph (for metrics) and a live glyph
-  const cells = Array.from(text).map((ch, i) => {
+  const cells = MG.graphemes(text).map((ch, i) => {
     const c = MG.el('span', 'cell', null, line);
     const ghost = MG.el('span', null, ch, c); ghost.style.visibility = 'hidden';
     const live = MG.el('b', null, '', c);

@@ -4,8 +4,8 @@
  * seconds, t_in the moment its verb starts so the word RESOLVES on the
  * onset frame, t_out the end of its hold. state(run, t) is a pure function
  * of t: {o, blur, dx, dy, sx, sy, glow, fillK, colour, chars, wipe,
- * mosaic, smear, echo}. chars, when set, is a per-character list of
- * {o, ch, dy}. No clocks, no randomness (MG.rand(seed) only).
+ * mosaic, smear, echo}. chars, when set, is a per-piece list of
+ * {o, ch, dy} (MG.typefx.units: a letter with its marks). No clocks, no randomness (MG.rand(seed) only).
  */
 (function () {
   'use strict';
@@ -16,6 +16,10 @@
   const FR = () => 1 / (MG.fps || 30);
   const SCR = 'ABCDEFGHJKLMNPQRSTUVWXYZ0123456789#%&*+=?';
   const hashI = (a, b) => { let h = (a * 73856093) ^ (b * 19349663); h = (h ^ (h >>> 13)) * 1274126177; return ((h ^ (h >>> 16)) >>> 0); };
+
+  // the pieces of a run the page places on its own (a letter with its
+  // marks); a LayoutDoc from before pieces has one per code point
+  const units = r => r.units || Array.from(r.text);
 
   const base = r => ({ o: 1, blur: 0, dx: 0, dy: 0, sx: 1, sy: 1, glow: 0, fillK: 1,
     colour: r.colour, chars: null, wipe: null, mosaic: 0, smear: 0, echo: 0, dim: 0 });
@@ -50,10 +54,10 @@
       s.o = clamp(p * 4); s.mosaic = t >= r.onset ? 0 : Math.max(0, Math.round((1 - p) * (1 - p) * 0.22 * r.size_px));
     },
     scramble_lock(r, t, s) {
-      const n = r.text.length, span = Math.max(FR(), r.onset - r.t_in);
+      const n = units(r).length, span = Math.max(FR(), r.onset - r.t_in);
       if (t < r.t_in) { s.o = 0; return; }
       const f = Math.floor(t * (MG.fps || 30));
-      s.chars = Array.from(r.text, (ch, i) => {
+      s.chars = units(r).map((ch, i) => {
         const lock = r.t_in + span * (i + 1) / n;
         if (t >= lock || ch === ' ') return { o: 1, ch };
         return { o: 0.85, ch: SCR[hashI(f, i + 7 * n) % SCR.length] };
@@ -61,9 +65,9 @@
     },
     typewriter(r, t, s) {
       if (t < r.onset) { s.o = 0; return; }
-      const n = r.text.length, per = Math.min(0.06, Math.max(FR(), (r.dur || 0.3) * 0.85 / n));
+      const n = units(r).length, per = Math.min(0.06, Math.max(FR(), (r.dur || 0.3) * 0.85 / n));
       const k = Math.floor((t - r.onset) / per) + 1;
-      s.chars = Array.from(r.text, (ch, i) => ({ o: i < k ? 1 : 0, ch }));
+      s.chars = units(r).map((ch, i) => ({ o: i < k ? 1 : 0, ch }));
     },
     duration_wipe(r, t, s) {
       // a feathered character wipe across the spoken duration: its 50%
@@ -112,10 +116,10 @@
     if (t >= r.t_out) { s.o = 0; return; }
     if (r.exit === 'fade' && t > r.t_out - 0.12) s.o *= clamp((r.t_out - t) / 0.12);
     if (r.exit === 'decay' && t > r.t_out - xd) {
-      const n = r.text.length, rnd = MG.rand(r.text.length * 131 + Math.round(r.x));
-      const order = Array.from(r.text, (_c, i) => [rnd(), i]).sort((a, b) => a[0] - b[0]).map(p => p[1]);
+      const n = units(r).length, rnd = MG.rand(r.text.length * 131 + Math.round(r.x));
+      const order = units(r).map((_c, i) => [rnd(), i]).sort((a, b) => a[0] - b[0]).map(p => p[1]);
       const p = MG.range(t, r.t_out - xd, xd);
-      const chars = s.chars || Array.from(r.text, ch => ({ o: 1, ch }));
+      const chars = s.chars || units(r).map(ch => ({ o: 1, ch }));
       order.forEach((i, k) => {
         const q = clamp((p - k / n * 0.7) / 0.3);
         chars[i] = Object.assign({}, chars[i], { o: chars[i].o * (1 - q), dy: -q * 0.08 * r.size_px });
@@ -125,6 +129,7 @@
   }
 
   MG.typefx = {
+    units,
     verbs: Object.keys(VERBS),
     state(r, t) {
       const s = base(r);

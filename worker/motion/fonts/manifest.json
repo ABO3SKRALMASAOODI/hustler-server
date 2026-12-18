@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "about": "Wave 2 (track 2B) font manifest. 'faces' are the files this wave added to worker/motion/fonts: motion_engine registers them as @font-face rules (MOTION_FONT_FACES) and typeset.shaping measures the same files. 'families' tags every family the typesetter may set (Wave 2 and earlier faces) with its classes. Every face is OFL-1.1 or Apache-2.0 from the google/fonts repository; licence texts live in licenses/. Noto Serif Display is subset to Latin, Latin Extended and general punctuation (OFL permits modification; the family has no Reserved Font Name).",
+  "about": "Wave 2 (track 2B) font manifest. 'faces' are the files this wave added to worker/motion/fonts: motion_engine registers them as @font-face rules (MOTION_FONT_FACES) and typeset.shaping measures the same files. 'families' tags every family the typesetter may set (Wave 2 and earlier faces) with its classes. Every face is OFL-1.1 or Apache-2.0 from the google/fonts repository; licence texts live in licenses/. Noto Serif Display is subset to Latin, Latin Extended and general punctuation (OFL permits modification; the family has no Reserved Font Name). A face marked script_fallback sets the scripts the display faces lack (Noto Sans Tamil: Tamil): the typesetter picks it by cmap coverage, and every motion page declares it under its base families for exactly the characters they lack.",
   "faces": [
     {"family": "League Gothic", "file": "LeagueGothic-Variable.ttf", "weight": 400, "style": "normal", "stretch": "75% 100%", "axes": {"wdth": [75, 100, 100]}, "licence": "OFL-1.1", "licence_file": "OFL-LeagueGothic.txt", "source": "https://github.com/google/fonts/tree/main/ofl/leaguegothic"},
     {"family": "Six Caps", "file": "SixCaps-Regular.ttf", "weight": 400, "style": "normal", "stretch": null, "axes": {}, "licence": "OFL-1.1", "licence_file": "OFL-SixCaps.txt", "source": "https://github.com/google/fonts/tree/main/ofl/sixcaps"},
@@ -19,7 +19,8 @@
     {"family": "Michroma", "file": "Michroma-Regular.ttf", "weight": 400, "style": "normal", "stretch": null, "axes": {}, "licence": "OFL-1.1", "licence_file": "OFL-Michroma.txt", "source": "https://github.com/google/fonts/tree/main/ofl/michroma"},
     {"family": "Mrs Saint Delafield", "file": "MrsSaintDelafield-Regular.ttf", "weight": 400, "style": "normal", "stretch": null, "axes": {}, "licence": "OFL-1.1", "licence_file": "OFL-MrsSaintDelafield.txt", "source": "https://github.com/google/fonts/tree/main/ofl/mrssaintdelafield"},
     {"family": "Permanent Marker", "file": "PermanentMarker-Regular.ttf", "weight": 400, "style": "normal", "stretch": null, "axes": {}, "licence": "Apache-2.0", "licence_file": "LICENSE-PermanentMarker-Apache-2.0.txt", "source": "https://github.com/google/fonts/tree/main/apache/permanentmarker"},
-    {"family": "Gochi Hand", "file": "GochiHand-Regular.ttf", "weight": 400, "style": "normal", "stretch": null, "axes": {}, "licence": "OFL-1.1", "licence_file": "OFL-GochiHand.txt", "source": "https://github.com/google/fonts/tree/main/ofl/gochihand"}
+    {"family": "Gochi Hand", "file": "GochiHand-Regular.ttf", "weight": 400, "style": "normal", "stretch": null, "axes": {}, "licence": "OFL-1.1", "licence_file": "OFL-GochiHand.txt", "source": "https://github.com/google/fonts/tree/main/ofl/gochihand"},
+    {"family": "Noto Sans Tamil", "file": "NotoSansTamil-Variable.ttf", "weight": "100 900", "style": "normal", "stretch": "62.5% 100%", "axes": {"wght": [100, 400, 900], "wdth": [62.5, 100, 100]}, "licence": "OFL-1.1", "licence_file": "OFL-NotoSansTamil.txt", "source": "https://github.com/google/fonts/tree/main/ofl/notosanstamil", "script_fallback": true}
   ],
   "families": {
     "League Gothic": ["condensed", "display", "caps"],
@@ -58,6 +59,7 @@
     "Pinyon Script": ["script"],
     "Great Vibes": ["script"],
     "Poppins": ["grotesk", "geometric"],
-    "Manrope": ["grotesk", "text"]
+    "Manrope": ["grotesk", "text"],
+    "Noto Sans Tamil": ["grotesk", "text", "script_fallback"]
   }
 }

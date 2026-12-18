@@ -47,6 +47,7 @@ SUBJECT_MIN_AREA = 0.015   # a segmented person smaller than this share of the s
 SUBJECT_PROB = 0.5          # the person segmenter's probability that counts as the person
 HEAD_TOP = 0.15             # the top share of a segmented person whose widest row is its head's width
 HEAD_ASPECT = 1.15          # a segmented person's head reaches down this many head widths from its top
+MAIN_HEAD_SHARE = 0.85      # a crop centred on the main person's head that shows this share of it holds the head
 # Frame shapes set_frame writes, as width / height ("source" is the upload's own).
 RATIOS = {"9:16": 9 / 16, "4:5": 4 / 5, "1:1": 1.0, "16:9": 16 / 9}
 MIN_LINE_W = 0.12     # printed lines narrower than this share of the frame are not a card or title
@@ -93,17 +94,21 @@ def picture_faces(path):
 
 
 def picture_subject(path, faces=None):
-    """{"box": [l, t, r, b] or None, "heads": [[l, t, r, b], ...]} measured on
-    a still, in fractions of the picture: the union of the people the person
-    segmenter finds (every one at least SUBJECT_MIN_AREA of the picture, hair
-    and arms included) and the heads of the detected faces. A segmented
-    person's head is the top of its silhouette, so a drawn face the face
-    detector cannot read still has a head the keep-out avoids. With no
-    segmenter the detected heads alone are the subject, as before."""
+    """{"box": [l, t, r, b] or None, "heads": [[l, t, r, b], ...], "main":
+    {"box", "head"} or absent} measured on a still, in fractions of the
+    picture: the union of the people the person segmenter finds (every one at
+    least SUBJECT_MIN_AREA of the picture, hair and arms included) and the
+    heads of the detected faces. A segmented person's head is the top of its
+    silhouette, so a drawn face the face detector cannot read still has a
+    head the keep-out avoids. ``main`` is the largest segmented person, the
+    one a crop keeps when no crop holds everyone (p5740: Valentina, not the
+    child across the table). With no segmenter the detected heads alone are
+    the subject, as before."""
     from score import asks
     faces = picture_faces(path) if faces is None else faces
     heads = [list(asks.head_box(f)) for f in faces]
     people = []
+    main = None
     try:
         import cv2
         import numpy as np
@@ -119,13 +124,18 @@ def picture_subject(path, faces=None):
                     x, y, bw, bh, area = (int(v) for v in stats[k])
                     if area < SUBJECT_MIN_AREA * w * h:
                         continue
-                    people.append([x / w, y / h, (x + bw) / w, (y + bh) / h])
+                    person = [x / w, y / h, (x + bw) / w, (y + bh) / h]
+                    people.append(person)
                     # a head is about as tall as the silhouette is wide near its top
                     top = labels[y:y + max(1, int(HEAD_TOP * bh))] == k
                     reach = min(bh, max(1, int(round(HEAD_ASPECT * top.sum(axis=1).max()))))
                     cols = np.where((labels[y:y + reach] == k).any(axis=0))[0]
+                    head = None
                     if cols.size:
-                        heads.append([cols[0] / w, y / h, (cols[-1] + 1) / w, (y + reach) / h])
+                        head = [cols[0] / w, y / h, (cols[-1] + 1) / w, (y + reach) / h]
+                        heads.append(head)
+                    if main is None or area > main[0]:
+                        main = (area, person, head or person)
     except Exception as exc:  # noqa: BLE001 - the detected heads stand alone
         print(f"[frame_fit] subject of {str(path)[-60:]} not segmented: "
               f"{type(exc).__name__}: {str(exc)[:120]}", flush=True)
@@ -135,7 +145,11 @@ def picture_subject(path, faces=None):
         box = [min(b[0] for b in boxes), min(b[1] for b in boxes),
                max(b[2] for b in boxes), max(b[3] for b in boxes)]
         box = [round(min(max(v, 0.0), 1.0), 4) for v in box]
-    return {"box": box, "heads": [[round(float(v), 4) for v in b] for b in heads]}
+    out = {"box": box, "heads": [[round(float(v), 4) for v in b] for b in heads]}
+    if main is not None and len(people) > 1:
+        out["main"] = {"box": [round(float(v), 4) for v in main[1]],
+                       "head": [round(float(v), 4) for v in main[2]]}
+    return out
 
 
 def _window(a_img, a_out):
@@ -171,6 +185,37 @@ def _slide(a_img, a_out, heads):
     u = [min(h[0] for h in heads), min(h[1] for h in heads),
          max(h[2] for h in heads), max(h[3] for h in heads)]
     return _hold(a_img, a_out, u)
+
+
+def _hold_main(a_img, a_out, main, margin=1.0):
+    """(source_crop or None, margin) of a cover crop that keeps the main
+    person: the whole person, else the whole head (hair included), else a
+    crop centred on the head that shows at least MAIN_HEAD_SHARE of it each
+    way (a head estimate reaches into the shoulders); None when even that
+    cuts it. The tighter move first, then the still frame (margin 1.0)."""
+    for box in (main.get("box"), main.get("head")):
+        if not box:
+            continue
+        for m in (margin, 1.0) if margin > 1.0 else (1.0,):
+            crop, fits = _hold(a_img, a_out, box, m)
+            if fits:
+                return crop, m
+    head = main.get("head")
+    if not head:
+        return None
+    wf, hf = _window(a_img, a_out)
+    cx = min(max((head[0] + head[2]) / 2.0, wf / 2.0), 1.0 - wf / 2.0)
+    # the crown stays in: a tall head shows from its top down
+    cy = min(max(min((head[1] + head[3]) / 2.0, head[1] + hf / 2.0), hf / 2.0), 1.0 - hf / 2.0)
+    win = [cx - wf / 2.0, cy - hf / 2.0, cx + wf / 2.0, cy + hf / 2.0]
+    for a, b in ((0, 2), (1, 3)):
+        size = head[b] - head[a]
+        seen = min(head[b], win[b]) - max(head[a], win[a])
+        if size > 0 and seen < MAIN_HEAD_SHARE * size:
+            return None
+    if abs(cx - 0.5) < 0.005 and abs(cy - 0.5) < 0.005:
+        return None, 1.0
+    return [round(v, 4) for v in win], 1.0
 
 
 def frame_for(a_img, box, a_now, source_ar, margin=1.0):
@@ -233,6 +278,26 @@ def cover_plan(ctx, asset, out_size, margin=1.0, whole=False, source_ar=None):
         if fits:
             if crop:
                 plan["source_crop"] = crop
+            return plan
+        main = subject.get("main")
+        held = _hold_main(a_img, a_out, main, margin) if main else None
+        if held is not None:
+            # no crop holds everyone: the frame fills with the main person,
+            # head and hair whole (p5740: a 16:9 band over a blur instead)
+            crop, m = held
+            if crop:
+                plan["source_crop"] = crop
+            if m < margin:
+                plan["margin"] = 1.0
+            head = main.get("head") or main["box"]
+            wf, _hf = _window(a_img, a_out)
+            cx = (crop[0] + crop[2]) / 2.0 if crop else 0.5
+            plan["focus"] = [round(cx, 4), round((head[1] + head[3]) / 2.0, 4)]
+            plan["main"] = main
+            plan["note"] = (
+                f"The picture ({w_px}x{h_px}) fills the frame on its main person (x {main['box'][0]:.2f}-"
+                f"{main['box'][2]:.2f} of the picture, the largest the segmenter found), head and hair "
+                f"whole; no crop of this frame holds everyone (x {box[0]:.2f}-{box[2]:.2f}).")
             return plan
         if whole:
             shape = frame_for(a_img, box, a_out, source_ar, margin) or \
