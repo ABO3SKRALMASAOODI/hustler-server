@@ -13,6 +13,7 @@ import time
 import uuid
 
 import agent_tools
+import ask_targets
 import claude_lane
 import claude_trial
 import edit_rung
@@ -2846,12 +2847,28 @@ _SAVED_RESULT_SOURCES = {"place_search_result": "search_stock", "add_stock_media
 
 
 def _next_ask_write(ctx):
-    """Resume the remaining creative work at a concrete, untried tool."""
+    """The remaining creative work, at each open ask's own write, with measured targets.
+
+    An ask still open on the checked film keeps driving its own write on every new version until it
+    is met: a tool that already ran this request is no reason to stop sending the ask back to it
+    (p5756, gate R2: cut_range, add_zoom and punch_in_on_emphasis had run once, so nothing was
+    dispatched again and the job ended with the cut, zoom and pacing asks open). Each ask is
+    dispatched once per film version, with the places its write still has work (ask_targets). An
+    unasked-harm row whose fix is replace drives a replacement placement the same way (p5591: "replace
+    at 19.9 s" was found and never acted on)."""
     ledger = getattr(ctx, "ask_ledger", None) or {}
     attempted = {r.get("tool") for r in getattr(ctx, "turn_tool_outcomes", [])}
-    offered = ledger.get("dispatched_asks", [])
+    offered = ledger.setdefault("dispatched_asks", [])
     verdict = getattr(ctx, "ask_verdict", None) or {}
-    done = {r.get("id") for r in verdict.get("asks") or [] if r.get("state") == "done"}
+    states = {r.get("id"): r.get("state") for r in verdict.get("asks") or []}
+    seen = {r.get("id"): r.get("seen") for r in verdict.get("asks") or []}
+    try:
+        row = ctx.latest_edl()
+        version, edl = row.get("version"), row.get("json") or {}
+    except Exception:  # noqa: BLE001 - no film yet: the plain dispatch
+        version, edl = None, {}
+    lines = []
+    track = None
     for ask in ledger.get("asks") or []:
         name = ask.get("write_tool")
         if ask.get("how") == "reply":
@@ -2860,20 +2877,78 @@ def _next_ask_write(ctx):
             # write_tool add_overlay, and this note sent the editor to lay stock over the film
             # instead of writing the proposals.
             continue
-        if (name in agent_tools.WRITE_TOOLS and name not in attempted and
-                ask["id"] not in done and ask["id"] not in offered):
-            ledger.setdefault("dispatched_asks", []).append(ask["id"])
-            source = _SAVED_RESULT_SOURCES.get(name)
-            if source and source not in attempted and "research_broll" not in attempted:
-                # p5591 (gate 1128): the note named place_search_result on a turn that had run no
-                # search, and the editor passed five invented ids. The ids come from a search.
-                return (f"Build this outstanding part next: {ask['want']}. Run {source} for it, then "
-                        f"{name} with an id exactly as those results list it, with the actual timing. "
-                        "Combine independent writes before rendering the updated film.")
-            return (f"Build this outstanding part next: {ask['want']}. Use {name} "
-                    "with the actual content and timing. Combine independent writes "
-                    "before rendering the updated film.")
-    return ""
+        if name not in agent_tools.WRITE_TOOLS or states.get(ask["id"]) == "done":
+            continue
+        checked_open = states.get(ask["id"]) in _asks_module().OPEN_STATES
+        key = f"{ask['id']}@v{version}"
+        if key in offered or ask["id"] in offered:
+            continue
+        if name in attempted and not checked_open:
+            continue
+        offered.append(key)
+        targets = ""
+        if edl and ask_targets.lanes(ask):
+            if track is None:
+                track = ask_targets._track(ctx) or False
+            targets = ask_targets.note(ctx, ask, edl, track=track)
+        still = f" The checked film: {seen[ask['id']]}" if checked_open and seen.get(ask["id"]) else ""
+        source = _SAVED_RESULT_SOURCES.get(name)
+        if source and source not in attempted and "research_broll" not in attempted:
+            # p5591 (gate 1128): the note named place_search_result on a turn that had run no
+            # search, and the editor passed five invented ids. The ids come from a search.
+            lines.append(f"Build this outstanding part next: {ask['want']}.{still} Run {source} for it, then "
+                         f"{name} with an id exactly as those results list it, with the actual timing."
+                         + (" " + targets if targets else ""))
+        else:
+            lines.append(f"Build this outstanding part next: {ask['want']}.{still} Use {name} "
+                         "with the actual content and timing." + (" " + targets if targets else ""))
+    lines += _replacement_writes(ctx, ledger, verdict, version, offered, edl)
+    if not lines:
+        return ""
+    return "\n".join(lines) + "\nCombine independent writes before rendering the updated film."
+
+
+def _asks_module():
+    from score import asks
+    return asks
+
+
+def _replacement_writes(ctx, ledger, verdict, version, offered, edl):
+    """A replace finding on the checked film, as a placement to make: the picture to take out, what
+    must replace it (the open picture asks' wants) and the pixel-checked candidates already found for
+    them (required_broll.supply), so a better-matching picture goes in its window."""
+    rows = [r for r in (verdict or {}).get("unasked") or [] if r.get("fix") == "replace"]
+    if not rows:
+        return []
+    states = {r.get("id"): r.get("state") for r in (verdict or {}).get("asks") or []}
+    wants = [a["want"] for a in ledger.get("asks") or []
+             if states.get(a["id"]) in _asks_module().OPEN_STATES and a.get("how") != "reply"]
+    placed = {str(i.get("asset_key") or "") for lane in ("overlays", "inserts") for i in edl.get(lane) or []
+              if isinstance(i, dict)}
+    placed |= {str(((i.get("source") or {}) if isinstance(i, dict) else {}).get("asset_key") or "")
+               for i in edl.get("fx") or []}
+    candidates = []
+    for p in ledger.get("required_pictures") or []:
+        for cid in p.get("candidates") or []:
+            hit = (getattr(ctx, "stock_results", None) or {}).get(cid) or {}
+            if str(hit.get("asset_key") or hit.get("storage_key") or "") not in placed:
+                candidates.append(cid)
+    out = []
+    for r in rows:
+        key = f"replace@{r.get('at_s')}@v{version}"
+        if key in offered:
+            continue
+        offered.append(key)
+        items = ", ".join(r.get("items") or []) or "the picture there"
+        out.append(f"Replace the picture at {float(r.get('at_s') or 0):.1f} s ({items}): {r.get('what')}. "
+                   + (f"It must show: {'; '.join(wants)}. " if wants else "")
+                   + (f"Pixel-checked candidates already found: {', '.join(candidates[:6])} "
+                      "(place_search_result with one of these ids, over the same window). "
+                      if candidates else
+                      "Find a better match with source_broll (licensed archives, Wikimedia included) or "
+                      "search_stock and place it over the same window. ")
+                   + f"Then take out {items}.")
+    return out
 
 
 def _typed_asks_start(ctx, worker_db, job, session_id, user_message, cont):
@@ -2922,6 +2997,9 @@ def _typed_asks_start(ctx, worker_db, job, session_id, user_message, cont):
         print(f"[asks] picture obligations unavailable: {type(exc).__name__}", flush=True)
     done_by = None
     reset_note = _typed_start_from_upload(ctx, ledger, job)
+    dropped_note = _typed_drop_preview_layers(ctx, ledger, job)
+    if dropped_note:
+        reset_note = (reset_note + "\n" + dropped_note) if reset_note else dropped_note
     on_first_cut = (getattr(ctx, "request_edit_origin", None) or {}).get("made_by") == "automatic_first_cut"
     if ledger["route"] == "film" and cfg["director"] and not (
             on_first_cut and ledger["start"] == "current"):
@@ -2968,6 +3046,18 @@ def _typed_asks_start(ctx, worker_db, job, session_id, user_message, cont):
                           f"with rotation={ledger['source_turn']}, ratio={ratio}, mode=pad_blur, "
                           f"keep_source_canvas={keep_canvas}.")
             done_by = (done_by or "") + "\nSource orientation: " + str(landed)
+    if ledger["route"] != "reply":
+        try:
+            current = ctx.latest_edl()
+            framed = _named_ratio_frame(ctx, ledger, {"asks": [{"id": a["id"], "state": "not_done"}
+                                                              for a in ledger["asks"]]}, current)
+        except dbx.JobLeaseLost:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the check measures the frame again on the render
+            framed = ""
+            print(f"[asks] named frame at start: {type(exc).__name__}", flush=True)
+        if framed:
+            done_by = (done_by or "") + "\n" + framed
     if reset_note:
         done_by = reset_note + ("\n" + done_by if done_by else "")
     kept = _typed_keep_whole(ctx, ledger, job, request)
@@ -2978,6 +3068,34 @@ def _typed_asks_start(ctx, worker_db, job, session_id, user_message, cont):
     if supplied:
         done_by = (done_by or "") + supplied
     return asks.editor_note(ledger, done_by)
+
+
+def _typed_drop_preview_layers(ctx, ledger, job):
+    """A new brief that remakes the film from the customer's footage starts from that footage: the
+    items the ledger's model named in drop_items (an earlier preview, sample or stand-in the brief
+    does not extend) are taken out before the editor starts (p5737, gate R2: request 1's
+    representative Pexels eye close-up stayed at 2.9-5.7 s of request 2's fireworks music video).
+    Returns a line for the editor, "" when nothing was named. Never raises."""
+    ids = list(ledger.get("drop_items") or [])
+    if not ids:
+        return ""
+    try:
+        from score import patch
+        row = ctx.latest_edl()
+        new, applied, _refused = patch.apply_ops(row["json"], [{"item": i, "remove": True} for i in ids])
+        if not applied:
+            return ""
+        res = str(ctx.write_edl(new, "new brief starts from the customer's footage: took out "
+                                + ", ".join(applied)))
+    except dbx.JobLeaseLost:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the editor still sees the ids to take out
+        print(f"[asks] job {job.get('id')}: earlier preview layers not taken out: {type(exc).__name__}", flush=True)
+        return ("This new brief makes the film anew from the customer's footage; take out the earlier "
+                "preview items " + ", ".join(ids) + ".")
+    print(f"[asks] job {job.get('id')}: new brief, earlier preview layers out: {', '.join(applied)}", flush=True)
+    return ("This new brief makes the film anew from the customer's footage: the earlier preview items "
+            + ", ".join(ids) + f" are out ({res[:120]}). Build the film from their footage.")
 
 
 def _typed_keep_whole(ctx, ledger, job, request):
@@ -3209,6 +3327,7 @@ def _asks_check(ctx, draft, allow_repair=True):
     allowed, else None; the verdict stays on ctx. Never raises: a check that can't run leaves the
     asks unchecked, and an unchecked edit is never called fulfilled (asks.outcome)."""
     ledger = getattr(ctx, "ask_ledger", None)
+    ctx.ask_resume = None
     if not ledger or not ledger.get("asks") or not (ledger.get("cfg") or {}).get("check", True):
         return None
     if ledger.get('picture_manifest_error'):
@@ -3239,9 +3358,13 @@ def _asks_check(ctx, draft, allow_repair=True):
         # Same film as the last check: the asks judged on the film keep their verdict; only the asks
         # that read the reply are asked again (a new draft can answer them).
         fixed = {}
+        bound = {a["id"] for a in ledger["asks"] if asks.reply_bound(a)}
         if previous.get("edl_version") is not None and same_film:
-            bound = {a["id"] for a in ledger["asks"] if asks.reply_bound(a)}
             fixed = {r["id"]: r for r in previous.get("asks") or [] if r.get("id") not in bound}
+        elif previous.get("edl_version") is not None:
+            # A new version: a done ask whose own layers did not change keeps its verdict (p5873,
+            # gate R2: the grain ask flipped between done and open while only the grade moved).
+            fixed = _carried_rows(ledger, previous, row.get("json"), bound)
         try:
             verdict = asks.check(ctx, ledger, draft, row.get("json"), preview, _turn_change_list(ctx),
                                  **({"fixed": fixed} if fixed else {}))
@@ -3263,8 +3386,17 @@ def _asks_check(ctx, draft, allow_repair=True):
                                                 "harm": len(asks.harm(verdict))})
         ctx.ask_verdict = verdict
         print(f"[asks] ask check v{row.get('version')}: open={ledger['checks'][-1]['open']}", flush=True)
-    if not allow_repair or not (asks.open_asks(verdict) or asks.harm(verdict)):
+    if not (asks.open_asks(verdict) or asks.harm(verdict)):
         return None
+    if not allow_repair:
+        # The slice's time is short, not the request's: the open asks go on in the next slice
+        # (durable continuation) instead of the reply shipping with them open.
+        ctx.ask_resume = asks.repair_note(ledger, verdict, _length_reading(ctx, ledger, verdict))
+        return None
+    shaped = _named_ratio_frame(ctx, ledger, verdict, row)
+    if shaped:
+        ledger["repairs"] = int(ledger.get("repairs") or 0) + 1
+        return shaped + "\n" + asks.repair_note(ledger, verdict, _length_reading(ctx, ledger, verdict))
     # The check's framing findings are repaired by the product, not handed
     # back as advice (p5740: "the 9:16 crop cuts off the girl's long hair"
     # went into the reply as a question and the film shipped cropped).
@@ -3290,14 +3422,86 @@ def _asks_check(ctx, draft, allow_repair=True):
         # acted. One follow-up per film state says so plainly; a pass that
         # still changes nothing is its answer and the reply stands.
         if ledger.get("pushed_mark") == mark:
+            # Twice answered without a change. An open film ask still has its own write and the
+            # places it has work: it goes back to the editor in a fresh slice (durable
+            # continuation), once per film state, instead of the reply shipping with it open
+            # (p5756, gate R2: the job ended after repair pass 4 with four asks open; p5591: a
+            # replace finding at 19.9 s was never acted on).
+            if ledger.get("resumed_mark") != mark and _film_work_open(ledger, verdict):
+                ledger["resumed_mark"] = mark
+                # The fresh slice gets every open ask's write again, with its measured places.
+                tag = f"@v{row.get('version')}"
+                ledger["dispatched_asks"] = [k for k in ledger.get("dispatched_asks") or []
+                                             if not str(k).endswith(tag)]
+                nxt = _next_ask_write(ctx)
+                ctx.ask_resume = (asks.unmoved_note(ledger, verdict) or "") + ("\n" + nxt if nxt else "")
             return None
         ledger["pushed_mark"] = mark
-        return asks.unmoved_note(ledger, verdict)
+        note = asks.unmoved_note(ledger, verdict)
+        nxt = _next_ask_write(ctx)
+        return (note + "\n" + nxt) if note and nxt else (note or nxt or None)
     ledger["repair_mark"] = mark
     ledger["repairs"] = int(ledger.get("repairs") or 0) + 1
     # The check informs the editor's next step; the editor's saved work stands (owner, 16 Nov 2026:
     # no rollback of the model's edit after the turn).
     return asks.repair_note(ledger, verdict, _length_reading(ctx, ledger, verdict))
+
+
+def _carried_rows(ledger, previous, edl, bound):
+    """Done rows of the last check whose ask rests on layers this version left as they were."""
+    from score import asks
+    layers = previous.get("layers") or {}
+    by_id = {a["id"]: a for a in ledger.get("asks") or []}
+    out = {}
+    for r in previous.get("asks") or []:
+        a = by_id.get(r.get("id"))
+        if not a or r.get("state") != "done" or a["id"] in bound or not layers.get(a["id"]):
+            continue
+        if asks.ask_layers(a, edl) == layers[a["id"]]:
+            out[a["id"]] = r
+    if len(out) >= len(by_id):
+        # Everything carried would skip the look for unasked harm on a changed film.
+        return {}
+    return out
+
+
+def _film_work_open(ledger, verdict):
+    """An open ask the film itself meets (not the reply), or a replace finding on the film."""
+    from score import asks
+    want = {a["id"]: a for a in ledger.get("asks") or []}
+    if any((want.get(r["id"]) or {}).get("how") != "reply" for r in asks.open_asks(verdict)):
+        return True
+    return any(r.get("fix") == "replace" for r in asks.harm(verdict))
+
+
+def _named_ratio_frame(ctx, ledger, verdict, row):
+    """A frame shape the customer named, made by the frame write when the measured film is not that
+    shape (p5756, gate R2: "keep the horizontal 16:9 format" on a 1.93:1 upload; no set_frame was
+    dispatched and the reply said 16:9 could not be made). One write per version; "" otherwise."""
+    from score import asks
+    open_ids = {r["id"] for r in asks.open_asks(verdict)}
+    misses = [m for m in asks.ratio_misses(ledger, row.get("json") or {}, getattr(ctx, "index", None),
+                                           getattr(ctx, "last_preview", None)
+                                           if str((getattr(ctx, "last_preview", None) or {}).get("edl_version"))
+                                           == str(row.get("version")) else None)
+              if m[0]["id"] in open_ids]
+    done = {str(v) for v in ledger.get("ratio_framed") or []}
+    if not misses or str(row.get("version")) in done:
+        return ""
+    ledger.setdefault("ratio_framed", []).append(row.get("version"))
+    ask, ratio, size = misses[0]
+    current = (row.get("json") or {}).get("frame") or {}
+    mode = current.get("mode") if current.get("ratio") == ratio and current.get("mode") else "crop"
+    try:
+        landed = agent_tools.set_frame(ctx, ratio, mode=mode)
+    except dbx.JobLeaseLost:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the note names the write to make
+        landed = f"set_frame(ratio='{ratio}', mode='crop') needs a retry ({type(exc).__name__})"
+    print(f"[asks] {ask['id']}: film {size[0]}x{size[1]} is not {ratio}; frame write: {str(landed)[:160]}",
+          flush=True)
+    return (f"FRAME: {ask['id']} names {ratio} and the rendered film measured {size[0]}x{size[1]}. "
+            f"The product made the frame write: {landed}")
 
 
 def _length_reading(ctx, ledger, verdict):
@@ -7586,6 +7790,13 @@ def _run_loop(ctx, worker_db, job, session_id, user_message,
                     messages.append({"role": "assistant", "content": body})
                 messages.append({"role": "system", "content": ask_repair})
                 continue
+            if getattr(ctx, "ask_resume", None):
+                # Asks are open and the request is not over: they go on in a fresh slice with
+                # their writes and measured places, never a reply with them open (p5756, gate R2).
+                ctx.ask_ledger["resume_write"] = ctx.ask_resume
+                print(f"[job {job['id']}] ask check: open asks on v{latest['version']} "
+                      "continue in the next slice", flush=True)
+                return _durable_continuation("ask repair continues")
             final = _enforce_honesty(ctx, client, messages, tools, draft,
                                      start_version, honesty,
                                      user_text=quality_verifier.request_text_for(ctx))
