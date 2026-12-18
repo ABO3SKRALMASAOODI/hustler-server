@@ -1922,7 +1922,109 @@ def card_phrase(path, start, tempo, frames, bar_s=None, ffmpeg=None):
     return out
 
 
-def seat_programme_bed(music, voice, marks, plan):
+# A speech-led film (the marketing before/after; 17 Dec rating: the bed sat under 99-100% of every programme within about
+# 1 dB, as loud in the Studio as under the speaker, although the plan built 12 dB and dropped on the export). Its bed is
+# seated by one gain, so the arrangement's own shape (its build, its drop, its lifts in pauses) reaches the mix, and it
+# rests wherever nobody speaks for a while inside the programme (the Studio beat), so the Studio's own sounds carry it.
+REST_MIN_S = 2.0                   # a voiceless stretch this long inside the programme is a rest, not a pause
+REST_DB = 12.0                     # the bed's rest under its seated level (the references: music in 9-33% of the reel)
+REST_FALL_S, REST_RISE_S = 0.4, 0.35
+REST_WAIT_S = 0.25                 # the fall starts this long after the last word, so the line's tail is never cut
+DEVICE_OVER_BED_DB = 8.0           # a Studio sound's 50 ms level over the bed's 400 ms level at its hit: heard, not felt
+DEVICE_UNDER_VOICE_DB = 12.0       # and never quieter than this under the voice's speech level, bed or no bed
+DEVICE_LIFT_MAX = 30.0
+DEVICE_PEAK_DBFS = -9.0            # before the master's +6 and its -1 dBTP limiter
+
+
+def rests(words, dur_s, drop_at=None, min_s=REST_MIN_S):
+    """[(t0, t1)]: the voiceless stretches inside the programme (between two spoken spans) of min_s or more, as rests:
+    from REST_WAIT_S after the last word to the next word, or to the plan's drop when it falls inside (the push lands
+    on the full bed)."""
+    spans = []
+    for a, b in sorted((float(a), float(b)) for a, b in words or () if b > a):
+        if spans and a <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], b)
+        else:
+            spans.append([a, b])
+    out = []
+    for (_a0, b0), (a1, _b1) in zip(spans, spans[1:]):
+        if a1 - b0 < min_s:
+            continue
+        end = a1 - 0.1
+        if drop_at is not None and b0 + 1.0 < float(drop_at) < end:
+            end = float(drop_at)
+        t0 = b0 + REST_WAIT_S
+        if end - t0 >= REST_FALL_S + REST_RISE_S:
+            out.append((round(t0, 3), round(min(end, dur_s), 3)))
+    return out
+
+
+def rest_bed(music, words, dur_s, drop_at=None):
+    """The bed down REST_DB over each rest (rests()), eased in and out. Returns the rests laid."""
+    got = rests(words, dur_s, drop_at)
+    if not got or not len(music):
+        return []
+    t = np.arange(len(music)) / SR
+    g = np.zeros(len(music))
+    for t0, t1 in got:
+        down = np.clip((t - t0) / REST_FALL_S, 0, 1) * np.clip((t1 - t) / REST_RISE_S, 0, 1)
+        g = np.minimum(g, -REST_DB * down)
+    music *= (10 ** (g / 20)).reshape((-1,) + (1,) * (music.ndim - 1))
+    return [list(r) for r in got]
+
+
+def _lvl_db(x, a, b):
+    seg = np.asarray(x[max(0, a):max(0, b)], np.float64)
+    return 10 * math.log10(max(float(np.mean(seg ** 2)) if seg.size else 0.0, 1e-12))
+
+
+def hear_device_sounds(sounds, music, voice, render, fps):
+    """The Studio's own sounds (a device's typing, its Send click, the push's whoosh: items with "device") raised until
+    heard: their loudest 50 ms DEVICE_OVER_BED_DB over the bed's 400 ms level at the hit, and never quieter than
+    DEVICE_UNDER_VOICE_DB under the voice's speech level, measured on what each plays (render(it): its own track) against
+    the bed and the voice as mixed; never lowered, never over the speaker's own level where he speaks, the peak held
+    under DEVICE_PEAK_DBFS. 17 Dec: they sat 13-25 dB under the bed. Returns adjusted copies."""
+    v = np.asarray(voice, np.float32)
+    v = v.mean(axis=1) if v.ndim == 2 else v
+    m = np.asarray(music, np.float32)
+    m = m.mean(axis=1) if m.ndim == 2 else m
+    h = SR // 20
+    nv = len(v) // h
+    vf = 10 * np.log10(np.maximum((v[:nv * h].reshape(nv, h) ** 2).mean(1), 1e-12)) if nv else np.zeros(0)
+    live = vf[vf > -45.0]
+    speech_db = float(np.median(live)) if live.size else -23.0
+    out = []
+    for s in sounds:
+        it = dict(s)
+        if not it.get("device") or it.get("start_s") is None:
+            out.append(it)
+            continue
+        y = np.asarray(render(it), np.float32)
+        y = y.mean(axis=1) if y.ndim == 2 else y
+        n = len(y) // h
+        if not n or float(np.abs(y).max()) < 1e-7:
+            out.append(it)
+            continue
+        fr = 10 * np.log10(np.maximum((y[:n * h].reshape(n, h) ** 2).mean(1), 1e-12))
+        k = int(np.argmax(fr))
+        at = k * h + h // 2
+        bed = _lvl_db(m, at - int(0.2 * SR), at + int(0.2 * SR))
+        here = _lvl_db(v, at - int(0.2 * SR), at + int(0.2 * SR))
+        want = max(bed + DEVICE_OVER_BED_DB, speech_db - DEVICE_UNDER_VOICE_DB)
+        if here > -45.0:
+            want = min(want, here - 3.0)          # over a word: under the speaker, never on him
+        lift = min(max(want - float(fr[k]), 0.0), DEVICE_LIFT_MAX)
+        peak = 20 * math.log10(max(float(np.abs(y).max()), 1e-9))
+        lift = max(min(lift, DEVICE_PEAK_DBFS - peak), 0.0)
+        if lift > 0.05:
+            it["db"] = round(float(it.get("db", 0.0)) + lift, 2)
+            it["heard_lift_db"] = round(lift, 1)
+        it["heard_over_bed_db"] = round(float(fr[k]) + lift - bed, 1)
+        out.append(it)
+    return out
+
+
+def seat_programme_bed(music, voice, marks, plan, keep_shape=False, under_db=7.5):
     """Fit the audible musical phrase after arrangement, before effects and mastering.
 
     Measure half-second energy on the arranged stereo stem. The reference is the
@@ -1947,7 +2049,15 @@ def seat_programme_bed(music, voice, marks, plan):
     for a, b in marks.get("words") or ():
         voiced[max(0, int(a * SR / hop)):max(0, math.ceil(b * SR / hop))] = True
     voiced &= speech > -45.
-    target = float(np.median(speech[voiced]) - 7.5) if voiced.any() else -23.
+    target = float(np.median(speech[voiced]) - under_db) if voiced.any() else -23.
+    if keep_shape:
+        # one gain for the whole bed: under the voice at target, the arrangement's build, drop and lifts kept whole
+        ref = bed[voiced & live] if (voiced & live).any() else bed[live]
+        g = float(np.clip(target - np.median(ref), -15., 14.))
+        music *= 10 ** (g / 20)
+        return dict(target_dbfs=round(target, 2), voiced_blocks=int(voiced.sum()), gain_db=round(g, 2), keep_shape=True,
+                    swing_before_db=round(float(np.ptp(np.percentile(bed[live], [10, 90]))), 2),
+                    swing_after_db=round(float(np.ptp(np.percentile(bed[live], [10, 90]))), 2))
     # Retain the larger-scale musical arc within a six-decibel window.
     centre = np.median(bed[live])
     desired = target + np.clip((bed - centre) * .25, -3., 3.)
@@ -2039,9 +2149,15 @@ def mix(l1, work, song_path, film=None, out=None, vocals=None, turn_s=None, kind
             if kind == "marketing":
                 # A splice or the end of a syllable can extend beyond the narrator's word stamps.
                 speech = sorted(set(marks["words"]) | set(voice_spans(lv)))
+                # speech-led: seated by one gain (the plan's shape kept), resting where nobody speaks inside the
+                # programme (the Studio), then each word kept clear
+                rep["programme_bed"] = seat_programme_bed(music, lv, dict(marks, words=speech), plan, keep_shape=True,
+                                                          under_db=prof["under_voice_db"])
+                rep["rests"] = rest_bed(music, speech, marks["dur_s"], drop_at=plan.get("drop_at"))
                 duck_spoken_words(music, lv, speech, prof["under_voice_db"])
             rep["card_bed"] = card_continuation(marks, song, plan, song_path)
-        rep["programme_bed"] = seat_programme_bed(music, lv, marks, plan)
+        if kind != "marketing":
+            rep["programme_bed"] = seat_programme_bed(music, lv, marks, plan)
         # with the bed known, each placed sound is made to be there over the voice and the song together
         if kind == 'podcast':
             from . import audibility
@@ -2066,6 +2182,12 @@ def mix(l1, work, song_path, film=None, out=None, vocals=None, turn_s=None, kind
                 lambda items: AU.split_audio(_Plan(dict(l1,sound=items),src))[1], alternatives=audibility.recording_alternatives)
             # the workflow films: the ceilings are the final level, and each sound's own level fields are read there
             l1['sound'] = SD.screen_restrain(l1['sound'], lv_ar, fps=float(l1["fps"]), bed=music_ar, words=marks["words"])
+        if kind == "marketing":
+            # the Studio's own sounds, heard over the bed as it now plays (measured on each sound's own track)
+            l1["sound"] = hear_device_sounds(l1["sound"], music, lv, lambda it: AU.split_audio(_Plan(dict(l1, spine=[], sound=[it]), None))[1],
+                                             float(l1["fps"]))
+            rep["device_sounds_heard"] = [dict(id=x.get("id"), lift_db=x.get("heard_lift_db"), over_bed_db=x.get("heard_over_bed_db"))
+                                          for x in l1["sound"] if x.get("device")]
         rep["lifted_for_bed"] = sum(1 for x in l1["sound"] if x.get("lifted_for_bed_db"))
         rep['final_sounds'] = l1['sound']
         _v, fx, _ = AU.split_audio(_Plan(l1, src))

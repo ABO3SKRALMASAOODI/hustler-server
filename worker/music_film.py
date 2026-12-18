@@ -189,8 +189,8 @@ def story_rank(film, pool, call, used=(), top=STORY_TOP, refs=None):
             + "\n\n" + _story_film_text(film, refs)
             + f"\n\nAnswer with up to {top} option numbers, best first, and why the first fits.")
     try:
-        v = call(STORY_SYSTEM, user, RANK_SCHEMA)
-    except Exception as ex:  # noqa: BLE001 - the signal's order stands
+        v = ask_again(call, STORY_SYSTEM, user, RANK_SCHEMA)
+    except Exception as ex:  # noqa: BLE001 - the signal's order stands only when the model cannot answer at all
         return None, f"model unavailable ({str(ex)[:80]})"
     got = list(dict.fromkeys(int(i) - 1 for i in v.get("order") or [] if isinstance(i, int) and 0 < int(i) <= len(rows)))
     if not got:
@@ -205,6 +205,57 @@ def story_rank(film, pool, call, used=(), top=STORY_TOP, refs=None):
     if fresh[0] != got[0]:
         why = f"{rows[fresh[0]].get('title')} is the highest ranked available track. {rows[fresh[0]].get('about') or ''}".strip()
     return [rows[i] for i in fresh[:top]], why
+
+
+# ----------------------------------------------------------------- a model call that failed once is asked again
+
+# 17 Dec, film 04: the pick's one call met HTTP 503 and the cue was taken "by signal". A route that answers busy or
+# broken answers again: the call is retried with waits, and the local proxy's daily-cap 503 ("resets 00:00 UTC") is
+# waited out until its reset, as the workflow's own calls do (_shell/llm.cap_reset_s). Only a refusal no wait can
+# change (a bad request, a key or a spent credit) is final.
+ASK_WAITS_S = (15.0, 30.0, 60.0, 120.0)
+ASK_TRANSIENT = (408, 409, 425, 429, 500, 502, 503, 504, 529)
+CAP_RESET_MARK = "resets 00:00 UTC"
+CAP_RESET_DAYS = 2
+_sleep = time.sleep
+
+
+def _failure(ex):
+    status = getattr(ex, "code", None) or getattr(ex, "status", None) or getattr(ex, "status_code", None)
+    detail = str(getattr(ex, "detail", "") or "") + " " + str(ex)
+    return (int(status) if isinstance(status, int) or str(status).isdigit() else None), detail
+
+
+def cap_reset_s(status, detail, now=None):
+    """Seconds to the local proxy's daily-cap reset (its 503 ran nothing and resets at 00:00 UTC), else None."""
+    if status != 503 or CAP_RESET_MARK not in str(detail or ""):
+        return None
+    import datetime as _dt
+    t = _dt.datetime.fromtimestamp(time.time() if now is None else now, _dt.timezone.utc)
+    nxt = (t + _dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return (nxt - t).total_seconds() + 90.0
+
+
+def ask_again(call, system, user, schema):
+    """call(system, user, schema), asked again while the failure is one a wait can change (a busy or broken route, a
+    timeout, the proxy's daily cap); the last failure is raised when the waits are spent or the refusal is final."""
+    waits, caps = list(ASK_WAITS_S), 0
+    while True:
+        try:
+            return call(system, user, schema)
+        except Exception as ex:  # noqa: BLE001 - read, then asked again or raised
+            status, detail = _failure(ex)
+            if "insufficient_quota" in detail:
+                raise
+            reset = cap_reset_s(status, detail)
+            if reset is not None and caps < CAP_RESET_DAYS:
+                caps += 1
+                _sleep(reset)
+                continue
+            if (status in ASK_TRANSIENT or (status is None and isinstance(ex, (OSError, ValueError)))) and waits:
+                _sleep(waits.pop(0))
+                continue
+            raise
 
 
 # ----------------------------------------------------------------- a model, when the caller has none
@@ -243,6 +294,10 @@ def openai_call(model=PICK_MODEL, effort="low", timeout=90):
                 except Exception:  # noqa: BLE001
                     detail = str(exc)
                 openai_credit.note(detail, "music:choose", status=getattr(exc, "code", None))
+                try:
+                    exc.detail = detail          # the body is read once: ask_again reads the refusal from here
+                except Exception:  # noqa: BLE001
+                    pass
             raise
         u = r.get("usage") or {}
         usd = openai_cache.cost(model, u)
@@ -553,7 +608,7 @@ def _choose_from(film, marks, cache, pool, pool_name, used=(), call=None, n=AUDI
                 prompt = music_choose._prompt(film, prof, opts)
                 if film.get("tone"):
                     prompt += "\nTonal range: " + film["tone"]
-                v = call(RANK_SYSTEM, prompt, RANK_SCHEMA)
+                v = ask_again(call, RANK_SYSTEM, prompt, RANK_SCHEMA)
                 got = [int(i) - 1 for i in v.get("order") or [] if isinstance(i, int) and 0 < int(i) <= len(opts)]
                 got = list(dict.fromkeys(got))
                 if got:
