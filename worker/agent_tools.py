@@ -3940,6 +3940,33 @@ def _within_keep(new_keep, prev_keep):
     return out
 
 
+def _keep_closing_title(ctx, keep):
+    """(keep, note): the film's last kept span carried through the upload's closing printed title
+    when it ends inside that title's hold (p5725, gate R3: the editor's keep_segments ended at 93.0 s
+    and cut "الحقيقة المرة", the end title that forms at 93.4 s; find_activity's title rule only shaped
+    its own keep list). Only the closing span, and only a title confirmed on the pixels; never raises."""
+    if not keep:
+        return keep, ""
+    try:
+        import frame_fit
+        dur = float(getattr(ctx, "duration", 0) or 0)
+        holds = [h for h in title_holds(frame_fit._samples(ctx), dur) if h[2] >= dur - 1.0]
+        if not holds:
+            return keep, ""
+        path = ctx.proxy_path()
+        last, moved = keep_title_holds([list(keep[-1])], holds, dur,
+                                       confirm=lambda end, hold: title_at(path, end, hold))
+        if not moved:
+            return keep, ""
+        out = [list(k) for k in keep[:-1]] + [last[-1]]
+        o, n = moved[0]
+        return out, (f"\nCLOSING TITLE KEPT: the upload ends on a printed title; the last span now runs "
+                     f"{_fmt_t(o)} -> {_fmt_t(n)} so it can be read.")
+    except Exception as exc:  # noqa: BLE001 - the keep stands as written
+        print(f"[keep] closing title not read: {type(exc).__name__}: {str(exc)[:120]}", flush=True)
+        return keep, ""
+
+
 def _write_keep(ctx, new_keep, desc, snap_to_words=None,
                 check_regression=False, place_all=False, never_grow=False,
                 repetition_repair=False, in_sentence=False):
@@ -3974,6 +4001,8 @@ def _write_keep(ctx, new_keep, desc, snap_to_words=None,
             new_keep, words, ctx.duration, prev_keep=prev_keep,
             sentences=ctx.index.get("sentences"))
         sentence_line = sentence_snap.note_line(_moved)
+    new_keep, title_line = _keep_closing_title(ctx, new_keep)
+    sentence_line += title_line
     audio_notes, quiet_edges = [], set()
     if snap_to_words is not False:
         # Preserve the whole boundary word BEFORE acoustic placement too.
