@@ -555,3 +555,19 @@ def test_one_caption_seat_a_film_on_the_speaker_and_on_every_picture():
     scene = dict(frame=[1080, 1920], fps=30, voices=voice, items=[take, picture, on_face, on_picture])
     resolve(scene, {"main": meta})
     assert on_face["y"] == on_picture["y"] >= .79
+
+
+def test_a_type_card_over_the_take_seats_its_lines_where_it_put_them_not_off_the_hidden_face():
+    """19 Dec, Raj 09 remake: a full-frame type card stood over the take, the layout kept its lines off the speaker's
+    face behind it and pushed them onto the caption, and one line fell below the caption."""
+    voice = {"dsp": {"font": "InterDisplay-Black.ttf", "px": 110}, "cap": {"font": "InterDisplay-Bold.ttf", "px": 58}}
+    take = dict(k="shot", id="t", pic="main", f=[0, 40], src=[10., 11.33])
+    card = dict(k="card", id="hold", pic="plate", f=[0, 40], x=.5, y=.5, w=1., h=1., s=1, op=1, z=6,
+                plate=dict(c0="#14171B", c1="#14171B", grain=0.))
+    line = dict(word("h0", "EVERYBODY", "dsp", .2, .42, [0, 40], "big"), text_group="hold0")
+    cap = dict(word("c1", "I can just outwork everybody", "cap", .2, .8, [0, 40], "cap"), chunk="caption-p1")
+    meta = dict(pw=1920, ph=1080, faces=[[.42, .25, .16, .45]])
+    scene = dict(frame=[1080, 1920], fps=30, voices=voice, items=[take, card, line, cap])
+    resolve(scene, {"main": meta})
+    from scene.plan import A
+    assert abs(A(line.get("y", .42), 10, 0) - .42) < 1e-6

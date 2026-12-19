@@ -172,6 +172,15 @@ def resolve(scene, speaker_layout=None):
     underlines = marks_of(scene)
     occupied = defaultdict(lambda: [MARK])
     faces = speaker_seats(scene, speaker_layout or {})
+    # A face behind an opaque card that fills the frame (a type card over a bare stretch) is not on screen: its seat
+    # reserves nothing there (19 Dec, Raj 09 remake: a card's lines were pushed off the hidden face onto the caption).
+    for card in scene["items"]:
+        if (card.get("k") == "card" and card.get("pic") == "plate" and not isinstance(card.get("op", 1), list)
+                and float(card.get("op", 1)) >= .95 and float(card.get("w", 0)) >= .999 and float(card.get("h", 0)) >= .999
+                and abs(float(card.get("x", .5)) - .5) < 1e-3 and abs(float(card.get("y", .5)) - .5) < 1e-3
+                and not isinstance(card.get("s", 1), list) and float(card.get("s", 1)) >= 1):
+            for f in range(*card["f"]):
+                faces.pop(f, None)
     for frame, face in faces.items():
         occupied[frame].append(face)
     for card in scene["items"]:
