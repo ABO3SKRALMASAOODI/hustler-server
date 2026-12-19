@@ -49,4 +49,5 @@ def test_independent_passes_overlap_with_owned_context_and_all_findings(tmp_path
     assert result['skipped'] == []
     assert result['findings'] == [{'ok': False}, [[0, 1, 'left', False]],
                                   {'small': ['headline'], 'face': []}]
-    assert set(result['phase_seconds']) == {'branding', 'faces', 'type', 'temporal'}
+    assert set(result['phase_seconds']) == {'branding', 'faces', 'type', 'temporal',
+                                            'light'}

@@ -3173,6 +3173,97 @@ def _limited(rows, t0, t1, side):
     return 1 if hit and sum(hit) >= .5 * len(hit) else 0
 
 
+LIGHT_MOMENTS = 6
+LIGHT_W = 96
+LIGHT_STEP = 6.0        # a mean that moves this much (0-255) is darker/brighter to the eye
+BLACK_STEP = 6.0        # a black level (1st percentile) that rises this much reads hazier
+
+
+def light_moments(plan_):
+    """[(programme second, source second)] where the main take fills the
+    picture (no insert, cutaway or picture card over it), evenly spread."""
+    src_of = plan_.get("src_of")
+    prog = float(plan_.get("program_s") or 0.0)
+    if not callable(src_of) or prog <= 0.2:
+        return []
+    covered = list(plan_.get("others") or []) + [
+        (c[0], c[1]) for c in plan_.get("cards") or []]
+    out, n = [], LIGHT_MOMENTS * 3
+    for k in range(n):
+        t = prog * (k + 0.5) / n
+        if any(a <= t < b for a, b in covered):
+            continue
+        try:
+            s = src_of(t)
+        except Exception:  # noqa: BLE001 - that moment stays unmeasured
+            s = None
+        if s is not None:
+            out.append((round(t, 3), round(float(s), 3)))
+    if len(out) > LIGHT_MOMENTS:
+        step = len(out) / float(LIGHT_MOMENTS)
+        out = [out[int(i * step)] for i in range(LIGHT_MOMENTS)]
+    return out
+
+
+def light_change(path, plan_, src_path, deadline):
+    """The light of the film against the upload at the same moments (#3242,
+    p6850: the film measured mean 123 -> 107 while the reply said
+    'brighter'; #3261, p6859: black level 61 -> 80 after 'natural colours').
+    {"n", "mean": [upload, film], "p1": [..], "p99": [..]} (medians over the
+    moments, grey 0-255, the upload's whole frame against the film's), or
+    None when fewer than two moments could be read."""
+    import numpy as np
+    src = str(src_path or "")
+    if not src or not (src.startswith(("http://", "https://"))
+                       or os.path.exists(src)):
+        return None
+    moments = light_moments(plan_)
+    if len(moments) < 2:
+        return None
+    sw, sh = plan_.get("src_wh") or [None, None]
+    rows = []
+    for t, s in moments:
+        if time.monotonic() > deadline - 2.0:
+            break
+        try:
+            film = _frames_with_times(path, t, t + 0.1, LIGHT_W,
+                                      _tiny_h(int(plan_["W"]), int(plan_["H"]), LIGHT_W),
+                                      deadline)
+            up = _frames_with_times(src, s, s + 0.1, LIGHT_W,
+                                    _tiny_h(int(sw or 16), int(sh or 9), LIGHT_W),
+                                    deadline)
+        except Exception:  # noqa: BLE001 - that moment stays unmeasured
+            continue
+        if not film or not up:
+            continue
+        a, b = up[0][1].astype(np.float64), film[0][1].astype(np.float64)
+        rows.append((a.mean(), b.mean(), np.percentile(a, 1), np.percentile(b, 1),
+                     np.percentile(a, 99), np.percentile(b, 99)))
+    if len(rows) < 2:
+        return None
+    m = np.median(np.array(rows), axis=0)
+    r = [round(float(v), 1) for v in m]
+    return {"n": len(rows), "mean": r[0:2], "p1": r[2:4], "p99": r[4:6]}
+
+
+def light_line(light):
+    """' LIGHT ...' for the editor: how the film's light measures against
+    the upload, so a reply says what the film shows ('' when unmeasured)."""
+    if not light:
+        return ""
+    (m0, m1), (b0, b1), (w0, w1) = light["mean"], light["p1"], light["p99"]
+    dm = m1 - m0
+    way = ("brighter" if dm >= LIGHT_STEP else "darker" if dm <= -LIGHT_STEP
+           else "about the same light")
+    black = ("lifted: hazier, greyer blacks" if b1 - b0 >= BLACK_STEP else
+             "deeper" if b0 - b1 >= BLACK_STEP else "held")
+    return (f" LIGHT (measured on {light['n']} frames of the film against the "
+            f"upload at the same moments, grey 0-255): mean {m0:.0f} -> {m1:.0f} "
+            f"({way}); black level {b0:.0f} -> {b1:.0f} ({black}); "
+            f"brightest {w0:.0f} -> {w1:.0f}. Describe the light to the "
+            "customer as measured here.")
+
+
 def check(path, plan_, budget_s=BUDGET_S, src_path=None):
     """Measure the rendered file at ``path`` against ``plan_`` (plan()).
     {"version", "findings": [str], "jumps", "clipped", "endcard",
@@ -3384,11 +3475,22 @@ def check(path, plan_, budget_s=BUDGET_S, src_path=None):
                                   f"{MAX_FULL_PASS_S:.0f}s frame pass")
         return res, round(time.monotonic() - started, 3)
 
-    passes = (branding_pass, faces_pass, type_pass_local, temporal_pass)
+    def light_pass():
+        res = {"skipped": [], "band": []}
+        started = time.monotonic()
+        try:
+            res["light"] = light_change(path, plan_, src_path, deadline)
+        except Exception as exc:  # noqa: BLE001
+            res["skipped"].append(f"light: {str(exc)[:80]}")
+        return res, round(time.monotonic() - started, 3)
+
+    passes = (branding_pass, faces_pass, type_pass_local, temporal_pass,
+              light_pass)
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="picture-qc") as pool:
         pending = [pool.submit(copy_context().run, fn) for fn in passes]
         phase_seconds = {}
-        for name, future in zip(("branding", "faces", "type", "temporal"), pending):
+        for name, future in zip(("branding", "faces", "type", "temporal",
+                                 "light"), pending):
             measured, seconds = future.result()
             res["skipped"].extend(measured.pop("skipped"))
             bands = measured.pop("band")

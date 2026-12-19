@@ -26556,6 +26556,9 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
             # vs the floor, cap heights) ride on every complete render; the
             # Look's rules on them are advisories, never a defect alone.
             note += render_qc.measures_line(pq)
+            # #3242/#3261: the film's light against the upload, measured, so
+            # the reply says darker when it is darker
+            note += render_qc.light_line(pq.get("light"))
             pqa = pq.get("advice") or []
             if pqa:
                 ctx.last_taste_advisory = list(
