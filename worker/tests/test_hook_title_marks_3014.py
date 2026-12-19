@@ -22,14 +22,31 @@ OUT_W, OUT_H = 720, 1280
 
 def _pieces(png):
     """(canvas width, frame height, the heights of the connected ink pieces)."""
+    from collections import deque
+
     import numpy as np
     from PIL import Image
-    from scipy import ndimage
-    a = np.array(Image.open(io.BytesIO(png)).convert("RGBA"))[:, :, 3] > 60
-    lab, _ = ndimage.label(a, structure=np.ones((3, 3)))
-    boxes = ndimage.find_objects(lab)
-    return (a.shape[1], a.shape[0], [s[0].stop - s[0].start for s in boxes],
-            min(s[0].start for s in boxes), max(s[0].stop for s in boxes))
+    full = np.array(Image.open(io.BytesIO(png)).convert("RGBA"))[:, :, 3] > 60
+    a = full[::2, ::2]  # half scale: the gaps measured are tens of pixels
+    h, w = a.shape
+    seen = np.zeros_like(a)
+    heights, top, bottom = [], h, 0
+    for y0, x0 in zip(*np.nonzero(a)):
+        if seen[y0, x0]:
+            continue
+        seen[y0, x0] = True
+        q, lo, hi = deque([(y0, x0)]), y0, y0
+        while q:
+            y, x = q.popleft()
+            lo, hi = min(lo, y), max(hi, y)
+            for ny in (y - 1, y, y + 1):
+                for nx in (x - 1, x, x + 1):
+                    if 0 <= ny < h and 0 <= nx < w and a[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        q.append((ny, nx))
+        heights.append(2 * (hi - lo + 1))
+        top, bottom = min(top, 2 * lo), max(bottom, 2 * hi + 2)
+    return full.shape[1], full.shape[0], heights, top, bottom
 
 
 @pytest.mark.parametrize("text,font", [
