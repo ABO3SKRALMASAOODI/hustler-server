@@ -81,3 +81,11 @@ def test_a_blemished_window_takes_its_next_candidate_in_the_film(tmp_path):
     coverage = dict(windows=[dict(first=0, last=2, t0=0.0, t1=2.0, name="money", external=True)], words=[])
     wf1_coverage.block_blemished(coverage, [dict(source="https://stock.example/clip", blemish="watermark", blemish_whole=True)])
     assert {(b["window"], b["source"]) for b in coverage["blocked_sources"]} == {(0, "https://stock.example/clip")}
+
+
+def test_an_illustrative_example_of_a_kind_of_person_is_never_a_blemish(tmp_path, monkeypatch):
+    """19 Dec, Raj 09 remake: a stage storyteller under "I'm not the best storyteller" and a group recording a podcast
+    under "multiple podcast recordings" were called a wrong person and lost their windows."""
+    _, _, seen = _check(tmp_path, monkeypatch, dict(ok=True, fit=7, reason="ok", fault="none", blemish=""))
+    system = seen[0][0]
+    assert "genuine example of a kind of person" in system and "never a blemish" in system
