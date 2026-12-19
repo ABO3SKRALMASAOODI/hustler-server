@@ -20,7 +20,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
-import agent_tools                                         # noqa: E402
+import agent_tools
+import timeline as timeline_mod                                         # noqa: E402
 import hooks                                               # noqa: E402
 import request_contract as rc                              # noqa: E402
 import schemas                                             # noqa: E402
@@ -139,11 +140,12 @@ def test_a_film_strip_reaches_the_named_stretch_from_the_transitions_tool():
 
 def test_every_photo_change_stays_available_to_the_customer():
     ctx = _slideshow()
+    # #3289: every change is dipped as asked; thinning it stays one call away
     out = agent_tools.set_transitions(ctx, "dip_black", 0.4)
-    assert out.startswith("NOT APPLIED")
-    assert "max_transitions=79" in out and "start=" in out
-    assert agent_tools.set_transitions(
-        ctx, "dip_black", 0.4, max_transitions=79).startswith("EDL")
+    assert out.startswith("EDL"), out
+    assert len(ctx.edl["effects"]["transition"].get("junctions")
+               or timeline_mod.transition_junctions(ctx.edl, ctx.index)) == 79
+    assert "max_transitions=N" in out and "start=" in out
 
 
 def test_exposing_a_files_own_cuts_changes_no_preserved_cut_or_timing():
