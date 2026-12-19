@@ -9,6 +9,7 @@ Sprites sit on an 8-texel grid in the atlas, so a word at rest still lands on ex
 Everything here is numpy and OpenCV: the compile needs no GL.
 """
 import math
+import os
 
 import cv2
 import numpy as np
@@ -110,18 +111,15 @@ def outline_sprite(text, voice, W, ss, blur_px, note=None, extra_pad=0):
         v = {**v, "font": fb, "family": None, "var": None}
         face = T.Face.get(fb)
     px = float(v.get("px", 58))
-    if face.missing(text):
-        for name in T.FALLBACK:
-            try:
-                alt = T.Face.get(name)
-            except FileNotFoundError:
-                continue
-            if not alt.missing(text):
-                note(f"{v.get('font') or v.get('family')} lacks a glyph in {text!r}: drew it in {name}")
-                face = alt
-                break
+    if not all(face.has(c) for c in text):
+        # Face.shape draws each character the voice's face lacks in the script face that has it, so
+        # the customer's words are all on the frame; only a character no installed face has is a loss.
+        lost = "".join(c for f, t in face.runs(text) if f is face for c in t if not face.has(c) and not c.isspace())
+        if lost:
+            note(f"no font here covers {lost!r} in {text!r}")
         else:
-            note(f"no font here covers {text!r}")
+            used = sorted({os.path.basename(f.path) for f, _ in face.runs(text) if f is not face})
+            note(f"{text!r}: drawn in {', '.join(used)} where the voice's face has no glyph for it")
     lines, adv = face.outline(text, px * ss, float(v.get("track", 0)))
     sh, gl = v.get("shadow") or {}, v.get("glow") or {}
     return dict(lines=lines, adv=adv, px=px, ss=ss, sig_s=float(sh.get("blur", 0)) * W, sig_g=float(gl.get("blur", 0)) * W,

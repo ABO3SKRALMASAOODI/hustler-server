@@ -9,6 +9,7 @@ and variable axes in ``var``. Kerning is on; ligatures are off when tracked, as 
 reflow rules of DESIGN 4.6: pre_laid, reflow_centre, ghost, justify_on_fill.
 """
 import math
+import unicodedata
 import os
 
 import numpy as np
@@ -26,10 +27,54 @@ TIERS = {"vertical": {"micro": 0.014, "caption": 0.030, "display": 0.060},
          "landscape": {"micro": 0.022, "caption": 0.058, "display": 0.115}}
 
 
+# The image's own script faces (fonts-noto-core, fonts-noto-cjk), tried in this order for a character the voice's
+# face cannot draw: a Thai, Tamil, Korean or Japanese word is drawn in its own script's face, never as boxes,
+# and never sends a Director film back to the chain (#1885: 21 falls, 14 customers, 27 Nov-16 Dec).
+SCRIPT_FALLBACK = tuple(f"NotoSans{s}-Bold.ttf" for s in (
+    "Devanagari", "Bengali", "Tamil", "Telugu", "Kannada", "Malayalam", "Gujarati", "Gurmukhi", "Sinhala", "Thai", "Lao",
+    "Khmer", "Myanmar", "Hebrew", "Armenian", "Georgian", "Ethiopic")) + ("NotoSansCJK-Bold.ttc",)
+
+
 def font_dirs():
     return [d for d in (os.environ.get("VALMERA_FONTS") or os.path.join(WORKER, "fonts"),
                         os.path.join(WORKER, "motion", "fonts"),
-                        os.environ.get("VALMERA_SCRIPT_FONTS") or "/usr/share/fonts/truetype/noto") if d]
+                        os.environ.get("VALMERA_SCRIPT_FONTS") or "/usr/share/fonts/truetype/noto",
+                        os.environ.get("VALMERA_CJK_FONTS") or "/usr/share/fonts/opentype/noto") if d]
+
+
+_chain = None
+
+
+def fallback_faces():
+    """Every installed fallback face, in the order a missing character is looked up."""
+    global _chain
+    if _chain is None:
+        out = []
+        for name in FALLBACK + SCRIPT_FALLBACK:
+            try:
+                out.append(Face.get(name))
+            except (FileNotFoundError, RuntimeError):
+                continue
+        _chain = out
+    return _chain
+
+
+def _attached(ch):
+    """A mark or joiner: it belongs to the character before it and is drawn in that character's face."""
+    return unicodedata.category(ch)[0] == "M" or ch in "\u200c\u200d" or 0xFE00 <= ord(ch) <= 0xFE0F
+
+
+def _strong(ch):
+    return unicodedata.category(ch)[0] == "L"
+
+
+def _rtl_char(ch):
+    return unicodedata.bidirectional(ch) in ("R", "AL")
+
+
+class _G(int):
+    """A glyph id that belongs to a fallback face: shaped, measured and drawn by that face."""
+    face = None
 
 
 def find_font(name):
@@ -141,12 +186,41 @@ class Face:
         self.upem = float(self.face.upem)
         self.glyphs = {}
 
-    def shape(self, text, px, track=0.0):
-        """Glyph ids and pen positions, in font units, left to right on the page. track is percent
-        of px per character. A right-to-left run comes back in visual order, so x always rises."""
+    def has(self, ch):
+        k = ("has", ch)
+        if k not in self.glyphs:
+            self.glyphs[k] = self.font.get_nominal_glyph(ord(ch)) is not None
+        return self.glyphs[k]
+
+    def runs(self, text):
+        """The text cut into runs, each in the first face that draws it: this face, then the fallback chain.
+        Marks stay with their letter; spaces and punctuation stay in the run they sit in when its face has
+        them. [(face, text), ...] in reading order. A character no face has stays in this face (.notdef)."""
+        chain = fallback_faces()
+        whole = next((f for f in chain if all(f.has(c) for c in text)), None)
+        if whole is not None:        # one face for the whole word keeps its letters in one design
+            return [(whole, text)]
+        out, cur = [], None
+        for ch in text:
+            if cur is not None and (_attached(ch) or (not _strong(ch) and cur.has(ch))):
+                face = cur
+            elif self.has(ch):
+                face = self
+            else:
+                face = next((f for f in chain if f.has(ch)), self)
+            if out and face is cur:
+                out[-1][1] += ch
+            else:
+                out.append([face, ch])
+            cur = face
+        return [(f, t) for f, t in out]
+
+    def _shape_one(self, text, track, direction=None):
         buf = hb.Buffer()
         buf.add_str(text)
         buf.guess_segment_properties()
+        if direction:
+            buf.direction = direction
         feats = {"kern": True, "liga": track == 0, "clig": track == 0}
         hb.shape(self.font, buf, feats)
         out, x = [], 0.0
@@ -157,7 +231,32 @@ class Face:
             x += p.x_advance + (tr if i + 1 < len(infos) else 0.0)
         return out, x
 
+    def shape(self, text, px, track=0.0):
+        """Glyph ids and pen positions, in font units, left to right on the page. track is percent
+        of px per character. A right-to-left run comes back in visual order, so x always rises.
+        Characters this face lacks are shaped in the fallback face that has them (their glyph ids
+        carry that face), so a word in any installed script is drawn whole."""
+        runs = [(self, text)] if all(self.has(c) for c in text) else self.runs(text)
+        if len(runs) == 1 and runs[0][0] is self:
+            return self._shape_one(text, track)
+        rtl = next((_rtl_char(c) for c in text if _strong(c)), False)
+        out, x = [], 0.0
+        tr = track / 100.0 * self.upem
+        for i, (face, t) in enumerate(reversed(runs) if rtl else runs):
+            neutral = not any(_strong(c) for c in t)
+            got, adv = face._shape_one(t, track, ("rtl" if rtl else "ltr") if neutral else None)
+            k = self.upem / face.upem
+            for gid, gx, gy in got:
+                if face is not self:
+                    gid = _G(gid)
+                    gid.face = face
+                out.append((gid, x + gx * k, gy * k))
+            x += adv * k + (tr if i + 1 < len(runs) else 0.0)
+        return out, x
+
     def lines(self, gid, px):
+        if getattr(gid, "face", None) is not None and gid.face is not self:
+            return gid.face.lines(int(gid), px)
         k = (gid, round(px, 2))
         if k not in self.glyphs:
             s = px / self.upem

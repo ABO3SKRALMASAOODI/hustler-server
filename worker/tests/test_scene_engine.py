@@ -532,7 +532,7 @@ def test_a_missing_glyph_never_draws_a_box():
     l1 = film([plate(2, "#000000"), {"id": "w", "k": "word", "f": [0, 2], "t": "Ωλ", "v": "t", "x": 0.3, "y": 0.5, "ink": "#FFFFFF"}], dur=2, voices=v)
     e = Engine(l1, "/")
     e.stills([0])
-    assert any("lacks a glyph" in w or "covers" in w for w in e.plan.warn), e.plan.warn
+    assert any("drawn in" in w or "covers" in w for w in e.plan.warn), e.plan.warn
     e.close()
 
 
