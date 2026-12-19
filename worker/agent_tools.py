@@ -776,6 +776,12 @@ class ToolContext:
         length_note = _length_ask_note(self, prev, normalized)
         if length_note:
             notes.append(length_note)
+        type_note = _type_drawn_note(self, prev["json"], normalized)
+        if type_note:
+            notes.append(type_note)
+        pace_note = _pace_note(self, prev["json"], normalized)
+        if pace_note:
+            notes.append(pace_note)
         import request_contract
         # The Director's film (apply_score) is one whole version made from the upload: the request
         # brief's notes are about an editor's tool against a typed request, so they skip it.
@@ -6107,6 +6113,117 @@ def _repair_caption_span(ctx, items, i, start, end, text):
     return round(start, 3), round(limit, 3)
 
 
+_RATIO_RES = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080),
+              "4:5": (1080, 1350), "4:3": (1440, 1080), "3:4": (1080, 1440)}
+
+
+def _type_frame(ctx, edl):
+    """The output frame's shape for measuring type: the frame ratio's, else
+    the upload's."""
+    ratio = ((edl.get("frame") or {}).get("ratio")
+             if isinstance(edl.get("frame"), dict) else None)
+    if ratio in _RATIO_RES:
+        return _RATIO_RES[ratio]
+    video = (getattr(ctx, "index", None) or {}).get("video") or {}
+    try:
+        w, h = int(video.get("width") or 0), int(video.get("height") or 0)
+    except (TypeError, ValueError):
+        w = h = 0
+    if w > 0 and h > 0:
+        return (w, h)
+    return (1920, 1080)
+
+
+def _type_drawn_note(ctx, before, after):
+    """TYPE DRAWN: how each text item this write added or changed draws,
+    measured by the render's own layout (#3360, p6875: "big bold letters" at
+    max_width 0.94 drew a four-line block 36% wide with a 2% cap height, and
+    nothing in front of the editor said so). Information, never a refusal;
+    "" when no text changed."""
+    try:
+        import graphics
+        old = {str(t.get("id")): t for t in before.get("texts") or []
+               if isinstance(t, dict)}
+        changed = [t for t in after.get("texts") or []
+                   if isinstance(t, dict) and old.get(str(t.get("id"))) != t]
+        if not changed:
+            return ""
+        W, H = _type_frame(ctx, after)
+        bits, short = [], []
+        for t in changed[:6]:
+            d = graphics.drawn_size(t, (W, H))
+            if not d:
+                continue
+            asked = t.get("max_width")
+            bit = (f"{t.get('id')} {d['lines']} line{'s' if d['lines'] != 1 else ''}, "
+                   f"widest {d['width'] * 100:.0f}% of the frame's width"
+                   + (f" (max_width {float(asked) * 100:.0f}% asked)" if asked else "")
+                   + f", cap height {d['cap'] * 100:.1f}% of its height")
+            bits.append(bit)
+            if asked and not t.get("fit_width") and d["width"] < 0.8 * float(asked):
+                short.append(str(t.get("id")))
+        if not bits:
+            return ""
+        note = f"TYPE DRAWN ({W}x{H}): " + "; ".join(bits) + "."
+        if short:
+            note += (" " + ", ".join(short) + " draw" + ("s" if len(short) == 1 else "")
+                     + " well under the width asked: fit_width=true fills it.")
+        return note
+    except Exception as exc:  # noqa: BLE001 - a measure never fails a write
+        print(f"[type drawn] skipped: {str(exc)[:160]}", flush=True)
+        return ""
+
+
+def _caption_out_span(item, start, end):
+    """The caller's own seconds for a manual caption line, before any clamp to
+    the source's length: a line past the footage names film seconds."""
+    try:
+        s, e = float(item.get("start", start)), float(item.get("end", end))
+    except (TypeError, ValueError):
+        return start, end
+    return (round(s, 3), round(e, 3)) if e > s >= 0 else (start, end)
+
+
+def _carry_caption_line(text, s, e, prog_end, index):
+    """One caption line to place on the film's clock. A line that runs past
+    the film's end is clamped to it; one that starts at or after the end is
+    kept for the report (it has no picture to sit on)."""
+    clamped = e > prog_end + 0.01
+    e2 = round(min(e, prog_end), 3)
+    return {"index": index, "text": text, "start": round(s, 3),
+            "end": e2, "asked_end": round(e, 3), "clamped": clamped,
+            "past_end": s >= prog_end - 0.05 or e2 - s < 0.1}
+
+
+def _place_carried_captions(edl, carried, style=None):
+    """Caption lines the source clock cannot hold become subtitle text items
+    on the final film's clock, the same way an edit batch places them
+    (edit_batch.captions_on_programme). Returns (edl, notes)."""
+    edl = dict(edl)
+    texts = [dict(t) for t in edl.get("texts") or [] if isinstance(t, dict)]
+    taken = {str(t.get("id")) for t in texts}
+    notes, n = [], 0
+    for line in carried:
+        if line["past_end"]:
+            notes.append(f"item {line['index']} ({line['start']:g}-"
+                         f"{line['asked_end']:g}s) starts where the film ends, "
+                         "so it is not shown: lengthen the picture to carry it")
+            continue
+        n += 1
+        while f"tx.cap.{n}" in taken:
+            n += 1
+        tid = f"tx.cap.{n}"
+        taken.add(tid)
+        texts.append({"id": tid, "text": line["text"][:200],
+                      "start": line["start"], "end": line["end"],
+                      "template": "subtitle"})
+        notes.append(f"{tid} {line['start']:g}-{line['end']:g}s"
+                     + (f" (ended at the film's end, asked {line['asked_end']:g}s)"
+                        if line["clamped"] else ""))
+    edl["texts"] = texts
+    return edl, notes
+
+
 def add_captions(ctx, mode=None, items=None, style=None,
                  max_words_per_caption=None, emphasis_words=None,
                  motion_motif=None, min_words_per_caption=None):
@@ -6138,6 +6255,7 @@ def add_captions(ctx, mode=None, items=None, style=None,
         norm = []
         clock_repairs = []
         span_repairs = []
+        carried = []
         tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [],
                       edl.get("speed") or [])
         for i, it in enumerate(items):
@@ -6149,6 +6267,32 @@ def add_captions(ctx, mode=None, items=None, style=None,
             try:
                 raw_start = ctx.clamp(it.get("start", 0))
                 raw_end = ctx.clamp(it.get("end", 0))
+                out_s, out_e = _caption_out_span(it, raw_start, raw_end)
+                src_len = float(getattr(ctx, "duration", 0) or 0)
+                if src_len and out_e > src_len + 0.01 and out_e > out_s:
+                    # Seconds past the source are the film's seconds (#2685,
+                    # p6871): over kept footage they map to source seconds,
+                    # over inserted clips or a hold they are carried on the
+                    # film's clock. The clamp to the source's length above
+                    # would have moved the line onto the source's last frame.
+                    a = tl.out_to_src(out_s) if out_s <= tl.out_duration else None
+                    b = (tl.out_to_src(min(out_e, tl.out_duration))
+                         if out_s < tl.out_duration else None)
+                    if a is not None and b is not None and b - a > 0.05 \
+                            and abs((b - a) - (min(out_e, tl.out_duration)
+                                               - out_s)) < 0.05:
+                        item = {"text": str(it["text"]), "start": round(a, 3),
+                                "end": round(b, 3), "style": item_style}
+                        clock_repairs.append(
+                            f"item {i} output {out_s:g}-{out_e:g}s -> "
+                            f"source {a:.3f}-{b:.3f}s")
+                        if motif and caplib.motion_enabled([item]):
+                            item["motion_motif"] = motif
+                        norm.append(item)
+                    else:
+                        carried.append(_carry_caption_line(
+                            str(it["text"]), out_s, out_e, tl.out_duration, i))
+                    continue
                 item = {"text": str(it["text"]),
                         "start": raw_start,
                         "end": raw_end,
@@ -6171,20 +6315,26 @@ def add_captions(ctx, mode=None, items=None, style=None,
                 # clock, repair it deterministically instead of committing an
                 # invisible layer or asking the user to understand clocks.
                 if not tl.span_to_out(raw_start, raw_end):
-                    mapped_start = (tl.out_to_src(raw_start)
-                                    if 0 <= raw_start <= tl.out_duration
+                    # Read on the output clock, a line may sit over inserted
+                    # clips or run a hair past the film's end (raw, before
+                    # ctx.clamp held it to the source's length).
+                    out_s, out_e = _caption_out_span(it, raw_start, raw_end)
+                    mapped_start = (tl.out_to_src(out_s)
+                                    if 0 <= out_s <= tl.out_duration
                                     else None)
-                    mapped_end = (tl.out_to_src(raw_end)
-                                  if 0 <= raw_end <= tl.out_duration
+                    mapped_end = (tl.out_to_src(out_e)
+                                  if 0 <= out_e <= tl.out_duration
                                   else None)
                     if mapped_start is None or mapped_end is None \
                             or mapped_end <= mapped_start:
-                        return (
-                            f"CORRECTION NEEDED: items[{i}] names source "
-                            f"{raw_start:g}-{raw_end:g}s, which is entirely "
-                            "cut from the current program and cannot render. "
-                            "Use source seconds that survive the EDL, or use "
-                            "add_text for an output-timeline title/card.")
+                        # #2685 / p6871 (18 Dec): a 45 s narration over 27.7 s
+                        # of footage and 17 s of clips; every line over the
+                        # clips was refused here ("entirely cut from the
+                        # current program") and the film went out captioned
+                        # to 30.5 s. The film's own clock carries the line.
+                        carried.append(_carry_caption_line(
+                            str(it["text"]), out_s, out_e, tl.out_duration, i))
+                        continue
                     item["start"] = round(mapped_start, 3)
                     item["end"] = round(mapped_end, 3)
                     clock_repairs.append(
@@ -6199,8 +6349,27 @@ def add_captions(ctx, mode=None, items=None, style=None,
             return ("REJECTED: motion_motif can only bind manual captions "
                     "whose effective style animates. Add an animation or an "
                     "animated preset, or omit motion_motif.")
+        if not norm and carried and all(c["past_end"] for c in carried):
+            # No line has a picture to sit on: a true impossibility, and an
+            # empty write would wipe the captions there are.
+            return ("CORRECTION NEEDED: "
+                    + "; ".join(f"items[{c['index']}] {c['start']:g}-"
+                                f"{c['asked_end']:g}s" for c in carried[:6])
+                    + f" lie on cut footage and at or past the film's end "
+                    f"({tl.out_duration:.2f}s long): nothing changed. Give "
+                    "source seconds that survive the EDL or film seconds "
+                    "inside it, or lengthen the picture first.")
         edl["captions"] = norm
-        result = ctx.write_edl(edl, f"{len(norm)} manual caption(s) set")
+        carried_notes = []
+        if carried:
+            edl, carried_notes = _place_carried_captions(edl, carried, parsed_style)
+        result = ctx.write_edl(edl, f"{len(norm)} manual caption(s) set"
+                               + (f", {len(carried_notes)} on the film's clock"
+                                  if carried_notes else ""))
+        if result.startswith("EDL v") and carried_notes:
+            result += ("\nCAPTIONS ON THE FILM'S CLOCK (over inserted clips or "
+                       "past the footage; set as subtitle text, timed on the "
+                       "final film): " + "; ".join(carried_notes) + ".")
         if result.startswith("EDL v"):
             _trace_caption_state(ctx, norm, "manual_items")
             if clock_repairs:
@@ -14018,6 +14187,52 @@ def _kept_seconds(edl):
     return total
 
 
+def program_cuts(ctx, edl):
+    """(film seconds, [cut times]) of an EDL: every edit point (between kept
+    spans, at each inserted clip's edges) and every camera cut of the upload
+    (index shots) inside kept footage, on the final film's clock."""
+    tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [],
+                  edl.get("speed") or [])
+    prog = float(tl.out_duration)
+    cuts = set()
+    for off in tl.offsets[1:]:
+        cuts.add(round(off, 2))
+    for start, dur in tl.insert_positions():
+        cuts.add(round(start, 2))
+        cuts.add(round(start + dur, 2))
+    for shot in ((getattr(ctx, "index", None) or {}).get("shots") or [])[1:]:
+        try:
+            t = tl.src_to_out(float(shot["start"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if t is not None:
+            cuts.add(round(t, 2))
+    return prog, sorted(c for c in cuts if 0.05 < c < prog - 0.05)
+
+
+def _pace_note(ctx, before, after):
+    """PACE: how fast the film moves, measured, on every write that changes
+    the cut (#3360, p6875: "fast moving clip" went out as one unbroken 12.8 s
+    take and nothing in front of the editor said so). Information for the
+    editor's own reading of the ask; "" when the cut did not change."""
+    lanes = ("keep", "inserts", "speed")
+    if all(before.get(k) == after.get(k) for k in lanes):
+        return ""
+    try:
+        prog, cuts = program_cuts(ctx, after)
+    except Exception as exc:  # noqa: BLE001 - a measure never fails a write
+        print(f"[pace] skipped: {str(exc)[:160]}", flush=True)
+        return ""
+    if prog <= 0.5:
+        return ""
+    edges = [0.0] + cuts + [prog]
+    runs = [(b - a, a) for a, b in zip(edges, edges[1:])]
+    longest, at = max(runs)
+    return (f"PACE (measured): {len(cuts)} cut{'s' if len(cuts) != 1 else ''} in "
+            f"{prog:.1f} s, {10 * len(cuts) / prog:.1f} per 10 s; longest "
+            f"unbroken shot {longest:.1f} s from {at:.1f} s.")
+
+
 def _length_ask_note(ctx, prev, proposed):
     """Information, never a refusal: when the ask ledger's model read an ask as
     keeping the upload's whole length (score.asks, its `length` field) and this
@@ -17492,7 +17707,7 @@ def add_text(ctx, text, start, end, template="title", x=None, y=None,
              size_scale=None, color=None, accent_color=None, font=None,
              entrance=None, exit=None, uppercase=None, box=None, motion=None,
              motion_motif=None, mute_captions=True, outline_width=None,
-             shadow=None, font_size=None, max_width=None):
+             shadow=None, font_size=None, max_width=None, fit_width=None):
     """Burn a designed text template over a program-time window — titles,
     lower thirds, callouts, big numbers, quotes, chapter markers."""
     t = (text or "").strip()
@@ -17647,6 +17862,7 @@ def add_text(ctx, text, start, end, template="title", x=None, y=None,
             "size_scale": float(size_scale) if size_scale is not None else None,
             "font_size": float(font_size) if font_size is not None else None,
             "max_width": float(max_width) if max_width is not None else None,
+            "fit_width": True if fit_width is True else None,
             "color": color, "accent_color": accent_color, "font": font,
             "entrance": entrance, "exit": exit,
             "uppercase": bool(uppercase) if uppercase is not None else None,

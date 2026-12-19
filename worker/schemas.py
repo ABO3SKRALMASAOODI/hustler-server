@@ -2318,6 +2318,10 @@ class TextItem(BaseModel):
     # remain byte-stable; new designs no longer infer type size from a preset.
     font_size: Optional[float] = Field(default=None, ge=.012, le=.3, allow_inf_nan=False)
     max_width: Optional[float] = Field(default=None, ge=.1, le=.96, allow_inf_nan=False)
+    # True: the words fill the width asked (max_width, else the room at the
+    # anchor), the lines kept as wrapped (graphics.FIT_MAX_BLOCK_H caps the
+    # height). None renders as before.
+    fit_width: Optional[bool] = None
     # Opt-in measured layout for authored mixed-type scenes. Historical
     # templates keep their frozen geometry when alignment is omitted.
     text_align: Optional[Literal["left", "center", "right"]] = None
