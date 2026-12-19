@@ -4065,6 +4065,27 @@ _EDIT_WITHOUT_WRITE_NUDGE = (
 )
 
 
+# A turn the brief reads as an answer (request_contract mode=inspect): a
+# question, how or where to do something in the product, or "change nothing".
+# p6062 (#3361): "new project" rebuilt the old cut and waited 11 min for a
+# preview behind the new upload's index; p6872 (#3352): "don't edit anything,
+# just load the videos" started a 4K preview that ran 56 min. The answer is the
+# whole outcome; the Studio's own controls are named so the reply can point at
+# them.
+ANSWER_TURN_NOTE = (
+    "This message asks for an answer, not a change to the video. Reply now, "
+    "in the customer's language, in a few plain sentences: answer exactly "
+    "what they asked. Make no edit and start no render; read a project fact "
+    "only when the answer needs one you do not have. The Studio, for "
+    "directions: the menu at the top left holds '+ New Project' (a new, empty "
+    "project for a new upload) and the Projects list (open any project); "
+    "every file uploaded to a project is in that project's media, opened "
+    "with '+ Media' above the timeline, and stays there until it is used; an "
+    "upload still being analysed can be edited once its analysis finishes. "
+    "When a new upload is still being analysed, say so and offer what you can "
+    "do with it next.")
+
+
 def _rendered_this_turn(ctx):
     """``last_preview`` is not evidence that THIS turn delivered anything. A
     context can carry the project's already-cached preview while a later edit
@@ -6495,6 +6516,8 @@ def _run_loop(ctx, worker_db, job, session_id, user_message,
             "shows this done, reply: your reply is what the customer reads "
             "and nothing reviews it after you. Say plainly anything you did "
             "not finish.\n" + json.dumps(ctx.semantic_contract, ensure_ascii=False))})
+        if (ctx.semantic_contract or {}).get("mode") == "inspect":
+            messages.append({"role": "system", "content": ANSWER_TURN_NOTE})
     if _cont:
         cont_timings = _cont.get("timings") or {"tools": {}}
         done = ", ".join(

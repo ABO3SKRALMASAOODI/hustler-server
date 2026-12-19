@@ -26,8 +26,11 @@ CONTRACT_SCHEMA = {
         # nothing. A reading is the model's best one; asking is the editor's
         # own choice (ask_user), never a lock on its tools.
         "mode": {"type": "string", "enum": ["edit", "inspect"], "description": (
-            "inspect only when the customer asks for analysis or an answer and "
-            "no change to the video; otherwise edit.")},
+            "inspect when the latest message asks for analysis or an answer "
+            "and no change to the video: a question, how or where to do "
+            "something in the product (start a new project, find or load "
+            "uploads), or words that leave the video as it is ('don't edit "
+            "anything', 'just load the videos'); otherwise edit.")},
         "changed_lanes": {"type": "array", "description": (
             "Lanes the requested changes must write. Restyling, retiming or "
             "rewording titles writes texts; a caption look writes captions; "
@@ -85,7 +88,12 @@ Resolve short replies against the offer that preceded them. Separate changes
 from preservation and avoidance. 'Preserve voice, language, subtitles and logo'
 does not ask to ADD captions. Preserve all members of a coordinated list.
 For analysis/review requests, mode=inspect and each requirement is an inspect
-question to answer. Review criteria are not requests to change the video. Use
+question to answer. The same holds for a latest message that asks for nothing to
+be made or changed in this video: a question, how or where to do something in
+the product (start a new project, find or load their uploads), or words that
+leave the video as it is ('don't edit anything, just load the videos'). Its one
+inspect requirement is the answer the customer needs. Earlier editing asks are
+not carried into it: the latest message has moved on from them. Review criteria are not requests to change the video. Use
 mode=edit only if actually asked to make changes, including review-and-fix.
 Record every substantive requested treatment, including animation, typography,
 layered compositions, topic-matched B-roll, timing, supplied assets and outputs.
@@ -147,6 +155,14 @@ latest words win over older ones, and between readings of the same message
 record the most plausible one with mode=edit, naming in the requirement's
 description which reading it takes, so the editor can make it and say so.
 Use the record_request_contract tool once. No prose answer."""
+
+_EMPTY_EDIT = ("mode=edit with no requirement names nothing to make. If the "
+               "latest message asks for nothing to be made or changed in this "
+               "video (a question, how or where to do something in the product, "
+               "or words that leave the video as it is), use mode=inspect with "
+               "one inspect requirement: the answer the customer needs, and do "
+               "not carry earlier asks into it. Otherwise record what the "
+               "latest message asks to change.")
 
 _UNNAMED_CHANGE = ("A change requirement needs changed_lanes: list every lane "
                    "the requested changes write. A lane listed there is not "
@@ -350,7 +366,12 @@ def ensure(ctx):
             value = _call(ctx, "record_request_contract", schema,
                           COMPILE, {**evidence, "validation_error": error})
             if value["mode"] == "edit" and not value["requirements"]:
-                raise ValueError("An edit needs at least one requirement")
+                # p6062 (#3361, 19 Dec): "new project" read as an edit with
+                # nothing in it; the retry was told only that an edit needs a
+                # requirement, so it carried the earlier asks forward and the
+                # editor rebuilt the old cut. The model chooses again with
+                # both readings named.
+                raise ValueError(_EMPTY_EDIT)
             if attempt == 0 and _names_no_lane(value):
                 unnamed = value
                 raise ValueError(_UNNAMED_CHANGE)
