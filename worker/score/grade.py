@@ -274,20 +274,12 @@ def solve(arr, raw, card=None):
         y = 0.2126 * p[:, 0] + 0.7152 * p[:, 1] + 0.0722 * p[:, 2]
         return float(((y < 0.012) | (y > 0.988)).mean())
     clip0 = clipped(px)
-    lift = 0.0
-    if was["L95"] < DARK_L95:
-        # the upload in the dark: light first, then the look is solved on what the viewer will see
-        for e in (round(v, 2) for v in np.arange(0.1, LIFT_MAX + 1e-6, 0.1)):
-            lit, _ = apply(px, {"base": {"ev": e}})
-            if clipped(lit) - clip0 > CLIP_MAX:
-                break
-            lift = e
-            if numbers(lit)["L95"] >= LIFT_L95:
-                break
-        if lift:
-            px = np.clip(apply(px, {"base": {"ev": lift}})[0], 0.0, 1.0)
-            lab0 = lutlib.rgb_to_lab(px)
-            was_lit = numbers(px, lab0)
+    lift = dark_lift(px, was)
+    if lift:
+        # the upload in the dark: the look is solved on what the viewer will see
+        px = np.clip(apply(px, {"base": {"ev": lift}})[0], 0.0, 1.0)
+        lab0 = lutlib.rgb_to_lab(px)
+        was_lit = numbers(px, lab0)
 
     carry = (lab0[:, 0] > 8) & (lab0[:, 0] < 97)          # what can take colour: not the bars, the blacks or blown white
 
@@ -369,6 +361,37 @@ def solve(arr, raw, card=None):
         o, lb, d, sd = measure_key(lo)
         look.update(key=keyed(round(lo, 2)), key_de=round(d, 1), key_skin_de=round(sd, 1), key_now=numbers(o, lb))
     return look
+
+
+def _clipped(p):
+    y = 0.2126 * p[:, 0] + 0.7152 * p[:, 1] + 0.0722 * p[:, 2]
+    return float(((y < 0.012) | (y > 0.988)).mean())
+
+
+def dark_lift(px, was=None):
+    """Stops of light (black held) that bring an upload in the dark to view: 0.0 unless even its
+    bright tenth is dim (L*95 < DARK_L95); then up toward L*95 LIFT_L95, at most LIFT_MAX stops,
+    never clipping more than CLIP_MAX beyond what the upload already clips. ``px`` (n, 3) 0..1."""
+    was = was or numbers(px)
+    if was["L95"] >= DARK_L95:
+        return 0.0
+    clip0, lift = _clipped(px), 0.0
+    for e in (round(v, 2) for v in np.arange(0.1, LIFT_MAX + 1e-6, 0.1)):
+        lit, _ = apply(px, {"base": {"ev": e}})
+        if _clipped(lit) - clip0 > CLIP_MAX:
+            break
+        lift = e
+        if numbers(lit)["L95"] >= LIFT_L95:
+            break
+    return lift
+
+
+def lift_for_frames(arr):
+    """dark_lift for (n, h, w, 3) uint8 RGB frames (pixels() takes the bars out); 0.0 for none."""
+    if arr is None or not len(arr):
+        return 0.0
+    px = pixels(arr)
+    return dark_lift(px[:: max(1, len(px) // SOLVE_PX)])
 
 
 def windows(look, start, end, keyed=True):
