@@ -70,7 +70,6 @@ def _without_inert(dump):
     # 19 Dec (#3360): TextItem.fit_width, inert (None) on every stored EDL.
     for t in d.get("texts") or []:
         assert t.pop("fit_width", None) is None
-||||||| cfba992fe
     # 19 Dec (#3356): CleanRegion.track, inert (None) on every stored EDL.
     for p_ in d.get("patches") or []:
         for r_ in p_.get("regions") or []:
