@@ -5931,6 +5931,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
     # Styles that manufacture geometry (whip/zoom_punch) forced do_norm
     # above, so W/H/fps here are the real per-block dimensions.
     trans_post = None    # (style, tdur) applied ONCE after concat, not per block
+    dip_post = None      # (style, tdur): a dip drawn AFTER the post-concat grade
     # WHICH junctions get one. Not all of them, by default — after cut_silences
     # nearly every junction is a jump cut inside one continuous shot, and a
     # full-screen effect every couple of seconds through footage that never
@@ -5953,6 +5954,12 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             # OOM-prone 1-vCPU worker. dip/flash/glitch stay per block —
             # fade/eq/rgbashift are cheap and enable-gated.
             trans_post = (style, tdur)
+        elif style in ("dip_black", "dip_white") and _grade and not block_grade:
+            # #3282 (p6839, p6848, 17 Dec): drawn per block, the dip went
+            # through the film's grade after concat and black landed on brown
+            # (rgb 31,24,1 under a warm look). A constant colour survives the
+            # grade only when it is drawn after it: see the grade below.
+            dip_post = (style, tdur)
         else:
             faded = []
             for k, (vlab, alab, bd) in enumerate(blocks):
@@ -6441,6 +6448,30 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         # when it can't (see worker/gradelut.py).
         parts.append(f"[{vlabel}]{_grade}[vgrade]")
         vlabel = "vgrade"
+    if dip_post:
+        dstyle, tdur = dip_post
+        tcolor = "white" if dstyle == "dip_white" else "black"
+        cum, fades = 0.0, []
+        for k in range(len(blocks) - 1):
+            bd_k, bd_n = blocks[k][2], blocks[k + 1][2]
+            cum += bd_k
+            if k not in junctions:
+                continue
+            # the per-block rule: a side takes part only when its block
+            # affords td >= 0.05; the junction frame belongs to the incoming
+            # side (half-open windows), as concat gave it
+            td_o = min(tdur, max(0.0, bd_k / 2 - 0.05))
+            td_i = min(tdur, max(0.0, bd_n / 2 - 0.05))
+            if td_o >= 0.05:
+                a = cum - td_o
+                fades.append(f"fade=t=out:st={a:.3f}:d={td_o:.3f}:c={tcolor}"
+                             f":enable='gte(t,{a:.3f})*lt(t,{cum:.3f})'")
+            if td_i >= 0.05:
+                fades.append(f"fade=t=in:st={cum:.3f}:d={td_i:.3f}:c={tcolor}"
+                             f":enable='gte(t,{cum:.3f})*lt(t,{cum + td_i:.3f})'")
+        if fades:
+            parts.append(f"[{vlabel}]{','.join(fades)}[vdip]")
+            vlabel = "vdip"
     for si, styl in enumerate(stylize):
         kind = styl.get("kind")
         i_ = float(styl.get("intensity") or 0.5)

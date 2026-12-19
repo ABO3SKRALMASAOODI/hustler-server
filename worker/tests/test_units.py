@@ -1653,8 +1653,13 @@ check("explicit every_cut is honoured", "5 of 5 junctions" in _re and
 _dense = ToolCtx({"keep": [[i * 3.0, i * 3.0 + 2.0]
                             for i in range(10)]})
 _dense_result = agent_tools.set_transitions(_dense, "dip_black", 0.2)
-check("dense scene transitions are refused before writing",
-      _dense_result.startswith("NOT APPLIED") and _dense.written is None)
+# #3289 (17 Dec): a dip at every change is placed as asked, on every surface,
+# and the result says how dense it is
+check("dense scene transitions are applied as asked, their spacing said",
+      not _dense_result.startswith("NOT APPLIED") and _dense.written is not None
+      and len(timeline_mod.transition_junctions(
+          _dense.written, _dense.index)) == 9
+      and "every 2.2s" in _dense_result)
 _dense_capped = ToolCtx({"keep": [[i * 3.0, i * 3.0 + 2.0]
                                    for i in range(10)]})
 _capped_result = agent_tools.set_transitions(

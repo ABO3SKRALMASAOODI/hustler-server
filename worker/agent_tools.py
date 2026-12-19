@@ -12813,25 +12813,17 @@ def set_transitions(ctx, style, duration_s=0.3, scope="scene",
         eligible_count = hit
 
     prog = program_duration(edl)
-    # Harness v2 places what the model asked for and shows it the pixels;
-    # the spacing taste is the model's call (p5873: "make the transitions
-    # more elevated" on 11 shots in 35 s was refused here, reported as
-    # "already so", and the film went back to hard cuts).
+    # What was asked is placed, on every surface (#3289, 17 Dec: a dip at
+    # every change was answered NOT APPLIED over MCP under a success status,
+    # and the customer's app exported the unchanged film in 4K 8 s later;
+    # Harness v2 was already exempt, p5873). The spacing is reported, measured,
+    # so the editor or the customer's app can thin it on purpose.
+    dense_note = ""
     if sc == "scene" and limit is None and window is None and hit >= 3 \
-            and getattr(ctx, "harness", None) != "v2" \
             and prog > 0 and prog / hit < TRANSITION_MIN_SPACING_S:
-        safe_max = max(1, int(prog / TRANSITION_MIN_SPACING_S))
-        return (f"NOT APPLIED: {hit} eligible scene changes across {prog:.0f}s "
-                f"would put a full-screen {p} transition every "
-                f"{prog / hit:.1f}s, which is too often and reads as an "
-                "automated effect pass. The EDL was NOT changed. Use hard "
-                "cuts, or call set_transitions again with max_transitions="
-                f"{safe_max} or fewer to mark only selected changes. If the "
-                f"customer asked for every change, pass max_transitions={hit}; "
-                "if they named a stretch, pass start= and end= to cover every "
-                "change inside it. A soft cross-dissolve, a slide or a fade "
-                "through black on every picture is set_junction(style=..., "
-                "cuts='every'): one call.")
+        dense_note = (f"{hit} scene changes across {prog:.0f}s: one {p} "
+                      f"every {prog / hit:.1f}s. To mark only some, call "
+                      "again with max_transitions=N or start=/end=.")
 
     if limit is not None and hit > limit:
         ordered = sorted(eligible)
@@ -12862,6 +12854,8 @@ def set_transitions(ctx, style, duration_s=0.3, scope="scene",
     if unselected:
         notes.append(f"{unselected} additional eligible scene changes use "
                      "clean hard cuts to respect max_transitions")
+    if dense_note:
+        notes.append(dense_note)
     note = (" — " + "; ".join(notes)) if notes else ""
     where = ("every cut" if sc == "every_cut" else
              "media joins" if sc == "media" else "scene changes")
