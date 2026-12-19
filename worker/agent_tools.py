@@ -9839,10 +9839,25 @@ def _cap_zoom_strength(ctx, strength, room, base, stacked=0.0):
 
 
 def set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
-              _measured=False, focus_track=None, picture=None, _follow=False):
+              _measured=False, focus_track=None, picture=None, _follow=False,
+              source=None):
+    region, src_note = _source_region(source)
+    if region is not None and focus_x is None and focus_y is None \
+            and focus_track is None and str(ratio) != "source":
+        # the crop aims at the region before the zoom fills the frame with it
+        focus_x, focus_y = ((region[0] + region[2]) / 2.0,
+                            (region[1] + region[3]) / 2.0)
     res = _behind_framing_note(ctx, _set_frame(
         ctx, ratio, mode, focus_x, focus_y, _measured, focus_track, picture,
         _follow))
+    if src_note:
+        res = (res or "") + "\n" + src_note
+    if not _measured and isinstance(res, str) and res.startswith(("EDL v", "NO CHANGE")) \
+            and getattr(ctx, "has_main_video", False):
+        if region is not None:
+            res += "\n" + _apply_source_crop(ctx, region)
+        elif source is None:
+            res += _drop_source_crop(ctx)
     if not _measured and isinstance(res, str) and res.startswith("EDL v"):
         # An authored crop keeps the editor's aim; what it shows is said.
         try:
@@ -9850,7 +9865,253 @@ def set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
                 ctx, measure_faces=False))
         except Exception:
             pass
+    if not _measured and isinstance(res, str) and res.startswith(("EDL v", "NO CHANGE")):
+        res += _frame_shows_note(ctx)
     return res
+
+
+# #3328 (p6868, 17 Dec 2026): "hide the taskbar" on a 852x480 screen recording.
+# set_frame's picture=[0,0,1,0.9] places the picture in a rectangle of the
+# OUTPUT on black, so it drew a black strip over the bottom 48 of 480 rows for
+# the whole film and kept the taskbar, cut off the header, and every one of six
+# such calls answered plain success. `source` is the operation that was meant:
+# a region of the UPLOAD scaled to fill the frame (one static camera crop over
+# the program, the geometry every face, caption and picture check already
+# follows), and every set_frame now says what the frame shows, measured on a
+# frame drawn through the same geometry the renderer uses.
+SOURCE_CROP_PURPOSE = "source crop"
+
+
+def _source_region(source):
+    """([l, t, r, b] of the SOURCE frame, note) — a region the tool can use,
+    repaired when it can be: values clamped into the frame, the edges put in
+    order, a sliver widened to 4% about its centre."""
+    if source is None or (isinstance(source, (list, tuple, str)) and not source):
+        return None, ""
+    if isinstance(source, str):
+        try:
+            source = json.loads(source)
+        except ValueError:
+            return None, ("NOTE: source must be [left, top, right, bottom] fractions of the "
+                          "upload's frame; it was not read, the frame is set without it.")
+    try:
+        l, t, r, b = (min(max(float(v), 0.0), 1.0) for v in source)
+    except (TypeError, ValueError):
+        return None, ("NOTE: source must be [left, top, right, bottom] fractions of the "
+                      "upload's frame; it was not read, the frame is set without it.")
+    l, r = min(l, r), max(l, r)
+    t, b = min(t, b), max(t, b)
+    fixed = []
+    for lo, hi, axis in ((l, r, "x"), (t, b, "y")):
+        if hi - lo < 0.04:
+            c = min(max((lo + hi) / 2.0, 0.02), 0.98)
+            lo, hi = c - 0.02, c + 0.02
+            fixed.append(axis)
+        if axis == "x":
+            l, r = lo, hi
+        else:
+            t, b = lo, hi
+    region = [round(l, 4), round(t, 4), round(r, 4), round(b, 4)]
+    note = (f"NOTE: source widened to at least 4% on {' and '.join(fixed)}: {region}."
+            if fixed else "")
+    if region == [0.0, 0.0, 1.0, 1.0]:
+        return None, note
+    return region, note
+
+
+def _frame_geometry(ctx, edl):
+    """(sw, sh, W, H, mode, focus, picture) of the main picture's frame, or None."""
+    video = (getattr(ctx, "index", None) or {}).get("video") or {}
+    try:
+        sw, sh = int(float(video["width"])), int(float(video["height"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    frame = edl.get("frame") if isinstance(edl.get("frame"), dict) else {}
+    ratio = str(frame.get("ratio") or "source")
+    if ratio == "source":
+        W, H = sw // 2 * 2, sh // 2 * 2
+    else:
+        W, H = renderer.frame_dims(sw, sh, ratio)
+    mode = frame.get("mode") or "crop"
+    fx, fy = frame.get("focus_x"), frame.get("focus_y")
+    focus = (fx, fy) if (fx is not None or fy is not None) else None
+    return sw, sh, int(W), int(H), mode, focus, frame.get("picture")
+
+
+def _drop_source_crop(ctx):
+    """A set_frame with no `source` ends an earlier source crop."""
+    edl = dict(ctx.latest_edl()["json"])
+    fx = dict(edl.get("effects") or {})
+    zooms = [z for z in fx.get("zooms") or []]
+    keep = [z for z in zooms
+            if not str(z.get("purpose") or "").startswith(SOURCE_CROP_PURPOSE)]
+    if len(keep) == len(zooms):
+        return ""
+    fx["zooms"] = keep
+    edl["effects"] = fx
+    res = ctx.write_edl(edl, "the earlier source crop removed (set_frame without source)")
+    return "\n" + (res if not res.startswith("EDL v") else
+                   "The earlier source crop was removed: the frame shows the whole upload again. " + res)
+
+
+def _apply_source_crop(ctx, region):
+    """Fill the output frame with ``region`` of the upload: the region is
+    mapped through the frame's own geometry (renderer.picture_mapping) to the
+    output, and one static zoom over the whole program frames exactly the
+    part of it that fills the frame (no margin, no black). An earlier source
+    crop is replaced. Returns the line for the result."""
+    edl = dict(ctx.latest_edl()["json"])
+    fx = dict(edl.get("effects") or {})
+    zooms = [z for z in fx.get("zooms") or []
+             if not str(z.get("purpose") or "").startswith(SOURCE_CROP_PURPOSE)]
+    if len(zooms) != len(fx.get("zooms") or []):
+        fx["zooms"] = zooms
+        edl["effects"] = fx
+        ctx.write_edl(edl, "the earlier source crop replaced")
+        edl = dict(ctx.latest_edl()["json"])
+    geo = _frame_geometry(ctx, edl)
+    if not geo:
+        return "NOTE: the upload's size is not known yet, so the source crop was not set."
+    sw, sh, W, H, mode, focus, picture = geo
+    src, dest = renderer.picture_mapping(sw, sh, W, H, mode, focus, picture)
+
+    def out(v, a0, a1, d0, d1):
+        return d0 + (v - a0) / max(1e-9, a1 - a0) * (d1 - d0)
+    ox0 = out(region[0], src[0], src[2], dest[0], dest[2])
+    ox1 = out(region[2], src[0], src[2], dest[0], dest[2])
+    oy0 = out(region[1], src[1], src[3], dest[1], dest[3])
+    oy1 = out(region[3], src[1], src[3], dest[1], dest[3])
+    ox0, ox1 = max(ox0, dest[0], 0.0), min(ox1, dest[2], 1.0)
+    oy0, oy1 = max(oy0, dest[1], 0.0), min(oy1, dest[3], 1.0)
+    if ox1 - ox0 < 0.02 or oy1 - oy0 < 0.02:
+        return ("NOTE: that region is outside what this frame shows of the upload; "
+                "set focus_x/focus_y on it or use ratio='source', then crop again.")
+    z = 1.0 / min(ox1 - ox0, oy1 - oy0)
+    if z - 1.0 < ZOOM_STRENGTH_MIN:
+        return "The region is the whole picture this frame already shows: no crop needed."
+    prog = program_duration(edl)
+    res = add_zoom(ctx, 0.0, prog, strength=round(min(z - 1.0, ZOOM_STRENGTH_MAX), 3),
+                   mode="punch", rect=[round(ox0, 4), round(oy0, 4), round(ox1, 4), round(oy1, 4)],
+                   ramp_s=0.0,
+                   purpose=f"{SOURCE_CROP_PURPOSE} {region} of the upload fills the frame")
+    if not str(res).startswith("EDL v"):
+        return "SOURCE CROP: " + str(res)
+    made = next((zz for zz in (ctx.latest_edl()["json"].get("effects") or {}).get("zooms") or []
+                 if str(zz.get("purpose") or "").startswith(SOURCE_CROP_PURPOSE)), {})
+    got = 1.0 + float(made.get("strength") or 0.0)
+    notes = [ln for ln in str(res).splitlines()[1:] if ln.startswith("NOTE")]
+    if got < z - 0.01:
+        # the resolution cap held the camera back: the frame keeps picture
+        # around the region rather than enlarging the footage past sharpness
+        head = (f"SOURCE CROP: the upload's region {region} (left, top, right, bottom) is "
+                f"framed at {got:.2f}x of the {z:.2f}x that fills the frame with it alone "
+                "(the source's resolution caps the enlargement), so the frame shows it with "
+                "a margin of the picture around it")
+    else:
+        head = (f"SOURCE CROP: the upload's region {region} (left, top, right, bottom) now "
+                "fills the frame over the whole program")
+    return (head + f" ({str(res).splitlines()[0]}). Inserted clips are cropped by the same "
+            "camera. set_frame without `source` removes it."
+            + ("".join("\n" + n for n in notes)))
+
+
+def _black_edges(img):
+    """(top, bottom, left, right) rows/columns of near-black at each edge of a
+    gray uint8 image (a row is black when 95% of it is under 28: limited-range
+    black decodes as 16)."""
+    import numpy as np
+    a = np.asarray(img)
+    if a.ndim != 2 or not a.size:
+        return 0, 0, 0, 0
+    rows = (a < 28).mean(axis=1) >= .95
+    cols = (a < 28).mean(axis=0) >= .95
+
+    def run(mask):
+        n = 0
+        for v in mask:
+            if not v:
+                break
+            n += 1
+        return n
+    return run(rows), run(rows[::-1]), run(cols), run(cols[::-1])
+
+
+def _frame_shows_note(ctx):
+    """FRAME line: what the output frame shows, measured on one frame of the
+    upload drawn through the renderer's own frame geometry (frame_fit_filter,
+    the picture rectangle and a source crop): the share of the upload shown,
+    and every black band at an edge with its rows or columns, said apart
+    from the bands the upload itself has. '' when it cannot be drawn."""
+    import subprocess
+    import tempfile
+    try:
+        edl = ctx.latest_edl()["json"]
+        geo = _frame_geometry(ctx, edl)
+        keep = edl.get("keep") or []
+        if not geo or not keep:
+            return ""
+        sw, sh, W, H, mode, focus, picture = geo
+        t = (float(keep[0][0]) + float(keep[0][1])) / 2.0
+        src_path = ctx.proxy_path()
+        crop = next((z for z in (edl.get("effects") or {}).get("zooms") or []
+                     if str(z.get("purpose") or "").startswith(SOURCE_CROP_PURPOSE)), None)
+        fit = renderer.frame_fit_filter(mode, W, H, focus, picture=picture,
+                                        src_size=None)
+        vf = f"scale={sw}:{sh},setsar=1,{fit}"
+        if crop:
+            k = 1.0 + float(crop.get("strength") or 0.0)
+            px = float(crop["cx"]) if crop.get("cx") is not None else 0.5
+            py = float(crop["cy"]) if crop.get("cy") is not None else 0.5
+            vw, vh = max(2, int(W / k) // 2 * 2), max(2, int(H / k) // 2 * 2)
+            vx, vy = int(px * (W - W / k)), int(py * (H - H / k))
+            vf += f",crop={vw}:{vh}:{vx}:{vy},scale={W}:{H}"
+        with tempfile.TemporaryDirectory() as tmp:
+            outs = []
+            for name, chain in (("src", f"scale={sw}:{sh},setsar=1"), ("out", vf)):
+                dst = os.path.join(tmp, name + ".pgm")
+                subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-ss", f"{t:.3f}",
+                                "-i", src_path, "-frames:v", "1", "-vf",
+                                chain + ",format=gray", "-y", dst],
+                               check=True, timeout=60, capture_output=True)
+                from PIL import Image
+                outs.append(Image.open(dst).copy())
+        src_img, out_img = outs
+    except Exception:  # noqa: BLE001 — the result stands without the line
+        return ""
+    import numpy as np
+    W, H = out_img.size
+    top, bottom, left, right = _black_edges(out_img)
+    s_top, s_bottom, s_left, s_right = _black_edges(src_img)
+    sh_ = max(1, src_img.size[1])
+    sw_ = max(1, src_img.size[0])
+    bands = []
+    for name, n, total, own in (("top", top, H, s_top / sh_), ("bottom", bottom, H, s_bottom / sh_),
+                                ("left", left, W, s_left / sw_), ("right", right, W, s_right / sw_)):
+        if n >= max(2, 0.01 * total):
+            axis = "rows" if name in ("top", "bottom") else "columns"
+            lo, hi = (0, n) if name in ("top", "left") else (total - n, total)
+            whose = (" (the upload's own bar)" if own >= 0.8 * n / total
+                     else " (the upload has picture there: this edit draws the black)")
+            bands.append(f"{name} {axis} {lo}-{hi} of {total} ({100.0 * n / total:.0f}%) black{whose}")
+    picture_px = (W - left - right) * (H - top - bottom)
+    frame = edl.get("frame") if isinstance(edl.get("frame"), dict) else {}
+    src_rect, _dest = renderer.picture_mapping(*geo[:4], geo[4], geo[5], geo[6])
+    crop = next((z for z in (edl.get("effects") or {}).get("zooms") or []
+                 if str(z.get("purpose") or "").startswith(SOURCE_CROP_PURPOSE)), None)
+    shown = (src_rect[2] - src_rect[0]) * (src_rect[3] - src_rect[1])
+    if crop:
+        shown /= (1.0 + float(crop.get("strength") or 0.0)) ** 2
+    line = (f"\nFRAME (measured on a frame drawn through this geometry, {W}x{H}): "
+            f"the picture covers {100.0 * picture_px / max(1, W * H):.0f}% of the frame and "
+            f"shows about {100.0 * shown:.0f}% of the upload's picture"
+            + (("; " + "; ".join(bands)) if bands else "; no black band at any edge") + ".")
+    if any("this edit draws the black" in b for b in bands) and frame.get("picture"):
+        line += (" picture=[...] places the picture inside a rectangle of the OUTPUT on black; "
+                 "to cut part of the upload away (a taskbar, a header) use "
+                 "source=[left, top, right, bottom] of the upload instead.")
+    return line
+
+
 
 
 def _focus_rounding_note(ctx, payload, frame):
@@ -33765,8 +34026,11 @@ TOOLS = {
                   "[{t0,t1,x,y,mode}] in SOURCE seconds. Read get_edl(frame) first; "
                   "change only the desired spans. Tracks survive trims and speed changes; "
                   "a span edge within 0.25s of a camera cut snaps onto the cut. "
+                  "source=[left,top,right,bottom] of the UPLOAD crops it to that region, "
+                  "scaled to FILL the frame ('hide the taskbar'). "
                   "picture=[left,top,right,bottom] optionally places the main picture "
-                  "and inserts inside a normalized output rectangle on black. Crop/fit "
+                  "and inserts inside a normalized output rectangle on black (crops "
+                  "nothing). Crop/fit "
                   "and focus apply inside it, preserving native audio/transcript timing. "
                   "For a 4:3 picture on 9:16: picture=[0,0.2890625,1,0.7109375]. "
                   "A rounded card on a designed canvas needs none of this: "
@@ -33783,6 +34047,8 @@ TOOLS = {
                    "focus_y": {"type": "number"},
                    "picture": {"type": "array", "items": {"type": "number"},
                                "minItems": 4, "maxItems": 4},
+                   "source": {"type": "array", "items": {"type": "number"},
+                              "minItems": 4, "maxItems": 4},
                    "focus_track": {"type": "array", "items": {"type": "object",
                      "properties": {"t0": {"type": "number"}, "t1": {"type": "number"},
                        "x": {"type": "number"}, "y": {"type": "number"},
