@@ -27,7 +27,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FF = os.environ.get("FFMPEG_BIN", "ffmpeg")
-VERSION = 5                # moves when a design or the solver changes: a kept look is solved again
+VERSION = 6                # moves when a design or the solver changes: a kept look is solved again
 N_FRAMES, FRAME_W = 12, 96
 SOLVE_PX = 6000            # pixels the solver reads: percentiles and means settle long before this
 
@@ -39,6 +39,13 @@ PULL_C = 0.25              # and the chroma: the cards are drained films, and ha
 PULL_L = 0.35              # and the median: a card's is its pages and plates too, so the take goes a third of the way
 EV_MAX = 0.25              # stops of exposure, at most
 SKIN_DE_EV = 4.5           # what exposure alone may do to skin
+# An underexposed upload (#3244, p6853: a phone clip of two hands at mean luma 25 came out at 27) is lifted to
+# light before the look: when even its bright tenth is dim, exposure (light, black held) brings L*95 up toward
+# LIFT_L95, as far as LIFT_MAX stops and never clipping more than CLIP_MAX. A dark film with real highlights (the
+# cards' low-key looks keep L*95 at 74-99) is no upload in the dark: it is left to the look.
+DARK_L95 = 50.0
+LIFT_L95 = 68.0
+LIFT_MAX = 2.0
 SAT = (0.7, 1.15)          # the chroma a look may leave or add: skin loses what the frame loses, so never under 0.7
 
 # The designs. `sh` is the hue the shadows take, `sat` a bias on the chroma the card asks for, `ev` and `con`
@@ -267,6 +274,20 @@ def solve(arr, raw, card=None):
         y = 0.2126 * p[:, 0] + 0.7152 * p[:, 1] + 0.0722 * p[:, 2]
         return float(((y < 0.012) | (y > 0.988)).mean())
     clip0 = clipped(px)
+    lift = 0.0
+    if was["L95"] < DARK_L95:
+        # the upload in the dark: light first, then the look is solved on what the viewer will see
+        for e in (round(v, 2) for v in np.arange(0.1, LIFT_MAX + 1e-6, 0.1)):
+            lit, _ = apply(px, {"base": {"ev": e}})
+            if clipped(lit) - clip0 > CLIP_MAX:
+                break
+            lift = e
+            if numbers(lit)["L95"] >= LIFT_L95:
+                break
+        if lift:
+            px = np.clip(apply(px, {"base": {"ev": lift}})[0], 0.0, 1.0)
+            lab0 = lutlib.rgb_to_lab(px)
+            was_lit = numbers(px, lab0)
 
     carry = (lab0[:, 0] > 8) & (lab0[:, 0] < 97)          # what can take colour: not the bars, the blacks or blown white
 
@@ -279,7 +300,8 @@ def solve(arr, raw, card=None):
 
     # tone first, each a search on the renderer's own tables: the median a third of the way to the card's, as far
     # as skin allows; then the spread; then the chroma
-    l50 = was["L50"] + PULL_L * (want["L50"] - was["L50"]) if want else was["L50"]
+    base0 = was_lit if lift else was
+    l50 = base0["L50"] + PULL_L * (want["L50"] - base0["L50"]) if want else base0["L50"]
     l50 += 12.0 * rec["ev"]
     evs = []
     for e in (round(v, 2) for v in np.arange(-EV_MAX, EV_MAX + 1e-6, 0.05)):
@@ -287,7 +309,7 @@ def solve(arr, raw, card=None):
         if sde <= SKIN_DE_EV or abs(e) < 1e-9:
             evs.append((abs(numbers(out, lab)["L50"] - l50), abs(e), e))
     ev = min(evs)[2]
-    spread0 = was["L95"] - was["L5"]
+    spread0 = base0["L95"] - base0["L5"]
     spread = (spread0 + PULL * ((want["L95"] - want["L5"]) - spread0) if want else spread0) * rec["con"]
     best = None
     for c in (round(v, 2) for v in np.arange(1.0, 1.3401, 0.02)):
@@ -299,7 +321,7 @@ def solve(arr, raw, card=None):
         if best is None or d < best[0] - 1e-9:
             best = (d, c)
     con = best[1] if best else 1.0
-    chroma = (was["C"] + PULL_C * (want["C"] - was["C"]) if want else was["C"]) * rec["sat"]
+    chroma = (base0["C"] + PULL_C * (want["C"] - base0["C"]) if want else base0["C"]) * rec["sat"]
     sat = min((round(v, 3) for v in np.arange(SAT[0], SAT[1] + 1e-6, 0.025)),
               key=lambda v: (abs(numbers(*measure({"ev": ev, "contrast": con, "saturation": v})[:2])["C"] - chroma), abs(v - 1)))
     base = {"ev": ev, "contrast": con, "saturation": sat}
@@ -317,9 +339,12 @@ def solve(arr, raw, card=None):
     k = round(lo, 2)
     bal = _balance(rec, k)
     out, lab, de, sde = measure(base, bal)
+    if lift:
+        # one window draws both: the lift and the look's own exposure add in stops
+        base = {**base, "ev": round(lift + ev, 2)}
     look = {"name": name, "card": card if want else None, "amount": k, "base": {key: v for key, v in base.items() if abs(v - (0.0 if key == "ev" else 1.0)) > 1e-6},
             "balance": bal, "de": round(de, 1), "skin_de": round(sde, 1), "skin": round(float(apply(px, {})[1].mean()), 3),
-            "was": was, "now": numbers(out, lab), "aim": {k_: want[k_] for k_ in ("L5", "L50", "L95", "C")} if want else None}
+            "was": was, "now": numbers(out, lab), "lift": lift, "aim": {k_: want[k_] for k_ in ("L5", "L50", "L95", "C")} if want else None}
     if rec.get("hi") and de < rec["de"]:
         # the keyed tone, for what the shadow hue alone leaves short: the highlights' hue and the white balance
         # of everything that is not skin, dosed the same way
@@ -380,6 +405,8 @@ def line(look):
            f"chroma {w['C']:.0f} to {n['C']:.0f}")
     if look.get("key"):
         row += f". With the keyed tone on a take that is never cut in as a picture: {look['key_de']}, skin {look['key_skin_de']}"
+    if look.get("lift"):
+        row += f". The upload was in the dark (L*95 {w['L95']:.0f}): lifted {look['lift']:g} stops as light before the look"
     if a:
         row += f"; card {look['card']} measures {a['L5']:.0f}/{a['L50']:.0f}/{a['L95']:.0f}, chroma {a['C']:.0f}"
     return row
