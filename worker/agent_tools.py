@@ -15518,6 +15518,53 @@ def add_voiceover(ctx, asset_key, start_output_s=0.0, gain_db=0.0,
 DUCK_NOTE = "-12dB while it speaks"
 
 
+def narrate(ctx, text, voice=None, start_output_s=0.0, gain_db=0.0,
+            duck_others=True):
+    """#879 (p6868, 17 Dec 2026): a voice-over from WORDS. The narrator the
+    workflows use (narration.py: Phonon 31M on this lane's CPU, free, no
+    API) speaks ``text`` in a catalog voice, the file becomes a project audio
+    asset, and add_voiceover lays it from ``start_output_s``. The result gives
+    each line's output time so the picture can be cut to it."""
+    import narration
+    words = " ".join(str(text or "").split())
+    if not words:
+        return ("REJECTED: text is empty: write the narration's words (the script "
+                "the voice will read).")
+    name, voice_note = narration.resolve_voice(voice)
+    work = tempfile.mkdtemp(prefix="narrate-", dir=getattr(ctx, "workdir", None))
+    wav = os.path.join(work, "narration.wav")
+    m4a = os.path.join(work, "narration.m4a")
+    try:
+        dur, timing = narration.speak(text, name, wav)
+        subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", wav, "-c:a", "aac",
+                        "-b:a", "160k", "-ar", "48000", "-ac", "1", "-y", m4a],
+                       check=True, timeout=300, capture_output=True)
+        key = f"music/{ctx.project_id}/{uuid.uuid4().hex[:12]}.m4a"
+        storage.upload_file(m4a, key, "audio/mp4")
+    except Exception as e:  # noqa: BLE001 — said plainly, nothing claimed
+        shutil.rmtree(work, ignore_errors=True)
+        return (f"Could not speak the narration ({type(e).__name__}: {str(e)[:160]}). "
+                "Nothing was added; call narrate again.")
+    shutil.rmtree(work, ignore_errors=True)
+    fname = f"narration ({name}).m4a"
+    ctx.db.run(dbx.insert_asset, ctx.project_id, "music", key, duration_s=dur,
+               meta={"filename": fname, "narration": True, "voice": name,
+                     "script": words[:4000], "audio_presence_checked": True,
+                     "caption": f"narration read by {name} from the editor's script"})
+    res = add_voiceover(ctx, key, start_output_s=start_output_s, gain_db=gain_db,
+                        duck_others=duck_others)
+    if not str(res).startswith("EDL v"):
+        return res + f"\n(The narration was saved as '{fname}', storage_key {key}.)"
+    try:
+        start = float(start_output_s or 0.0)
+    except (TypeError, ValueError):
+        start = 0.0
+    lines = "\n".join(f"  {start + a:.2f}-{start + b:.2f}s: {ln}" for ln, a, b in timing[:40])
+    return (res + f"\nNARRATION: {name} reads {len(timing)} line(s), {dur:.1f}s, from "
+            f"{start:.2f}s (output time), storage_key {key}. Lines at output time:\n{lines}"
+            + (f"\nNOTE: {voice_note}" if voice_note else ""))
+
+
 def remove_voiceover(ctx, id):
     edl = dict(ctx.latest_edl()["json"])
     vos = [dict(v) for v in (edl.get("voiceover") or [])]
@@ -34047,8 +34094,7 @@ TOOLS = {
                    "focus_y": {"type": "number"},
                    "picture": {"type": "array", "items": {"type": "number"},
                                "minItems": 4, "maxItems": 4},
-                   "source": {"type": "array", "items": {"type": "number"},
-                              "minItems": 4, "maxItems": 4},
+                   "source": {"type": "array", "items": {"type": "number"}},
                    "focus_track": {"type": "array", "items": {"type": "object",
                      "properties": {"t0": {"type": "number"}, "t1": {"type": "number"},
                        "x": {"type": "number"}, "y": {"type": "number"},
@@ -35039,6 +35085,14 @@ TOOLS = {
                      "window-patch erases; legacy whole-file erases rebuild "
                      "from the untouched original.",
                      {"id": {"type": "string"}}),
+    "narrate": (narrate, "Speak words as a voice-over in a named voice. "
+                "Valmera's narrator (free) reads the script, one line per sentence, "
+                "laid over the program from start_output_s (output seconds) like "
+                "add_voiceover; the result gives each line's output time so the cut "
+                "and labels can follow it. voice: one of "
+                + __import__("narration").voice_table() + ". Default Easton.",
+                {"text": {"type": "string"}, "voice": {"type": "string"},
+                 "start_output_s": {"type": "number"}}),
     "add_voiceover": (add_voiceover, "Lay an uploaded audio file OVER the "
                       "whole program from start_output_s (a position in the "
                       "FINAL edited video, default 0). duck_others (default "
@@ -36158,7 +36212,7 @@ TOOL_DOMAINS = {
         "extract_audio", "add_music", "remove_music",
         "list_music_library", "add_library_music",
         "swap_music", "set_music_fit", "set_audio_gain", "set_volume",
-        "add_voiceover", "remove_voiceover", "beat_align_cuts",
+        "add_voiceover", "narrate", "remove_voiceover", "beat_align_cuts",
         "separate_music", "remove_stem_mix", "set_master_loudness",
         "clean_noise",
     },
@@ -36340,6 +36394,7 @@ REQUIRED_ARGS = {
     "blur_region": ["x", "y", "w", "h"],
     "erase_region": [],
     "add_voiceover": ["asset_key"],
+    "narrate": ["text"],
     "remove_voiceover": ["id"],
     "set_speed": ["start", "end", "factor"],
     "remove_speed": ["id"],
@@ -36415,7 +36470,7 @@ WRITE_TOOLS = {"apply_edit_batch", "keep_segments", "cut_range", "cut_output_ran
                "start_media_sequence", "insert_media", "compose_panels",
                "set_insert_window",
                "remove_insert",
-               "add_voiceover",
+               "add_voiceover", "narrate",
                "remove_voiceover", "set_color_grade", "add_zoom",
                "remove_zoom", "add_zoom_path", "remove_zoom_path",
                "enhance_cursor", "remove_cursor_enhance",

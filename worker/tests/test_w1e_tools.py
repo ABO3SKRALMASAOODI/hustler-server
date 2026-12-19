@@ -139,9 +139,10 @@ def test_catalog_budgets(monkeypatch):
         assert len(desc) <= 900, name
     core = tools_ext.core_names(agent_tools.TOOLS)
     cat = agent_tools.openai_tools("any-model", compact=True, names=core)
-    # +100 (18 Dec 2026, #3328): set_frame's `source` crop (75 bytes), the
-    # editor's only way to cut part of the upload away
-    assert len(json.dumps(cat, separators=(",", ":"))) <= 82_800
+    # 18 Dec 2026 (#3328 #879): set_frame's `source` crop and `narrate` (the
+    # only ways to cut part of the upload away and to speak a script) take it
+    # to tests/test_agent_latency.py's core pin
+    assert len(json.dumps(cat, separators=(",", ":"))) < 83_000
 
 
 # ── verb == batch ────────────────────────────────────────────────────────
