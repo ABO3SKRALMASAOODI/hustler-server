@@ -14088,6 +14088,8 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
                 r.get("fill", fill))
             if isinstance(item, str):
                 return f"regions[{i}]: {item}"
+            if isinstance(r.get("track"), list) and r["track"]:
+                item["track"] = r["track"]     # a followed object (#3356)
             batch.append(item)
         if not batch:
             return "REJECTED: regions is empty — pass at least one rectangle."

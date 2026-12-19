@@ -320,6 +320,15 @@ class _Region:
             int(round((float(spec["y"]) + float(spec["h"])) * H)))
         self.start = spec.get("start")
         self.end = spec.get("end")
+        # #3356: a followed object's box per tracked frame, in pixels. The
+        # repaint window moves with it (box_at), never a still union.
+        self.track = None
+        rows = spec.get("track")
+        if isinstance(rows, list) and rows:
+            self.track = [(float(r[0]), float(r[1]) * W, float(r[2]) * H,
+                           (float(r[1]) + float(r[3])) * W,
+                           (float(r[2]) + float(r[4])) * H) for r in rows]
+            self.track.sort(key=lambda r: r[0])
         # 'text' repaints only the glyphs (keeps the picture behind them);
         # 'box' repaints the whole rectangle (an object, a logo shape, a word
         # printed on a sign — anything that is not thin ink on a background).
@@ -358,6 +367,25 @@ class _Region:
         self.x1, self.y1 = min(W, self.bx1 + pad_x), min(H, self.by1 + pad_y)
         self.ix0, self.iy0 = self.bx0 - self.x0, self.by0 - self.y0
         self.ix1, self.iy1 = self.bx1 - self.x0, self.by1 - self.y0
+
+    def box_at(self, t):
+        """The tracked box at source time t (pixels), interpolated between
+        the two tracked frames around it, held at the ends."""
+        tr = self.track
+        if t <= tr[0][0]:
+            return tr[0][1:]
+        if t >= tr[-1][0]:
+            return tr[-1][1:]
+        lo, hi = 0, len(tr) - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if tr[mid][0] <= t:
+                lo = mid
+            else:
+                hi = mid
+        a, b = tr[lo], tr[hi]
+        f = (t - a[0]) / max(1e-6, b[0] - a[0])
+        return tuple(a[k] + f * (b[k] - a[k]) for k in range(1, 5))
 
     def active(self, t):
         if self.start is None:
@@ -904,6 +932,40 @@ def clean_video(src, regions, out_full, out_proxy=None, *, progress_cb=None,
                         "escalated": r.escalated} for r in regs]}
 
 
+MOVING_PLATE_FRAMES = 45     # recent frames a followed object's fill may come from
+MOVING_PLATE_MATCH = 14.0    # mean difference of the ring that says "same background"
+
+
+def _moving_plate(r, frame, recent):
+    """Plate for a followed object (#3356) on this frame: the same pixels from
+    the most recent earlier frame where the object's box did not cover them
+    and the ring around the box still matches (the background did not move
+    there). Elsewhere the box is repainted from its surroundings (_repaint)."""
+    r.plate = r.plate_ok = None
+    box = (r.bx0, r.by0, r.bx1, r.by1)
+    band = frame[r.y0:r.y1, r.x0:r.x1]
+    ring = np.ones(band.shape[:2], bool)
+    ring[r.iy0:r.iy1, r.ix0:r.ix1] = False
+    if not ring.any():
+        return
+    cur = band.astype(np.int16)
+    for old, boxes in reversed(recent):
+        ob = boxes.get(id(r))
+        if ob is not None and not (ob[2] <= box[0] or ob[0] >= box[2]
+                                   or ob[3] <= box[1] or ob[1] >= box[3]):
+            continue
+        cand = old[r.y0:r.y1, r.x0:r.x1]
+        if cand.shape != band.shape:
+            continue
+        diff = np.abs(cand.astype(np.int16) - cur).mean(axis=2)
+        if float(diff[ring].mean()) <= MOVING_PLATE_MATCH:
+            r.plate = cand.copy()
+            ok = np.zeros(band.shape[:2], bool)
+            ok[r.iy0:r.iy1, r.ix0:r.ix1] = True
+            r.plate_ok = ok
+            return
+
+
 def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
                 progress_cb=None, repaint=None):
     """Repaint `regions` inside ONE window of `src` and write a short,
@@ -959,12 +1021,19 @@ def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
     if not regs:
         raise ValueError("no regions to patch")
     for r in regs:
+        if r.track:
+            # A moving object: no still plate (the object crosses the union);
+            # the loop fills from recent frames where it has moved off.
+            r.fill = "box"
+            continue
         if r.fill == "text" and not r.face and _has_backing_bar(src, r, W, H, dur):
             _grow_to_bar(src, r, W, H, dur)
             r.fill = "box"
             r.escalated = True
         _build_plate(src, r, W, H, dur)
 
+    tracked = [r for r in regs if r.track]
+    recent = []            # [(frame, {region: inner box})] for tracked fills
     frame_bytes = W * H * 3
     expected = max(1, int(round((pe - ps) * fps)))
     dec = subprocess.Popen(http_inputs.resilient(
@@ -994,9 +1063,16 @@ def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
                 break
             t = ps + i / fps
             active = [r for r in regs if r.active(t)]
+            boxes = {}
+            for r in tracked:
+                if r.active(t):
+                    r.set_box(*(int(round(v)) for v in r.box_at(t)))
+                    boxes[id(r)] = (r.bx0, r.by0, r.bx1, r.by1)
             if active:
                 frame = np.frombuffer(buf, np.uint8).reshape(H, W, 3).copy()
                 for r in active:
+                    if r.track:
+                        _moving_plate(r, frame, recent)
                     band = r.crop(frame)
                     mask = r.repaint_mask(band)
                     if mask.any():
@@ -1007,6 +1083,9 @@ def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
             else:
                 out = buf
             enc.stdin.write(out)
+            if tracked:
+                recent.append((np.frombuffer(buf, np.uint8).reshape(H, W, 3), boxes))
+                del recent[:-MOVING_PLATE_FRAMES]
             i += 1
             if progress_cb and i % 30 == 0:
                 progress_cb(min(0.99, i / float(expected)))
@@ -1185,6 +1264,19 @@ def erase_measure(src, out, regions, out_offset=0.0, samples=3):
         re_ = max(rs + 0.05, re_)
         times = [rs + (re_ - rs) * (k + 0.5) / samples for k in range(samples)]
         box = (r["x"], r["y"], r["w"], r["h"])
+        track = r.get("track")
+        if isinstance(track, list) and track:
+            # #3356: a followed object is measured inside its own box at each
+            # moment, never the union it sweeps (mostly clean background).
+            ts = [rs + (re_ - rs) * (k + 0.5) / 6 for k in range(6)]
+            kept = []
+            for t in ts:
+                row = min(track, key=lambda q: abs(float(q[0]) - t))
+                kept.append(pattern_kept(src, out, tuple(row[1:5]), [t], out_offset))
+            before.append(100.0)
+            after.append(round(sum(kept) / len(kept), 2))
+            metric.append("pattern on the object's track")
+            continue
         if str(r.get("fill") or "text") == "box":
             before.append(100.0)
             after.append(pattern_kept(src, out, box, times, out_offset))
