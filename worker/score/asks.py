@@ -1880,7 +1880,7 @@ def reply_block(ledger, verdict):
 # frames, saw every insert. The check's rows are the evidence; the reply is corrected to them.
 
 TRUTH_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["wrong", "missing", "reply"],
+    "type": "object", "additionalProperties": False, "required": ["wrong", "missing", "reply", "added"],
     "properties": {
         "wrong": {"type": "array", "items": {"type": "string"},
                   "description": "Each sentence of the reply that the checker's rows or the measured change contradict, verbatim. [] when none."},
@@ -1888,6 +1888,8 @@ TRUTH_SCHEMA = {
                     "description": "Each change in the measured change list that the reply does not mention at all, as listed. [] when none."},
         "reply": {"type": "string",
                   "description": "The reply with only those sentences corrected and one plain sentence added for the missing changes; every other word as it was. Empty when nothing is wrong or missing."},
+        "added": {"type": "string",
+                  "description": "The one plain sentence you added for the missing changes, alone, exactly as it stands in reply. Empty when nothing is missing."},
     },
 }
 
@@ -1925,7 +1927,9 @@ def true_reply(ctx, ledger, verdict, reply_text):
         return reply_text
     want = {a["id"]: a for a in (ledger or {}).get("asks") or []}
     content = "\n".join([
-        "The reply:\n" + json.dumps(str(reply_text)[:6000], ensure_ascii=False),
+        # plain text between rules: as a JSON string its quotes came back escaped and the customer
+        # read \"@fomo\" (p6856, 17 Dec)
+        "The reply, between the two rules:\n-----\n" + str(reply_text)[:6000] + "\n-----",
         "What the checker saw on the rendered film, per ask:\n" + ("\n".join(
             f"{r['id']} [{r['state']}] asked: {json.dumps(str((want.get(r['id']) or {}).get('said') or '')[:160], ensure_ascii=False)}; "
             f"seen: {r['seen']}" for r in rows) or "nothing"),
@@ -1944,10 +1948,11 @@ def true_reply(ctx, ledger, verdict, reply_text):
         return fallback()
     if ledger is not None:
         ledger.setdefault("checks", []).append({"edl_version": "reply", "usage": u, "open": []})
-    fixed = str(value.get("reply") or "").strip()
+    fixed = _unescaped(str(value.get("reply") or "").strip(), reply_text)
     wrong = [str(w)[:200] for w in value.get("wrong") or [] if str(w).strip()]
     missing = [str(w)[:200] for w in value.get("missing") or [] if str(w).strip()]
-    if (wrong or missing) and not fixed:
+    added = _unescaped(str(value.get("added") or "").strip(), reply_text)
+    if wrong and not fixed:
         return fallback()
     if not wrong and not missing:
         return reply_text
@@ -1956,7 +1961,39 @@ def true_reply(ctx, ledger, verdict, reply_text):
             ledger["reply_fixed"] = wrong[:6]
         if missing:
             ledger["reply_named"] = missing[:6]
+    if not wrong:
+        # #3253 (p6855, 17 Dec): nothing the editor wrote was wrong, only a measured change went
+        # unnamed, and the rewrite came back as that one line about grain: the correct answer about
+        # the colour was gone. The editor's reply stays whole and the missing fact joins it.
+        return _merge_reply(reply_text, added or fixed)
+    if added and _squash(added) not in _squash(fixed):
+        return fixed.rstrip() + "\n\n" + added
     return fixed
+
+
+def _unescaped(text, original):
+    """The model's text with JSON escapes it copied taken out (\\" and \\n), unless the editor's own
+    reply wrote them."""
+    if '\\"' in text and '\\"' not in str(original or ""):
+        text = text.replace('\\"', '"')
+    if "\\n" in text and "\\n" not in str(original or ""):
+        text = text.replace("\\n", "\n")
+    return text
+
+
+def _squash(text):
+    return " ".join(str(text or "").split())
+
+
+def _merge_reply(reply_text, addition):
+    """The editor's reply with ``addition`` after it: as it was when the addition is empty or
+    already in it; the model's whole text when it holds the editor's reply word for word."""
+    reply_text, addition = str(reply_text or ""), str(addition or "").strip()
+    if not addition or _squash(addition) in _squash(reply_text):
+        return reply_text
+    if _squash(reply_text) and _squash(reply_text) in _squash(addition):
+        return addition
+    return reply_text.rstrip() + "\n\n" + addition
 
 
 # ------------------------------------------------------------------ names spelled as the customer spells them

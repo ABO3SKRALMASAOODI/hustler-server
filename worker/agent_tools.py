@@ -2866,6 +2866,10 @@ def _extract_asset_frames(ctx, asset, times, width=640, tag="alook",
     return pairs, (None if pairs else (last_err or "unknown error"))
 
 
+LONG_LOOK_CLIP_S = 30.0        # a clip this long is a pack of moments, not one
+LONG_LOOK_MIN_FRAMES = 10      # frames across it before its moments are judged
+
+
 def look_at_asset(ctx, asset_key, question="", start=0, end=None, times=None,
                   native_resolution=False):
     """Frames from an UPLOADED clip or image (not the main video) — THE way
@@ -2930,6 +2934,38 @@ def look_at_asset(ctx, asset_key, question="", start=0, end=None, times=None,
             e = min(dur, s + 1.0)
         n = 6 if e - s > 20 else 4
         times = [s + (e - s) * (i + 0.5) / n for i in range(n)]
+    spread_note = ""
+    if asset.get("kind") == "video_clip" and dur >= LONG_LOOK_CLIP_S and \
+            not native_resolution:
+        # #3297 (p6861, 17 Dec): a 184 s scene pack of the player dribbling was
+        # judged on 2 hand-picked frames (another team's player, then him
+        # standing still), and the turn ended asking the customer for the
+        # footage the pack held in nearly every frame. A long clip barely seen
+        # in this turn is looked at across its shots first.
+        bucket_now = getattr(ctx, "_pending_looked_asset_times", None) or {}
+        bucket_old = getattr(ctx, "_looked_asset_times", None) or {}
+        seen_n = len(set(bucket_now.get(str(asset_key)) or ())
+                     | set(bucket_old.get(str(asset_key)) or ()))
+        if seen_n + len(times) < LONG_LOOK_MIN_FRAMES:
+            idx = None
+            if asset.get("sha256"):
+                try:
+                    idx = (ctx.db.run(dbx.get_index_by_sha, asset["sha256"])
+                           or {}).get("json")
+                except Exception:  # noqa: BLE001 - spread evenly instead
+                    idx = None
+            extra = [t for t in _comparison_sample_times(
+                idx, dur, LONG_LOOK_MIN_FRAMES)
+                if all(abs(t - u) > 1.0 for u in times)]
+            extra = extra[:max(0, LONG_LOOK_MIN_FRAMES - len(times))]
+            if extra:
+                times = sorted(set(times) | set(extra))
+                n_shots = len((idx or {}).get("shots") or [])
+                spread_note = (
+                    f"\nAlso shown, across the whole clip"
+                    + (f" ({n_shots} shots in its index)" if n_shots else "")
+                    + ": " + ", ".join(f"{t:.1f}s" for t in extra)
+                    + ". Pick the moments to use from all of them.")
     deferred = []
     if native_resolution and getattr(ctx, "sight_out", False) and \
             len(times) > config.MCP_IMAGE_PAGE_SIZE:
@@ -3009,7 +3045,7 @@ def look_at_asset(ctx, asset_key, question="", start=0, end=None, times=None,
                 f"{config.MCP_IMAGE_PAGE_SIZE}: NOT captured — "
                 + ", ".join(f"{t:.2f}s" for t in deferred)
                 + ". Call again with those times.")
-    return _cap(out + f"\n(clip is {dur:.1f}s long; call again with times "
+    return _cap(out + spread_note + f"\n(clip is {dur:.1f}s long; call again with times "
                       "or a narrower start/end to zoom into a region)"
                 + (f"\n{measured}" if measured else "")
                 + (f"\n{ref_grammar}" if ref_grammar else ""))
@@ -36773,6 +36809,43 @@ def _project_asset(ctx, key, notes):
     return near, next(r for r in rows if r.get("storage_key") == near)
 
 
+def _clip_for_times(ctx, args):
+    """The storage key of the newest video clip of this project long enough
+    for the seconds a keyless look_at_asset names, when they run past the main
+    video; None when they fit the main video or no clip covers them."""
+    want = []
+    for t in args.get("times") or []:
+        try:
+            want.append(float(t))
+        except (TypeError, ValueError):
+            continue
+    for k in ("start", "end"):
+        try:
+            if args.get(k) is not None:
+                want.append(float(args[k]))
+        except (TypeError, ValueError):
+            pass
+    try:
+        main_s = float(getattr(ctx, "duration", 0) or 0)
+    except (TypeError, ValueError):
+        main_s = 0.0
+    if not want or max(want) <= main_s + 0.5:
+        return None
+    try:
+        rows = ctx.db.run(dbx.assets_by_kinds, ctx.project_id,
+                          ["video_clip"]) or []
+    except Exception:  # noqa: BLE001 - the main video's reader answers
+        return None
+    for r in rows:                          # newest first
+        try:
+            if r.get("storage_key") and \
+                    float(r.get("duration_s") or 0) + 0.5 >= max(want):
+                return r["storage_key"]
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def _resolve_from_project(ctx, name, args, notes):
     """Repairs that need the project: what its state already knows is not
     asked of the model a second time. Outer calls only; a recipe's staged
@@ -36791,6 +36864,16 @@ def _resolve_from_project(ctx, name, args, notes):
             (row or {}).get("kind") in ("original", "proxy")
     else:
         main = name == "look_at_asset" and "asset_key" not in args
+        if main:
+            clip = _clip_for_times(ctx, args)
+            if clip:
+                # #3297 (p6861, 17 Dec): a look at 108-162 s with no key went to the
+                # 0.87 s upload and failed ("no frame at 0.866s"), right after a 184 s
+                # Neymar pack was fetched; the editor then looked at two frames of it
+                # and asked the customer for footage it already had.
+                notes.append(f"seconds past the {float(ctx.duration or 0):g}s main "
+                             f"video: read on the clip that runs that long, {clip!r}")
+                return name, dict(args, asset_key=clip)
     if main and name == "look_at_asset":
         # look_at is the main video's reader; both answer the same question
         args = {k: v for k, v in args.items() if k != "asset_key"}
