@@ -93,10 +93,16 @@ def test_words_over_a_held_negative_turn_to_the_negatives_polarity_for_exactly_i
     cap["f"] = [10, 40]
     l1["items"].append({"id": "nh", "k": "flash", "f": [20, 30], "mode": "neg", "a": 1.0})
     l1["items"].append({"id": "blink", "k": "flash", "f": [60, 62], "mode": "neg", "a": 1.0})   # a 2-frame flip: punctuation
+    big = dict(cap, id="big", role="big", t="GONE", y=.4)
+    l1["items"].append(big)
     out, flipped = palette.polarity_ink(l1)
-    pieces = sorted((i for i in out["items"] if i.get("k") == "word"), key=lambda i: i["f"][0])
+    pieces = sorted((i for i in out["items"] if i.get("k") == "word" and i.get("role") == "big"), key=lambda i: i["f"][0])
     assert [(p["f"], K.lum(p["ink"]) > 0.5) for p in pieces] == [([10, 20], True), ([20, 30], False), ([30, 40], True)]
-    assert list(flipped.values()) == [[20, 30]]
+    # the caption keeps the film's one caption ink and stands on a dark plate over the negative (19 Dec, Raj 13)
+    caps = sorted((i for i in out["items"] if i.get("k") == "word" and i.get("role") == "cap"), key=lambda i: i["f"][0])
+    assert [(p["f"], K.lum(p["ink"]) > 0.5, p.get("backplate")) for p in caps] == [
+        ([10, 20], True, None), ([20, 30], True, K.DARK), ([30, 40], True, None)]
+    assert sorted(flipped.values()) == [[20, 30], [20, 30]]
     ok, why = eligible(out)
     assert ok, why
 

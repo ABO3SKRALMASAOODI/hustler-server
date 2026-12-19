@@ -882,7 +882,12 @@ def polarity_ink(l1):
         for k, (p, q) in enumerate(zip(edges, edges[1:])):
             inside = any(a <= p and q <= b for a, b in runs)
             piece = cut(it, p, q, it["id"] if k == 0 else f"{it['id']}~n{p}")
-            if inside:
+            if inside and it.get("role") == "cap":
+                # a caption keeps the film's one caption ink and stands on a dark plate over the negative (19 Dec,
+                # Raj 13 remake: the payoff's captions turned near-black on the negative's bright ground)
+                piece = dict(piece, backplate=DARK)
+                flipped[piece["id"]] = [p, q]
+            elif inside:
                 piece = dict(piece, ink=DARK if light else LIGHT, ink_flipped=True)
                 flipped[piece["id"]] = [p, q]
             items.append(piece)
