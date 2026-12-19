@@ -181,3 +181,16 @@ def test_captions_seat_inside_the_taste_rules_safe_area():
     l1=dict(frame=[1080,1920],voices=plan.voices,items=[shot]+plan.items)
     seat_display(l1,{'main':dict(faces=[[.2,.35,.6,.4,.4]])},plan.R)
     assert plan.items[0]['y'] <= .80 + 1e-6
+
+
+def test_a_type_cards_lines_keep_the_cards_seat_over_the_hidden_face():
+    """19 Dec, Raj 09 and 13 remakes: a full-frame type card's lines were moved below the speaker's face hidden behind
+    the card, onto the caption seat, and one line fell under the caption."""
+    F = film.F
+    plan = F.Plan({'dsp': dict(font='InterDisplay-Black.ttf', px=110, track=0)}, {})
+    for text, y in [('I CAN JUST', .36), ('EVERYBODY', .42), ('OUTWORK', .47)]:
+        plan.word([0, 30], text, 'dsp', .5, y, '#FFFFFF', 1, align='c', role='big', hold_card=True, on=0)
+    shot = dict(k='shot', pic='main', f=[0, 30], crop=[0, 0, 1, 1])
+    l1 = {'frame': [1080, 1920], 'voices': plan.voices, 'items': [shot] + plan.items}
+    seat_display(l1, {'main': dict(faces=[[.3, .2, .4, .45, .4]])}, plan.R)
+    assert [i['y'] for i in plan.items] == [.36, .42, .47]

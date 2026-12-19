@@ -68,3 +68,10 @@ def test_a_type_cards_lines_are_one_text_group_so_they_stay_in_reading_order():
     src = open(os.path.join(os.path.dirname(__file__), "wf1_film.py")).read()
     block = src[src.index("hold_cards = []"):src.index("hold_cards.append(")]
     assert 'text_group=f"hold-card-{a}"' in block
+
+
+def test_a_type_card_keeps_clear_of_every_word_device_over_its_frames():
+    """19 Dec, Raj 13 remake: a hold card "DO ANY OF THAT" sat on a Director word device's "ANY OF THAT"."""
+    src = open(os.path.join(os.path.dirname(__file__), "wf1_film.py")).read()
+    block = src[src.index("hold_cards = []"):src.index("hold_cards.append(")]
+    assert "for q in devices" in block and "palette_menu.REPLACES" in block

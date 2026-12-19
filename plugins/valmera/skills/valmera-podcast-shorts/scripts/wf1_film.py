@@ -3308,7 +3308,15 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             continue
         # a display row on the same frames keeps its words (its caption words were handed to it): the card moves to
         # the stretch's frames clear of it when there are enough, else the layout pass seats both
-        busy = sorted((x, y) for x, y, _ in shown if x < b and a < y)
+        # busy: the display rows and every type device that draws words over these frames (a performed row runs to its
+        # bound, a Director's word device over its own span; 19 Dec, Raj 13: a card sat on "ANY OF THAT")
+        import palette_menu
+        typed = [(x, y) for x, y, _ in shown]
+        typed += [(int(q["at"]["f"]), int(q.get("bound") or q["at"]["f"])) for q in devices
+                  if isinstance(q.get("at"), dict) and isinstance(q["at"].get("f"), int)]
+        typed += [(int(q["f"][0]), int(q["f"][1])) for q in pre
+                  if q.get("dev") in palette_menu.REPLACES and isinstance(q.get("f"), list) and len(q["f"]) == 2]
+        busy = sorted((x, y) for x, y in typed if x < b and a < y)
         if busy:
             free = [(lo, hi) for lo, hi in ((a, busy[0][0]), (busy[-1][1], b)) if hi - lo >= 24]
             if free:
