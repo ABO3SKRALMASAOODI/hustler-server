@@ -64,7 +64,7 @@ def resolve_voice(name):
 
 def _model_source():
     base = os.environ.get("VALMERA_MODELS_DIR") or "/app/models"
-    local = os.path.join(base, "phonon")
+    local = os.environ.get("PHONON_DIR") or os.path.join(base, "phonon")
     if os.path.exists(os.path.join(local, "config.json")) and \
             os.path.exists(os.path.join(local, "model.q8.gguf")):
         return local
