@@ -45,6 +45,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 import storage_routing as routing
 
@@ -104,6 +105,22 @@ def _short(exc):
     return f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
+# A HEAD of the object this probe has just PUT answers 404 only while the
+# write is still reaching the store's read path: look again before calling it a
+# failure (P0 #3363). A store that lost the write still fails after these.
+HEAD_AFTER_PUT_WAITS_S = (0.5, 1.5, 3.0)
+
+
+def _head_after_put(c, bucket, key, sleep=time.sleep):
+    for wait in HEAD_AFTER_PUT_WAITS_S + (None,):
+        try:
+            return c.head_object(Bucket=bucket, Key=key)
+        except Exception as e:  # noqa: BLE001
+            if wait is None or classify(e)[1] != "missing":
+                raise
+            sleep(wait)
+
+
 # The same lock every boto3 client build in this process takes (storage.py's
 # request clients included): separate locks let the probe and a request
 # thread run boto3's lazy imports at once and deadlock (P0, 23 Nov 2026).
@@ -135,7 +152,8 @@ class Prober:
     process runs."""
 
     def __init__(self, env=None, mode=None, client_for=None, every_s=None,
-                 write_every=None, clock=None, log=None, instance=None):
+                 write_every=None, clock=None, log=None, instance=None,
+                 sleep=None):
         self._env = os.environ if env is None else env
         self._mode = mode or (lambda: routing.DEFAULT_MODE)
         self._client_for = client_for or _default_client
@@ -144,6 +162,7 @@ class Prober:
         self.write_every = int(write_every if write_every is not None else
                                _env_num("STORAGE_PROBE_WRITE_EVERY", 5, 1))
         self._clock = clock or time.time
+        self._sleep = sleep or time.sleep
         self._log = log or (lambda m: print(f"[storage] {m}", flush=True))
         self._instance = instance or (
             f"{socket.gethostname()[:40]}-{os.getpid()}")
@@ -229,11 +248,22 @@ class Prober:
             c, bucket, host = self.client(name)
             res["host"] = host
             if write:
-                key = PROBE_PREFIX + self._instance
+                # A key of its own for every round trip (P0 #3363, 19 Dec
+                # 2026): one key per host and pid was shared by any two
+                # round trips that overlapped (a deploy's old and new
+                # instance, a fork), and one's delete landed between the
+                # other's put and head: a 404 that read as the store failing.
+                key = (f"{PROBE_PREFIX}{self._instance}-"
+                       f"{uuid.uuid4().hex[:12]}")
                 c.put_object(Bucket=bucket, Key=key, Body=b"ok",
                              ContentType="text/plain")
-                c.head_object(Bucket=bucket, Key=key)
-                c.delete_object(Bucket=bucket, Key=key)
+                try:
+                    _head_after_put(c, bucket, key, self._sleep)
+                finally:
+                    try:
+                        c.delete_object(Bucket=bucket, Key=key)
+                    except Exception:  # noqa: BLE001 — put+head decide
+                        pass
             else:
                 try:
                     body = c.get_object(Bucket=bucket, Key=ABSENT_KEY)["Body"]
