@@ -94,6 +94,48 @@
       });
     });
   };
+  // #3014 (p6865, 17 Dec 2026): at line-height 1.02 a capital's mark rises
+  // ~0.17em over its line box, so "A NICE" under "MOI C'EST" drew its grave
+  // into the O above (it read MQI). Each line's drawn ink is measured (the
+  // canvas's actualBoundingBox on the words' own fonts: marks, ascenders and
+  // descenders included) and a line is set lower until its ink clears the
+  // line above by 0.06em. worker/hook_fit.py mirrors this (MARK_ROOM).
+  const inkCtx = document.createElement('canvas').getContext('2d');
+  const relTop = (el) => {
+    let y = 0, n = el;
+    while (n && n !== wrap) { y += n.offsetTop; n = n.offsetParent; }
+    return n === wrap ? y : el.getBoundingClientRect().top - wrap.getBoundingClientRect().top;
+  };
+  const lineInk = (line) => {
+    let t = Infinity, b = -Infinity;
+    line.querySelectorAll('.mg-w').forEach(w => {
+      const cs = getComputedStyle(w);
+      inkCtx.font = [cs.fontStyle, cs.fontWeight, cs.fontSize, cs.fontFamily].join(' ');
+      const m = inkCtx.measureText(w.textContent || '');
+      if (!(m.fontBoundingBoxAscent > 0) || !(m.actualBoundingBoxAscent > 0)) return;
+      const base = relTop(w) + m.fontBoundingBoxAscent;
+      t = Math.min(t, base - m.actualBoundingBoxAscent);
+      b = Math.max(b, base + m.actualBoundingBoxDescent);
+    });
+    return Number.isFinite(t) ? [t, b] : null;
+  };
+  let INK = null;  // [top, bottom] of the block's drawn ink, relative to the wrap
+  const inkSpace = () => {
+    const els = MG.$$('.line');
+    els.forEach(el => { el.style.marginTop = '0px'; });
+    let prev = els.length ? lineInk(els[0]) : null;
+    INK = prev ? [prev[0], prev[1]] : null;
+    for (let i = 1; i < els.length; i++) {
+      let cur = lineInk(els[i]);
+      if (prev && cur) {
+        const f = parseFloat(getComputedStyle(els[i]).fontSize) || 100;
+        const need = prev[1] + 0.06 * f - cur[0];
+        if (need > 0.5) { els[i].style.marginTop = need + 'px'; cur = lineInk(els[i]); }
+      }
+      if (cur) INK = INK ? [Math.min(INK[0], cur[0]), Math.max(INK[1], cur[1])] : [cur[0], cur[1]];
+      prev = cur || prev;
+    }
+  };
   // Size: fit the widest line to the column, capped by line count; all lines share
   // the smallest fitted size (one type size reads premium). Returns that size.
   const fitAll = (ls) => {
@@ -105,10 +147,12 @@
     const wmax = Math.max(...els.map(el => el.scrollWidth), 1);
     let f = Math.max(40 * U, Math.min(cap, maxW * 100 / wmax));
     els.forEach(el => { el.style.fontSize = f + 'px'; });
+    inkSpace();
     const h = wrap.getBoundingClientRect().height, room = baseRoom();
     if (h > room) {
       f = f * room / h;
       els.forEach(el => { el.style.fontSize = f + 'px'; });
+      inkSpace();
     }
     return f;
   };
@@ -235,6 +279,7 @@
   const place = (pk) => {
     build(pk.ls);
     MG.$$('.line').forEach(el => { el.style.fontSize = pk.f + 'px'; });
+    inkSpace();
     fs = pk.f;
     const h = wrap.getBoundingClientRect().height;
     wrap.style.top = (pk.top == null ? MG.H * P.y - h / 2 : pk.top) + 'px';

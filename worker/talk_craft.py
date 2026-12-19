@@ -461,19 +461,24 @@ _DANGLING = frozenset((
 
 
 def title_choice(opening, clause, scout_hook, hold_s=3.0, more=()):
-    """(text, end_s) of the opening title: the spoken opening when it is a
-    whole clause that reads on its own (the references set the line heard
-    as poster type); else the scout's 2-5 word hook when it does (a topic
-    title, R10's "HOOK STACKING" over "Have you ever heard of hook
-    stacking?"), held ``hold_s``; else the spoken opening as it was."""
-    if opening and clause and _title_ok(opening[0]) and \
-            self_contained(opening[0] + ".", least_words=2):
-        return opening
+    """(text, end_s) of the opening title: the scout's hook (the model read
+    the whole pick and quoted the words that carry its point) when it reads
+    on its own, held ``hold_s``; else a fallback title in ``more``; else the
+    spoken opening when it is a whole clause that reads on its own.
+
+    #2985 (p6865, 17 Dec 2026): the spoken opening came first, so an
+    18-minute French talk opened on "DU COUP MOI C'EST À NICE" (a filler and
+    a self-introduction, his name very likely heard as a city) while the
+    scout had written "16 *ans* d'entraînement". The words heard first are
+    only the last resort."""
     for alt in [scout_hook] + list(more or ()):
         if alt and _title_ok(alt):
             print(f"[talk_craft] title: {alt!r} (spoken opening "
                   f"{opening[0] if opening else None!r})", flush=True)
             return alt, hold_s
+    if opening and clause and _title_ok(opening[0]) and \
+            self_contained(opening[0] + ".", least_words=2):
+        return opening
     if opening and clause and _title_ok(opening[0]):
         return opening
     # the first words of a longer clause are a fragment ("I THINK IF

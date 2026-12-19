@@ -1219,6 +1219,8 @@ def nominal_ink(template, spec, params, frame=None):
     box = _nominal_ink(template, spec, params, frame)
     if not box or not frame or portrait(*frame) or template not in LANDSCAPE_H:
         return box
+    if template == "hook_title" and _hook_title_ink(params or {}, frame):
+        return box                      # laid out on this frame's own size
     if template == "word_slam" and (params or {}).get("tier") in ("hook", "payoff"):
         return box
     x0, y0, x1, y1 = box
@@ -1248,6 +1250,10 @@ def _nominal_ink(template, spec, params, frame=None):
     dx = (num(params, "x", 0.5) - num(example, "x", xs.get("default", 0.5))) \
         if xs.get("type") == "float" else 0.0
     y = num(params, "y", pspec["y"].get("default", 0.5))
+    if template == "hook_title":
+        laid = _hook_title_ink(dict(params or {}, y=y), frame)
+        if laid:
+            return laid
     if template == "headline":
         return _headline_ink(params or {}, y)
     if template == "cover_headline":
@@ -1284,6 +1290,23 @@ def _nominal_ink(template, spec, params, frame=None):
     if template in SIDE_CLAMP:
         box = _clamp_sides(box, SIDE_CLAMP[template])
     return box
+
+
+def _hook_title_ink(params, frame=None):
+    """#3186 (p6865, 17 Dec 2026): the opening title's box from its own copy.
+    The row above is the template's two-line example scaled by size; p6865's
+    three-line French title drew 0.40-0.76 of the frame where that row said
+    0.51-0.67, so the face check passed and the title covered his mouth.
+    hook_fit lays the copy out as the template does (widths measured on the
+    bundled faces, lines re-broken, marks spaced) at this frame's size."""
+    if not str(params.get("text") or "").strip():
+        return None
+    W, H = frame or (1080, 1920)
+    try:
+        import hook_fit
+        return hook_fit.ink_box(params, W, H)
+    except Exception:  # noqa: BLE001 — the example row stands in
+        return None
 
 
 # word_slam's tiers (round 4): the hero word fills ~94% of the width (at
