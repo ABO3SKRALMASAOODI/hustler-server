@@ -50,3 +50,26 @@ def test_a_low_key_film_with_highlights_is_left_to_the_look():
     arr = np.clip(np.stack([v, v, v], axis=-1), 0, 255).astype(np.uint8)
     look = grade.solve(arr, "night", "P5")
     assert look["lift"] == 0.0
+
+
+def test_the_chain_lifts_an_upload_in_the_dark(monkeypatch):
+    # the chain's film (the Director fell back) had no light at all
+    import time
+    from types import SimpleNamespace
+    import first_cut
+    calls = []
+    monkeypatch.setattr(first_cut, "_upload_frames", lambda ctx: _frames(2, 55))
+    monkeypatch.setattr(first_cut, "_run",
+                        lambda ctx, steps, name, args, started: calls.append((name, args)) or "EDL v2")
+    ctx = SimpleNamespace(latest_edl=lambda: {"json": {"effects": {}}})
+    applied = []
+    first_cut._lift_dark_upload(ctx, [], time.monotonic(), applied)
+    (name, args), = calls
+    assert name == "set_grade_custom" and args["gain"] == 1.0
+    assert 1.0 <= args["gain"] + args.get("exposure", 0.0) <= grade.LIFT_MAX
+    assert applied and "lifted" in applied[0]
+    # a lit upload is left in its own light
+    calls.clear()
+    monkeypatch.setattr(first_cut, "_upload_frames", lambda ctx: _frames(20, 235, seed=3))
+    first_cut._lift_dark_upload(ctx, [], time.monotonic(), [])
+    assert calls == []

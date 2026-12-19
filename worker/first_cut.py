@@ -2834,7 +2834,57 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
             if q1:
                 import first_cut_visual as fcv
                 fcv.drop_tail_words(ctx, steps, started, _run)
+    _lift_dark_upload(ctx, steps, started, applied)
     return steps, applied, picked
+
+
+def _upload_frames(ctx, n=12, w=96):
+    """(n, h, w, 3) uint8 RGB frames spread over the upload's proxy, or None."""
+    import numpy as np
+    try:
+        vid = (ctx.index or {}).get("video") or {}
+        dur = float(ctx.duration or vid.get("duration") or 0)
+        W, H = int(vid.get("width") or 0), int(vid.get("height") or 0)
+        if dur <= 0 or W <= 0 or H <= 0:
+            return None
+        h = max(2, int(round(H * w / W)) // 2 * 2)
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-i", ctx.proxy_path(),
+                            "-vf", f"fps={n / dur:.5f},scale={w}:{h}:flags=area", "-frames:v", str(n),
+                            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, timeout=60)
+        k = len(r.stdout) // (w * h * 3)
+        return np.frombuffer(r.stdout[: k * w * h * 3], np.uint8).reshape(k, h, w, 3) if k else None
+    except Exception:  # noqa: BLE001 - an unread upload keeps its own light
+        return None
+
+
+def _lift_dark_upload(ctx, steps, started, applied):
+    """#3244 (p6853, 17 Dec): a phone clip of two hands at mean luma 25 left the first cut at 27.
+    The Director's look lifts an upload in the dark (score.grade.dark_lift); the chain's film had no
+    light at all. The same measured lift lands here as light with black held (exposure + gain)."""
+    if time.monotonic() - started > config.FIRST_CUT_MAX_S - _RENDER_RESERVE_S:
+        return
+    try:
+        from score import grade
+        stops = grade.lift_for_frames(_upload_frames(ctx))
+    except Exception as exc:  # noqa: BLE001 - the film goes on in its own light
+        steps.append({"tool": "dark_upload_lift", "ok": False, "note": str(exc)[:160]})
+        return
+    if stops < 0.2:
+        return
+    try:
+        gc = ((ctx.latest_edl()["json"].get("effects") or {}).get("grade_custom") or {})
+    except Exception:  # noqa: BLE001 - no saved grade to add to
+        gc = {}
+    have = sum(float(gc.get(k) or 0.0) for k in ("exposure", "gain"))
+    stops = round(stops - max(0.0, have), 2)
+    if stops < 0.2:
+        return
+    gain = min(1.0, stops)
+    args = {"gain": round(gain + float(gc.get("gain") or 0.0), 2)}
+    if stops > gain:
+        args["exposure"] = round(stops - gain + float(gc.get("exposure") or 0.0), 2)
+    if _ok(_run(ctx, steps, "set_grade_custom", args, started)):
+        applied.append(f"the dark footage lifted {stops:g} stops to light, black kept")
 
 
 TOUR_STEPS = [{"do": "wait", "seconds": 0.8}, {"do": "tour", "by": 2, "seconds": 18}]
