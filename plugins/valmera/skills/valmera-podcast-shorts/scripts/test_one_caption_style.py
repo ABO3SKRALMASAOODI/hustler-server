@@ -60,3 +60,11 @@ def test_a_caption_on_a_bright_picture_keeps_its_ink_and_stands_on_a_dark_plate(
 def test_the_podcast_film_sets_no_caption_page_in_the_accent():
     src = open(os.path.join(os.path.dirname(__file__), "wf1_film.py")).read()
     assert "accent_ink=pal[\"accent\"]" not in src and "accent_ink=None" in src
+
+
+def test_a_type_cards_lines_are_one_text_group_so_they_stay_in_reading_order():
+    """19 Dec, Raj 09 remake: a payoff card read "I CAN JUST / EVERYBODY", then the caption, then "OUTWORK": its lines
+    were separate layout items and one was seated apart."""
+    src = open(os.path.join(os.path.dirname(__file__), "wf1_film.py")).read()
+    block = src[src.index("hold_cards = []"):src.index("hold_cards.append(")]
+    assert 'text_group=f"hold-card-{a}"' in block

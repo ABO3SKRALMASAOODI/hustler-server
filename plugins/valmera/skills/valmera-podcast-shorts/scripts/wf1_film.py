@@ -3333,8 +3333,10 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             y += heights[k]
             vk = f"hold{a}_{k}"
             P.voices[vk] = dict(P.voices["dsp"], px=float(px))
+            # one text group: the layout moves the card's lines together, in their reading order (19 Dec, Raj 09:
+            # one line was seated apart, below the caption)
             land(a, b, t, vk, r4(y), pal["accent"] if k == key else pal["ink"], delay=0 if k == key else min(2, b - a - 1),
-                 stroke="#0B0A09", on=a, hold_card=True)
+                 stroke="#0B0A09", on=a, hold_card=True, text_group=f"hold-card-{a}")
             y += gap
         P.events.append(a)
         shown.append((a, b, " ".join(card["lines"])))
