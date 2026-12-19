@@ -22363,8 +22363,8 @@ def set_grade_custom(ctx, exposure=None, contrast=None, saturation=None,
     """Continuous color controls, merged axis-by-axis into
     effects.grade_custom — None leaves an axis alone, its neutral clears it.
     warmth is the whole picture's white balance (-1 cool .. 1 warm);
-    temperature and tint lean the shadows. gain is exposure as light (-1 ..
-    1 stops, black kept black); exposure is an offset that lifts black."""
+    temperature and tint lean the shadows. gain and exposure are light
+    (stops each, added; black kept black, whites rolled off)."""
     vals = {"exposure": exposure, "contrast": contrast,
             "saturation": saturation, "temperature": temperature,
             "tint": tint, "shadows": shadows, "highlights": highlights,
@@ -35457,7 +35457,8 @@ TOOLS = {
                          "(positive LIFTS the dark regions — the answer to "
                          "'brighten the shadows / too dark in the corners'), "
                          "highlights -1..1 (negative RECOVERS bright areas). "
-                         "'More light' = exposure up; 'remove/soften the "
+                         "'More light' = exposure up (stops; black stays "
+                         "black); 'remove/soften the "
                          "shadows' = shadows up. Pass ONLY the axes "
                          "to change; an axis's neutral value clears it; "
                          "all axes neutral clears the whole custom grade. "
