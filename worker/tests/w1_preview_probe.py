@@ -67,6 +67,9 @@ def _without_inert(dump):
     # stored EDL, as in test_w0_seams._without_inert.
     for v in d.get("vectors") or []:
         assert v.pop("fill_opacity", None) is None
+    # 19 Dec (#3360): TextItem.fit_width, inert (None) on every stored EDL.
+    for t in d.get("texts") or []:
+        assert t.pop("fit_width", None) is None
     return d
 
 

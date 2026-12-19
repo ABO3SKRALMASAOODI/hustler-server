@@ -398,6 +398,47 @@ def soft_title_shadow(tx):
             and tx.get("entrance") not in face_blur and tx.get("exit") not in face_blur)
 
 
+# fit_width never grows a block past this share of the frame's height.
+FIT_MAX_BLOCK_H = 0.42
+
+
+def _measurable_face(font, template_font):
+    """The item names a face of its own that type_metrics can measure."""
+    if not font or font == template_font:
+        return False
+    try:
+        from type_metrics import FILES
+    except ImportError:
+        return False
+    return font in FILES
+
+
+def drawn_size(tx, play_res):
+    """How a text item draws on a play_res frame, measured by the same
+    compile the render uses: lines, the widest line and the block as shares
+    of the frame, and the cap height as a share of the frame's height. None
+    when it does not compile."""
+    W, H = play_res
+    item = dict(tx)
+    item["start"], item["end"] = 0.0, max(1.0, float(tx.get("end") or 1)
+                                          - float(tx.get("start") or 0))
+    try:
+        ev = _compile_item(item, item["end"], (W, H))
+    except Exception:  # noqa: BLE001 - a measure never fails a write
+        return None
+    if not ev:
+        return None
+    import re as _re
+    body = ev["text"]
+    px = _re.findall(r"\\fs(\d+(?:\.\d+)?)", body)
+    px = float(px[0]) if px else 0.0
+    lines = body.rsplit("}", 1)[-1].split("\\N")
+    return {"lines": len(lines),
+            "width": round((ev["right"] - ev["left"]) / W, 3),
+            "height": round(ev["height"] / H, 3),
+            "cap": round(0.7 * px / H, 3), "px": px}
+
+
 def _compile_item(tx, out_dur, play_res, y_shift=0.0, enforce_min=True,
                   size_scale_bounds=(0.4, 3.0)):
     """One TextItem dict -> event dict or None (fully outside the program).
@@ -526,8 +567,17 @@ def _compile_item(tx, out_dur, play_res, y_shift=0.0, enforce_min=True,
     def budget(p, s):
         return max(4, int(usable / (tpl["char_w"] * p + s)))
 
+    # #3360 (p6875, 19 Dec 2026): an item that names its own font was wrapped
+    # on the TEMPLATE font's width estimate. Anton at 81 px draws "AT THE
+    # MAISON ON FRENCHMEN ST." 720 px wide (67% of a 1080 frame), but the
+    # title template's Inter Black estimate (0.56 em a glyph) put it at
+    # 1,390 px and broke it in two: a four-line block whose widest line was
+    # 36% of the frame, asked at 94%. Such an item wraps and measures on its
+    # own face. Items on the template's font keep their frozen geometry.
+    own_face = _measurable_face(tx.get("font"), tpl["font"])
+    measured_wrap = measured_type or own_face
     main_lines = _wrap_hard(main_text, budget(px, sp))
-    if measured_type:
+    if measured_wrap:
         from type_metrics import width as type_width, wrap as type_wrap
         main_lines = type_wrap(main_text, font, px, usable, sp, italic)
     if sec_text is not None and d2:
@@ -536,7 +586,7 @@ def _compile_item(tx, out_dur, play_res, y_shift=0.0, enforce_min=True,
     # ── measure, then shrink-to-fit instead of clipping or truncating ──
     def measure():
         widths = [len(l) * (tpl["char_w"] * px + sp) for l in main_lines]
-        if measured_type:
+        if measured_wrap:
             widths = [type_width(l,font,px,sp,italic)+2*f
                       for l in main_lines]
         widths += [len(l) * (tpl["char_w"] * px2 + sp2) for l in sec_lines]
@@ -546,6 +596,18 @@ def _compile_item(tx, out_dur, play_res, y_shift=0.0, enforce_min=True,
         return max(widths or [1.0]), bh
 
     max_w, block_h = measure()
+    if tx.get("fit_width") and max_w > 0 and block_h > 0:
+        # The words fill the width asked (max_width, else the room at the
+        # anchor): "big bold letters" set at 0.94 drew 36% wide (#3360). The
+        # lines stay as wrapped at the size asked; the block grows (or
+        # shrinks) to the width, never past FIT_MAX_BLOCK_H of the frame.
+        grow = min(usable / max_w, FIT_MAX_BLOCK_H * H / block_h)
+        px = max(10, int(px * grow))
+        sp = round(sp * grow, 1)
+        if sec_lines:
+            px2 = max(8, int(px2 * grow))
+            sp2 = round(sp2 * grow, 1)
+        max_w, block_h = measure()
     shrink = min(1.0, (W - 2 * edge_x) / max_w, (H - 2 * edge_y) / block_h)
     if shrink < 1.0:
         px = max(10, int(px * shrink))
