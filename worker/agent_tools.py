@@ -13926,6 +13926,8 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
                 r.get("fill", fill))
             if isinstance(item, str):
                 return f"regions[{i}]: {item}"
+            if isinstance(r.get("track"), list) and r["track"]:
+                item["track"] = r["track"]     # a followed object (#3356)
             batch.append(item)
         if not batch:
             return "REJECTED: regions is empty — pass at least one rectangle."
@@ -13938,7 +13940,12 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
     # Patches keep faces whole (face_guard): a rectangle that meets a face
     # is split, off-face erased as asked, on-face repainted face-safe (#2369).
     import face_guard
-    new_items, on_face = face_guard.erase_split(ctx, new_items)
+    # A followed object (#2069) is erased whole, its own face included: the
+    # customer named it, and splitting its face out left the boy's head behind.
+    followed = [it for it in new_items if it.get("track")]
+    new_items, on_face = face_guard.erase_split(
+        ctx, [it for it in new_items if not it.get("track")])
+    new_items = followed + new_items
     face_line = face_guard.erase_report_line(on_face)
     descs = []
     for it in new_items:
@@ -13969,6 +13976,8 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
             result += "\n" + face_line
         if located and isinstance(result, str) and result.startswith("EDL v"):
             result += "\n" + located
+            if followed:
+                result = _erase_check_and_repair(ctx, name, followed, what, result)
         return result
     except ValueError as e:
         return f"REJECTED: {e}"
@@ -13994,6 +14003,8 @@ def _locate_for_erase(ctx, name, start=None, end=None):
         src = _original_local(ctx)
     try:
         regions, rep = object_locate.locate(src, name, s, e, ctx.workdir)
+        ctx._erase_located = {"name": name, "src": src, "start": s, "end": e,
+                              "found": rep.get("all") or rep.get("found") or []}
     except Exception as exc:  # noqa: BLE001 - said, nothing written
         return [], (f"Could not look for '{name}' on the footage ({str(exc)[:160]}). Nothing "
                     "changed. Pass its rectangle (x, y, w, h) or look_at the frames.")
@@ -14013,6 +14024,103 @@ def _locate_for_erase(ctx, name, start=None, end=None):
                      f"erased its tracked box{'es' if len(regions) > 1 else ''} with "
                      f"fill='box': {where}. The measurement above reads inside the object's "
                      "own box.")
+
+
+def _erase_check_and_repair(ctx, name, items, what, result):
+    """#2069: measure a followed erase on its own repainted frames and repair it.
+
+    p6967: "remove the little boy". The tool answered success twice while the
+    boy walked out of the box. Here the patch clip is looked at again (one
+    moment every ~1.5 s, the object's own picture sent first); each moment the
+    object still shows becomes a sighting, the track is rebuilt with it and
+    the patch is rebuilt once. A second look reports, with times, anything
+    still there, so the reply can be true. Never a refusal: the erase stays."""
+    import object_locate
+    st = getattr(ctx, "_erase_located", None) or {}
+    src = st.get("src")
+    if not src or not items:
+        return result
+    item = items[0]
+
+    def patch_of(edl):
+        for p in reversed(edl.get("patches") or []):
+            if any(r.get("id") == item["id"] for r in (p.get("regions") or [])):
+                return p
+        return None
+
+    def look(entry):
+        local = os.path.join(ctx.workdir, f"erasecheck_{entry['id']}.mp4")
+        try:
+            storage.download_to(entry["asset_key"], local)
+            s0, s1 = float(entry["src_start"]), float(entry["src_end"])
+            times = object_locate.sample_times(
+                s0, s1, max(6, min(24, int(round((s1 - s0) / 1.5)))))
+            ref = object_locate.reference(src, st.get("found") or [], ctx.workdir)
+            try:
+                return object_locate.still_there(local, name, times, s0, ctx.workdir,
+                                                 ref=ref), times
+            finally:
+                if ref:
+                    try:
+                        os.remove(ref[0])
+                    except OSError:
+                        pass
+        except Exception as exc:  # noqa: BLE001 - the erase stands, unmeasured
+            print(f"[erase] check failed: {str(exc)[:160]}", flush=True)
+            return None, []
+        finally:
+            try:
+                os.remove(local)
+            except OSError:
+                pass
+
+    entry = patch_of(ctx.latest_edl()["json"])
+    if entry is None:
+        return result
+    residue, times = look(entry)
+    if residue is None:
+        return result + ("\nNot checked on the repainted frames (the look did not answer): "
+                         "look_at the output inside the erased window before saying it is gone.")
+    span = f"{times[0]:.1f}-{times[-1]:.1f} s" if times else ""
+    if not residue:
+        return result + (f"\nCHECKED on the repainted frames at {len(times)} moments ({span}): "
+                         f"'{name}' does not show on any of them.")
+    rows = item.get("track") or []
+    found = object_locate.merge_residue(st.get("found") or [], rows, residue)
+    try:
+        new_rows = object_locate.follow(src, found, st["start"], st["end"])
+    except Exception as exc:  # noqa: BLE001 - report the residue as it is
+        print(f"[erase] repair track failed: {str(exc)[:160]}", flush=True)
+        new_rows = []
+    first = ", ".join(f"{t:.1f}" for t, _b in residue)
+    if not new_rows:
+        return result + (f"\nCHECKED on the repainted frames: '{name}' still shows at {first} s. "
+                         "Say so with those times.")
+    reg = object_locate.tracked_region(new_rows, st["start"], st["end"])
+    fixed = dict(item)
+    fixed.update({k: reg[k] for k in ("x", "y", "w", "h", "start", "end", "track")})
+    try:
+        again = _apply_patches(ctx, [fixed], what + " (repaired where it still showed)",
+                               drop=[entry])
+    except Exception as exc:  # noqa: BLE001 - the first erase stands
+        return result + (f"\nCHECKED on the repainted frames: '{name}' still shows at {first} s; "
+                         f"the repair did not build ({str(exc)[:120]}). Say so with those times.")
+    if not (isinstance(again, str) and again.startswith("EDL v")):
+        return result + (f"\nCHECKED on the repainted frames: '{name}' still shows at {first} s. "
+                         "Say so with those times.")
+    entry2 = patch_of(ctx.latest_edl()["json"])
+    left, times2 = look(entry2) if entry2 is not None else (None, [])
+    head = again.split("\n", 1)[0]
+    if left is None:
+        tail = "the repaired frames were not checked again"
+    elif not left:
+        tail = (f"CHECKED again at {len(times2)} moments: '{name}' does not show on any of them")
+    else:
+        tail = ("CHECKED again: it still shows at "
+                + ", ".join(f"{t:.1f}" for t, _b in left)
+                + " s (say so with those times; nothing else is wrong)")
+    return result + (f"\nREPAIRED: the first repaint still showed '{name}' at {first} s, so its "
+                     f"track was measured again there and the repaint rebuilt ({head}). {tail}.")
 
 
 def _kept_seconds(edl):
