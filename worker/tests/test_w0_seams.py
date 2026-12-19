@@ -90,6 +90,12 @@ def _without_inert(dump):
     # written with its alpha ('#FFFFFF00'). Inert on every stored EDL.
     for v in d.get("vectors") or []:
         assert v.pop("fill_opacity", None) is None
+    # 19 Dec (#3356): CleanRegion.track, inert (None) on every stored EDL.
+    for p_ in d.get("patches") or []:
+        for r_ in p_.get("regions") or []:
+            assert r_.pop("track", None) is None
+    for r_ in (d.get("source_clean") or {}).get("regions") or []:
+        assert r_.pop("track", None) is None
     return d
 
 

@@ -3090,6 +3090,27 @@ class CleanRegion(BaseModel):
     # the mark's persistent ink there, from neighbouring frames' clean plate,
     # never a whole box and never the moving features of the face.
     face: Optional[bool] = None
+    # #3356: a moving object's box on every tracked frame, [[t, x, y, w, h]]
+    # (source seconds, frame fractions); x/y/w/h above are its union. The
+    # repaint moves with it. None (every stored region) repaints the rectangle.
+    track: Optional[List[List[float]]] = None
+
+    @field_validator("track")
+    @classmethod
+    def _chk_track(cls, v):
+        if v is None:
+            return None
+        rows = []
+        for row in v[:4000]:
+            if not isinstance(row, (list, tuple)) or len(row) != 5:
+                continue
+            t, x, y, w, h = (float(a) for a in row)
+            if w > 0 and h > 0:
+                rows.append([round(t, 3), round(min(max(x, 0.0), 1.0), 4),
+                             round(min(max(y, 0.0), 1.0), 4),
+                             round(min(w, 1.0), 4), round(min(h, 1.0), 4)])
+        rows.sort(key=lambda r: r[0])
+        return rows or None
 
 
 # ── The cursor pass (round 51) ──────────────────────────────────────────────
