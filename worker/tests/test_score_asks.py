@@ -829,3 +829,20 @@ def test_a_reply_missing_one_fact_keeps_the_editors_words(monkeypatch):
          "added": "I also added a light film grain."}, {}))
     out = asks.true_reply(ctx, {}, {"asks": []}, "The colours are natural. The light is lifted.")
     assert "darker" in out and out.endswith("film grain.")
+
+
+def test_the_corrected_reply_never_carries_json_escapes(monkeypatch):
+    # p6856 (17 Dec): the reply went to the model as a JSON string and came back as \"@fomo\".
+    seen = {}
+
+    def fake(c, name, schema, system, content, **kw):
+        seen["content"] = content
+        return {"wrong": [], "missing": ["turned the captions on"],
+                "reply": 'The cut ends on a \\"@fomo\\" title. Captions are on.',
+                "added": "Captions are on."}, {}
+    monkeypatch.setattr(asks, "_call", fake)
+    ctx = NS(retained_reply_facts={"fields": ["captions"],
+                                   "description": "Changes kept in the film: turned the captions on."})
+    out = asks.true_reply(ctx, {}, {"asks": []}, 'The cut ends on a "@fomo" title.')
+    assert '\\"' not in out and out == 'The cut ends on a "@fomo" title.\n\nCaptions are on.'
+    assert '-----\nThe cut ends on a "@fomo" title.\n-----' in seen["content"]

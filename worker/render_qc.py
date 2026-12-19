@@ -3811,7 +3811,13 @@ def advice(res):
                    else "")
                 + f" — every Look's card layout covers at least {floor:.2f} "
                 "(Editorial Serif's square card 0.48): a larger card (full "
-                "width, a lower top) or a full-bleed crop")
+                "width, a lower top) or a full-bleed crop"
+                # #3256 (p6856, 17 Dec): the editor read this, named the small
+                # picture to the customer and stopped; the repair is one call
+                + ("" if w.get("id") else
+                   ": set_frame(ratio, 'crop', focus_track=[...]) aimed at "
+                   "each speaker in source seconds, or auto_reframe(ratio, "
+                   "mode='crop')"))
             break
     caps = ((res.get("type") or {}).get("caps")) or {}
     cap_c = caps.get("captions")

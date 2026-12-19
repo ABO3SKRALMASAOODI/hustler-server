@@ -1927,7 +1927,9 @@ def true_reply(ctx, ledger, verdict, reply_text):
         return reply_text
     want = {a["id"]: a for a in (ledger or {}).get("asks") or []}
     content = "\n".join([
-        "The reply:\n" + json.dumps(str(reply_text)[:6000], ensure_ascii=False),
+        # plain text between rules: as a JSON string its quotes came back escaped and the customer
+        # read \"@fomo\" (p6856, 17 Dec)
+        "The reply, between the two rules:\n-----\n" + str(reply_text)[:6000] + "\n-----",
         "What the checker saw on the rendered film, per ask:\n" + ("\n".join(
             f"{r['id']} [{r['state']}] asked: {json.dumps(str((want.get(r['id']) or {}).get('said') or '')[:160], ensure_ascii=False)}; "
             f"seen: {r['seen']}" for r in rows) or "nothing"),
@@ -1946,10 +1948,10 @@ def true_reply(ctx, ledger, verdict, reply_text):
         return fallback()
     if ledger is not None:
         ledger.setdefault("checks", []).append({"edl_version": "reply", "usage": u, "open": []})
-    fixed = str(value.get("reply") or "").strip()
+    fixed = _unescaped(str(value.get("reply") or "").strip(), reply_text)
     wrong = [str(w)[:200] for w in value.get("wrong") or [] if str(w).strip()]
     missing = [str(w)[:200] for w in value.get("missing") or [] if str(w).strip()]
-    added = str(value.get("added") or "").strip()
+    added = _unescaped(str(value.get("added") or "").strip(), reply_text)
     if wrong and not fixed:
         return fallback()
     if not wrong and not missing:
@@ -1967,6 +1969,16 @@ def true_reply(ctx, ledger, verdict, reply_text):
     if added and _squash(added) not in _squash(fixed):
         return fixed.rstrip() + "\n\n" + added
     return fixed
+
+
+def _unescaped(text, original):
+    """The model's text with JSON escapes it copied taken out (\\" and \\n), unless the editor's own
+    reply wrote them."""
+    if '\\"' in text and '\\"' not in str(original or ""):
+        text = text.replace('\\"', '"')
+    if "\\n" in text and "\\n" not in str(original or ""):
+        text = text.replace("\\n", "\n")
+    return text
 
 
 def _squash(text):
