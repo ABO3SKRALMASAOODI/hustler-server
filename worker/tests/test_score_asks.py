@@ -804,3 +804,28 @@ def test_a_long_brief_is_read_again_for_the_asks_not_listed_1218(monkeypatch):
     calls.clear()
     asks.build(ctx, "clean the audio")
     assert calls == ["record_ask_ledger"]
+
+
+def test_a_reply_missing_one_fact_keeps_the_editors_words(monkeypatch):
+    # #3253 (p6855, 17 Dec): the editor's correct answer about the colour was replaced by the one
+    # line the rewrite added about grain. The reply stays whole and the missing fact joins it.
+    ctx = NS(retained_reply_facts={"fields": ["effects"],
+                                   "description": "Changes kept in the film: added film grain."})
+    editor = "The colours are now natural: warmer skin and true greens, and the light is lifted."
+    monkeypatch.setattr(asks, "_call", lambda *a, **k: (
+        {"wrong": [], "missing": ["added film grain"],
+         "reply": "I also added a light film grain.", "added": "I also added a light film grain."}, {}))
+    out = asks.true_reply(ctx, {}, {"asks": []}, editor)
+    assert out.startswith(editor) and out.endswith("I also added a light film grain.")
+    # an older answer with no `added` that still drops the editor's words: they are kept too
+    monkeypatch.setattr(asks, "_call", lambda *a, **k: (
+        {"wrong": [], "missing": ["added film grain"], "reply": "I also added a light film grain."}, {}))
+    out = asks.true_reply(ctx, {}, {"asks": []}, editor)
+    assert out.startswith(editor) and "film grain" in out
+    # a correction keeps its corrected sentence and the added one
+    monkeypatch.setattr(asks, "_call", lambda *a, **k: (
+        {"wrong": ["The light is lifted."], "missing": ["added film grain"],
+         "reply": "The colours are natural. The light is a little darker.",
+         "added": "I also added a light film grain."}, {}))
+    out = asks.true_reply(ctx, {}, {"asks": []}, "The colours are natural. The light is lifted.")
+    assert "darker" in out and out.endswith("film grain.")

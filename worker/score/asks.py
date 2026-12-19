@@ -1880,7 +1880,7 @@ def reply_block(ledger, verdict):
 # frames, saw every insert. The check's rows are the evidence; the reply is corrected to them.
 
 TRUTH_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["wrong", "missing", "reply"],
+    "type": "object", "additionalProperties": False, "required": ["wrong", "missing", "reply", "added"],
     "properties": {
         "wrong": {"type": "array", "items": {"type": "string"},
                   "description": "Each sentence of the reply that the checker's rows or the measured change contradict, verbatim. [] when none."},
@@ -1888,6 +1888,8 @@ TRUTH_SCHEMA = {
                     "description": "Each change in the measured change list that the reply does not mention at all, as listed. [] when none."},
         "reply": {"type": "string",
                   "description": "The reply with only those sentences corrected and one plain sentence added for the missing changes; every other word as it was. Empty when nothing is wrong or missing."},
+        "added": {"type": "string",
+                  "description": "The one plain sentence you added for the missing changes, alone, exactly as it stands in reply. Empty when nothing is missing."},
     },
 }
 
@@ -1947,7 +1949,8 @@ def true_reply(ctx, ledger, verdict, reply_text):
     fixed = str(value.get("reply") or "").strip()
     wrong = [str(w)[:200] for w in value.get("wrong") or [] if str(w).strip()]
     missing = [str(w)[:200] for w in value.get("missing") or [] if str(w).strip()]
-    if (wrong or missing) and not fixed:
+    added = str(value.get("added") or "").strip()
+    if wrong and not fixed:
         return fallback()
     if not wrong and not missing:
         return reply_text
@@ -1956,7 +1959,29 @@ def true_reply(ctx, ledger, verdict, reply_text):
             ledger["reply_fixed"] = wrong[:6]
         if missing:
             ledger["reply_named"] = missing[:6]
+    if not wrong:
+        # #3253 (p6855, 17 Dec): nothing the editor wrote was wrong, only a measured change went
+        # unnamed, and the rewrite came back as that one line about grain: the correct answer about
+        # the colour was gone. The editor's reply stays whole and the missing fact joins it.
+        return _merge_reply(reply_text, added or fixed)
+    if added and _squash(added) not in _squash(fixed):
+        return fixed.rstrip() + "\n\n" + added
     return fixed
+
+
+def _squash(text):
+    return " ".join(str(text or "").split())
+
+
+def _merge_reply(reply_text, addition):
+    """The editor's reply with ``addition`` after it: as it was when the addition is empty or
+    already in it; the model's whole text when it holds the editor's reply word for word."""
+    reply_text, addition = str(reply_text or ""), str(addition or "").strip()
+    if not addition or _squash(addition) in _squash(reply_text):
+        return reply_text
+    if _squash(reply_text) and _squash(reply_text) in _squash(addition):
+        return addition
+    return reply_text.rstrip() + "\n\n" + addition
 
 
 # ------------------------------------------------------------------ names spelled as the customer spells them

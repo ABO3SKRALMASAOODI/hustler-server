@@ -986,3 +986,14 @@ def test_display_type_does_not_land_on_the_words_the_upload_prints():
     assert [i for i in c.l1["items"] if i["k"] == "word" and i.get("role") == "big"]
     assert S.on_print([0.2, 0.2, 0.6, 0.3], [[0.0, 0.19, 0.9, 0.35]]) == 1.0                 # across a caption
     assert S.on_print([0.1, 0.72, 0.4, 0.79], [[0.1, 0.77, 0.22, 0.84]]) < S.ON_PRINT       # a corner on a logo is a touch
+
+
+def test_two_music_tracks_in_a_row_are_one_bed_to_the_end():
+    # #3283 (p6839, paying, 17 Dec): a first track ending at 20 s followed by
+    # a second to the film's end was reported as "the music stops at 20s".
+    import taste as T
+    assert T._music_union_end([{"start": 0, "end": 20.0},
+                               {"start": 20.0, "end": 41.0}], 41.0) == 41.0
+    assert T._music_union_end([{"start": 0, "end": 20.0}], 41.0) == 20.0
+    assert T._music_union_end([{"start": 0, "end": 30.0, "mute": True}], 41.0) is None
+    assert T._music_union_end([{"start": 5.0}], 41.0) == 41.0

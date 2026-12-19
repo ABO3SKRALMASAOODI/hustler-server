@@ -321,6 +321,19 @@ def _sound_file(item):
     return sid or str(item.get("storage_key") or "") or None
 
 
+def _music_union_end(music, out_dur):
+    """Where the film's music ends: the end of the union of every audible
+    track (the last one to stop). None when no track plays."""
+    ends = []
+    for m in music or []:
+        if not isinstance(m, dict) or m.get("mute") is True:
+            continue
+        a, b = max(0.0, _num(m.get("start"), 0.0)), _num(m.get("end"), out_dur)
+        if b > a:
+            ends.append(b)
+    return max(ends) if ends else None
+
+
 def _sfx_repeats(sfx):
     """[(a, b)] pairs of the SAME recording hitting within SFX_REPEAT_S of
     each other, outside one motion graphic's own cue stack."""
@@ -1116,15 +1129,17 @@ def critique(edl, index, tl, src_w=None, src_h=None, user_asked="",
                 "under a video that has speech — the voice is what people "
                 "came for. Duck it (set_music_fit duck_mode='smooth') or drop "
                 "the bed to around -18dB.")
-    for m in music:
-        m_end = _num(m.get("end"), out_dur)
-        if out_dur - m_end > max(2.0, out_dur * 0.12):
-            add(f"the music stops at {m_end:.0f}s but the video runs to "
-                f"{out_dur:.0f}s — the last "
-                f"{out_dur - m_end:.0f}s play dry, which sounds like a "
-                "mistake. Extend it (set_music_fit) or fade it out on "
-                "purpose.")
-            break
+    # #3283 (p6839, paying, 17 Dec): each track's end was compared with the
+    # film's and the first short one was reported, so a first track followed
+    # by a second read as silence and the customer was told twice that the
+    # music stops. The music ends where the LAST track covering the film does.
+    m_end = _music_union_end(music, out_dur)
+    if m_end is not None and out_dur - m_end > max(2.0, out_dur * 0.12):
+        add(f"the music stops at {m_end:.0f}s but the video runs to "
+            f"{out_dur:.0f}s — the last "
+            f"{out_dur - m_end:.0f}s play dry, which sounds like a "
+            "mistake. Extend it (set_music_fit) or fade it out on "
+            "purpose.")
 
     # ── the look ─────────────────────────────────────────────────────────
     stylize = fx.get("stylize") or []
