@@ -2106,6 +2106,29 @@ def kept_share_restore(keep, duration, picked=None):
     return [[0.0, round(duration, 2)]]
 
 
+def edited_edges(keep, duration, shot_starts, least_s=1.0, margin_s=0.15):
+    """The keep list with a short source's left-out head and tail given back when the source's
+    OWN cuts fall inside them, else None. p6855 (q1217): the speech trim kept 0-4.5 s of a 9.9 s
+    seafood ad and left out its wordless crab reveal (5.5-7.5 s) and its shop card (8-9.9 s); a
+    raw take's tail (the hand reaching for the phone) has no cut in it, an edited piece's payoff
+    does. Measured on the shots, never on the words."""
+    try:
+        keep = [[float(a), float(b)] for a, b in keep or []]
+        duration = float(duration or 0)
+        cuts = sorted(float(t) for t in shot_starts or [])
+    except (TypeError, ValueError):
+        return None
+    if not keep or duration <= 0:
+        return None
+    first, last = keep[0][0], keep[-1][1]
+    new = [list(k) for k in keep]
+    if duration - last >= least_s and any(last + margin_s < t < duration - margin_s for t in cuts):
+        new[-1][1] = round(duration, 3)
+    if first >= least_s and any(margin_s < t < first - margin_s for t in cuts):
+        new[0][0] = 0.0
+    return new if new != keep else None
+
+
 # The longest source the First cut keeps whole as an already-finished piece
 # over a song (a promo, an invitation, a lyric edit).
 FINISHED_PIECE_MAX_S = 75.0
@@ -2534,6 +2557,14 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
                            if duration <= config.FIRST_CUT_SHORT_SOURCE_S else
                            "the picked moment kept whole (its pauses were "
                            "most of it)")
+    if duration <= config.FIRST_CUT_SHORT_SOURCE_S and (picked or {}).get("how") not in ("motion", "continuous"):
+        import liveness
+        back = edited_edges(_keep(ctx), duration, liveness.shot_starts(ctx.index))
+        if back and _ok(_run(ctx, steps, "keep_segments", {"segments": back, "snap_to_words": False}, started)):
+            print(f"[first_cut] the source's own cuts sit in the left-out ends: kept "
+                  f"{back[0][0]:.2f}-{back[-1][1]:.2f}s of {duration:.2f}s", flush=True)
+            applied = [a for a in applied if a != "a clean opening and ending"]
+            applied.append("its own opening and closing shots kept (the payoff and end card)")
     if drop_app_cards(ctx, steps, started, duration):
         applied.append("the app's end card left out")
     faces = _faces(ctx.index)
