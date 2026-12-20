@@ -219,6 +219,7 @@ def set_grade_window(ctx, start=None, end=None, saturation=None, ev=None,
         return _rejected(str(x))
     if isinstance(protect, str):
         protect = [p.strip() for p in protect.split(",") if p.strip()]
+    region, r_note = _region_repair(region, e - s)
     contrast, c_note = _contrast_factor(contrast)
     vals, clamp_note = _clamp_grade(
         {"saturation": saturation, "ev": ev, "temperature": temperature,
@@ -227,7 +228,7 @@ def set_grade_window(ctx, start=None, end=None, saturation=None, ev=None,
                                          vals["temperature"], vals["tint"])
     ramp_in_f, ramp_out_f = vals["ramp_in_f"], vals["ramp_out_f"]
     split_tone, st_note = _split_tone_value(split_tone)
-    c_note = c_note + clamp_note + st_note
+    c_note = c_note + clamp_note + st_note + r_note
     acc = _accent(edl)
     if isinstance(split_tone, dict) and acc:
         # 'accent' is the Look's accent: solved now, stored as its hex
@@ -248,6 +249,34 @@ def set_grade_window(ctx, start=None, end=None, saturation=None, ev=None,
         return gone
     return _commit(ctx, [_upsert(item)], f"grade window {item['id']} "
                    f"{s:g}-{e:g}s") + c_note
+
+
+# p6876 (#3366, 19 Dec 2026): feather_px 120 was refused (its range is 0-64) and the lift on two
+# people was a fixed box that stayed on the sand while they moved. A feather past the range is the
+# softest edge there is: clamp it and say so. A fixed box over more than a moment is kept as asked and
+# the result says what follows people instead.
+FEATHER_MAX_PX = 64.0
+
+
+def _region_repair(region, span_s):
+    if not isinstance(region, dict):
+        return region, ""
+    region, notes = dict(region), []
+    if region.get("feather_px") is not None:
+        try:
+            f = float(region["feather_px"])
+        except (TypeError, ValueError):
+            notes.append(f"feather_px {region.pop('feather_px')!r} is not a number, left at 0")
+        else:
+            c = min(FEATHER_MAX_PX, max(0.0, f))
+            if abs(c - f) > 1e-9:
+                notes.append(f"region feather_px {f:g} -> {c:g} (its range is 0..{FEATHER_MAX_PX:g})")
+            region["feather_px"] = c
+    out = (" NOTE: clamped " + "; ".join(notes) + ".") if notes else ""
+    if region.get("shape") in ("rect", "ellipse") and region.get("box") and span_s > 1.0:
+        out += (" NOTE: this region is a fixed box: it stays at the same place for the whole window. "
+                "To lift or grade people, region {shape: 'person'} follows them in every frame.")
+    return region, out
 
 
 # #2177 (p6576): temperature -1.2/-2/-4 and a split_tone shape were refused
@@ -922,7 +951,7 @@ _T = {"type": "number"}
 _S = {"type": "number", "description": "program s"}
 _RAMP = {"type": "integer", "description": "frames 0-48"}
 _REGION = {"type": "object", "description": "FxRegion: {shape: rect|"
-           "ellipse|polygon|glyph|face|card, box|points|ref}"}
+           "ellipse|polygon|glyph|face|card|person, box|points|ref}"}
 
 TOOL_SPECS = {
     "set_grade_window": (
@@ -932,8 +961,8 @@ TOOL_SPECS = {
         "highlights, balance}, protect [skin, brand] (those colours keep "
         "their source chroma). ramp_in_f / ramp_out_f ease it over whole "
         "frames: mono until a drop that lands IN colour = end on the drop "
-        "frame with ramp_out_f 3. Optional region (FxRegion). Pass id to "
-        "replace one. Bit-exact outside the window.",
+        "frame with ramp_out_f 3. Optional region (FxRegion; shape person "
+        "follows the people). Pass id to replace one. Bit-exact outside the window.",
         {"start": _S, "end": _S, "saturation": _T, "ev": _T, "contrast": _T,
          "temperature": _T, "tint": _T,
          "split_tone": {"type": "object"},

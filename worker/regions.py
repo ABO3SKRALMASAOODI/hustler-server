@@ -120,7 +120,12 @@ def prepare(plan, item, region, key="region"):
             return keyed_prepare(plan, item, region, key)
         if shape == "card":
             return card_prepare(plan, item, region, key)
-        return None                # glyph / face: masks resolved at emit
+        if shape == "person":
+            # p6876 (#3366): a lift on the people follows them; the program matte is built only on
+            # a render whose consumers asked for it
+            import fxgraph
+            fxgraph.request_matte(plan, item, "person")
+        return None                # glyph / face / person: masks resolved at emit
     except Exception as e:  # noqa: BLE001 — degrade, never fail
         return ("omit", f"region could not be prepared "
                 f"({type(e).__name__}: {str(e)[:120]})")
@@ -183,6 +188,8 @@ def pad(ctx, item, region, key="region"):
         elif shape == "face":
             ref = _get(region, "ref")
             raw = ctx.mask("face" if ref is None else f"face:{ref}")
+        elif shape == "person":
+            raw = ctx.mask("person") or ctx.mask("face")
         else:
             return None
         if raw is None:
