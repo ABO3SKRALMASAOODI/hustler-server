@@ -146,14 +146,25 @@ def _items(edl):
         if isinstance(items, list):
             out[layer] = {str(it.get("id") or json.dumps(it, sort_keys=True, default=str)[:80]): it
                           for it in items if isinstance(it, dict)}
-    zooms = ((edl or {}).get("effects") or {}).get("zooms") or []
+    effects = (edl or {}).get("effects") or {}
+    zooms = effects.get("zooms") or []
     out["zooms"] = {str(z.get("id")): z for z in zooms if isinstance(z, dict)}
+    # The colour grade is an addition too (p6879, 19 Dec 2026: "remove the filter and the text u put";
+    # the list named the first cut's titles but not its grade, so "what you put" had no list to resolve to).
+    look = {}
+    if effects.get("grade"):
+        look["grade"] = {"name": str(effects["grade"])}
+    if isinstance(effects.get("grade_custom"), dict) and effects["grade_custom"]:
+        look["grade_custom"] = {"name": "custom colour and light"}
+    if effects.get("lut"):
+        look["lut"] = {"name": "LUT"}
+    out["look"] = look
     return out
 
 
 _NAMES = {"sfx": "sound effect", "music": "music track", "inserts": "insert", "overlays": "overlay",
           "texts": "title", "vectors": "graphic", "voiceover": "voiceover", "speed": "speed change",
-          "fx": "effect", "zooms": "zoom"}
+          "fx": "effect", "zooms": "zoom", "look": "colour grade"}
 
 
 def _where(layer, item):
@@ -276,6 +287,12 @@ def describe(rows, index=None, source_s=None, first_cut_versions=(), turn_versio
             lines.append(f"- In the film now, placed by {who}: " + "; ".join(items[:16])
                          + (f"; and {len(items) - 16} more" if len(items) > 16 else "") + ".")
         lines.append("- Everything else in the film's sound is the upload's own.")
+        # p6879: "the text u put" was read as also the game's own lettering, and 13 minutes went to
+        # erasing it. What Valmera put is the list above; the picture's own lettering is the upload's.
+        lines.append("- Everything else in the film's picture (lettering, signs, logos or graphics burned "
+                     "into the footage) is the upload's own: Valmera did not put it there. When the customer "
+                     "asks to remove what you (Valmera) added or put, that is the items placed above, not "
+                     "the footage's own content.")
         return "\n".join(lines)
     except Exception as exc:  # noqa: BLE001 - provenance is information, never a failure
         print(f"[provenance] skipped: {type(exc).__name__}: {str(exc)[:160]}", flush=True)
