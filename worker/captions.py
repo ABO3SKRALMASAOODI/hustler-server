@@ -3012,6 +3012,103 @@ def events_from_items(items, tl, play_res=BASE_PLAY_RES):
     return events
 
 
+# #2123 / p6880 (20 Dec 2026): the chain's captions drew Urdu with broken joining (heh-goal U+06C1
+# and yeh-barree U+06D2 detached from their words) and Tamil likewise. The caption face (Montserrat,
+# Inter...) has no glyph for these scripts, so libass falls back glyph by glyph: fontconfig gives
+# most Arabic letters one face and the Urdu-only letters another, and HarfBuzz cannot join across a
+# face change. Each run of such a script is now set in ONE installed face that covers the whole run
+# (the box's Noto faces, fonts-noto-core), so libass shapes the word as one HarfBuzz run. The script
+# is read from the characters' Unicode names (signal, not intent).
+SCRIPT_FACES = {
+    "ARABIC": (("Noto Sans Arabic", "NotoSansArabic-Bold.ttf"), ("Noto Naskh Arabic", "NotoNaskhArabic-Bold.ttf")),
+    "HEBREW": (("Noto Sans Hebrew", "NotoSansHebrew-Bold.ttf"),),
+    "TAMIL": (("Noto Sans Tamil", "NotoSansTamil-Bold.ttf"),),
+    "DEVANAGARI": (("Noto Sans Devanagari", "NotoSansDevanagari-Bold.ttf"),),
+    "BENGALI": (("Noto Sans Bengali", "NotoSansBengali-Bold.ttf"),),
+    "GURMUKHI": (("Noto Sans Gurmukhi", "NotoSansGurmukhi-Bold.ttf"),),
+    "GUJARATI": (("Noto Sans Gujarati", "NotoSansGujarati-Bold.ttf"),),
+    "TELUGU": (("Noto Sans Telugu", "NotoSansTelugu-Bold.ttf"),),
+    "KANNADA": (("Noto Sans Kannada", "NotoSansKannada-Bold.ttf"),),
+    "MALAYALAM": (("Noto Sans Malayalam", "NotoSansMalayalam-Bold.ttf"),),
+    "SINHALA": (("Noto Sans Sinhala", "NotoSansSinhala-Bold.ttf"),),
+    "THAI": (("Noto Sans Thai", "NotoSansThai-Bold.ttf"),),
+    "KHMER": (("Noto Sans Khmer", "NotoSansKhmer-Bold.ttf"),),
+    "MYANMAR": (("Noto Sans Myanmar", "NotoSansMyanmar-Bold.ttf"),),
+}
+SCRIPT_FONTS_DIR = os.environ.get("VALMERA_SCRIPT_FONTS") or "/usr/share/fonts/truetype/noto"
+_JOINERS = {"‌", "‍", "ـ"}          # ZWNJ, ZWJ, tatweel stay inside a run
+
+
+def _script_of(ch):
+    if ch in _JOINERS:
+        return "JOIN"
+    if ch.isspace():
+        return "SPACE"
+    try:
+        import unicodedata
+        head = unicodedata.name(ch).split(" ", 1)[0]
+    except ValueError:
+        return None
+    if head in SCRIPT_FACES:
+        return head
+    if "؀" <= ch <= "ۿ" or "ݐ" <= ch <= "ݿ" or "ࢠ" <= ch <= "ࣿ" \
+            or "ﭐ" <= ch <= "﷿" or "ﹰ" <= ch <= "﻿":
+        return "ARABIC"                         # Arabic digits, marks and presentation forms
+    return None
+
+
+def _script_face(script, run):
+    """The family of the first installed face that has every character of run; the first
+    candidate when none can be read (libass still finds it by name on the box)."""
+    faces = SCRIPT_FACES[script]
+    try:
+        import type_space
+        for family, fn in faces:
+            path = os.path.join(SCRIPT_FONTS_DIR, fn)
+            if os.path.exists(path) and type_space.covers(path, run):
+                return family
+    except Exception:  # noqa: BLE001 - coverage unknown: name the first face
+        pass
+    return faces[0][0]
+
+
+def shape_complex_scripts(text):
+    """ASS text with each run of a complex script (outside override blocks) set in one face that
+    covers it: {\fnFace}run{\fn}. Spaces and joiners between words of the same script stay in the
+    run; text with no such script is returned unchanged."""
+    if not text or not any(_script_of(c) in SCRIPT_FACES for c in text if not c.isascii()):
+        return text
+    out, i, n, own = [], 0, len(text), ""
+    while i < n:
+        if text[i] == "{":
+            j = text.find("}", i)
+            j = n - 1 if j < 0 else j
+            block = text[i:j + 1]
+            for part in block.strip("{}").split("\\")[1:]:      # the event's own face, to return to
+                if part.startswith("fn"):
+                    own = part[2:]
+            out.append(block)
+            i = j + 1
+            continue
+        sc = _script_of(text[i])
+        if sc not in SCRIPT_FACES:
+            out.append(text[i])
+            i += 1
+            continue
+        j, last = i, i
+        while j < n and text[j] != "{" and text[j:j + 2] not in ("\\N", "\\n"):
+            s2 = _script_of(text[j])
+            if s2 == sc:
+                last = j
+            elif s2 not in ("SPACE", "JOIN"):
+                break
+            j += 1
+        run = text[i:last + 1]
+        out.append("{\\fn" + _script_face(sc, run) + "}" + run + "{\\fn" + own + "}")
+        i = last + 1
+    return "".join(out)
+
+
 def write_ass(events, path, global_style=None, play_res=BASE_PLAY_RES):
     """events may carry item_style (per-item override) and are written
     against a Default style built from global_style; each distinct override
@@ -3085,7 +3182,7 @@ def write_ass(events, path, global_style=None, play_res=BASE_PLAY_RES):
             f.write(f"Dialogue: {int(ev.get('layer', 0))},"
                     f"{_ass_time(ev['start'])},"
                     f"{_ass_time(ev['end'])},{ev.get('style_name', 'Default')}"
-                    f",,0,0,0,,{ev['text']}\n")
+                    f",,0,0,0,,{shape_complex_scripts(ev['text'])}\n")
     return path
 
 
