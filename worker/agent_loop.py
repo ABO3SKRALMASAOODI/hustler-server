@@ -3337,12 +3337,23 @@ def _asks_check(ctx, draft, allow_repair=True):
         if ledger.get("pushed_mark") == mark:
             return None
         ledger["pushed_mark"] = mark
-        return asks.unmoved_note(ledger, verdict)
+        note = asks.unmoved_note(ledger, verdict)
+        return note + _turn_so_far(ctx) if note else note
     ledger["repair_mark"] = mark
     ledger["repairs"] = int(ledger.get("repairs") or 0) + 1
     # The check informs the editor's next step; the editor's saved work stands (owner, 16 Nov 2026:
     # no rollback of the model's edit after the turn).
-    return asks.repair_note(ledger, verdict, _length_reading(ctx, ledger, verdict))
+    return asks.repair_note(ledger, verdict, _length_reading(ctx, ledger, verdict)) + _turn_so_far(ctx)
+
+
+def _turn_so_far(ctx):
+    """The whole turn's changes, measured from the EDL diff, for the reply the editor writes after a
+    check (p6879: the reply after a repair pass described only that pass)."""
+    try:
+        changes = _turn_change_list(ctx)
+    except Exception:  # noqa: BLE001 - the note stands without it
+        changes = ""
+    return f"\nTHIS TURN SO FAR changed (EDL diff since the request began): {changes}." if changes else ""
 
 
 def _length_reading(ctx, ledger, verdict):

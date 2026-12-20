@@ -1817,6 +1817,17 @@ def slice_note(ledger, verdict=None):
     return head + "\n".join(lines) + tail
 
 
+# p6879 (19 Dec 2026): after a repair pass the customer read only "I also restored 0.2s ... and I
+# changed the zooms, look effects, overlays and titles": the pass's reply described the pass, and it
+# replaced the reply that said the added song and sound effects were removed. The reply the editor
+# writes after a check is the only one the customer reads.
+WHOLE_REPLY = ("Your reply after this step REPLACES the reply you drafted: it is the only one the customer "
+               "reads. Write it for the whole request, in the customer's language, from what this turn "
+               "really changed (the TURN FACTS list) and what the rendered film shows: the main changes "
+               "they asked for first, then anything still open. A detail of one pass is never the whole "
+               "reply.")
+
+
 def repair_note(ledger, verdict, extra=""):
     """The check's reading for the editor's next step: information, never a rollback. The editor's
     saved work stands; it decides what to change."""
@@ -1836,6 +1847,7 @@ def repair_note(ledger, verdict, extra=""):
                  "ones that serve the request.\n" + "\n".join(bad))
     if extra:
         head += "\n" + extra
+    head += "\n" + WHOLE_REPLY
     return (head + "\nDo them now on the current version and render: the check reads the new render "
                    "again, and you keep going until the film does what was asked. Only an ask that no tool "
                    "can do at all goes in the reply, with the reason. When the measurements show there is "
@@ -1858,7 +1870,7 @@ def unmoved_note(ledger, verdict):
             "its conversation, its numbers and misspellings resolved. Change the film for each one now "
             "with your tools and render. Naming a miss in the reply does not fix it, and a question "
             "is not an answer to an ask that has one reading. Only an ask that no tool here can do at "
-            "all stays open, with the reason in one clause.")
+            "all stays open, with the reason in one clause.\n" + WHOLE_REPLY)
 
 
 def reply_block(ledger, verdict):
