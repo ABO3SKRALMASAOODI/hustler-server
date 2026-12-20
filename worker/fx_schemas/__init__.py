@@ -195,7 +195,7 @@ FxColour = Annotated[str, AfterValidator(_colour)]
 # device stores intent, the renderer solves pixels per render and aspect
 # (ROADMAP A4). The person matte is NOT a region shape: anything bounded by
 # the subject is a ``subject`` item (1B), never a region.
-REGION_SHAPES = ("rect", "ellipse", "polygon", "glyph", "face", "card")
+REGION_SHAPES = ("rect", "ellipse", "polygon", "glyph", "face", "card", "person")
 
 
 class FxRegionKey(BaseModel):
@@ -215,9 +215,11 @@ class FxRegion(BaseModel):
               glyph            ``ref`` = a motion item id: its clip's alpha
               face             ``ref`` = None (every face) or a face index
               card             the picture card's inner rect (rounded)
+              person           the people in the picture, every frame (the program
+                               matte; faces where it is not measured)
     feather_px  edge softness in pixels at a 1080-px-high frame (scaled)
     """
-    shape: Literal["rect", "ellipse", "polygon", "glyph", "face", "card"]
+    shape: Literal["rect", "ellipse", "polygon", "glyph", "face", "card", "person"]
     box: Optional[List[float]] = Field(default=None, min_length=4,
                                        max_length=4)
     points: Optional[List[List[float]]] = Field(default=None, min_length=3,
