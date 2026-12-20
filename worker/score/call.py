@@ -67,9 +67,13 @@ def stream(model, system, content, *, max_tokens, effort, purpose, deadline, on_
     same call is sent once more (a key rotated a moment ago, P0 #60); a second refusal alerts the
     owner and the call is answered by a recovery provider (llm.provider_recovery_clients) inside the
     same deadline."""
-    if not str(model or "").startswith("claude-"):
+    import edit_rung
+    if not str(model or "").startswith("claude-") or edit_rung.is_rung_model(model):
         # The OpenAI rung (lane Q): only a replay's own models or a Director row limited to its
-        # test_user_ids (flags.parse) name one. Same Result, deadline and metering.
+        # test_user_ids (flags.parse) name one. Same Result, deadline and metering. A Claude id the
+        # deployment names on the rung (EDIT_RUNG_MODELS; production names only GPT ids) is served
+        # there too, as the agent loop serves it: every replay's Director fell back to the chain at
+        # "direct" (APIConnectionError, q1214-q1217), so no first cut replayed the Director's film.
         from . import call_openai
         return call_openai.stream(model, system, content, max_tokens=max_tokens, effort=effort, purpose=purpose,
                                   deadline=deadline, on_text=on_text, thinking=thinking, first_text_by=first_text_by)
