@@ -360,3 +360,22 @@ def test_at_the_floor_what_the_look_named_goes_and_a_film_that_still_stands_is_d
     assert out is not None and wrote[0][1] == "the Director's First cut, after the last look"          # the other picture still stands
     ctx, db, wrote, out = _looked(monkeypatch, tmp_path / "b", {"pairs": 6, "upload": 4, "remove": [], "why": ["the frame is cropped"] * 4}, text)
     assert out is None and not wrote and getattr(ctx, "director_fell_why", None) is None          # #1817: the film stands, never the chain
+
+
+def test_a_claude_id_named_on_the_rung_is_served_there(monkeypatch):
+    # q1214-q1217 replays: the Director's Claude call went to the Anthropic SDK, which a replay
+    # cannot reach, so every first cut fell to the chain. On the rung it goes where the editor's goes.
+    from score import call, call_openai
+    import config
+    seen = []
+    monkeypatch.setattr(call_openai, "stream", lambda model, *a, **k: seen.append(model) or "ok")
+    monkeypatch.setattr(config, "EDIT_RUNG_MODELS", "gpt-6.1-sol,claude-opus-5-5")
+    assert call.stream("claude-opus-5-5", "s", "c", max_tokens=10, effort="low", purpose="p",
+                       deadline=0.0) == "ok"
+    assert seen == ["claude-opus-5-5"]
+    # production's rung names GPT ids only: a Claude id keeps its own lane
+    monkeypatch.setattr(config, "EDIT_RUNG_MODELS", "gpt-6.1-sol,gpt-6.2-sol")
+    monkeypatch.setattr(call.claude_lane, "configured", lambda: False)
+    import pytest as _pt
+    with _pt.raises(call.Refused):
+        call.stream("claude-opus-5-5", "s", "c", max_tokens=10, effort="low", purpose="p", deadline=0.0)
