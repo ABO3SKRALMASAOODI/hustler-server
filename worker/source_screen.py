@@ -213,8 +213,22 @@ def clear_start_state(ctx):
     if end >= float(evidence.get("source_duration_s") or float("inf")):
         return row
     if keep != row["json"].get("keep"):
-        edl = copy.deepcopy(row["json"])
+        import agent_tools
+        import timeline
+        old = row["json"]
+        edl = copy.deepcopy(old)
         edl["keep"] = keep
+        speed = edl.get("speed") or []
+        # Several uploads start as the first video with the others spliced in
+        # at its end. Shortening that video moves the splice, exactly as every
+        # other keep write does (ticket #3443: 11 clips left at 197.16 s of a
+        # video cleared to 197.14 s failed a new customer's first film).
+        if edl.get("inserts"):
+            edl["inserts"], _ = timeline.resnap_inserts(
+                edl["inserts"], old["keep"], keep, speed, speed)
+        agent_tools._remap_program_items(
+            edl, timeline.Timeline(old["keep"], old.get("inserts") or [], speed),
+            timeline.Timeline(keep, edl.get("inserts") or [], speed))
         note = ctx.apply_score(edl, "exclude the source tail identified by screen review")
         row = ctx.latest_edl()
         if row["json"].get("keep") != keep:

@@ -24,6 +24,36 @@ def test_both_editor_fallbacks_start_from_the_persisted_cleared_upload():
     assert len(rows) == 2
 
 
+@pytest.mark.parametrize("speed", [[], [{"id": "sp1", "start": 50., "end": 100., "factor": 2.}]])
+def test_clips_spliced_after_the_first_video_follow_its_cleared_end(speed):
+    """Ticket #3443 (job 146594): 12 uploads, the first one 197.163 s with its picture ending at
+    197.14 s. The 11 others stayed at 197.16 s, the save was invalid and the first film failed."""
+    from types import SimpleNamespace
+    from schemas import validate_edl
+    from timeline import keep_boundaries
+    lengths = [133.27, 99.69, 40.64, 93.08, 138.5, 121., 70.04, 141.18, 93.87, 119.68, 63.49]
+    full = [[0., 197.16]]
+    start = validate_edl({"keep": full, "speed": speed, "inserts": [
+        {"id": f"ins{i}", "kind": "video", "asset_key": f"clips/{i}.mp4", "duration_s": d,
+         "at_output_s": keep_boundaries(full, speed)[-1]}
+        for i, d in enumerate(lengths, 1)]}, 197.163).model_dump()
+    rows = [{"version": 2, "json": start}]
+    evidence = {"status": "verified", "version": 1, "safe_end_s": 197.14,
+                "source_duration_s": 197.163, "source_sha256": "sha"}
+    def save(edl, note):
+        rows.append({"version": 3, "json": validate_edl(edl, 197.14).model_dump()})
+        return "saved"
+    ctx = SimpleNamespace(duration=197.14, index={"source_screen": evidence},
+                          latest_edl=lambda: rows[-1], apply_score=save)
+    saved = source_screen.clear_start_state(ctx)["json"]
+    assert saved["keep"] == [[0., 197.14]]
+    assert [(i["id"], i["duration_s"]) for i in saved["inserts"]] == [
+        (f"ins{i}", d) for i, d in enumerate(lengths, 1)]
+    assert {i["at_output_s"] for i in saved["inserts"]} == {keep_boundaries(saved["keep"], speed)[-1]}
+    assert start["inserts"][0]["at_output_s"] == keep_boundaries(full, speed)[-1]
+    source_screen.check_render(saved, evidence, "original", "sha")
+
+
 def test_failed_clearance_write_cannot_continue_to_the_unbounded_fallback():
     from types import SimpleNamespace
     ctx = SimpleNamespace(duration=10.1, index={"source_screen": {}},
