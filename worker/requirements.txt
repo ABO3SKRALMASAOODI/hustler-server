@@ -58,3 +58,6 @@ pyphen==0.18.1
 # (fonts_brand.py). It was only in the dev venv. MIT.
 fonttools==4.67.0
 certifi>=2026.10.19
+# #879 (18 Dec 2026): the Studio narrator (narration.py), the workflows' Phonon
+# 31M runtime, no PyTorch, CPU. MIT OR Apache-2.0.
+ptts==0.7.1
