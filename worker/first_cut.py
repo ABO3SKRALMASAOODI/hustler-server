@@ -2716,7 +2716,23 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
                                  samples=subject, across_take=continuous)):
             applied.append("a camera that follows the subject")
     cutaways = []
-    if q1 and talking:
+    # #2165 (p6883): a story read over ONE still picture (measured: the frames
+    # hardly change) gets pictures for the whole story, moves on the still
+    # between them and a bed, instead of a talking head's 1 s cutaways
+    still = False
+    if q1 and cut_speech and not screen_kept:
+        import still_story
+        still = still_story.is_still(_motion_curve(ctx))
+    if still:
+        import first_cut_visual as fcv
+        _say(ctx, "broll_find", "Finding pictures for the story")
+        with _timed(ctx, "still_story"):
+            applied += still_story.fill(ctx, steps, started, _run, spend,
+                                        max(hook_end, HOOK_S))
+        cutaways = fcv.covered(ctx)
+        if cutaways:
+            _say(ctx, "broll", f"Added {len(cutaways)} pictures for the story")
+    if q1 and talking and not still:
         # Q1: B-roll on the concrete things the speaker names, first (the
         # slams and cards keep clear of it)
         import first_cut_visual as fcv
