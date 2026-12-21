@@ -64,7 +64,7 @@ import travel
 import true_peak
 from schemas import (clean_fingerprint, patch_fingerprint, patch_clip_key,
                      EDLValidationError,
-                     is_canvas_program, keep_boundaries, master_loudness,
+                     is_canvas_program, keep_boundaries, master_loudness, master_target_lufs,
                      quad_bbox, speed_pieces, strip_unknown_fx,
                      subject_matte_geom, validate_edl)
 from timeline import Timeline, merge_spans, transition_junctions
@@ -7681,7 +7681,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         # it as one stream avoids a gain discontinuity at the card junction.
         # loudnorm internally resamples to 192k, so pin the format back after.
         nxt = "amst" if outro_on else "aout"
-        parts.append(f"[{a_prog}]loudnorm=I=-14:TP=-2.0:LRA=11,"
+        parts.append(f"[{a_prog}]loudnorm=I={master_target_lufs(edl):g}:TP=-2.0:LRA=11,"
                      "alimiter=limit=0.75:attack=5:release=50:level=0:"
                      "latency=1,"
                      f"{AUDIO_NORM}{restamp}[{nxt}]")
@@ -13249,6 +13249,7 @@ def _run_render_job(worker_db, job):
                             out_local, duration_s=out_dur, analysis=qc_pass,
                             master=(master_loudness(edl_row["json"], *src_shape)
                                     or _explicit),
+                            target_i=master_target_lufs(edl_row["json"]),
                             silent_by_design=silent_by_design(
                                 edl_row["json"], index,
                                 lambda key: _insert_asset_meta(

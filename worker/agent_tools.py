@@ -9560,9 +9560,49 @@ def set_audio_gain(ctx, kind, id, gain_db):
     hit["gain_db"] = g
     edl[kind] = items
     key = hit.get("storage_key") or hit.get("asset_key") or "?"
-    res = ctx.write_edl(
-        edl, f"{kind} {id} ('{_track_name(ctx, key)}') gain "
-             f"{old:+.1f}dB -> {g:+.1f}dB")
+    desc = (f"{kind} {id} ('{_track_name(ctx, key)}') gain "
+            f"{old:+.1f}dB -> {g:+.1f}dB")
+    # p6886 (#3387): with no voice in the mix the social master normalises
+    # the music itself back to -14 LUFS, so a 6 dB cut shipped at -14.1 LUFS
+    # twice. The master's target follows the asked change instead.
+    master_note = ""
+    video = (getattr(ctx, "index", None) or {}).get("video") or {}
+    if kind == "music" and abs(g - float(old or 0.0)) >= 0.5 \
+            and master_loudness(edl, video.get("width"),
+                                video.get("height")) == "social":
+        m = dict(edl.get("master") or {})
+        before = float(m.get("level_db") or 0.0)
+        if not _mix_has_voice(ctx, edl):
+            loudest = max((float(x.get("gain_db") or 0.0) for x in items),
+                          default=g)
+            was = max((float(x.get("gain_db") or 0.0) if x is not hit
+                       else float(old or 0.0) for x in items), default=old)
+            lvl = round(min(0.0, max(_schemas_mod.MASTER_LEVEL_MIN_DB,
+                                     before + (loudest - was))), 1)
+            if abs(lvl - before) >= 0.1:
+                m["level_db"] = lvl
+                edl["master"] = m
+                desc += (f"; master level {before:+.1f} -> {lvl:+.1f} dB "
+                         f"(music-only mix mastered to "
+                         f"{_schemas_mod.MASTER_TARGET_LUFS + lvl:g} LUFS)")
+                master_note = (
+                    f"\nMASTERING: the mix has no voice, so the music IS the "
+                    f"film's loudness; the social master now aims at "
+                    f"{_schemas_mod.MASTER_TARGET_LUFS + lvl:g} LUFS instead of "
+                    f"{_schemas_mod.MASTER_TARGET_LUFS + before:g}, and the "
+                    f"film plays {abs(lvl - before):.1f} dB "
+                    f"{'quieter' if lvl < before else 'louder'}.")
+        else:
+            master_note = (
+                "\nMASTERING: the voice is leveled and the whole mix is "
+                f"mastered to {_schemas_mod.MASTER_TARGET_LUFS + before:g} "
+                "LUFS, so this moves the music against the voice, not the "
+                "film's overall loudness. If the user asked for the whole "
+                "sound quieter, set_master_loudness(enabled=true, "
+                "level_db=<negative dB>) lowers the master itself.")
+    res = ctx.write_edl(edl, desc)
+    if master_note and isinstance(res, str) and res.startswith("EDL v"):
+        res += master_note
     lib_id = (sound_library.id_for_key(hit.get("storage_key"))
               if kind == "sfx" else None)
     if lib_id and res.startswith("EDL v"):
@@ -22466,8 +22506,32 @@ def _master_state(ctx, edl):
             "set_by": "edl" if explicit else "format default"}
 
 
-def set_master_loudness(ctx, enabled):
-    """Social mastering on, or the explicit natural opt-out (edl['master'])."""
+def _mix_has_voice(ctx, edl):
+    """Does the program carry a voice: a voice-over item, or transcribed
+    speech inside the kept footage of the upload?"""
+    if any(v for v in (edl.get("voiceover") or [])):
+        return True
+    words = (getattr(ctx, "index", None) or {}).get("words") or []
+    keep = edl.get("keep") or []
+    if not words or not keep:
+        return False
+    spoken = 0
+    for w in words:
+        try:
+            t = (float(w["t0"]) + float(w.get("t1", w["t0"]))) / 2.0
+        except (KeyError, TypeError, ValueError):
+            continue
+        if any(float(a) <= t <= float(b) for a, b in keep):
+            spoken += 1
+            if spoken >= 3:
+                return True
+    return False
+
+
+def set_master_loudness(ctx, enabled, level_db=None):
+    """Social mastering on, or the explicit natural opt-out (edl['master']).
+    level_db (<= 0) moves the social master's target below -14 LUFS: the
+    whole film plays that much quieter ("make the whole thing quieter")."""
     on = bool(enabled)
     edl = dict(ctx.latest_edl()["json"])
     # Off is an explicit 'natural', never None: unset now resolves by format,
@@ -22477,11 +22541,21 @@ def set_master_loudness(ctx, enabled):
         return ctx.write_edl(
             edl, "master loudness: natural (the mix ships at its own level, "
                  "unleveled)")
-    res = ctx.write_edl(edl, "master loudness: social (-14 LUFS)")
+    lvl = None
+    if level_db is not None:
+        try:
+            lvl = round(min(0.0, max(_schemas_mod.MASTER_LEVEL_MIN_DB,
+                                     float(level_db))), 1)
+        except (TypeError, ValueError):
+            lvl = None
+    if lvl:
+        edl["master"]["level_db"] = lvl
+    target = _schemas_mod.MASTER_TARGET_LUFS + (lvl or 0.0)
+    res = ctx.write_edl(edl, f"master loudness: social ({target:g} LUFS)")
     if res.startswith("EDL v"):
         res += ("\nThe dialogue is leveled to a steady -20 LUFS before "
                 "music/voiceover/sfx are mixed, then the final mix is "
-                "normalized to -14 LUFS with a codec-safe -2.0 dBTP ceiling "
+                f"normalized to {target:g} LUFS with a codec-safe -2.0 dBTP ceiling "
                 "on PREVIEW and EXPORT — what the user approves is what "
                 "ships. Speakers on different mics meet in the middle; "
                 "music/sfx/voiceover gains sit relative to that leveled "
@@ -35597,8 +35671,12 @@ TOOLS = {
                             "quiet on YouTube). enabled=false is the explicit "
                             "opt-out: the mix ships at its natural, unleveled "
                             "level — only when the user asks for the "
-                            "original/raw sound.",
-                            {"enabled": {"type": "boolean"}}),
+                            "original/raw sound. level_db (0 to -30) lowers "
+                            "the social master's target below -14 LUFS so the "
+                            "WHOLE film plays that much quieter (a music-only "
+                            "film's master already follows set_audio_gain).",
+                            {"enabled": {"type": "boolean"},
+                             "level_db": {"type": "number"}}),
     "get_audio_analysis": (get_audio_analysis, "READ: measured musical/"
                            "energy analysis of the source audio (cached "
                            "after the first call): tempo (BPM + confidence "
