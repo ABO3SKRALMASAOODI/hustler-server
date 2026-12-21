@@ -50,6 +50,11 @@ def interpret(answer, times, duration, fps):
     branding = data.get("branding_screen_present")
     if not isinstance(branding, bool):
         raise ValueError("source screen verdict is missing")
+    # p6855 (q1220): the review called a seafood shop's own closing card a "sponsor sign-off"
+    # and the first film lost the ad's payoff (9.86 s cut at 7.74 s). Only a screen an app, a
+    # platform or a reposting channel adds bounds the film; the piece's own card is content.
+    if branding and data.get("screen_owner") == "piece":
+        branding = False
     if not branding:
         safe_end = float(duration)
     else:
@@ -106,10 +111,17 @@ def build(src, duration, fps, shots, sha, workdir, recorder=None, video_info=Non
         "to the piece itself (the artist's, director's or song credit, the film's own title "
         "or closing card) is content, not branding: it stays in the film. Flag only screens "
         "an app, platform or channel adds: an editing app's or social platform's outro or "
-        "watermark screen, a channel's subscribe/sign-off card. Read the actual pictures, not "
+        "watermark screen, a channel's subscribe/sign-off card. In an advert or promo the "
+        "advertised business's or brand's own card (its logo, name, slogan, address, phone or "
+        "website) is the piece's closing card and its payoff: content, never branding. Say "
+        "whose screen it is: \"app\" (an editing app such as CapCut or InShot), \"platform\" "
+        "(TikTok, Instagram, YouTube), \"channel\" (a channel or page that reposted it, not "
+        "the advertised business) or \"piece\" (the piece's own maker, artist, film, brand or "
+        "business). Read the actual pictures, not "
         "a list of brand words. Frames are ordered by source time and labeled F0 etc. "
         "Return ONLY JSON: {\"reviewed_all_frames\":true,"
-        "\"branding_screen_present\":boolean,\"last_content_frame_id\":integer or null,"
+        "\"branding_screen_present\":boolean,\"screen_owner\":\"app|platform|channel|piece\" or null,"
+        "\"last_content_frame_id\":integer or null,"
         "\"first_branding_frame_id\":integer or null,\"reason\":\"brief visual evidence\"}. "
         "When a branding screen is present, give its EARLIEST frame ID and the LAST "
         "definitely clear content frame before it; mixed, transitioning or uncertain "

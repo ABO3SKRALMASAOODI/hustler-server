@@ -2106,6 +2106,29 @@ def kept_share_restore(keep, duration, picked=None):
     return [[0.0, round(duration, 2)]]
 
 
+def edited_edges(keep, duration, shot_starts, least_s=1.0, margin_s=0.15):
+    """The keep list with a short source's left-out head and tail given back when the source's
+    OWN cuts fall inside them, else None. p6855 (q1217): the speech trim kept 0-4.5 s of a 9.9 s
+    seafood ad and left out its wordless crab reveal (5.5-7.5 s) and its shop card (8-9.9 s); a
+    raw take's tail (the hand reaching for the phone) has no cut in it, an edited piece's payoff
+    does. Measured on the shots, never on the words."""
+    try:
+        keep = [[float(a), float(b)] for a, b in keep or []]
+        duration = float(duration or 0)
+        cuts = sorted(float(t) for t in shot_starts or [])
+    except (TypeError, ValueError):
+        return None
+    if not keep or duration <= 0:
+        return None
+    first, last = keep[0][0], keep[-1][1]
+    new = [list(k) for k in keep]
+    if duration - last >= least_s and any(last + margin_s < t < duration - margin_s for t in cuts):
+        new[-1][1] = round(duration, 3)
+    if first >= least_s and any(margin_s < t < first - margin_s for t in cuts):
+        new[0][0] = 0.0
+    return new if new != keep else None
+
+
 # The longest source the First cut keeps whole as an already-finished piece
 # over a song (a promo, an invitation, a lyric edit).
 FINISHED_PIECE_MAX_S = 75.0
@@ -2534,6 +2557,14 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
                            if duration <= config.FIRST_CUT_SHORT_SOURCE_S else
                            "the picked moment kept whole (its pauses were "
                            "most of it)")
+    if duration <= config.FIRST_CUT_SHORT_SOURCE_S and (picked or {}).get("how") not in ("motion", "continuous"):
+        import liveness
+        back = edited_edges(_keep(ctx), duration, liveness.shot_starts(ctx.index))
+        if back and _ok(_run(ctx, steps, "keep_segments", {"segments": back, "snap_to_words": False}, started)):
+            print(f"[first_cut] the source's own cuts sit in the left-out ends: kept "
+                  f"{back[0][0]:.2f}-{back[-1][1]:.2f}s of {duration:.2f}s", flush=True)
+            applied = [a for a in applied if a != "a clean opening and ending"]
+            applied.append("its own opening and closing shots kept (the payoff and end card)")
     if drop_app_cards(ctx, steps, started, duration):
         applied.append("the app's end card left out")
     faces = _faces(ctx.index)
@@ -2716,7 +2747,23 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
                                  samples=subject, across_take=continuous)):
             applied.append("a camera that follows the subject")
     cutaways = []
-    if q1 and talking:
+    # #2165 (p6883): a story read over ONE still picture (measured: the frames
+    # hardly change) gets pictures for the whole story, moves on the still
+    # between them and a bed, instead of a talking head's 1 s cutaways
+    still = False
+    if q1 and cut_speech and not screen_kept:
+        import still_story
+        still = still_story.is_still(_motion_curve(ctx))
+    if still:
+        import first_cut_visual as fcv
+        _say(ctx, "broll_find", "Finding pictures for the story")
+        with _timed(ctx, "still_story"):
+            applied += still_story.fill(ctx, steps, started, _run, spend,
+                                        max(hook_end, HOOK_S))
+        cutaways = fcv.covered(ctx)
+        if cutaways:
+            _say(ctx, "broll", f"Added {len(cutaways)} pictures for the story")
+    if q1 and talking and not still:
         # Q1: B-roll on the concrete things the speaker names, first (the
         # slams and cards keep clear of it)
         import first_cut_visual as fcv
@@ -4170,6 +4217,16 @@ def _render_cut(ctx, steps, picked):
                       "note": str(spelling)[:160]})
         if _failed(spelling):
             return spelling
+    # #904 (p6881): the upload's own titles keep the screen; the film's
+    # captions stand down wherever its type is measured on the shown frames
+    try:
+        import own_text
+        if own_text.stand_down(ctx, steps, time.monotonic(), _run):
+            steps.append({"tool": "own_text", "ok": True,
+                          "note": "captions leave the upload's own titles on screen"})
+    except Exception as exc:  # noqa: BLE001 — the captions stay as they are
+        steps.append({"tool": "own_text", "ok": False,
+                      "note": f"{type(exc).__name__}: {str(exc)[:120]}"})
     if not picked or picked.get("how") != "director":
         try:
             import first_film_sound
