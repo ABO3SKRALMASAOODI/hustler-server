@@ -4186,6 +4186,16 @@ def _render_cut(ctx, steps, picked):
                       "note": str(spelling)[:160]})
         if _failed(spelling):
             return spelling
+    # #904 (p6881): the upload's own titles keep the screen; the film's
+    # captions stand down wherever its type is measured on the shown frames
+    try:
+        import own_text
+        if own_text.stand_down(ctx, steps, time.monotonic(), _run):
+            steps.append({"tool": "own_text", "ok": True,
+                          "note": "captions leave the upload's own titles on screen"})
+    except Exception as exc:  # noqa: BLE001 — the captions stay as they are
+        steps.append({"tool": "own_text", "ok": False,
+                      "note": f"{type(exc).__name__}: {str(exc)[:120]}"})
     if not picked or picked.get("how") != "director":
         try:
             import first_film_sound
