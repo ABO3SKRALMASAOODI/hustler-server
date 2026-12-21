@@ -403,13 +403,20 @@ def _attach_next(sessions, data, now):
         s.next_session_at = nxt_user
 
 
-def fingerprint(s):
+def fingerprint(s, every_event=False):
+    """What a review was made on. What the user did next counts once per kind
+    of action (exported, paid, cancelled...): the tenth export of an active
+    customer says nothing new about a session judged days ago, yet it re-queued
+    that session every hour (#2837: 11 reviews of one unchanged session).
+    ``every_event`` is the formula of the rows written before that."""
     rows = s.rows
+    nxt = getattr(s, "next_events", [])
     parts = {
         "m": sorted((m["id"], m["role"], m.get("feedback") or "",
                      m.get("error") or "") for m in rows["messages"]),
         "j": sorted((j["id"], j["state"]) for j in rows["jobs"]),
-        "e": sorted((e["id"], e["kind"]) for e in getattr(s, "next_events", [])),
+        "e": (sorted((e["id"], e["kind"]) for e in nxt) if every_event
+              else sorted({e["kind"] for e in nxt})),
         "pay": len(getattr(s, "next_payments", [])),
         "sub": len(getattr(s, "next_subscription", [])),
     }
@@ -440,7 +447,10 @@ def pending(cur, since, now=None, **kw):
     out = []
     for s in sessions:
         prev = done.get(s["key"])
-        if prev and prev["fingerprint"] == s["fingerprint"]:
+        # A row from before #2837 holds the old formula: unchanged by it is
+        # unchanged, so the switch re-queues nothing by itself.
+        if prev and prev["fingerprint"] in (
+                s["fingerprint"], fingerprint(s, every_event=True)):
             continue
         s["previous_review"] = prev
         out.append(s)

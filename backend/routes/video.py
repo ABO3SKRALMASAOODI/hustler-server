@@ -1515,8 +1515,11 @@ def _unused_broll(asset, edl):
     return True
 
 
-def _removed_between_keeps(keep):
-    """Seconds of source left out between the kept spans, in source order."""
+def _removed_between_keeps(keep, source_s=None):
+    """Seconds of source left out around and between the kept spans.
+
+    ``source_s`` is the upload's measured length; without it the time after
+    the last kept span is unknown and is not counted."""
     spans = []
     for k in keep:
         try:
@@ -1533,16 +1536,22 @@ def _removed_between_keeps(keep):
         if a > reach:
             removed += a - reach
         reach = max(reach, b)
+    # #3324: a 20 s pick from the head of an 18-minute upload was announced
+    # as "29 seconds cut out"; the 1,046 s after the last span were left out.
+    if spans and source_s and float(source_s) > reach:
+        removed += float(source_s) - reach
     return removed
 
 
-def _export_value_line(edl_json):
-    """Q8 (30 Oct): what the trial user's finished edit is, in one line, for
-    the export paywall ("Your 36-second vertical edit is ready to download:
-    a hook title, captions and 3 B-roll cutaways."). Only what the EDL
-    holds; None when it cannot say."""
-    if not isinstance(edl_json, dict):
-        return None
+def _export_length_s(edl_json):
+    """How long the exported film plays: the shared program length (speed
+    changes and inserts included, #3449), or the plain sum of the spans for a
+    row that length cannot read."""
+    try:
+        return wschemas.program_duration(edl_json)
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError,
+            ZeroDivisionError):
+        pass
     total = 0.0
     for k in edl_json.get("keep") or []:
         try:
@@ -1556,6 +1565,33 @@ def _export_value_line(edl_json):
             total += max(0.0, float((ins or {}).get("duration_s") or 0))
         except (TypeError, ValueError):
             continue
+    return total
+
+
+def _is_the_upload(edl_json, source_s):
+    """True when this version is the uploaded video whole, with nothing on it:
+    its program equals the seed the project started from."""
+    if not source_s:
+        return False
+    try:
+        if _removed_between_keeps(edl_json.get("keep"), source_s) >= 0.5:
+            return False
+        sig = _program_signature(edl_json)
+        end = max(float(k[1]) for k in edl_json["keep"])
+        return bool(sig) and sig == _program_signature(
+            wschemas.default_edl(end))
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+        return False
+
+
+def _export_value_line(edl_json, source_s=None):
+    """Q8 (30 Oct): what the trial user's finished edit is, in one line, for
+    the export paywall ("Your 36-second vertical edit is ready to download:
+    a hook title, captions and 3 B-roll cutaways."). Only what the EDL
+    holds; None when it cannot say."""
+    if not isinstance(edl_json, dict):
+        return None
+    total = _export_length_s(edl_json)
     ratio = str(((edl_json.get("frame") or {}).get("ratio")) or "")
     shape = {"9:16": "vertical ", "1:1": "square ", "16:9": "landscape "}.get(ratio, "")
     have = []
@@ -1575,7 +1611,7 @@ def _export_value_line(edl_json):
     # 22 s pick of shots from a 137 s upload with no speech, was announced as
     # "the pauses cut". Back-to-back spans (a film split at its shot changes
     # for dissolves, p5725: 12 spans covering 0-98 s whole) cut nothing.
-    removed = _removed_between_keeps(edl_json.get("keep") or [])
+    removed = _removed_between_keeps(edl_json.get("keep") or [], source_s)
     if removed >= 1.0:
         secs = int(round(removed))
         have.append(f"{secs} second{'s' if secs != 1 else ''} of the footage "
@@ -1583,6 +1619,11 @@ def _export_value_line(edl_json):
     if not total:
         return None
     length = f"{int(round(total))}-second "
+    if _is_the_upload(edl_json, source_s):
+        # #3317: an export of the untouched upload was called "your edit"
+        return (f"Your {length}video is ready to download as you uploaded "
+                "it, with no edits yet. Choose a plan and the full-quality "
+                "export starts right away.")
     line = f"Your {length}{shape}edit is ready to download"
     if have:
         line += ": " + (", ".join(have[:-1]) + " and " + have[-1]
@@ -2725,6 +2766,21 @@ def _landed_upload_asset(cur, project_id, key):
     return row["id"]
 
 
+def _landed_then_removed(cur, project_id, key):
+    """True when this upload landed and its clip was taken out again.
+
+    #2145 (30 Nov 2026): a clip landed, the customer removed it from the
+    tray (row and object deleted), and 97 s later the background handoff
+    finished the same upload a second time. With no row and no object that
+    read as a lost file, and was reported as a failed upload."""
+    cur.execute("""SELECT 1 AS landed FROM client_events
+                   WHERE project_id = %s AND kind = 'upload_landed'
+                     AND detail->>'origin' = 'server'
+                     AND detail->>'storage_key' = %s
+                   LIMIT 1""", (project_id, key))
+    return cur.fetchone() is not None
+
+
 def _relay_part_landed(user_id, project_id, part_number, asset_id, when):
     record_client_event(user_id, project_id, "upload_relay_landed", detail={
         "asset_id": asset_id, "part_number": part_number, "when": when},
@@ -3506,6 +3562,12 @@ def complete_upload_core(user_id, project_id, data, studio=False):
 
     nbytes = storage.head_bytes(key)
     if nbytes is None:
+        with vdb() as conn:
+            removed = _landed_then_removed(conn.cursor(), project_id, key)
+        if removed:
+            return {"ok": True, "assembled": True, "removed": True,
+                    "asset_id": None, "index_job_id": None,
+                    "kind": kind}, 200
         record_client_event(user_id, project_id, "upload_failed", detail={
             "reason": "object missing in storage after upload",
             "filename": filename, "kind": kind, "stage": "head"},
@@ -3654,7 +3716,7 @@ def complete_upload_core(user_id, project_id, data, studio=False):
 
     record_client_event(user_id, project_id, "upload_landed", detail={
         "asset_id": asset_id, "index_job_id": job_id, "kind": asset_kind,
-        "staged": staged, "bytes": nbytes,
+        "staged": staged, "bytes": nbytes, "storage_key": key,
     }, origin="server")
     result = {"asset_id": asset_id, "index_job_id": job_id,
               "kind": asset_kind, "staged": staged}
@@ -8373,7 +8435,13 @@ def _request_final(cur, user_id, project_id, version, render_group=None,
                 cur.execute("SELECT json FROM edls WHERE project_id = %s "
                             "AND version = %s", (project_id, version))
                 row = cur.fetchone()
-                value = _export_value_line((row or {}).get("json"))
+                cur.execute("""SELECT duration_s FROM assets
+                               WHERE project_id = %s AND kind = 'original'
+                                 AND duration_s IS NOT NULL
+                               ORDER BY id DESC LIMIT 1""", (project_id,))
+                source = cur.fetchone() or {}
+                value = _export_value_line((row or {}).get("json"),
+                                           source.get("duration_s"))
             except Exception:  # noqa: BLE001 — the default line stands
                 value = None
             body["subscription_message"] = _record_plans_message(

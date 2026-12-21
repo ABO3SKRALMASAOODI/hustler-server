@@ -258,6 +258,36 @@ def test_the_fingerprint_moves_with_ratings_and_what_the_user_did_next():
         base[sessions.session_key(10, T0)]
 
 
+def _with_events(*rows):
+    data = _data()
+    for i, (kind, minute) in enumerate(rows):
+        data["events"].append({"id": 900 + i, "user_id": 7, "project_id": 10,
+                               "kind": kind, "detail": "{}",
+                               "created_at": T0 + timedelta(minutes=minute)})
+    return {s["key"]: s for s in _discover(data)[0]}[
+        sessions.session_key(10, T0)]
+
+
+def test_repeats_of_the_same_later_action_do_not_move_the_fingerprint():
+    """#2837: p5546 was judged 11 times because its customer kept exporting."""
+    one = _with_events(("export_clicked", 90))
+    many = _with_events(*[("export_clicked", 90 + i) for i in range(6)])
+    assert one["fingerprint"] == many["fingerprint"]
+    other = _with_events(("export_clicked", 90), ("player_error", 95))
+    assert other["fingerprint"] != one["fingerprint"]
+
+
+def test_a_review_from_before_the_new_formula_is_not_queued_again(monkeypatch):
+    s = _with_events(("export_clicked", 90), ("export_clicked", 91))
+    old = sessions.fingerprint(s, every_event=True)
+    assert old != s["fingerprint"]
+    monkeypatch.setattr(sessions, "discover", lambda *a, **k: ([s], {}))
+    for stored, waiting in ((old, 0), (s["fingerprint"], 0), ("moved", 1)):
+        monkeypatch.setattr(sessions, "reviewed", lambda cur, keys: {
+            s["key"]: {"fingerprint": stored}})
+        assert len(sessions.pending(None, T0)[0]) == waiting
+
+
 def test_context_has_the_timeline_errors_renders_and_next_actions():
     found, _ = _discover(_data())
     s = [x for x in found if x["key"] == sessions.session_key(10, T0)][0]
