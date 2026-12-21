@@ -61,7 +61,7 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from admin_metrics import defs
-from ops_loop import EXCLUDED_USER_IDS
+from ops_loop import EXCLUDED_USER_IDS, recovery
 
 TICK_LOCK_ID = 7_710_291_029
 WATERMARK_KEY = "ops_intake_watermark"
@@ -380,6 +380,7 @@ def _stopped_uploads(cur, since, now, p):
     customer) landing in another project ends it as well: the customer moved
     it there and it arrived (#1355, 1 Dec)."""
     q = dict(p, kinds=list(UPLOAD_ALIVE_KINDS),
+             fresh_copy=recovery.FRESH_COPY,
              silent_from=_naive(since - UPLOAD_SILENT_AFTER),
              silent_to=_naive(now - UPLOAD_SILENT_AFTER))
     cur.execute(f"""
@@ -419,6 +420,38 @@ def _stopped_uploads(cur, since, now, p):
                     AND COALESCE(again.detail->>'kind', 'original') <> 'proxy'
                     AND again.created_at >= last.at
                     AND again.created_at <= last.at + interval '30 minutes')
+           -- The customer picked the file again in another project and that copy
+           -- landed. An iPhone exports a Photos video afresh on every pick, so
+           -- the copy has the same name and nearly the same size, never surely
+           -- the same bytes (#401, 21 Dec: user 3971's IMG_3507.mov could not be
+           -- read at 189,874,050 bytes, was picked again in a new project at
+           -- 189,874,058 and landed; the first page kept beating, and the watch
+           -- paged a P0 for a customer who already had their edit).
+           AND NOT EXISTS (
+                 SELECT 1 FROM client_events again
+                   JOIN client_events landed
+                     ON landed.user_id = again.user_id
+                    AND landed.project_id = again.project_id
+                    AND landed.detail->>'bytes' = again.detail->>'bytes'
+                    AND landed.created_at >= again.created_at
+                  WHERE again.user_id = last.user_id
+                    AND again.project_id <> last.project_id
+                    AND again.kind IN ('upload_started', 'upload_resumed')
+                    AND again.detail->>'filename' = last.detail->>'filename'
+                    AND COALESCE(again.detail->>'kind', 'original') <> 'proxy'
+                    AND abs((again.detail->>'bytes')::numeric
+                            - (last.detail->>'bytes')::numeric)
+                        <= %(fresh_copy)s * (last.detail->>'bytes')::numeric
+                    AND again.created_at >= (
+                          SELECT min(st.created_at) FROM client_events st
+                           WHERE st.project_id = last.project_id
+                             AND st.user_id = last.user_id
+                             AND st.detail->>'bytes' = last.detail->>'bytes'
+                             AND st.created_at > last.at - interval '2 days')
+                    AND landed.kind IN ('upload_landed', 'upload_deduped',
+                                        'upload_original_ready')
+                    AND COALESCE(landed.detail->>'original_pending',
+                                 'false') <> 'true')
            AND NOT EXISTS (
                  SELECT 1 FROM client_events done
                   WHERE done.user_id = last.user_id
