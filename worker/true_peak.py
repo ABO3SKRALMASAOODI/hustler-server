@@ -48,6 +48,10 @@ MEASURE_TIMEOUT_S = 300
 # old loop repeated the same gain three times.
 TRIM_PASSES = 3
 TRIM_CODER = "fast"
+# A draft preview's correction passes use it too (#93, p6895): on the box twoloop took 20.5 s a pass
+# on 12.5 minutes of sound, "fast" 7.6 s, as close to the uncompressed sound at 128k (SI-SDR 24.0/24.3
+# dB against 23.0/24.9), with less overshoot to correct. Exports keep FFmpeg's default coder.
+DRAFT_CODER = "fast"
 # Each pass moves by the measured excess, at least this much.
 TRIM_MIN_STEP_DB = 0.25
 
@@ -95,11 +99,15 @@ def next_limit(limit_dbfs, measured_dbtp, target=TARGET_DBTP):
     return float(limit_dbfs) - max(0.25, float(measured_dbtp) - target)
 
 
-def _reencode(src, dst, limit_dbfs, bitrate, timeout):
+def coder_args(coder):
+    return ["-aac_coder", coder] if coder else []
+
+
+def _reencode(src, dst, limit_dbfs, bitrate, timeout, coder=None):
     cmd = ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
            "-i", src, "-map", "0:v?", "-map", "0:a:0",
            "-c:v", "copy", "-af", limiter_chain(limit_dbfs),
-           "-c:a", "aac", "-b:a", bitrate,
+           "-c:a", "aac", *coder_args(coder), "-b:a", bitrate,
            "-movflags", "+faststart", dst]
     subprocess.run(cmd, capture_output=True, timeout=timeout, check=True)
 
@@ -116,6 +124,44 @@ def _trim(src, dst, gain_db, bitrate, timeout):
     subprocess.run(cmd, capture_output=True, timeout=timeout, check=True)
 
 
+def sound_alone(path, workdir):
+    """The file's sound on its own (packets copied, nothing re-encoded), or ``path`` itself when it
+    has no sound or could not be separated. The correction passes run on this small file.
+
+    Ticket #93 (p6895, 21 Dec 2026): a 12.5-minute preview spent 119-190 s in these passes, about
+    its own encode again, and p6777's 75-minute previews up to 35 minutes. Nearly all of it is
+    the AAC coder (DRAFT_CODER); the repeated picture copies and measurements cost 8 s of 197."""
+    out = os.path.join(workdir, "sound_guard.m4a")
+    try:
+        subprocess.run(["ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin", "-i", path,
+                        "-map", "0:a:0", "-c:a", "copy", out],
+                       capture_output=True, timeout=600, check=True)
+        whole, sound = _duration(path), _duration(out)
+        if whole and sound and os.path.getsize(out) and sound <= whole + 0.1:
+            return out
+    except Exception:  # noqa: BLE001 - the passes then run on the whole file, as before
+        pass
+    if os.path.exists(out):
+        os.remove(out)
+    return path
+
+
+def join_sound(path, sound, workdir, timeout=1800):
+    """Put the corrected sound under ``path``'s picture, both stream-copied, once."""
+    if sound == path:
+        return
+    out = os.path.join(workdir, "sound_guard_joined.mp4")
+    try:
+        subprocess.run(["ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
+                        "-i", path, "-i", sound, "-map", "0:v?", "-map", "1:a:0", "-c", "copy",
+                        "-movflags", "+faststart", out],
+                       capture_output=True, timeout=timeout, check=True)
+        os.replace(out, path)
+    finally:
+        if os.path.exists(out):
+            os.remove(out)
+
+
 def _duration(path):
     try:
         out = subprocess.run(
@@ -128,7 +174,7 @@ def _duration(path):
 
 def guard(path, bitrate="192k", workdir=None, ceiling=CEILING_DBTP,
           target=TARGET_DBTP, max_passes=MAX_PASSES, timeout=1800,
-          measured=None, meter=None):
+          measured=None, meter=None, coder=None):
     """Hold ``path``'s true peak at or under ``ceiling`` in place.
 
     Returns {"tp_in", "tp", "passes", "limit_dbfs", "held"} — ``held`` False
@@ -157,7 +203,7 @@ def guard(path, bitrate="192k", workdir=None, ceiling=CEILING_DBTP,
             if limit < FLOOR_LIMIT_DBFS:
                 break
             out = os.path.join(workdir, f"tp_guard_{n}.mp4")
-            _reencode(path, out, limit, bitrate, timeout)
+            _reencode(path, out, limit, bitrate, timeout, coder)
             dur = _duration(out)
             if base_dur and dur and abs(dur - base_dur) > 0.1:
                 # A correction must never change what plays; drop it.

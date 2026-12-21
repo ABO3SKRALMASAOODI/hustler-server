@@ -12940,20 +12940,28 @@ def _run_render_job(worker_db, job):
         # reading and, when the guard leaves the file as it is, the QC record
         # below. On p5857's 59-minute preview the two passes cost 30 s + 100 s.
         qc_pass = None
+        # The passes run on the sound alone and the picture is joined back once, after the last
+        # one; each version of the sound is measured once (#93, p6895).
+        import mastering
+        readings = mastering.Readings()
+        sound = out_local if proof_only else true_peak.sound_alone(out_local, workdir)
+        sound_changed = False
+        coder = true_peak.DRAFT_CODER if variant == "preview" else None
         if not proof_only and variant == "preview":
-            qc_pass = audio_qc.analysis(out_local)
+            qc_pass = readings.text(sound)
         if not proof_only:
             try:
                 tp_guard = true_peak.guard(
-                    out_local, bitrate=("128k" if variant == "preview"
-                                        else "192k"), workdir=workdir,
-                    measured=audio_qc.true_peak_of(qc_pass))
+                    sound, bitrate=("128k" if variant == "preview"
+                                    else "192k"), workdir=workdir,
+                    measured=audio_qc.true_peak_of(qc_pass),
+                    meter=readings.peak, coder=coder)
             except Exception as tpe:  # noqa: BLE001 — never fails a render
                 print(f"[render {job_id}] true-peak guard skipped "
                       f"({str(tpe)[:160]})", flush=True)
                 tp_guard = None
             if tp_guard and tp_guard.get("passes"):
-                qc_pass = None          # the sound changed: QC measures the new file
+                sound_changed = True
                 print(f"[render {job_id}] true peak {tp_guard['tp_in']} -> "
                       f"{tp_guard['tp']} dBTP (limiter "
                       f"{tp_guard['limit_dbfs']} dBFS, "
@@ -12962,13 +12970,19 @@ def _run_render_job(worker_db, job):
                 and not ambient_program(edl_row["json"], out_local):
             # (a program whose sound is only room tone stays at its recorded
             # level: render_edl measured its bed and left it unmastered)
-            import mastering
-            master_guard = mastering.guard(out_local, workdir,
-                bitrate="128k" if variant == "preview" else "192k")
+            master_guard = mastering.guard(sound, workdir,
+                bitrate="128k" if variant == "preview" else "192k",
+                read=readings, coder=coder)
             if master_guard and master_guard.get("passes"):
-                qc_pass = None
+                sound_changed = True
             if master_guard and tp_guard:
                 tp_guard["mastering"] = master_guard
+        if sound_changed:
+            if variant == "preview":
+                qc_pass = readings.text(sound)      # QC reads the corrected sound
+            true_peak.join_sound(out_local, sound, workdir)
+        if sound != out_local and os.path.exists(sound):
+            os.remove(sound)
         # The export's size target (EDL export.max_size_mb): the file that
         # ships is measured, and re-encoded until it fits (fit_export_size).
         size_fit = None
