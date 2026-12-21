@@ -39,7 +39,10 @@ MODEL_ANSWER_SETTLE = timedelta(seconds=120)
 CANCEL_WITHIN = timedelta(hours=24)
 BAR = 10
 LOOKBACK = timedelta(days=3)
-CHECKOUT_FAILED = ("setup_failed", "error", "load_timeout", "payment_failed")
+# left_slow_load: gave up on a form still loading after 10 s (#403, 22 Dec). The
+# page used to record nothing for it, which filed as "never loaded".
+CHECKOUT_FAILED = ("setup_failed", "error", "load_timeout", "left_slow_load",
+                   "payment_failed")
 # An export refusal that is not a failure: the paywall, a second click, and the
 # two holds whose cause has its own check (the turn, the upload). Any other
 # code, today's or tomorrow's, stopped a customer pressing Export.

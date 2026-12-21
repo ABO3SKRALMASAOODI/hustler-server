@@ -125,6 +125,26 @@ def test_a_checkout_that_loaded_is_silent(world):    # noqa: F811
     assert fired(world, gaps._checkout) == []
 
 
+def test_giving_up_on_a_slow_form_files_as_slow_not_never_loaded(world):    # noqa: F811
+    """#403, 22 Dec: leaving 10-25 s into a slow load recorded nothing. It is
+    now its own stage, and a slow form still reaches the Fixer."""
+    world.event("checkout_stage", user=2846, project=None, stage="opened")
+    eid = world.event("checkout_stage", user=2846, project=None,
+                      stage="left_slow_load", after_ms=15000, after=15)
+    at_deadline(world, gaps.CHECKOUT_WAIT)
+    got = fired(world, gaps._checkout, minutes=2)
+    assert [(f["ref"], f["severity"]) for f in got] == [(f"gap:checkout:{eid}", "P0")]
+    assert "not-loaded" not in got[0]["cause_key"]
+
+
+def test_leaving_early_or_for_the_secure_page_is_silent(world):    # noqa: F811
+    for stage in ("left_early", "hosted_while_loading"):
+        world.event("checkout_stage", user=2846, project=None, stage="opened")
+        world.event("checkout_stage", user=2846, project=None, stage=stage, after=4)
+    at_deadline(world, gaps.CHECKOUT_WAIT)
+    assert fired(world, gaps._checkout, minutes=2) == []
+
+
 def test_a_failure_that_lands_before_its_own_open_is_not_never_loaded(world):    # noqa: F811
     """#403, 2 Dec, user 2555: setup_failed arrived 48 ms before its own
     `opened` (lower id). That is a setup failure, filed as one, never a form
