@@ -227,7 +227,7 @@ def upgrade(ctx, worker_db, job, started):
         for r in rows:
             if r.get("named") and r["named"] not in named:
                 named.append(r["named"])
-        out = {"clips": len(rows), "named": named[:4], "edl_version": ctx.director_version, "applied": _applied(rep, comp2.l1, bin_doc), "was": row.get("json"),
+        out = {"clips": len(rows), "named": named[:4], "edl_version": ctx.director_version, "applied": _applied(rep, comp2.l1, bin_doc, ctx), "was": row.get("json"),
                "sources": sorted({str(r.get("page")) for r in rows})[:8]}
         rec.update({k: out[k] for k in ("clips", "named", "edl_version", "sources")}, engine_s=box.get("seconds"), usd=box.get("usd"))
         _event(worker_db, job, "director_footage", {"job_id": job.get("id"), "clips": len(rows), "edl_version": ctx.director_version,
@@ -370,7 +370,7 @@ def last_look(ctx, worker_db, job, started, spend, trial_scope, proof=None):
         _event(worker_db, job, "director_taste", {
             "job_id": job.get("id"), "decision": what, "pairs": v["pairs"], "for_upload": v["upload"], "removed": v["remove"][:24],
             "why": v["why"][:6], "cls": (t.get("supply") or {}).get("cls"), "edl_version": ctx.director_version})
-        out = _applied(rep, comp2.l1, st["bin_doc"])
+        out = _applied(rep, comp2.l1, st["bin_doc"], ctx)
         return out
     except Exception as exc:  # noqa: BLE001 - the film on screen stands
         rec["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -616,16 +616,67 @@ def _publish_bed(ctx, worker_db, edl):
     ctx.director_bed_fell = str(err)[:200]
 
 
-def _applied(rep, l1, bin_doc):
-    """What the reply names, from the film's own counts."""
+def film_counts(edl, index=None):
+    """(shots, found pictures) as the viewer sees them in a written EDL: every picture change on the
+    program clock (block edges, the upload's own cuts inside its kept spans, cutaways and full-frame
+    pictures) and the distinct pictures placed that are not the upload. p6855 (q1220): the reply said
+    "11 shots, 6 found pictures" from the plan and the whole picture bin; the film had 5 and 1."""
+    import schemas
+    import timeline
+    prog = float(schemas.program_duration(edl))
+    if prog <= 0:
+        return 0, 0
+    tl = timeline.Timeline(edl.get("keep") or [], edl.get("inserts") or [], edl.get("speed") or [])
+    cuts = []
+    for s in (index or {}).get("shots") or []:
+        try:
+            cuts.append(float(s.get("start") if isinstance(s, dict) else s[0]))
+        except (TypeError, ValueError, IndexError, AttributeError):
+            continue
+    bounds, found = {0.0, prog}, set()
+    for b in timeline.program_blocks(edl):
+        bounds.update((float(b["out_start"]), float(b["out_end"])))
+        if b.get("kind") == "insert":
+            if b.get("asset_key"):
+                found.add(b["asset_key"])
+            continue
+        for t in cuts:
+            if float(b["src_start"]) + 0.05 < t < float(b["src_end"]) - 0.05:
+                p = tl.src_to_out(t)
+                if p is not None:
+                    bounds.add(float(p))
+    for it in edl.get("fx") or []:
+        if isinstance(it, dict) and it.get("type") == "broll" and it.get("start") is not None:
+            bounds.update((float(it["start"]), float(it["end"])))
+            key = (it.get("source") or {}).get("asset_key")
+            if key:
+                found.add(key)
+    for o in edl.get("overlays") or []:
+        if isinstance(o, dict) and o.get("fit") == "cover" and o.get("start") is not None:
+            a = float(o["start"])
+            bounds.update((a, a + float(o.get("duration_s") or 0.0)))
+            if o.get("asset_key") or o.get("storage_key"):
+                found.add(o.get("asset_key") or o.get("storage_key"))
+    edges = sorted(t for t in bounds if 0.0 <= t <= prog)
+    shots = sum(1 for a, b in zip(edges, edges[1:]) if b - a > 0.05)
+    return shots, len(found)
+
+
+def _applied(rep, l1, bin_doc, ctx=None):
+    """What the reply names, counted on the film as written (ctx's latest EDL) when there is one."""
     c = rep.get("counts") or {}
     out = []
     cuts = sum(1 for i in l1.get("items") or [] if i.get("k") == "shot")
+    found = len((bin_doc or {}).get("items") or [])
+    if ctx is not None:
+        try:
+            cuts, found = film_counts(ctx.latest_edl()["json"], getattr(ctx, "index", None))
+        except Exception:  # noqa: BLE001 - no count is said rather than the plan's
+            cuts = found = 0
     if cuts:
         out.append(f"{cuts} shots")
     if c.get("captions"):
         out.append("captions")
-    found = len((bin_doc or {}).get("items") or [])
     if found:
         out.append(f"{found} found pictures")
     if c.get("texts") or rep.get("script_type_stills"):
@@ -1255,6 +1306,6 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
                           "footage": foot, "acquire": _acquirer(ctx, worker_db, job, work) if foot else None}
     if flags.engine_mode(cfg, job.get("user_id")) != "off":
         _keep_scene_plan(ctx, comp.l1, work, rec)
-    applied = _applied(rep, comp.l1, bin_doc)
+    applied = _applied(rep, comp.l1, bin_doc, ctx)
     steps = [{"tool": "director", "ok": True, "s": round(sum(rec["stages"].values()), 1), "note": str(result)[:160]}]
     return steps, applied, {"how": "director", "edl_version": ctx.director_version}
