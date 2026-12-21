@@ -139,7 +139,8 @@ def test_catalog_budgets(monkeypatch):
         assert len(desc) <= 900, name
     core = tools_ext.core_names(agent_tools.TOOLS)
     cat = agent_tools.openai_tools("any-model", compact=True, names=core)
-    assert len(json.dumps(cat, separators=(",", ":"))) <= 82_700
+    # q1221 (#879): narrate, the Studio's only way to speak a script
+    assert len(json.dumps(cat, separators=(",", ":"))) <= 83_000
 
 
 # ── verb == batch ────────────────────────────────────────────────────────
