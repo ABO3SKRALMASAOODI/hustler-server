@@ -35671,10 +35671,8 @@ TOOLS = {
                             "quiet on YouTube). enabled=false is the explicit "
                             "opt-out: the mix ships at its natural, unleveled "
                             "level — only when the user asks for the "
-                            "original/raw sound. level_db (0 to -30) lowers "
-                            "the social master's target below -14 LUFS so the "
-                            "WHOLE film plays that much quieter (a music-only "
-                            "film's master already follows set_audio_gain).",
+                            "original/raw sound. level_db (0 to -30): the "
+                            "whole film that much quieter.",
                             {"enabled": {"type": "boolean"},
                              "level_db": {"type": "number"}}),
     "get_audio_analysis": (get_audio_analysis, "READ: measured musical/"
@@ -35757,18 +35755,15 @@ TOOLS = {
                               "strength": {"type": "number"}}),
     "beat_align_cuts": (beat_align_cuts, "THE tool for 'cut to the beat'. "
                         "Slides each INTERNAL cut (never the program's first "
-                        "start / last end) — between kept spans AND at the "
-                        "edges of spliced clips (inserts), so a montage of "
-                        "uploaded clips is cut on the beat too — onto the "
-                        "nearest beat within "
+                        "start / last end), spliced clips' edges included, "
+                        "onto the nearest beat within "
                         "tolerance_s (default 0.35s), skipping any move that "
                         "would land inside a word. WHICH beat: when the edit "
                         "has music it uses the SONG the viewer hears, in "
                         "program time — that is what 'the beat' means; "
                         "source='video' forces the footage's own audio "
-                        "instead; with no track placed, the upload's own "
-                        "song is the beat (source='music' included). "
-                        "source='motion' lands the cuts on the "
+                        "instead (with no track placed, the upload's own "
+                        "song). source='motion' lands the cuts on the "
                         "measured peaks of the picture's own movement (a "
                         "step, a kick, a turn): use it for 'cut on the "
                         "movement / on the moves / to the action', whatever "
