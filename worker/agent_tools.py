@@ -34986,7 +34986,7 @@ TOOLS = {
                      "window-patch erases; legacy whole-file erases rebuild "
                      "from the untouched original.",
                      {"id": {"type": "string"}}),
-    "narrate": (narrate, "Speak words as a voice-over in a named voice: the "
+    "narrate": (narrate, "Speak words as a voice-over in a named voice. The "
                 "answer to any voice-over/narration ask with no recording. With no "
                 "words from the user, write the lines yourself from what the film "
                 "shows and what they asked. Valmera's English narrator (free) reads "
