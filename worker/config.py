@@ -2527,6 +2527,11 @@ SPLIT_AV_RENDER_S = float(os.getenv("SPLIT_AV_RENDER_S", "600"))
 # against 15 as a draft (.valmera/week-1106/director/floor/F5.md).
 TYPED_APPROVAL_MAX_S = float(os.getenv("TYPED_APPROVAL_MAX_S", "180"))
 TYPED_APPROVAL_MAX_GPX = float(os.getenv("TYPED_APPROVAL_MAX_GPX", "8"))
+# Seconds of a 2-vCPU slot per gigapixel of kept source, for the fastest
+# approval render of 60 days that finished (job 144318: 2.83; most run 4-12).
+# renderer._approval_outruns_its_budget: an approval render that needs more than
+# its time limit even at this rate is drawn from the proxy at once (#419).
+APPROVAL_MIN_S_PER_GPX = float(os.getenv("APPROVAL_MIN_S_PER_GPX", "2.8"))
 APPROVAL_MAX_LONG_EDGE = int(os.getenv("APPROVAL_MAX_LONG_EDGE", "1280"))
 APPROVAL_MAX_SHORT_EDGE = int(os.getenv("APPROVAL_MAX_SHORT_EDGE", "720"))
 

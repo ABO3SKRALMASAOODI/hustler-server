@@ -12077,6 +12077,38 @@ def cache_rules_current(cached, edl, variant, *, src_shape=(None, None),
         and analysis_current(meta, edl, _index))
 
 
+def _approval_outruns_its_budget(worker_db, edl, original):
+    """Can the approval pass not finish before its own time limit kills it?
+
+    The approval render decodes every kept second of the original. Ticket
+    #419, job 146508: a 24-minute film kept from an 8K upload is 1,435
+    gigapixels; the pass ran its whole 3,487 s limit, was killed, and only then
+    was the draft drawn, in 570 s. The customer waited 68 minutes for it.
+
+    config.APPROVAL_MIN_S_PER_GPX is the fastest one that ever finished, so a
+    render that could finish is never turned away from the original."""
+    try:
+        if is_canvas_program(edl):
+            return False
+        keep = edl.get("keep") or []
+        kept_s = sum(max(0.0, float(b) - float(a)) for a, b, *_ in keep)
+        pixels = kept_s * float(original["width"]) * float(original["height"])
+        programme_s = Timeline(keep, edl.get("inserts") or [],
+                               edl.get("speed")).out_duration
+        limit_s = _render_ffmpeg_timeout(True, programme_s)
+
+        def outruns(fps):
+            return pixels * fps / 1e9 * config.APPROVAL_MIN_S_PER_GPX > limit_s
+
+        if not outruns(120.0):
+            return False              # no frame rate makes this one too heavy
+        index = (worker_db.run(dbx.get_index_by_sha, original["sha256"])
+                 or {}).get("json") or {}
+        return outruns(float((index.get("video") or {}).get("fps") or 30.0))
+    except (KeyError, TypeError, ValueError):
+        return False                  # unmeasured: render it as asked
+
+
 def run_render_job(worker_db, job):
     quality = (job.get("payload") or {}).get("quality", "draft")
     if quality not in ("draft", "approval"):
@@ -12098,13 +12130,15 @@ def run_render_job(worker_db, job):
                     or _PREVIEW_QUALITY.get() != "approval":
                 raise
             prior_timings = dict(getattr(exc, "runner_timings", {}) or {})
-            print(f"[render {job['id']}] approval preview failed; "
+            print(f"[render {job['id']}] approval preview failed "
+                  f"({str(exc)[:400]}); "
                   "rendering and verifying a draft from the proxy", flush=True)
             _PREVIEW_QUALITY.set("draft")
             result = _run_render_job(worker_db, job)
             result["quality"] = "draft"
             result["recovered_from"] = "approval_render_failed"
             result["approval_attempt_timings"] = prior_timings
+            result["approval_attempt_error"] = str(exc)[:400]
             return result
     finally:
         _PREVIEW_QUALITY.reset(token)
@@ -12305,6 +12339,17 @@ def _run_render_job(worker_db, job):
         # background upload, or when the upload never landed. Persist this as
         # draft so the original must still be used for a later approval render
         # or final export.
+        _PREVIEW_QUALITY.set("draft")
+    elif variant == "preview" and original \
+            and _PREVIEW_QUALITY.get() == "approval" \
+            and _approval_outruns_its_budget(worker_db, edl_row["json"],
+                                             original) \
+            and worker_db.run(dbx.latest_asset, project_id, "proxy"):
+        # The approval pass would be killed at its time limit and this job
+        # would then draw the draft: draw it now (#419, job 146508).
+        print(f"[render {job_id}] the original cannot be decoded inside an "
+              "approval render's time; rendering the draft from the proxy",
+              flush=True)
         _PREVIEW_QUALITY.set("draft")
     # A canvas program (no main video) renders purely from its inserts on the
     # canvas — there is no original/proxy/index to require or download.
