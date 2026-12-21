@@ -1058,6 +1058,14 @@ INDEX_FAIR_SHARE_PER_PROJECT = max(
     1, int(os.getenv("WORKER_INDEX_FAIR_SHARE_PER_PROJECT", "2")))
 # Staged clips analysed before Send, at once, across all accounts (#3203).
 INDEX_AHEAD_MAX_LIVE = int(os.getenv("INDEX_AHEAD_MAX_LIVE", "2"))
+# While no job of anybody's own is queued or running, this many (#555). 16 and
+# 18 Dec 2026, p6839 and p6872: nobody else had a job, two clips at a time used
+# about 65% of the box, and 17 of 32 had not started by Send. Simulated on the
+# larger burst's measured costs (with borrowed cores, box/admission.py): 20 of
+# 23 ready at Send instead of 15, the last one 4 min sooner. Two
+# of the box's five batch slots stay free for whoever arrives.
+INDEX_AHEAD_MAX_LIVE_IDLE = max(INDEX_AHEAD_MAX_LIVE, int(
+    os.getenv("INDEX_AHEAD_MAX_LIVE_IDLE", "3")))
 MEDIA_POLL_INTERVAL_S = float(os.getenv(
     "WORKER_MEDIA_POLL_INTERVAL_S", "0.5" if _REMOTE_EXEC else "2.0"))
 # Round 100: 4, up from 2, and claim_job now serializes agent work PER
@@ -2527,6 +2535,11 @@ SPLIT_AV_RENDER_S = float(os.getenv("SPLIT_AV_RENDER_S", "600"))
 # against 15 as a draft (.valmera/week-1106/director/floor/F5.md).
 TYPED_APPROVAL_MAX_S = float(os.getenv("TYPED_APPROVAL_MAX_S", "180"))
 TYPED_APPROVAL_MAX_GPX = float(os.getenv("TYPED_APPROVAL_MAX_GPX", "8"))
+# Seconds of a 2-vCPU slot per gigapixel of kept source, for the fastest
+# approval render of 60 days that finished (job 144318: 2.83; most run 4-12).
+# renderer._approval_outruns_its_budget: an approval render that needs more than
+# its time limit even at this rate is drawn from the proxy at once (#419).
+APPROVAL_MIN_S_PER_GPX = float(os.getenv("APPROVAL_MIN_S_PER_GPX", "2.8"))
 APPROVAL_MAX_LONG_EDGE = int(os.getenv("APPROVAL_MAX_LONG_EDGE", "1280"))
 APPROVAL_MAX_SHORT_EDGE = int(os.getenv("APPROVAL_MAX_SHORT_EDGE", "720"))
 

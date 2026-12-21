@@ -1397,6 +1397,9 @@ def _run_clip_index(worker_db, job, asset, ahead=False):
             if not limit_s:
                 # Keep it: previews read it instead of the 4K clip (#419).
                 _keep_clip_preview_proxy(job_id, asset, proxy, timings)
+            # whisper_s below times the sound alone. It held this decode too,
+            # and 404 s of proxy read as slow transcription (#555, job 146258).
+            _t = time.monotonic()
         wav_local = None
         if info["has_audio"]:
             wav_local = os.path.join(workdir, "audio.wav")

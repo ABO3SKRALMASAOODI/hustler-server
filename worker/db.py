@@ -571,8 +571,9 @@ def claim_job(conn, types, max_attempts):
     ahead_where = ""
     if "index" in types:
         # Clips analysed ahead of the customer's Send (ticket #3203;
-        # backend/analysis_ahead.py): a few at a time, behind everybody's own
-        # analyses (ORDER BY below). An analysis somebody waits for does not
+        # backend/analysis_ahead.py): a few at a time, one more while nobody
+        # has work of their own (#555), behind everybody's own analyses
+        # (ORDER BY below). An analysis somebody waits for does not
         # repeat the decode its ahead twin is in the middle of: it starts
         # when the twin ends and finds the result.
         ahead_where = f"""
@@ -583,7 +584,15 @@ def claim_job(conn, types, max_attempts):
                       AND ahead_live.state = 'running'
                       AND ahead_live.heartbeat_at >= NOW()
                           - make_interval(secs => %s)
-                      AND {AHEAD_SQL.format(a="ahead_live")}) < %s)
+                      AND {AHEAD_SQL.format(a="ahead_live")})
+                    < CASE WHEN EXISTS (
+                        SELECT 1 FROM video_jobs own
+                        WHERE NOT ({AHEAD_SQL.format(a="own")})
+                          AND (own.state = 'queued'
+                               OR (own.state = 'running'
+                                   AND own.heartbeat_at >= NOW()
+                                       - make_interval(secs => %s))))
+                      THEN %s ELSE %s END)
                   AND ({AHEAD_SQL.format(a="video_jobs")} OR NOT EXISTS (
                     SELECT 1 FROM video_jobs twin
                     JOIN assets twin_asset
@@ -599,7 +608,9 @@ def claim_job(conn, types, max_attempts):
                       AND {AHEAD_SQL.format(a="twin")}
                       AND twin.payload->>'asset_id'
                           = video_jobs.payload->>'asset_id'))"""
-        params.extend([config.STALE_AFTER_S, config.INDEX_AHEAD_MAX_LIVE,
+        params.extend([config.STALE_AFTER_S, config.STALE_AFTER_S,
+                       config.INDEX_AHEAD_MAX_LIVE,
+                       config.INDEX_AHEAD_MAX_LIVE_IDLE,
                        config.STALE_AFTER_S])
     render_group_where = """
                   AND (video_jobs.payload->>'render_group' IS NULL OR NOT EXISTS (
