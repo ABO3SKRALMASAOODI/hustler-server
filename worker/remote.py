@@ -3697,7 +3697,10 @@ def frames_available():
 
 def _call_lease_s(job):
     """The execution lease of one call: an index's follows its source (#555),
-    a proof's the windows it renders (#1355)."""
+    a proof's the windows it renders (#1355), a repaint's its frames (#93)."""
+    if job.get("type") == "clean":
+        payload = job.get("payload") or {}
+        return config.clean_lease_s(payload.get("work"), payload.get("parent"))
     if job.get("type") == "preview_check":
         return config.proof_lease_s((job.get("payload") or {}).get("check_ranges"))
     if job.get("type") != "index":
@@ -3938,10 +3941,12 @@ def run_clean_remote(project_id, payload, user_id=None):
     Returns inpaint.run_clean_job's dict — clean_video stats plus the
     before/after ink measurements and object sizes; on success both cleaned
     objects are already uploaded. Synchronous, no job row."""
-    return _run_again_past_a_lease({"id": None, "type": "clean",
-                                    "project_id": project_id,
-                                    "user_id": user_id, "attempts": 0,
-                                    "payload": payload})
+    job = {"id": None, "type": "clean", "project_id": project_id,
+           "user_id": user_id, "attempts": 0, "payload": payload}
+    if (payload or {}).get("parent") == "mcp_tool" and 2 * _call_lease_s(job) > \
+            config.cloudflare_timeout_for("mcp_tool"):
+        return _run_remote(job)    # a second run would outlive the tool call
+    return _run_again_past_a_lease(job)
 
 
 def stems_available():
