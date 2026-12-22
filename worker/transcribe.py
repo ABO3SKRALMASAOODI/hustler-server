@@ -463,6 +463,55 @@ def _detect_spoken_language(wav_path):
         return None
 
 
+def _mostly_unheard(wav_path, words):
+    """Does the audio hold more voiced time without words than the transcript
+    covers? Measured with the recovery's own gaps, so it needs no guess at
+    how fast people talk."""
+    import wave
+    try:
+        with wave.open(str(wav_path), "rb") as wav:
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
+                return False
+            missed = sum(len(span[0]) for span in _voiced_gaps(wav, words)) / 16000
+    except Exception as e:
+        print(f"[transcribe] voiced coverage not measured ({str(e)[:120]})",
+              flush=True)
+        return False
+    covered = sum(max(0.0, w.t1 - w.t0) for w in words) + sum(
+        max(0.0, b.t0 - a.t1) for a, b in zip(words, words[1:])
+        if b.t0 - a.t1 < 2.0)
+    # Under one recovery window, the local decode is as quick as asking again.
+    return missed > RECOVERY_WINDOW_S and missed > covered
+
+
+def _reheard_in_spoken_language(wav_path, words, lang, dur, warnings):
+    """(words, lang): the hosted transcript, asked again in the language that
+    is spoken when most of the speech has no words.
+
+    #555, job 146685: 16 minutes of Romanian were guessed 'it' and came back
+    as 60 words, just over the sparse limit. Recovery then decoded 37 windows
+    on the CPU, in Italian, for over half an hour. Named 'ro', the same engine
+    returned 1902 words in 9 s. It is kept only when it hears most of the speech."""
+    if not _mostly_unheard(wav_path, words):
+        return words, lang
+    heard = _detect_spoken_language(wav_path)
+    if not heard or heard == str(lang).split("-")[0].lower():
+        return words, lang
+    found = _deepgram_in_language(wav_path, heard, dur)
+    import transcript_noise
+    if found is None or transcript_noise.unusable(found[0]) or \
+            len(transcript_noise.speech_words(found[0])) <= \
+            len(transcript_noise.speech_words(words)) or \
+            _mostly_unheard(wav_path, found[0]):
+        return words, lang
+    if warnings is not None:
+        warnings.append(
+            f"speech recognition re-ran with the language named: the hosted "
+            f"engine guessed '{lang}' and heard {len(words)} words; told the "
+            f"language is '{heard}', it transcribed {len(found[0])} words")
+    return found
+
+
 def _deepgram_in_language(wav_path, lang, dur):
     """Deepgram again with the language named, on the configured model and
     then on nova-2 (which covers more languages). (words, lang) or None."""
@@ -494,6 +543,8 @@ def _primary_transcription(wav_path, warnings, progress_cb):
             words, lang = _transcribe_deepgram(wav_path)
             dur = _wav_duration_s(wav_path)
             if not _too_sparse(words, dur):
+                words, lang = _reheard_in_spoken_language(
+                    wav_path, words, lang, dur, warnings)
                 _report_progress(progress_cb, 1.0)
                 return words, lang
             # A 2xx with (near-)zero words on minutes of audio is not a

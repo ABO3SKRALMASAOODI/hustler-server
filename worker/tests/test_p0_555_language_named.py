@@ -95,3 +95,44 @@ def test_named_language_replaces_detect_language_in_the_request(monkeypatch, tmp
     transcribe._transcribe_deepgram("x.wav", language="ja", model="nova-2")
     assert sent["language"] == "ja" and sent["model"] == "nova-2"
     assert "detect_language" not in sent
+
+
+def _spoken(monkeypatch, voiced_s):
+    """The wav's gaps hold this many voiced seconds, whatever its samples."""
+    def gaps(wav, words):
+        heard = sum(w.t1 - w.t0 for w in words)
+        left = max(0.0, voiced_s - 2 * heard)
+        if left:
+            yield np.zeros(int(left * 16000), dtype="float32"), 0.0, 0.0, 600.0
+    monkeypatch.setattr(transcribe, "_voiced_gaps", gaps)
+
+
+def test_a_wrong_guess_just_over_the_sparse_limit_is_redone_too(tmp_path, monkeypatch):
+    """Job 146685: Romanian guessed 'it', 60 words in 1004 s (limit: 50)."""
+    calls = _setup(monkeypatch, lambda language, model: (
+        (_words(280), language) if language else (_words(40), "it")))
+    _spoken(monkeypatch, 560)
+    monkeypatch.setattr(transcribe, "_detect_spoken_language", lambda p: "ro")
+    warnings = []
+    words, lang = transcribe.transcribe(_wav(tmp_path), warnings)
+    assert lang == "ro" and len(words) == 280
+    assert calls == [(None, None), ("ro", "nova-3")]
+    assert any("language named" in w for w in warnings)
+
+
+def test_a_transcript_that_heard_the_speech_is_not_asked_again(tmp_path, monkeypatch):
+    calls = _setup(monkeypatch, lambda language, model: (_words(250), "en"))
+    _spoken(monkeypatch, 560)
+    monkeypatch.setattr(transcribe, "_detect_spoken_language",
+                        lambda p: (_ for _ in ()).throw(AssertionError("not needed")))
+    words, lang = transcribe.transcribe(_wav(tmp_path), [])
+    assert lang == "en" and len(words) == 250 and calls == [(None, None)]
+
+
+def test_a_second_ask_that_still_misses_the_speech_changes_nothing(tmp_path, monkeypatch):
+    _setup(monkeypatch, lambda language, model: (
+        (_words(60), language) if language else (_words(40), "it")))
+    _spoken(monkeypatch, 560)
+    monkeypatch.setattr(transcribe, "_detect_spoken_language", lambda p: "ro")
+    words, lang = transcribe.transcribe(_wav(tmp_path), [])
+    assert lang == "it" and len(words) == 40
