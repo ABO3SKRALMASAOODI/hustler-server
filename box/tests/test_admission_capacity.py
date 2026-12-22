@@ -366,6 +366,34 @@ def test_plan_keeps_render_parity_cpusets_and_unique_ports():
     assert plan["cpu_shares"]["customer"] > plan["cpu_shares"]["owner"]
 
 
+def test_a_customers_turn_starts_beside_other_customers_long_turns(adm):
+    # 22 Dec 2026 (ticket #77, p6908): the plan had two agent slots. Two
+    # turns on long films held both while they waited for their own renders
+    # (job 146704: 913 s on its slot, 23 s of CPU), and a third customer's
+    # request (job 146706) waited 928 s for a slot on a nearly idle box.
+    # The plan the box runs must start the next customers' turns at once,
+    # also beside the factory's own turn.
+    plan = _plan()
+    box = _box(adm, slots=plan["slots"],
+               owner_max_by_lane=plan["owner_max_by_lane"],
+               owner_leave_free_by_lane=plan["owner_leave_free_by_lane"],
+               owner_mem_budget_gib=plan["owner_mem_budget_gib"],
+               owner_mem_headroom_gib=plan["owner_mem_headroom_gib"],
+               light_gib=plan["light_gib"],
+               mem_reserve_gib=plan["mem_reserve_gib"],
+               mem_estimate_gib=plan["mem_estimate_gib"])
+    adm._mem["gib"] = 15.0
+    factory = _submit(box, lane="agent", jtype="agent_turn")
+    long_turns = [_submit(box, lane="agent", priority="customer",
+                          jtype="agent_turn") for _ in range(2)]
+    _assign(box)
+    assert factory["slot"] and all(t["slot"] for t in long_turns)
+    later = [_submit(box, lane="agent", priority=p, jtype="agent_turn")
+             for p in ("trial", "customer", "trial")]
+    _assign(box)
+    assert all(t["slot"] for t in later)
+
+
 def _cpus(text):
     out = set()
     for part in text.split(","):
