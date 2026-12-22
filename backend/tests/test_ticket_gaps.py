@@ -773,6 +773,22 @@ def test_842_the_turns_changed_section_render_is_the_turn_speaking(world):    # 
     assert not fired(world, gaps._turn_went_silent, minutes=2)
 
 
+def test_842_a_running_step_speaks_once_when_it_starts(world):    # noqa: F811
+    """23 Dec: the Studio names the step a turn is inside. Its start resets the
+    clock; a step that then runs on for minutes is still filed."""
+    job = world.job("agent_turn", state="running", project=5600, user=2846)
+    world.clock.now += timedelta(seconds=100)
+    world.c.execute(
+        "UPDATE video_jobs SET payload = COALESCE(payload, '{}'::jsonb) || "
+        "jsonb_build_object('live_step', jsonb_build_object('tool', "
+        "'cut_silences', 'claim', 1, 'at', %s::text)) WHERE id = %s",
+        (world.clock.now.strftime("%Y-%m-%dT%H:%M:%S.000Z"), job))
+    world.clock.now += timedelta(seconds=25)
+    assert not fired(world, gaps._turn_went_silent, minutes=2)
+    world.clock.now += timedelta(seconds=100)
+    assert fired(world, gaps._turn_went_silent, minutes=2)
+
+
 def test_842_a_render_of_another_project_does_not_hide_a_silence(world):    # noqa: F811
     world.job("agent_turn", state="running", project=5600, user=2846)
     pj = world.job("preview", state="running", project=5601, user=2846)

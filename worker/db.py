@@ -2484,9 +2484,76 @@ def unmark_remote_owned(job_id):
         REMOTE_LAUNCHING_JOBS.discard(job_id)
 
 
+# The step (tool call) each agent turn is inside right now: job id ->
+# [tool, monotonic start, written]. The Studio's step row is written when a
+# tool RETURNS, so during one long call (a 23-minute repaint, p6907; a
+# 9-minute silence trim, p6743) the customer was shown the step before it
+# (ticket #842). The heartbeat, which already runs every 20 s on its own
+# connection, writes the running step onto the job row, once per step: a
+# short step costs nothing.
+LIVE_STEPS = {}
+LIVE_STEP_AFTER_S = 8.0
+
+
+def live_step_start(job_id, tool):
+    if job_id is None or not tool:
+        return
+    with _ACTIVE_LOCK:
+        LIVE_STEPS[job_id] = [str(tool)[:80], time.monotonic(), False]
+
+
+def live_step_end(job_id):
+    with _ACTIVE_LOCK:
+        LIVE_STEPS.pop(job_id, None)
+
+
+def _live_steps_due(ids):
+    """[(job id, tool, seconds running, entry)] of steps not yet written."""
+    now = time.monotonic()
+    with _ACTIVE_LOCK:
+        return [(i, s[0], now - s[1], s) for i in ids
+                for s in [LIVE_STEPS.get(i)]
+                if s and not s[2] and now - s[1] >= LIVE_STEP_AFTER_S]
+
+
+def write_live_step(conn, job_id, tool, running_s):
+    """Name the running step on the job row. The start is on the database's
+    clock, like the step rows it is compared with; the claim and the start
+    keep a retried or copied payload from showing a dead run's step."""
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE video_jobs
+                       SET payload = COALESCE(payload, '{}'::jsonb)
+                           || jsonb_build_object('live_step',
+                                jsonb_build_object(
+                                  'tool', %s::text,
+                                  'claim', total_claims,
+                                  'at', to_char(
+                                    (NOW() - make_interval(secs => %s))
+                                      AT TIME ZONE 'UTC',
+                                    'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+                       WHERE id = %s AND state = 'running'""",
+                    (tool, max(0.0, float(running_s)), job_id))
+        return cur.rowcount > 0
+
+
+def _write_live_steps(hdb, ids):
+    """After a good beat. Display only: a miss is retried on the next beat
+    and never counts against the heartbeat."""
+    for job_id, tool, running_s, entry in _live_steps_due(ids):
+        try:
+            hdb.run(write_live_step, job_id, tool, running_s)
+            entry[2] = True
+        except Exception as e:  # noqa: BLE001
+            print(f"[heartbeat] running step of job {job_id} not written "
+                  f"({str(e)[:120]})", flush=True)
+            hdb.reset()
+            return
+
+
 def untrack_job(job_id):
     with _ACTIVE_LOCK:
         ACTIVE_JOBS.discard(job_id)
+        LIVE_STEPS.pop(job_id, None)
         LOST_JOBS.discard(job_id)
         REMOTE_OWNED_JOBS.discard(job_id)
         REMOTE_LAUNCHING_JOBS.discard(job_id)
@@ -2679,6 +2746,7 @@ def heartbeat_forever():
                 print(f"[heartbeat] recovered after {fails} failed beat(s) — "
                       f"{len(ids)} job(s) still alive", flush=True)
             fails, last_ok = 0, time.time()
+            _write_live_steps(hdb, ids)
         except Exception as e:
             fails += 1
             hdb.reset()

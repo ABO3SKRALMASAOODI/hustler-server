@@ -7756,7 +7756,12 @@ def _run_loop(ctx, worker_db, job, session_id, user_message,
                     ctx, user_message.get("content") or "")
                     if name == "render_preview" else "")
                 try:
-                    result = agent_tools.execute(ctx, name, args)
+                    # The Studio names this step while it runs (#842).
+                    dbx.live_step_start(job["id"], name)
+                    try:
+                        result = agent_tools.execute(ctx, name, args)
+                    finally:
+                        dbx.live_step_end(job["id"])
                     if design_note and isinstance(result, str):
                         result += design_note
                 except agent_tools.AskUser as q:

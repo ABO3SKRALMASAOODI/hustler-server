@@ -64,6 +64,7 @@ from video_services.chat_jobs import parse_client_event as _event_request_args
 from video_services import held_request as _held_request
 from video_services import upload_handoff
 from video_services import chat_display
+from video_services import live_step
 from video_services.render_export import (
     export_edl_error as _service_export_edl_error,
 )
@@ -4779,8 +4780,11 @@ def project_state(user_id, project_id):
         # (its progress bar and "Analyzing" copy belong to a real analysis).
         cur.execute("""
             SELECT DISTINCT ON (jtype) id, jtype AS type, state, progress,
-                   error, updated_at
+                   error, updated_at, heartbeat_at, created_at, total_claims,
+                   live_step
             FROM (SELECT id, state, progress, error, updated_at,
+                         heartbeat_at, created_at, total_claims,
+                         payload->'live_step' AS live_step,
                          CASE WHEN type = 'index'
                                    AND COALESCE(payload->>'proxy_only', '')
                                        = 'true'
@@ -4791,6 +4795,11 @@ def project_state(user_id, project_id):
         jobs = {r["type"]: {
             "id": r["id"], "state": r["state"], "progress": r["progress"],
             "error": r["error"], "updated_at": r["updated_at"].isoformat(),
+            # A turn inside one long step writes nothing but its heartbeat:
+            # the Studio reads it to know the turn is alive (ticket #842).
+            "heartbeat_at": (r["heartbeat_at"].isoformat()
+                             if r["heartbeat_at"] else None),
+            **live_step.for_job(r),
         } for r in cur.fetchall()}
 
         # Self-heal on open, two cases, both BOUNDED to 2 index jobs per
