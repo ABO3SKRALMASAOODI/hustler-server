@@ -268,3 +268,21 @@ def test_first_ranges_decode_before_full_hash_but_after_scratch_check(monkeypatc
         prepare=lambda *a: order.append('first_ranges'))
     assert order == ['scratch', 'first_ranges', 'hash']
     assert got[1] == 'sha'
+
+
+def test_the_measured_duration_is_saved_before_the_full_hash(monkeypatch):
+    """#555, job 146676: a 95-minute upload had no duration while 14 GB were
+    hashed, so its analysis was filed as overdue after a clip's 10 minutes."""
+    order = []
+
+    class Db:
+        def run(self, fn, *args):
+            order.append((fn.__name__, args))
+
+    monkeypatch.setattr(storage, "presign_get", lambda *a, **k: "https://source.invalid/film")
+    monkeypatch.setattr(media, "probe", lambda src: {
+        "duration": 5689.551, "has_audio": True, "width": 1920, "height": 1080, "fps": 30.0})
+    monkeypatch.setattr(indexer, "_streamed_scratch_plan", lambda *a: (4000, 1))
+    monkeypatch.setattr(storage, "sha256_object", lambda *a, **k: order.append("hash") or "sha")
+    indexer._stream_index_source(Db(), {"id": 1}, {"id": 7, "storage_key": "key", "bytes": 10}, ".")
+    assert order == [("update_asset_measured", (7, 5689.551, 1920, 1080, 30.0)), "hash"]

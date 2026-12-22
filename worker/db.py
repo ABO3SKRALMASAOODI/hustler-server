@@ -3133,6 +3133,19 @@ def update_asset_probe(conn, asset_id, duration_s, width, height, fps, sha256):
                     (duration_s, width, height, fps, sha256, asset_id))
 
 
+def update_asset_measured(conn, asset_id, duration_s, width, height, fps):
+    """What the probe measured, before the content hash is known. A large
+    upload is hashed for many minutes beside its analysis; until this row had
+    a duration, its deadline was a short clip's (#555, job 146676)."""
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE assets
+                       SET duration_s = %s, width = COALESCE(%s, width),
+                           height = COALESCE(%s, height),
+                           fps = COALESCE(%s, fps)
+                       WHERE id = %s""",
+                    (duration_s, width, height, fps, asset_id))
+
+
 def index_exists(conn, sha256):
     """Whether an index row exists, without shipping its 2-5 MB JSON."""
     if not sha256:

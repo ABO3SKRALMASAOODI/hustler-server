@@ -356,6 +356,9 @@ def _stream_index_source(worker_db, job, asset, workdir, prepare=None):
     print(f"[index {job['id']}] streaming {int(asset.get('bytes') or 0) / 1e9:.2f}"
           f" GB source from storage; scratch need {need / 1e9:.2f} GB, proxy "
           f"<= {proxy_kbps} kbps", flush=True)
+    if asset.get("id") is not None:
+        worker_db.run(dbx.update_asset_measured, asset["id"], info["duration"],
+                      info.get("width"), info.get("height"), info.get("fps"))
     # The object is complete and scratch is reserved. Start decoding its
     # first HTTP ranges now; the integrity hash can traverse the original
     # beside that work. Nothing is published under a hash until it completes.
