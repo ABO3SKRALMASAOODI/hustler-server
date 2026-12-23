@@ -4326,8 +4326,11 @@ def _weave_windows(parts, blocks, frames, windows, fps):
         chain = ("".join(f"[{p}]" for p in pieces)
                  + f"concat=n={len(pieces)}:v=1:a=0,") if len(pieces) > 1 \
             else f"[{pieces[0]}]"
+        # the count is written out so the picture and the sound can still be
+        # rendered apart (_prune_graph_to_video reads each keep's length)
         parts.append(f"{chain}settb=AVTB,"
-                     f"setpts='round(N/{fxprims.fps3(fps):.3f}/TB)'[fxv{k}]")
+                     f"setpts='round(N/{fxprims.fps3(fps):.3f}/TB)',"
+                     f"trim=start_frame=0:end_frame={nb}[fxv{k}]")
         woven.append((f"fxv{k}", alab, bd))
     pairs = "".join(f"[{v}][{a}]" for v, a, _d in woven)
     parts.append(f"{pairs}concat=n={len(woven)}:v=1:a=1[vc][ac]")
@@ -8519,7 +8522,50 @@ def _prune_graph_to_audio(graph, target="aout"):
             if o != target and o not in consumed:
                 raise media.MediaError(
                     f"audio-only prune left [{o}] dangling")
-    return ";".join(c for c, _i, _o, _f in kept)
+    return ";".join(_grouped_sound_taps(kept))
+
+
+# A sound split with more taps than this is read in groups of it.
+SOUND_TAPS_PER_SPLIT = 16
+
+
+def _grouped_sound_taps(chains):
+    """The chains of a sound graph, with a wide asplit made a two-level one.
+
+    Every kept piece reads its own atrim of the whole source's sound, so an
+    asplit over 338 pieces handed each of 95 minutes of audio frames to 338
+    filters, 337 of which dropped it: the loudness pass and the mix of p6906
+    took 241 s and 359 s (#2494). Neighbouring pieces now share a tap cut to
+    the source they read, a second wider at either end. Timestamps are left
+    alone, so each piece's own atrim takes the very same samples.
+
+    chains: [(chain, inputs, outputs, body)]."""
+    reads = {}
+    for _chain, ins, _outs, body in chains:
+        m = re.match(r"^atrim=start=([\d.]+):end=([\d.]+)(?:,|$)", body)
+        if len(ins) == 1 and m:
+            reads[ins[0]] = (float(m.group(1)), float(m.group(2)))
+    out = []
+    for chain, ins, outs, body in chains:
+        taps = [o for o in outs if o in reads]
+        if (not re.fullmatch(r"asplit=\d+", body) or len(ins) != 1
+                or len(taps) <= SOUND_TAPS_PER_SPLIT):
+            out.append(chain)
+            continue
+        groups = [taps[i:i + SOUND_TAPS_PER_SPLIT]
+                  for i in range(0, len(taps), SOUND_TAPS_PER_SPLIT)]
+        names = [f"{ins[0].replace(':', '_')}_grp{i}"
+                 for i in range(len(groups))]
+        direct = [o for o in outs if o not in reads]
+        out.append(f"[{ins[0]}]asplit={len(names) + len(direct)}"
+                   + "".join(f"[{o}]" for o in names + direct))
+        for name, group in zip(names, groups):
+            a = max(0.0, min(reads[o][0] for o in group) - 1.0)
+            b = max(reads[o][1] for o in group) + 1.0
+            out.append(f"[{name}]atrim=start={a:.6f}:end={b:.6f},"
+                       f"asplit={len(group)}"
+                       + "".join(f"[{o}]" for o in group))
+    return out
 
 
 def _graph_chains(graph):
@@ -9390,14 +9436,14 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     # its picture window by window (render_plan.bounded_windows): job 144027
     # (p6604, 74 clips of 4K camera originals) was OOM-killed on the 12 GiB
     # batch lane twice. Same EDL, same frames, bounded memory.
-    if not preview and not render_fragment and not audio_only \
+    if not render_fragment and not audio_only \
             and not discard_audio and cap_burn_offset is None:
         bounded = _bounded_main_program(
             edl_dict, edl, tl, index, src_path, out_path, workdir, (W, H, fps),
             progress_cb=progress_cb, want_wm=want_wm, wm_settings=wm_settings,
             cancelled_cb=cancelled_cb, patch_locals=patch_locals,
             cap_ass_override=cap_ass_override, suppress_outro=suppress_outro,
-            asset_locals=asset_locals, info=info)
+            asset_locals=asset_locals, info=info, preview=preview)
         if bounded is not None:
             return bounded
     # A stitched piece suppresses the card entirely. Otherwise resolve the
@@ -10962,12 +11008,13 @@ def _continue_cut_clip(edl, window, clip_at, w0, fps, workdir, asset_locals):
             item["source_start_s"] = start
 
 
-def _render_at_once(tasks, stopped, report):
-    """Run render tasks side by side and return their results in order. The
-    first failure sets ``stopped``, which ends the others, and is raised."""
+def _render_at_once(tasks, stopped, report, workers=None):
+    """Run render tasks side by side, at most ``workers`` at a time, and
+    return their results in order. The first failure sets ``stopped``, which
+    ends the others, and is raised."""
     from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
     from contextvars import copy_context
-    with ThreadPoolExecutor(max_workers=len(tasks),
+    with ThreadPoolExecutor(max_workers=workers or len(tasks),
                             thread_name_prefix="render-section") as pool:
         futures = [pool.submit(copy_context().run, t) for t in tasks]
         try:
@@ -10984,20 +11031,39 @@ def _render_at_once(tasks, stopped, report):
         return [f.result() for f in futures]
 
 
-def _parallel_sections():
+def _parallel_sections(preview=False):
     """How many picture sections this machine's memory holds at once."""
     import resource_usage
-    sections = max(1, int(config.PARALLEL_FINAL_SECTIONS))
+    draft = preview and _PREVIEW_QUALITY.get() != "approval"
+    sections = max(1, int(config.PARALLEL_PREVIEW_SECTIONS if preview
+                          else config.PARALLEL_FINAL_SECTIONS))
+    each = (config.PARALLEL_DRAFT_SECTION_MIB if draft
+            else config.PARALLEL_FINAL_SECTION_MIB)
     limit = resource_usage.snapshot().get("container_memory_limit_mib")
     if limit:
-        sections = min(sections, max(1, int(
-            float(limit) // max(1, config.PARALLEL_FINAL_SECTION_MIB))))
+        sections = min(sections, max(1, int(float(limit) // max(1, each))))
     return sections
 
 
-def _parallel_windows(edl, tl, geometry, info, reads, blocked):
-    """Output windows of a long final to render at once, or None: from
-    PARALLEL_FINAL_MIN_S for a large picture, PARALLEL_FINAL_LONG_S for any.
+def _windowed_fx(items):
+    """Does every effect draw the same frames in a window as in the whole
+    programme? A transition reads only the frames either side of its cut,
+    and no window is cut inside one (stitch._item_windows). The two styles
+    that need a pass over the footage first keep the single graph."""
+    return all(isinstance(i, dict) and i.get("stage") == "junction"
+               and i.get("type") == "junction"
+               and i.get("style") not in ("matte_cut", "datamosh")
+               for i in items or [])
+
+
+def _parallel_windows(edl, tl, geometry, info, reads, blocked,
+                      preview=False):
+    """Output windows of a long render to draw a few at a time, or None: from
+    PARALLEL_FINAL_MIN_S for a large picture, PARALLEL_FINAL_LONG_S for any,
+    PARALLEL_PREVIEW_MIN_S for a preview. A programme of many pieces gets more
+    windows than run at once (PARALLEL_WINDOW_PIECES): ffmpeg looks through
+    every filter of a graph at each step, so its cost per frame grows with
+    the number of cuts in the graph (#2494).
 
     Only programmes a window reproduces exactly: nothing whose look runs on
     the whole programme's clock or reads another moment's frames. The rest
@@ -11005,7 +11071,8 @@ def _parallel_windows(edl, tl, geometry, info, reads, blocked):
     W, H, fps = geometry
     fx = edl.get("effects") or {}
     large = float(W) * float(H) >= config.FINAL_LARGE_PIXELS
-    if tl.out_duration < (config.PARALLEL_FINAL_MIN_S if large
+    if tl.out_duration < (config.PARALLEL_PREVIEW_MIN_S if preview
+                          else config.PARALLEL_FINAL_MIN_S if large
                           else config.PARALLEL_FINAL_LONG_S):
         return None
     origin = (None if info.get("vfr") or info.get("video_start") is None
@@ -11014,15 +11081,17 @@ def _parallel_windows(edl, tl, geometry, info, reads, blocked):
     if (origin is None or media.picture_lead(info)
             or abs(float(info.get("fps") or 0.0) - fps) > 0.01
             or not edl.get("keep") or edl.get("canvas")
-            or edl.get("patches") or edl.get("fx")
+            or edl.get("patches") or not _windowed_fx(edl.get("fx"))
             or any(fx.get(k) for k in ("key", "stylize", "custom",
                                        "frame_shifts", "screen_frame"))
             or any(t.get("behind") for t in edl.get("texts") or [])
             or any(o.get("screen") for o in edl.get("overlays") or [])
             or stitch._behind_motion(edl) or stitch._footage_composite(edl)):
         return None
-    sections = min(_parallel_sections(),
+    sections = min(_parallel_sections(preview),
                    max(1, config.BOUNDED_MAIN_WINDOW_READS - len(reads)))
+    sections = max(sections, math.ceil(
+        len(tl.segs) / max(1, config.PARALLEL_WINDOW_PIECES)))
 
     def first(t):
         # the first source frame a trim starting at t shows
@@ -11041,7 +11110,8 @@ def _parallel_windows(edl, tl, geometry, info, reads, blocked):
         for (s, e), pieces, off, length in zip(
                 tl.segs, tl.pieces, tl.offsets, tl.seg_out_len):
             if off + 1.0 < t < off + length - 1.0:
-                shown = first(s) + frame - round(off * fps)
+                # a block opens on the frame block_clock gives it
+                shown = first(s) + frame - first_frame_at(off, fps)
                 early = src - round(src, 3)
                 return (len(pieces) == 1 and abs(pieces[0][2] - 1.0) < 1e-9
                         and (abs(early) < 1e-6 or early > 2e-5)
@@ -11056,12 +11126,13 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
                           workdir, geometry, progress_cb=None, want_wm=False,
                           wm_settings=None, cancelled_cb=None,
                           patch_locals=None, cap_ass_override=None,
-                          suppress_outro=False, asset_locals=None, info=None):
+                          suppress_outro=False, asset_locals=None, info=None,
+                          preview=False):
     """Render a final with many video reads picture-window by window, the
     audio once over the whole program, and join them. Returns the output
     duration, or None to render the ordinary single graph.
 
-    A long final with few reads renders a few windows at the same
+    A long final or preview with few reads renders a few windows at the same
     time instead (_parallel_windows): one graph leaves cores idle.
 
     Every piece is the same EDL cut by stitch.window_edl (the stitched
@@ -11073,6 +11144,8 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     parallel = len(reads) + 1 <= config.BOUNDED_MAIN_MAX_READS
     if parallel and (info is None
                      or tl.out_duration < config.PARALLEL_FINAL_MIN_S):
+        return None
+    if preview and not parallel:
         return None
     dur = tl.out_duration
     if motion_captions.look_of(edl) or music_tail_ext(edl, dur):
@@ -11096,7 +11169,8 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
         blocked.append((dur - fo - 0.3, dur))
     clip_at = {}
     if parallel:
-        windows = _parallel_windows(edl, tl, geometry, info, reads, blocked)
+        windows = _parallel_windows(edl, tl, geometry, info, reads, blocked,
+                                    preview)
     else:
         clip_at = _continuable_clips(edl, tl)
         tight = blocked[n_items:] + [
@@ -11107,7 +11181,10 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
             inner=render_plan.inner_cut_spans(clip_at.values(), tight, fps))
     if not windows:
         return None
-    print(f"[render] long final: {len(windows)} picture sections at once"
+    at_once = min(len(windows), _parallel_sections(preview),
+                  max(1, config.BOUNDED_MAIN_WINDOW_READS - len(reads)))
+    print(f"[render] long {'preview' if preview else 'final'}: {len(windows)} "
+          f"picture sections, {at_once} at once"
           if parallel else
           f"[render] bounded final: {len(reads) + 1} video reads in "
           f"{len(windows)} windows of at most "
@@ -11123,8 +11200,8 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
         cap = ""
     # A size target is the whole film's: every piece encodes under the rate
     # the whole programme would, never the whole budget on each piece.
-    outro_total = 0.0 if suppress_outro else outro_seconds(False)
-    kbps = export_video_kbps(edl, program_render_s(tl, fps) + outro_total)
+    outro_total = 0.0 if suppress_outro else outro_seconds(preview)
+    kbps = None if preview else export_video_kbps(edl, program_render_s(tl, fps) + outro_total)
     stage = os.path.join(workdir, "bounded_" + uuid.uuid4().hex[:12])
     os.makedirs(stage)
     unlike = _unlike_pictures(edl, info, stage, asset_locals)
@@ -11172,7 +11249,7 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
             done[i] = f * (b - a)
             if not parallel:             # the job's own thread reports
                 report()
-        got = render_edl(window, index, src_path, piece, room, False,
+        got = render_edl(window, index, src_path, piece, room, preview,
                          progress_cb=progress, want_wm=want_wm,
                          wm_settings=wm_settings, cancelled_cb=ended,
                          patch_locals=patch_locals, cap_ass_override=cap,
@@ -11193,17 +11270,29 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     audio = os.path.join(stage, "audio.m4a")
 
     def sound():
-        render_edl(edl_dict, index, src_path, audio, stage, False,
+        render_edl(edl_dict, index, src_path, audio, stage, preview,
                    want_wm=False, cancelled_cb=ended,
                    patch_locals=patch_locals, cap_ass_override="",
                    suppress_outro=suppress_outro, audio_only=True,
                    asset_locals=asset_locals)
 
+    # what the windows drew of each effect is the film's report: the sound
+    # pass plans the same effects again without drawing them
+    def noted(task):
+        rows = []
+        token = fxgraph.collect(rows)
+        try:
+            return task(), rows
+        finally:
+            fxgraph.stop_collecting(token)
+
     if parallel:
         try:
-            pieces = _render_at_once(
-                [lambda i=i: picture(i) for i in range(len(windows))]
-                + [sound], stopped, report)[:-1]
+            _silent, *shown = _render_at_once(
+                [lambda: noted(sound)]
+                + [lambda i=i: noted(lambda: picture(i))
+                   for i in range(len(windows))],
+                stopped, report, workers=at_once + 1)
         except Exception as exc:  # noqa: BLE001 - the single graph follows
             shutil.rmtree(stage, ignore_errors=True)
             if isinstance(exc, dbx.JobLeaseLost) or (
@@ -11212,15 +11301,11 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
             print(f"[render] sections failed ({str(exc)[-300:]}) - "
                   "one graph instead", flush=True)
             return None
+        pieces = [piece for piece, _rows in shown]
+        fxgraph.report([row for _piece, rows in shown for row in rows])
     else:
-        # what the windows drew of each effect is the film's report: the
-        # sound pass plans the same effects again without drawing them
-        drawn = []
-        token = fxgraph.collect(drawn)
-        try:
-            pieces = [picture(i) for i in range(len(windows))]
-        finally:
-            fxgraph.stop_collecting(token)
+        pieces, drawn = noted(
+            lambda: [picture(i) for i in range(len(windows))])
         sound()
         fxgraph.report(drawn)
     joined = os.path.join(stage, "picture.mp4")

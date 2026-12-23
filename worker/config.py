@@ -2664,6 +2664,15 @@ PARALLEL_FINAL_MIN_S = float(os.getenv("PARALLEL_FINAL_MIN_S", "120"))
 # waited 100 minutes and was gone when it landed.
 PARALLEL_FINAL_LONG_S = float(os.getenv("PARALLEL_FINAL_LONG_S", "300"))
 PARALLEL_FINAL_SECTION_MIB = int(os.getenv("PARALLEL_FINAL_SECTION_MIB", "3584"))
+# A long preview takes the same path, and no window holds many more pieces
+# than this (#2494, 23 Dec 2026): job 146806, a 61-minute draft of 338 pieces
+# and 234 dissolves, was one graph of 6,876 filters. ffmpeg looks through all
+# of them at every step: 36% after 49 minutes, one core busy, the box idle.
+# A draft's section is a 360p-480p picture read from the proxy.
+PARALLEL_PREVIEW_SECTIONS = int(os.getenv("PARALLEL_PREVIEW_SECTIONS", "2"))
+PARALLEL_PREVIEW_MIN_S = float(os.getenv("PARALLEL_PREVIEW_MIN_S", "600"))
+PARALLEL_DRAFT_SECTION_MIB = int(os.getenv("PARALLEL_DRAFT_SECTION_MIB", "1536"))
+PARALLEL_WINDOW_PIECES = int(os.getenv("PARALLEL_WINDOW_PIECES", "30"))
 
 SILENCE_NOISE_DB = "-35dB"
 SILENCE_MIN_S = 0.6
