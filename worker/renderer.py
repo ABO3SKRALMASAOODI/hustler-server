@@ -10996,15 +10996,17 @@ def _parallel_sections():
 
 
 def _parallel_windows(edl, tl, geometry, info, reads, blocked):
-    """Output windows of a long, large final to render at once, or None.
+    """Output windows of a long final to render at once, or None: from
+    PARALLEL_FINAL_MIN_S for a large picture, PARALLEL_FINAL_LONG_S for any.
 
     Only programmes a window reproduces exactly: nothing whose look runs on
     the whole programme's clock or reads another moment's frames. The rest
     keep the single graph."""
     W, H, fps = geometry
     fx = edl.get("effects") or {}
-    if (float(W) * float(H) < config.FINAL_LARGE_PIXELS
-            or tl.out_duration < config.PARALLEL_FINAL_MIN_S):
+    large = float(W) * float(H) >= config.FINAL_LARGE_PIXELS
+    if tl.out_duration < (config.PARALLEL_FINAL_MIN_S if large
+                          else config.PARALLEL_FINAL_LONG_S):
         return None
     origin = (None if info.get("vfr") or info.get("video_start") is None
               else float(info["video_start"])
@@ -11059,7 +11061,7 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
     audio once over the whole program, and join them. Returns the output
     duration, or None to render the ordinary single graph.
 
-    A long, large final with few reads renders a few windows at the same
+    A long final with few reads renders a few windows at the same
     time instead (_parallel_windows): one graph leaves cores idle.
 
     Every piece is the same EDL cut by stitch.window_edl (the stitched
@@ -11105,7 +11107,7 @@ def _bounded_main_program(edl_dict, edl, tl, index, src_path, out_path,
             inner=render_plan.inner_cut_spans(clip_at.values(), tight, fps))
     if not windows:
         return None
-    print(f"[render] large final: {len(windows)} picture sections at once"
+    print(f"[render] long final: {len(windows)} picture sections at once"
           if parallel else
           f"[render] bounded final: {len(reads) + 1} video reads in "
           f"{len(windows)} windows of at most "

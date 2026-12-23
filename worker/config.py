@@ -2658,6 +2658,11 @@ BOUNDED_MAIN_WINDOW_READS = int(os.getenv("BOUNDED_MAIN_WINDOW_READS", "8"))
 # there instead of 1,482 s, at 5.8 GB of memory. 1 turns it off.
 PARALLEL_FINAL_SECTIONS = int(os.getenv("PARALLEL_FINAL_SECTIONS", "3"))
 PARALLEL_FINAL_MIN_S = float(os.getenv("PARALLEL_FINAL_MIN_S", "120"))
+# A smaller picture (1080p) takes the same path once the film is this long
+# (#780, 23 Dec 2026): job 146770, a 5,555 s 1080p programme of 139 plain
+# cuts, encoded in 5,508 s on one graph with half the box idle. The customer
+# waited 100 minutes and was gone when it landed.
+PARALLEL_FINAL_LONG_S = float(os.getenv("PARALLEL_FINAL_LONG_S", "300"))
 PARALLEL_FINAL_SECTION_MIB = int(os.getenv("PARALLEL_FINAL_SECTION_MIB", "3584"))
 
 SILENCE_NOISE_DB = "-35dB"
