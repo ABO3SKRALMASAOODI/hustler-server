@@ -3163,6 +3163,35 @@ def publish_first_film_comparison(conn, project_id, asset_id, version):
         return bool(cur.fetchone())
 
 
+def carry_preview(conn, project_id, asset_id, version, storage_key):
+    """The finished, checked preview of an identical earlier edit, on record
+    for ``version`` under its own copy of the file. Returns the new row, or
+    None when the two saved edits differ or the preview is not a complete one:
+    the caller renders then."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO assets (project_id, kind, storage_key, bytes,
+                                duration_s, width, height, fps, sha256, meta)
+            SELECT a.project_id, a.kind, %s, a.bytes, a.duration_s, a.width,
+                   a.height, a.fps, a.sha256,
+                   a.meta || jsonb_build_object('edl_version', %s::int,
+                                                'carried_from', a.id)
+              FROM assets a
+              JOIN edls was ON was.project_id = a.project_id
+                           AND was.version = (a.meta->>'edl_version')::int
+              JOIN edls now ON now.project_id = a.project_id
+                           AND now.version = %s
+             WHERE a.id = %s AND a.project_id = %s AND a.kind = 'render'
+               AND a.meta->>'variant' = 'preview'
+               AND a.meta->>'quality' = 'approval'
+               AND jsonb_typeof(a.meta->'picture_qc') = 'object'
+               AND jsonb_typeof(a.meta->'audio_qc') = 'object'
+               AND was.json = now.json
+            RETURNING *""", (storage_key, int(version), int(version),
+                             int(asset_id), project_id))
+        return cur.fetchone()
+
+
 def update_asset_bytes(conn, asset_id, nbytes):
     """The object at the asset's key was replaced (a sound-only upload given
     a picture): record its real size, which streaming and capacity read."""
