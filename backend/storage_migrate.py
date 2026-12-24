@@ -480,6 +480,12 @@ def read_app_deletions(env):
             purged, live = set(), set()
             for key, gone in cur.fetchall():
                 (purged if gone else live).add(key)
+            # A deleted project's upload that another project still has to
+            # copy (#3576, routes/video._shared_upload_keys) is in use.
+            cur.execute("SELECT meta->>'dedup_src' FROM assets "
+                        "WHERE meta->>'upload_state' = 'pending' "
+                        "AND meta->>'dedup_src' IS NOT NULL")
+            live.update(r[0] for r in cur.fetchall())
         conn.rollback()
     finally:
         conn.close()

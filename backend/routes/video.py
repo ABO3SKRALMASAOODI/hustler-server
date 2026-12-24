@@ -2324,6 +2324,22 @@ def _delete_project_rows(cur, project_id, session_id):
         cur.execute("DELETE FROM chat_sessions WHERE id = %s", (session_id,))
 
 
+def _shared_upload_keys(cur, keys):
+    """Which of ``keys`` a remaining project still needs: its own row, or a
+    recognised re-upload whose copy is not made yet (meta.dedup_src; an
+    account on the wall has no copy until checkout)."""
+    keys = [k for k in keys if k]
+    if not keys:
+        return set()
+    cur.execute("""SELECT storage_key AS key FROM assets
+                   WHERE storage_key = ANY(%s)
+                   UNION
+                   SELECT meta->>'dedup_src' FROM assets
+                   WHERE meta->>'upload_state' = 'pending'
+                     AND meta->>'dedup_src' = ANY(%s)""", (keys, keys))
+    return {r["key"] for r in cur.fetchall()}
+
+
 @video_bp.route("/projects/<int:project_id>", methods=["DELETE"])
 @token_required
 def delete_project(user_id, project_id):
@@ -2374,15 +2390,34 @@ def delete_project(user_id, project_id):
                                      "accounting is being finalized — try "
                                      "deleting it again in a moment.",
                             "code": "accounting_pending"}), 409
+        cur.execute("""SELECT storage_key, meta->>'dedup_src' AS src
+                       FROM assets WHERE project_id = ANY(%s)
+                         AND kind = 'original'""", (family_ids,))
+        uploads = cur.fetchall()
         for c in children:
             _delete_project_rows(cur, c["id"], c["chat_session_id"])
         _delete_project_rows(cur, project_id, p["chat_session_id"])
+        # P0 #3576 / #1590 (24 Dec 2026): a customer deleted a project and put
+        # the same video in a new one. /uploads/dedup had just promised the
+        # new project this project's file, and the wipe below took it: three
+        # analyses failed and the player had nothing to load. Read after the
+        # row deletes: they wait for a dedup that is being written, which
+        # holds the upload's row.
+        own = {u["storage_key"] for u in uploads}
+        borrowed = {u["src"] for u in uploads if u["src"]} - own
+        needed = _shared_upload_keys(cur, own | borrowed)
+        # A file an earlier delete kept for this project goes with it.
+        leftover = borrowed - needed
     # DB deletion has committed. Now wipe storage (best-effort; orphans moppable).
     objects_deleted = 0
     try:
         if storage.is_configured():
             for pid in family_ids:
-                objects_deleted += storage.delete_project_objects(pid)
+                objects_deleted += storage.delete_project_objects(
+                    pid, keep=needed)
+            for key in leftover:
+                storage.delete_key(key)
+                objects_deleted += 1
     except Exception as e:
         print(f"[delete_project] object delete failed for {project_id}: {e}")
     return jsonify({"ok": True, "objects_deleted": objects_deleted})
@@ -3092,6 +3127,13 @@ def dedup_upload(user_id, project_id):
         new_key = storage.new_original_key(project_id, ext, "original")
         with vdb() as conn:
             cur = conn.cursor()
+            # The matched upload must still be there, and stay until this row
+            # names it: its project can be deleted while we compare bytes
+            # (P0 #3576). The lock makes that delete wait, then see this row.
+            cur.execute("SELECT 1 FROM assets WHERE id = %s FOR KEY SHARE",
+                        (match["id"],))
+            if not cur.fetchone():
+                return jsonify({"dedup": False})
             cur.execute("SELECT id, chat_session_id FROM projects "
                         "WHERE id = %s FOR UPDATE", (project_id,))
             project = cur.fetchone()
