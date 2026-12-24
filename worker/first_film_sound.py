@@ -205,6 +205,14 @@ def chain(ctx):
     edl = copy.deepcopy(ctx.latest_edl()['json'])
     if edl.get('sfx') or getattr(ctx, 'director_version', None):
         return None
+    if getattr(ctx, 'first_cut_register', None) == 'solemn':
+        # The planner read the footage as solemn (a funeral, a prayer, an
+        # appeal): no riser, impact or whoosh is laid over it (p6917, #3563).
+        report = {'register': 'solemn', 'placed_on_chain': 0}
+        phases = dict(getattr(ctx, 'first_cut_phases', None) or {})
+        phases['chain_sound'] = report
+        ctx.first_cut_phases = phases
+        return report
     fps = 30.0
     duration = float(schemas.program_duration(edl))
     if duration <= .1:

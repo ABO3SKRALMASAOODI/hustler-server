@@ -341,6 +341,15 @@ _BEATS_RULE = (
     "turns on. Each is 1 to 3 CONSECUTIVE words copied EXACTLY as written "
     "in one sentence, the beats spread over the span about 5 seconds apart "
     "(give 3 or 4 when the span allows). ")
+# p6917 (#3563): the standard riser, impact and yellow word slam were laid
+# over a funeral. The planner reads what the footage is; the film's devices
+# follow that reading (first_cut_register, first_film_sound.chain).
+REGISTERS = ("solemn", "calm", "lively")
+_REGISTER_RULE = (
+    "REGISTER: what this footage is, read from what is said and the occasion: "
+    "solemn when loud effects or slammed type would be disrespectful (grief, "
+    "a funeral or memorial, prayer or worship, illness, an apology, a serious "
+    "appeal); calm for a quiet, tender or reflective piece; lively otherwise. ")
 SCOUT_SYSTEM = (
     "You pick the single best moment of a long video for one vertical short. "
     "Choose ONE continuous run of whole sentences, 20 to 60 seconds long, "
@@ -348,11 +357,11 @@ SCOUT_SYSTEM = (
     "complete claim or question, never one starting with \"and\", \"so\" "
     "or a filler), the last one lands a payoff (an answer, a twist, a strong "
     "line). Prefer a concrete story or claim over small talk, intros and "
-    "sponsor reads. " + _HOOK_RULE + _BEATS_RULE +
+    "sponsor reads. " + _HOOK_RULE + _BEATS_RULE + _REGISTER_RULE +
     "Answer with JSON only, copying the sentence ids exactly as written "
     "(for example \"s12\"): {\"start_id\": \"<id>\", \"end_id\": \"<id>\", "
     "\"title\": \"<5-8 word title>\", \"hook\": \"<2-5 words>\", "
-    "\"beats\": [{\"id\": \"<sentence id>\", \"words\": \"<1-3 words>\"}]}.")
+    "\"register\": \"solemn|calm|lively\", \"beats\": [{\"id\": \"<sentence id>\", \"words\": \"<1-3 words>\"}]}.")
 TRIM_SYSTEM = (
     "You trim the two ends of a short video for a vertical reel and keep "
     "everything in between. START: the first sentence a new viewer should "
@@ -362,10 +371,10 @@ TRIM_SYSTEM = (
     "answer, a strong claim), keeping the result 20 to 60 seconds long when "
     "the video is longer; drop what follows it when that is thanks, "
     "chit-chat, a sign-off, a trailing fragment or garbled speech. "
-    + _HOOK_RULE + _BEATS_RULE +
+    + _HOOK_RULE + _BEATS_RULE + _REGISTER_RULE +
     "Answer with JSON only, copying the sentence ids exactly as written: "
     "{\"start_id\": \"<id>\", \"end_id\": \"<id>\", \"hook\": \"<2-5 words>\", "
-    "\"beats\": [{\"id\": \"<sentence id>\", \"words\": \"<1-3 words>\"}]}.")
+    "\"register\": \"solemn|calm|lively\", \"beats\": [{\"id\": \"<sentence id>\", \"words\": \"<1-3 words>\"}]}.")
 
 
 # Q5: the TRIM prompt's start rule for engine accounts (_with_broll)
@@ -489,6 +498,20 @@ def _fit_span(rows, first, last, low=20.0, high=60.0, complete=False):
     return start, float(rows[j]["t1"])
 
 
+def note_register(ctx, pick):
+    """The planner's reading of what the footage is (REGISTERS), kept on ctx
+    for the devices that follow it; nothing read leaves today's film."""
+    value = str((pick or {}).get("register") or "").strip().lower()
+    if value in REGISTERS:
+        ctx.first_cut_register = value
+    return getattr(ctx, "first_cut_register", None)
+
+
+def register(ctx):
+    value = getattr(ctx, "first_cut_register", None)
+    return value if value in REGISTERS else None
+
+
 def scout_range(ctx, worker_db, spend):
     """(start_s, end_s, title, how) for a long source."""
     import first_cut_spelling
@@ -538,6 +561,7 @@ def scout_range(ctx, worker_db, spend):
             match = re.search(r"\{.*\}", text or "", re.S)
             pick = json.loads(match.group(0)) if match else {}
             first_cut_spelling.apply(ctx, pick)
+            note_register(ctx, pick)
             first = by_id.get(str(pick.get("start_id")))
             last = by_id.get(str(pick.get("end_id")))
             if first and q1:
@@ -825,6 +849,7 @@ def trim_range(ctx, worker_db, spend):
                     a = true_sentence_start(rows, a)
                 first, last, how = a, b, "scout"
             hook = clean_hook(pick.get("hook"), ctx.index)
+            note_register(ctx, pick)
             ctx.first_cut_beats = beat_spans(ctx.index, by_id,
                                              pick.get("beats"))
             if q1:
@@ -1514,7 +1539,7 @@ def _card_to_slam(ctx, steps, started, card_id, start, end):
              started)
 
 
-def beat_slams(ctx, steps, started, beats, hook_end, y, avoid=None):
+def beat_slams(ctx, steps, started, beats, hook_end, y, avoid=None, soft=False):
     """Slam the beats on screen as they are said (word_slam, display tier:
     huge type, the spoken words, captions drop exactly those words). At
     least BEAT_GAP_S apart, clear of the hook and the last second, two type
@@ -1545,7 +1570,10 @@ def beat_slams(ctx, steps, started, beats, hook_end, y, avoid=None):
         if any(start < b + 0.3 and end > a - 0.3 for a, b in avoid or []):
             continue        # a cutaway already shows this moment (Q1)
         card = placed % 2 == 1
-        params = {"text": _star(text), "tier": "display", "entrance": "pop",
+        params = {"text": _star(text), "tier": "display",
+                  # a calm film's key line rises in, never cuts in (its
+                  # template sound is a soft pop, not a kick)
+                  "entrance": "rise" if soft else "pop",
                   "exit": "cut", "accent": BEAT_ACCENT, "width": 0.82,
                   "role": "serif" if card else "condensed"}
         card_id = None
@@ -2785,8 +2813,13 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
             # the scout's beats first, the spoken figures after them
             beats += [b for b in number_beats(ctx.index)
                       if all(abs(b[0] - a[0]) > 2.0 for a in beats)]
-        if beat_slams(ctx, steps, started, beats, hook_end, y,
-                      avoid=cutaways):
+        if register(ctx) == "solemn":
+            # the key lines stay in the captions: no slammed type over a
+            # solemn film (p6917)
+            steps.append({"tool": "beat_slams", "ok": True,
+                          "note": "solemn footage: key lines left to the captions"})
+        elif beat_slams(ctx, steps, started, beats, hook_end, y,
+                        avoid=cutaways, soft=register(ctx) == "calm"):
             applied.append("key lines in big type")
             if _talk_source(ctx) and vertical_out:
                 # Q5: a slam's band clears the chin over its whole window
