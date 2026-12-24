@@ -431,32 +431,59 @@ def _ends_thought(row):
     return text[-1:] in ".!?" and len(text.split()) >= 3
 
 
+def _ends_sentence(rows, m):
+    """Does row m close a thought? The transcript's rows split a long
+    sentence where the speaker breathes (p6917: "...everyone whose life she"
+    / "touched."), so the words counted are the whole sentence the row ends,
+    back to the previous row that closed one."""
+    text = str(rows[m].get("text") or "").strip()
+    if text[-1:] not in ".!?":
+        return False
+    words = len(text.split())
+    k = m - 1
+    while words < 3 and k >= 0 and \
+            str(rows[k].get("text") or "").strip()[-1:] not in ".!?":
+        words += len(str(rows[k].get("text") or "").split())
+        k -= 1
+    return words >= 3
+
+
+# The shortest story the first film plays from the scout's own ending
+# (scout_range keeps a scout span only from 12 s).
+PLANNED_END_MIN_S = 12.0
+
+
 def _fit_span(rows, first, last, low=20.0, high=60.0, complete=False):
     """Keep the scout's hook (its first sentence) and bring the span into
     20-60 s on whole sentences: a too-short pick runs on to the following
     sentences, a too-long one ends earlier (E2E 25 Oct: Haiku often picks a
-    10 s quote)."""
+    10 s quote). An ending the scout chose that closes a thought is kept,
+    shorter than 20 s too (p6917, #3563: the story ended on "touched." at
+    14.1 s and the run-on ended the film on the stray "I what")."""
     order = [str(s["id"]) for s in rows]
     i, j = order.index(str(first["id"])), order.index(str(last["id"]))
     start = float(rows[i]["t0"])
+    if complete and _ends_sentence(rows, j) and \
+            PLANNED_END_MIN_S <= float(rows[j]["t1"]) - start <= high:
+        return start, float(rows[j]["t1"])
     while j + 1 < len(rows) and float(rows[j]["t1"]) - start < low \
             and float(rows[j + 1]["t1"]) - start <= high:
         j += 1
     while j > i and float(rows[j]["t1"]) - start > high:
         j -= 1
-    if complete and not _ends_thought(rows[j]):
+    if complete and not _ends_sentence(rows, j):
         # Q1 (30 Oct): never end on a fragment. The run-on above reached
         # "So I think it, I actually, when I was a student at" (talk10best,
         # a hard fault): run on to the end of that thought, or walk back
         # to the last one that ends.
         k = j
-        while k + 1 < len(rows) and not _ends_thought(rows[k]) \
+        while k + 1 < len(rows) and not _ends_sentence(rows, k) \
                 and float(rows[k + 1]["t1"]) - start <= high:
             k += 1
-        if _ends_thought(rows[k]):
+        if _ends_sentence(rows, k):
             j = k
         else:
-            back = [m for m in range(j, i - 1, -1) if _ends_thought(rows[m])]
+            back = [m for m in range(j, i - 1, -1) if _ends_sentence(rows, m)]
             if back and float(rows[back[0]]["t1"]) - start >= 12.0:
                 j = back[0]
     return start, float(rows[j]["t1"])
