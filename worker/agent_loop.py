@@ -653,8 +653,11 @@ def filmstrip_parts(ctx, worker_db, priority_asset_ids=None):
     for row in priority_images + images:
         if not any(old.get("id") == row.get("id") for old in deduped):
             deduped.append(row)
+    numbers = read_tools.upload_numbers(deduped)
     images, images_omitted = _image_visual_plan(
         deduped, config.IMAGES_TURN_MAX, priority_asset_ids, used_keys)
+    # shown in upload order, each with the customer's own number (#3485)
+    images = sorted(images, key=lambda r: int(r.get("id") or 0))
     if images:
         import concurrent.futures as _cf
 
@@ -678,8 +681,10 @@ def filmstrip_parts(ctx, worker_db, priority_asset_ids=None):
             origin = ("GENERATED IMAGE"
                       if a["storage_key"].startswith("generated/")
                       else "UPLOADED IMAGE")
+            number = numbers.get(a["storage_key"])
             strips.append((
-                f'{origin} "{name}" — storage_key {a["storage_key"]}',
+                (f"{number.upper()} (upload order), " if number else "")
+                + f'{origin} "{name}" — storage_key {a["storage_key"]}',
                 [(a["storage_key"], local)]))
 
     if not strips:
@@ -734,6 +739,12 @@ def _attachment_context(worker_db, ctx, user_message):
     if not isinstance(ids, list):
         return ""
     notes = []
+    try:
+        numbers = read_tools.upload_numbers(worker_db.run(
+            read_tools.assets_by_kinds, ctx.project_id,
+            list(read_tools.UPLOAD_WORDS)))
+    except Exception:  # noqa: BLE001 — the names still stand
+        numbers = {}
     for aid in ids[:4]:
         if isinstance(aid, dict):
             aid = aid.get("id")
@@ -742,6 +753,9 @@ def _attachment_context(worker_db, ctx, user_message):
             continue
         m = asset.get("meta") or {}
         name = m.get("filename") or os.path.basename(asset["storage_key"])
+        if numbers.get(asset["storage_key"]):
+            # the customer's own count of their uploads (#3485)
+            name += f' ({numbers[asset["storage_key"]]} in upload order)'
         if asset["kind"] == "music":
             # Database kind `music` is the upload container for every audio
             # file: songs, voice notes/VO and one-shot sounds. Never infer its

@@ -863,6 +863,28 @@ def _tool_identifier(value):
     return value
 
 
+UPLOAD_WORDS = {"image_ref": "picture", "video_clip": "clip", "music": "audio"}
+
+
+def upload_numbers(rows):
+    """{storage_key: "picture 2"}: each file the customer uploaded, numbered
+    per kind in the order it was uploaded (asset id), the way the customer
+    counts them ("the first picture", "picture 2"). Generated files, renders
+    and the product's own plates have no number (p6915, #3485: the uploads
+    reached the model newest first and unnumbered, and picture 1 and 2 were
+    swapped)."""
+    out, seen = {}, {}
+    for a in sorted(rows or [], key=lambda r: int(r.get("id") or 0)):
+        word = UPLOAD_WORDS.get(a.get("kind"))
+        key = a.get("storage_key") or ""
+        if not word or not key or key.startswith("generated/") or \
+                product_design_plate(a):
+            continue
+        seen[word] = seen.get(word, 0) + 1
+        out[key] = f"{word} {seen[word]}"
+    return out
+
+
 def list_assets(ctx, kind=None):
     """Project files the user has uploaded or the system has produced.
     kind 'audio' (the pipeline's extracted copy of the source's own audio,
@@ -884,8 +906,11 @@ def list_assets(ctx, kind=None):
     if not sel:
         return ("REJECTED: kind must be one of "
                 f"{', '.join(sorted(kinds))}.")
-    rows = [a for a in ctx.db.run(assets_by_kinds, ctx.project_id, sel)
-            or [] if not product_design_plate(a)]
+    # in upload order, each upload with the customer's own number (#3485)
+    rows = sorted((a for a in ctx.db.run(assets_by_kinds, ctx.project_id, sel)
+                   or [] if not product_design_plate(a)),
+                  key=lambda r: int(r.get("id") or 0))
+    numbers = upload_numbers(rows)
     if not rows:
         if sel == kinds["music"]:
             return ("No audio uploaded to this project. fetch_url ingests a "
@@ -962,7 +987,9 @@ def list_assets(ctx, kind=None):
             }
             rights_bit += (" — MUSIC_SOURCE_PROBE=" + json.dumps(
                 source_probe, sort_keys=True, separators=(",", ":")))
-        lines.append(f"[{a['kind']}] storage_key={a['storage_key']} "
+        number = numbers.get(a.get("storage_key") or "")
+        lines.append((f"{number.upper()} (upload order) " if number else "")
+                     + f"[{a['kind']}] storage_key={a['storage_key']} "
                      f"\"{m.get('filename', '?')}\"{dur}{cap}{role_bit}"
                      f"{place}{rights_bit}")
     head = ""
