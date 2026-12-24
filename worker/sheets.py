@@ -199,6 +199,33 @@ def overlay_coord_grid(src_path, dst_path):
     return dst_path
 
 
+def build_timestamp_grid(frames, out_path, cols=4, tile=(320, 240)):
+    """Dense search sheet: [(label, jpeg_path)] in order, ``cols`` across,
+    each frame fitted in ``tile`` with its SOURCE time under it."""
+    tile_w, tile_h = tile
+    label_h = 22
+    font = _font(15)
+    cols = max(1, min(int(cols), len(frames)))
+    rows = (len(frames) + cols - 1) // cols
+    canvas = Image.new("RGB", (cols * tile_w, rows * (tile_h + label_h)),
+                       (12, 12, 12))
+    draw = ImageDraw.Draw(canvas)
+    for i, (label, fp) in enumerate(frames):
+        x = (i % cols) * tile_w
+        y = (i // cols) * (tile_h + label_h)
+        try:
+            img = Image.open(fp).convert("RGB")
+            img.thumbnail((tile_w, tile_h))
+            canvas.paste(img, (x + (tile_w - img.width) // 2,
+                               y + (tile_h - img.height) // 2))
+        except Exception:
+            pass
+        draw.text((x + 6, y + tile_h + 3), label, fill=(235, 235, 235),
+                  font=font)
+    canvas.save(out_path, "JPEG", quality=85)
+    return out_path
+
+
 def build_timestamp_sheet(frames, out_path):
     """Assemble already-extracted frames into ONE labeled sheet — the
     round-67 direct-sight look_at. frames: [(label, jpeg_path)], in order.

@@ -2492,6 +2492,55 @@ def _overlay_source_frames(ctx, overlay, frames, names):
     return out_f, out_n
 
 
+# p6930 (#2559): a 72 s game run was searched on stills about 1 s apart, so
+# a jump and a fall between two samples could not be told apart. A range up
+# to DENSE_SEARCH_MAX_S is searched on frames decoded from the footage itself
+# at up to DENSE_SEARCH_FPS (at most DENSE_SEARCH_FRAMES frames, sixteen to a
+# sheet).
+DENSE_SEARCH_MAX_S = 180.0
+DENSE_SEARCH_FPS = 4.0
+DENSE_SEARCH_FRAMES = 192
+DENSE_SHEET_FRAMES = 16
+
+
+def _dense_search_sheets(ctx, lo, hi):
+    """[(i, name, a, b, sheet_path)] of dense labeled sheets over [lo, hi]
+    of the main footage, and the frame spacing; ([], None) when the footage
+    cannot be read here (the indexed tiles answer instead)."""
+    try:
+        src = ctx.proxy_path()
+    except Exception:  # noqa: BLE001
+        src = None
+    if not src:
+        return [], None
+    span = hi - lo
+    rate = min(DENSE_SEARCH_FPS, DENSE_SEARCH_FRAMES / max(span, 0.1))
+    folder = os.path.join(ctx.workdir, f"dense_search_{uuid.uuid4().hex[:6]}")
+    os.makedirs(folder, exist_ok=True)
+    try:
+        media.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{lo:.3f}", "-t",
+                   f"{span:.3f}", "-i", src, "-an", "-vf",
+                   f"fps={rate:.5f},scale='if(gt(iw,ih),320,-2)':'if(gt(iw,ih),-2,320)'",
+                   "-q:v", "4", os.path.join(folder, "f%04d.jpg")],
+                  timeout=120)
+    except Exception as exc:  # noqa: BLE001 — the indexed tiles answer
+        print(f"[visual-search] dense frames unavailable: {str(exc)[:120]}",
+              flush=True)
+        return [], None
+    names = sorted(n for n in os.listdir(folder) if n.endswith(".jpg"))
+    frames = [(round(lo + k / rate, 2), os.path.join(folder, n))
+              for k, n in enumerate(names) if lo + k / rate <= hi]
+    rows = []
+    for i in range(0, len(frames), DENSE_SHEET_FRAMES):
+        part = frames[i:i + DENSE_SHEET_FRAMES]
+        path = os.path.join(folder, f"sheet_{i // DENSE_SHEET_FRAMES:03d}.jpg")
+        sheets.build_timestamp_grid([(f"@{t:.2f}s", fp) for t, fp in part],
+                                    path, cols=4)
+        rows.append((i // DENSE_SHEET_FRAMES, f"dense sheet {i // DENSE_SHEET_FRAMES + 1}",
+                     part[0][0], part[-1][0], path))
+    return rows, round(1.0 / rate, 3)
+
+
 def find_visual_moments(ctx, query, start=0.0, end=None, max_results=12):
     """Focused semantic search over the complete indexed filmstrip.
 
@@ -2545,6 +2594,9 @@ def find_visual_moments(ctx, query, start=0.0, end=None, max_results=12):
         return "No indexed filmstrip tiles overlap that source range."
 
     _touch_job_heartbeat(ctx, progress=18)
+    dense_rows, dense_step = ([], None)
+    if hi - lo <= DENSE_SEARCH_MAX_S and step > 0.3:
+        dense_rows, dense_step = _dense_search_sheets(ctx, lo, hi)
 
     def _fetch(row):
         i, key, a, b = row
@@ -2559,14 +2611,20 @@ def find_visual_moments(ctx, query, start=0.0, end=None, max_results=12):
                   flush=True)
             return None
 
-    with ThreadPoolExecutor(max_workers=min(8, len(selected))) as pool:
-        local_rows = [row for row in pool.map(_fetch, selected) if row]
-    if not local_rows:
-        return "Visual moment search could not read the indexed tiles."
-
-    # Four 2x2 tiles = sixteen labeled frames per request: enough context to
-    # distinguish an event while keeping each vision prompt cheap and legible.
-    batches = [local_rows[i:i + 4] for i in range(0, len(local_rows), 4)]
+    what = ("sheets of frames decoded every "
+            f"{dense_step:.2f}s" if dense_rows else "indexed tiles")
+    if dense_rows:
+        # sixteen dense frames per sheet: one sheet per request
+        local_rows, step = dense_rows, dense_step
+        batches = [[row] for row in local_rows]
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, len(selected))) as pool:
+            local_rows = [row for row in pool.map(_fetch, selected) if row]
+        if not local_rows:
+            return "Visual moment search could not read the indexed tiles."
+        # Four 2x2 tiles = sixteen labeled frames per request: enough context
+        # to distinguish an event while keeping each vision prompt cheap.
+        batches = [local_rows[i:i + 4] for i in range(0, len(local_rows), 4)]
     recorder = llm.get_recorder()
 
     def _scan(batch):
@@ -2661,8 +2719,8 @@ def find_visual_moments(ctx, query, start=0.0, end=None, max_results=12):
             break
     deduped.sort(key=lambda row: row["time"])
     if not deduped:
-        scanned = (f"all {looked} indexed tiles scanned" if not unlooked else
-                   f"{looked} of {len(local_rows)} indexed tiles scanned")
+        scanned = (f"all {looked} {what} scanned" if not unlooked else
+                   f"{looked} of {len(local_rows)} {what} scanned")
         result = (
             f"No coarse sampled match for '{q}' in {lo:.1f}-{hi:.1f}s "
             f"({scanned}; frame spacing "
@@ -2676,7 +2734,7 @@ def find_visual_moments(ctx, query, start=0.0, end=None, max_results=12):
             for row in deduped]
         result = (
             f"VISUAL SEARCH '{q}' — {len(deduped)} coarse SOURCE candidate(s) "
-            f"from {looked} indexed tiles, frame spacing {step:.2f}s:\n"
+            f"from {looked} {what}, frame spacing {step:.2f}s:\n"
             + "\n".join(lines)
             + "\nBefore a precise cut/effect, verify all useful candidates in "
               "ONE batched look_at(times=[candidate and nearby seconds], "
