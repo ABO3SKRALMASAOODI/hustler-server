@@ -442,11 +442,19 @@ def _verify_plan(prev, new, max_tiles):
             continue
         aimed = (it.get("cx") is not None or it.get("cy") is not None
                  or it.get("path"))
+        # The layer the viewer sees moves (camera.overlay_shots, #3543): a
+        # full-frame cutaway over the window is the picture that pushes in.
+        import camera
+        covers = [] if it.get("mode") in ("follow", "path") else \
+            camera.cover_layers(new, it.get("start", 0.0), it.get("end") or 0.0)
+        layer = (f' on the full-frame cutaway "{_clip_name(covers[0][1])}"'
+                 if covers else "")
         claims.append((mid(it.get("start", 0.0), it.get("end")),
-                       "a deliberate close-up with its subject fully in "
+                       f"a deliberate close-up{layer} with its subject fully in "
                        "frame — FAILED if the subject is clipped at an edge "
                        "or the shot centres on empty space" if aimed else
-                       "a visible push-in, tighter than the shots around it"))
+                       f"a visible push-in{layer}, tighter than the frames "
+                       "just before it"))
 
     # windowed stylize — the effect must be visible where it was placed.
     p = _by_id([s for s in (fx_p.get("stylize") or [])
