@@ -1443,6 +1443,52 @@ def _read_liveness(ctx, gaps, measure=True, within=None):
     return None
 
 
+def cut_audio_floor():
+    import cut_audio
+    return f"{cut_audio.QUIET_FLOOR_DB:g}"
+
+
+def _measure_gap_quiet(ctx, gaps, pad, min_s):
+    """{(cs, ce): quiet runs} for the candidate cuts of ``gaps`` (padded as
+    cut_silences pads them) whose quiet is not already known from the
+    index's measured silences. Read from the main video's sound
+    (ToolContext.cut_sound_source); a gap that could not be read is left
+    out and the index's own measure answers for it."""
+    want = []
+    for g in gaps:
+        cs, ce = round(g["start"] + pad, 2), round(g["end"] - pad, 2)
+        if ce - cs >= 0.1 and g.get("quiet_frac", 0.0) < 0.999 \
+                and "still_parts" not in g and g.get("live") is not True:
+            want.append((cs, ce))
+    if not want:
+        return {}
+    hook = getattr(ctx, "cut_sound_source", None)
+    source = None
+    if callable(hook):
+        try:
+            source = hook()
+        except Exception:  # noqa: BLE001 — the index's measure answers
+            source = None
+    import cut_audio
+    got = {}
+    if source:
+        try:
+            got = cut_audio.quiet_parts(source, want, min_s)
+        except Exception:  # noqa: BLE001
+            got = {}
+    out = {}
+    quiet = [tuple(map(float, q)) for q in (ctx.index or {}).get("silences") or []]
+    for cs, ce in want:
+        runs = got.get((round(cs, 3), round(ce, 3)))
+        if runs is None and quiet:
+            # not read now: the index's silencedetect (the same floor)
+            runs = [(round(max(cs, a), 2), round(min(ce, b), 2))
+                    for a, b in quiet if min(ce, b) - max(cs, a) >= min_s]
+        if runs is not None:
+            out[(cs, ce)] = runs
+    return out
+
+
 def _dead_air(ctx, min_s):
     """Spans worth cutting when the user says "cut the silences", and which
     signal they came from: (gaps, basis).
@@ -4697,6 +4743,13 @@ def cut_silences(ctx, min_silence_s=0.5, padding_s=0.12,
         measured = _read_liveness(ctx, gaps, within=(lo, hi)) is None
     cuts, noisy, quiet_cuts, sounded, live_kept, live_cut = [], 0, [], [], [], []
     still_cut = []
+    # The sound is measured before a gap is called silent (p6906, #3532): a
+    # gap the index does not already know to be quiet throughout is cut
+    # only where its sound stays under the quiet level; the sounded rest
+    # stays and is named.
+    measured_quiet, held_sound = ({}, [])
+    if not allow_nonquiet_n:
+        measured_quiet = _measure_gap_quiet(ctx, gaps, pad, min_s)
     for g in gaps:
         cs, ce = round(g["start"] + pad, 2), round(g["end"] - pad, 2)
         if ce - cs >= 0.1:
@@ -4718,6 +4771,14 @@ def cut_silences(ctx, min_silence_s=0.5, padding_s=0.12,
                 continue
             if g.get("live") is True:
                 live_cut.append(g)
+            parts = measured_quiet.get((cs, ce))
+            if parts is not None:
+                kept = ce - cs - sum(b - a for a, b in parts)
+                if kept > 0.05:
+                    held_sound.append(((cs, ce), kept))
+                cuts.extend([list(p) for p in parts])
+                quiet_cuts.extend([list(p) for p in parts])
+                continue
             cuts.append([cs, ce])
             if g["quiet_frac"] < 0.8:
                 noisy += 1
@@ -4741,8 +4802,19 @@ def cut_silences(ctx, min_silence_s=0.5, padding_s=0.12,
             f"KEPT {len(live_kept)} stretch(es) without words (~{held:.1f}s) "
             f"because they are footage, not dead air: {where}. To drop them "
             "anyway, cut_silences(allow_nonquiet=true) or cut_range.")
+    if held_sound:
+        held = sum(k for _w, k in held_sound)
+        where = "; ".join(f"{a:.2f}-{b:.2f}s" for (a, b), _k in held_sound[:8])
+        if len(held_sound) > 8:
+            where += f" (+{len(held_sound) - 8} more)"
+        live_note += (
+            f"MEASURED the sound of {len(held_sound)} gap(s) without words: "
+            f"~{held:.1f}s of them is louder than {cut_audio_floor()} dB "
+            f"(music, voices, a performance, room sound) and stays ({where}); "
+            "only their quiet parts were cut. To drop the sounded parts too, "
+            "cut_silences(allow_nonquiet=true). ")
     if not cuts:
-        if live_kept:
+        if live_kept or held_sound:
             return ("NO CHANGE — measured picture and sound: nothing here is "
                     "dead air. " + live_note)
         return (f"Found {len(gaps)} speech gap(s), but each is too short to "

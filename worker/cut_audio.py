@@ -696,3 +696,44 @@ def source_levels(source, times, duration=None, timeout=30.0):
     except Exception:
         return None
     return level_reader(got) if got else None
+
+
+# A stretch is quiet when its sound stays under this level (dBFS RMS over
+# QUIET_FRAME_S frames): the index's silence floor (config.SILENCE_NOISE_DB).
+QUIET_FLOOR_DB = -35.0
+QUIET_FRAME_S = 0.05
+
+
+def quiet_parts(source, spans, min_s, floor_db=QUIET_FLOOR_DB, timeout=60.0):
+    """{(a, b): [(qa, qb), ...]} — for each span of ``source`` that could be
+    read, the runs at least ``min_s`` long whose sound stays under
+    ``floor_db``. A span missing from the answer was not measured. Used by
+    cut_silences so a gap in the words is cut only where the sound is quiet
+    (p6906, #3532: 24.2 s louder than -35 dB, a girl's stage performance
+    among it, was cut from transcript gaps alone)."""
+    import numpy as np
+    spans = [(round(float(a), 3), round(float(b), 3)) for a, b in spans
+             if float(b) - float(a) >= min_s]
+    got = fetch(source, spans, timeout=timeout) if source and spans else {}
+    out, n = {}, int(round(QUIET_FRAME_S * SR))
+    for (a, b), x in got.items():
+        frames = len(x) // n
+        if frames <= 0:
+            continue
+        blocks = x[:frames * n].astype(np.float64).reshape(frames, n)
+        db = 20.0 * np.log10(np.sqrt(np.mean(blocks * blocks, axis=1)) + 1e-12)
+        quiet = db < float(floor_db)
+        runs, start = [], None
+        for i, q in enumerate(list(quiet) + [False]):
+            if q and start is None:
+                start = i
+            elif not q and start is not None:
+                qa = a + start * QUIET_FRAME_S
+                qb = min(b, a + i * QUIET_FRAME_S)
+                if qb - qa >= min_s:
+                    runs.append((round(qa, 2), round(qb, 2)))
+                start = None
+        # the decoded stretch may be shorter than asked (end of file): what
+        # was not decoded is not measured, so it is not called quiet
+        out[(a, b)] = runs
+    return out
