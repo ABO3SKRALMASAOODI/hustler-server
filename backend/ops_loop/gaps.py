@@ -28,6 +28,8 @@ RENDER_FLOOR_S = 1200
 RENDER_JOBS = ("final", "preview", "shorts_plan")
 EXPORT_WAIT = timedelta(minutes=10)
 CHECKOUT_WAIT = timedelta(seconds=60)
+# A stage sent together with `opened` can arrive first (#403).
+CHECKOUT_RACE = timedelta(seconds=2)
 TURN_SILENCE = timedelta(seconds=120)
 REVIEW_SETTLE = timedelta(minutes=10)   # the Reviewer files its own cause first
 MODEL_STREAK = 3
@@ -37,7 +39,10 @@ MODEL_ANSWER_SETTLE = timedelta(seconds=120)
 CANCEL_WITHIN = timedelta(hours=24)
 BAR = 10
 LOOKBACK = timedelta(days=3)
-CHECKOUT_FAILED = ("setup_failed", "error", "load_timeout", "payment_failed")
+# left_slow_load: gave up on a form still loading after 10 s (#403, 22 Dec). The
+# page used to record nothing for it, which filed as "never loaded".
+CHECKOUT_FAILED = ("setup_failed", "error", "load_timeout", "left_slow_load",
+                   "payment_failed")
 # An export refusal that is not a failure: the paywall, a second click, and the
 # two holds whose cause has its own check (the turn, the upload). Any other
 # code, today's or tomorrow's, stopped a customer pressing Export.
@@ -86,6 +91,7 @@ def _analysis_overdue(cur, since, now, p):
                    WHEN j.payload->>'asset_id' ~ '^[0-9]+$'
                    THEN (j.payload->>'asset_id')::int END
              WHERE j.type = 'index' AND j.created_at > %(lookback)s
+               AND COALESCE(j.payload->>'ahead', '') <> 'true'
                AND j.created_at <= %(now)s AND {_customers()}) o
          WHERE o.due > %(since)s AND o.due <= %(now)s
            AND (o.state NOT IN {TERMINAL} OR o.updated_at > o.due)
@@ -164,7 +170,7 @@ def _checkout(cur, since, now, p):
     """Five never-paid accounts, all Pro or Max, lost at checkout: 2821 and 2824
     at setup_failed, three with a checkout that never loaded. 0 tickets."""
     q = dict(p, stages=list(CHECKOUT_FAILED), lo=since - CHECKOUT_WAIT,
-             hi=now - CHECKOUT_WAIT)
+             hi=now - CHECKOUT_WAIT, race=CHECKOUT_RACE)
     cur.execute(f"""
         SELECT ce.id, ce.user_id, ce.project_id, ce.created_at AS at, ce.detail
           FROM client_events ce JOIN users u ON u.id = ce.user_id
@@ -192,8 +198,15 @@ def _checkout(cur, since, now, p):
            AND NOT EXISTS (
                  SELECT 1 FROM client_events n
                   WHERE n.user_id = ce.user_id AND n.kind = 'checkout_stage'
-                    AND n.id > ce.id AND n.created_at <= %(now)s
-                    AND n.detail->>'stage' <> 'opened')
+                    AND n.id <> ce.id AND n.created_at <= %(now)s
+                    AND n.detail->>'stage' <> 'opened'
+                    -- #403, 2 Dec (user 2555): the page sends `opened` and an
+                    -- instant `setup_failed` together, and the second can land
+                    -- first (48 ms earlier, lower id). Order by arrival time
+                    -- with a small allowance, same plan, not by id.
+                    AND (n.id > ce.id OR (
+                         n.created_at >= ce.created_at - %(race)s
+                         AND n.detail->>'plan' IS NOT DISTINCT FROM ce.detail->>'plan')))
          ORDER BY ce.created_at LIMIT %(limit)s""", q)
     for r in cur.fetchall():
         d = _i()._detail(r)
@@ -459,7 +472,9 @@ def _turn_went_silent(cur, since, now, p):
     of 20 "silences" were steps the check did not read, or a 1-3 min render). The
     changed-section proof render (`preview_check`, 2-6 min on a long film) is
     shown live the same way since 17 Nov (frontend turnRender; 5 of 8
-    silences on 13-16 Nov were that render). Judged only while the turn is open, so a past window is not
+    silences on 13-16 Nov were that render). Since 23 Dec the Studio also names
+    the step a turn is inside ('live_step'): its START is the product speaking,
+    once, so a single step that runs on for minutes is still filed. Judged only while the turn is open, so a past window is not
     replayed by this one."""
     q = dict(p, silence=TURN_SILENCE, lookback=now - timedelta(days=1))
     cur.execute(f"""
@@ -469,7 +484,10 @@ def _turn_went_silent(cur, since, now, p):
                        SELECT max(m.created_at) FROM chat_messages m
                         WHERE m.session_id = pr.chat_session_id
                           AND m.role IN ('assistant', 'activity')
-                       ) AT TIME ZONE 'UTC', (
+                       ) AT TIME ZONE 'UTC', CASE
+                       WHEN j.payload->'live_step'->>'at'
+                            ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[0-9:.]+Z$'
+                       THEN (j.payload->'live_step'->>'at')::timestamptz END, (
                        SELECT max(pj.heartbeat_at) FROM video_jobs pj
                         WHERE pj.project_id = j.project_id
                           AND pj.type IN ('preview', 'preview_check')

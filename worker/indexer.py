@@ -365,6 +365,9 @@ def _stream_index_source(worker_db, job, asset, workdir, prepare=None):
     print(f"[index {job['id']}] streaming {int(asset.get('bytes') or 0) / 1e9:.2f}"
           f" GB source from storage; scratch need {need / 1e9:.2f} GB, proxy "
           f"<= {proxy_kbps} kbps", flush=True)
+    if asset.get("id") is not None:
+        worker_db.run(dbx.update_asset_measured, asset["id"], info["duration"],
+                      info.get("width"), info.get("height"), info.get("fps"))
     # The object is complete and scratch is reserved. Start decoding its
     # first HTTP ranges now; the integrity hash can traverse the original
     # beside that work. Nothing is published under a hash until it completes.
@@ -541,6 +544,8 @@ def storyboard_after_ready(worker_db, job, project_id, session_id,
 def run_index_job(worker_db, job):
     job_id, project_id = job["id"], job["project_id"]
     asset = worker_db.run(dbx.get_asset, job["payload"].get("asset_id"))
+    if (job.get("payload") or {}).get("ahead"):
+        return run_ahead_job(worker_db, job, asset)
     if not asset:
         raise RuntimeError("Original asset not found")
     if asset["kind"] in ("video_clip", "music"):
@@ -669,6 +674,8 @@ def run_index_job(worker_db, job):
             stream_prepared["wav"] = stream_pool.submit(
                 clock.timed, "stream_audio_analysis_s", prepare_audio)
 
+    if streamed_source and _sound_without_picture(asset):
+        streamed_source = False
     try:
         warnings_pre = []
         if job["payload"].get("repair_proxy_audio") and not job["payload"].get("duration_drift"):
@@ -721,9 +728,21 @@ def run_index_job(worker_db, job):
                 "vfr": False,          # adopt_client_proxy guarantees CFR
             }
         elif streamed_source:
-            src, sha, info, proxy_kbps = _stream_index_source(
-                worker_db, job, asset, workdir, prepare=prepare_stream)
-            proxy_kwargs = {"maxrate_kbps": proxy_kbps}
+            try:
+                src, sha, info, proxy_kbps = _stream_index_source(
+                    worker_db, job, asset, workdir, prepare=prepare_stream)
+            except media.MediaError as exc:
+                if not _no_picture(exc):
+                    raise
+                # Sound with no picture, too big to read whole by default:
+                # it is read whole once to give it a picture (below), and
+                # the pictured file goes through the ordinary path.
+                streamed_source = False
+                src = _picture_for_sound(worker_db, job, asset, workdir)
+                sha = media.sha256_file(src)
+                info = media.probe(src)
+            else:
+                proxy_kwargs = {"maxrate_kbps": proxy_kbps}
             _mark("stream_sha256_s")
         else:
             # 1. Pull original + hash it
@@ -736,7 +755,15 @@ def run_index_job(worker_db, job):
             _mark("sha256_s")
 
             # 2. Probe (also enforces the duration quota)
-            info = media.probe(src)
+            try:
+                info = media.probe(src)
+            except media.MediaError as exc:
+                if not _no_picture(exc):
+                    raise
+                src = _picture_for_sound(worker_db, job, asset, workdir,
+                                         local_src=src)
+                sha = media.sha256_file(src)
+                info = media.probe(src)
 
         clamp_to_duration_limit(info)
         if info.get("limit_s"):
@@ -772,7 +799,8 @@ def run_index_job(worker_db, job):
 
         # Cache hit: this exact file was indexed before (any project) BY THE
         # CURRENT PIPELINE, and its filmstrip is still readable in storage.
-        cached = worker_db.run(dbx.get_index_by_sha, sha)
+        cached = (None if upload_meta.get("ahead_sha") == sha
+                  else worker_db.run(dbx.get_index_by_sha, sha))
         if cached and (not needs_source_screen or ((cached.get("json") or {}).get("source_screen") or {}).get("version") == source_screen.VERSION) \
                 and not (cached.get("json") or {}).get("visual_storyboard_pending") \
                 and cached.get("pipeline_version", 1) == \
@@ -1152,7 +1180,9 @@ def run_index_job(worker_db, job):
             video=VideoInfo(duration=info["duration"], fps=info["fps"],
                             width=info["width"], height=info["height"],
                             has_audio=info["has_audio"],
-                            vfr_normalized=info["vfr"]),
+                            vfr_normalized=info["vfr"],
+                            dark_tail_s=media.dark_tail_start(
+                                proxy_local, info["duration"])),
             shots=shots,
             words=words,
             sentences=sentences,
@@ -1263,7 +1293,62 @@ def perception_is_heavy(info):
     return rate > HEAVY_PIXEL_RATE or duration > HEAVY_DURATION_S
 
 
-def _run_clip_index(worker_db, job, asset):
+def _still_staged(asset):
+    return bool(asset and asset.get("kind") == "video_clip"
+                and (asset.get("meta") or {}).get("staged"))
+
+
+def run_ahead_job(worker_db, job, asset):
+    """Analyse a staged clip before the customer presses Send (#3203).
+
+    15 Dec 2026, p6839: 40 clips (33 of them 4K, 23 at 60 fps and 135 Mbps)
+    uploaded over 95 minutes beside an idle box; Send then queued all 40
+    analyses at once, the box ran at 99 % CPU and the last clip was ready 52
+    minutes later. This is the same perception pass, run as each clip lands.
+    It stores the index by content hash and nothing else: the clip stays in
+    the tray, and the analysis Send queues finds the result. Nothing is ever
+    charged for it, and a clip the customer took out or already sent is left
+    to them."""
+    done = {"proxy_only": True, "ahead": True, "billable": False}
+    if not _still_staged(asset):
+        return {**done, "skipped": "not in the tray any more"}
+    try:
+        return {**_run_clip_index(worker_db, job, asset, ahead=True), **done}
+    except Exception:
+        # Removing a clip from the tray deletes its file under this job.
+        if worker_db.run(dbx.get_asset, asset["id"]) is None:
+            return {**done, "skipped": "removed from the tray"}
+        raise
+
+
+def _ready_index(worker_db, asset):
+    """The current-pipeline index of this clip's bytes, or None. The hash on
+    the asset is of the landed object at its own immutable key."""
+    sha = asset.get("sha256")
+    cached = worker_db.run(dbx.get_index_by_sha, sha) if sha else None
+    if cached and cached.get("pipeline_version", 1) == \
+            config.PIPELINE_VERSION and _index_has_tiles(cached["json"]):
+        return cached
+    return None
+
+
+def _keep_clip_preview_proxy(job_id, asset, proxy, timings):
+    """Upload the perception proxy a heavy clip's index already made, at the
+    key previews look for (media.preview_proxy_key). Best effort: a preview
+    without it pre-scales from the original, only slower."""
+    key = media.preview_proxy_key(asset.get("storage_key"))
+    if not key:
+        return
+    t0 = time.monotonic()
+    try:
+        storage.upload_file(proxy, key, "video/mp4")
+        timings["preview_proxy_upload_s"] = round(time.monotonic() - t0, 2)
+    except Exception as exc:  # noqa: BLE001 - the index stands without it
+        print(f"[index {job_id}] clip preview proxy not kept "
+              f"({str(exc)[:160]})", flush=True)
+
+
+def _run_clip_index(worker_db, job, asset, ahead=False):
     """Perception for a NON-MAIN upload — a spliced clip or a music file.
 
     Exactly the same senses as the main video (tiles + transcript + silences
@@ -1274,6 +1359,13 @@ def _run_clip_index(worker_db, job, asset):
     job_id, project_id = job["id"], job["project_id"]
     is_music = asset["kind"] == "music"
     _refuse_unfinished_source(asset)
+    if not is_music and _ready_index(worker_db, asset):
+        # Analysed while it waited in the tray: nothing to fetch or decode.
+        if not ahead:
+            worker_db.run(dbx.update_asset_meta, asset["id"],
+                          {"indexed": True, "staged": None})
+        return {"sha256": asset["sha256"], "cached": True,
+                "kind": asset["kind"], "timings": {"ready_ahead": True}}
     workdir = os.path.join(config.TMP_DIR, f"index_{job_id}")
     os.makedirs(workdir, exist_ok=True)
     timings, _t = {}, time.monotonic()
@@ -1338,8 +1430,9 @@ def _run_clip_index(worker_db, job, asset):
         if cached and cached.get("pipeline_version", 1) == \
                 config.PIPELINE_VERSION and \
                 (is_music or _index_has_tiles(cached["json"])):
-            worker_db.run(dbx.update_asset_meta, asset["id"],
-                          {"indexed": True, "staged": None})
+            if not ahead:
+                worker_db.run(dbx.update_asset_meta, asset["id"],
+                              {"indexed": True, "staged": None})
             return {"sha256": sha, "cached": True, "kind": asset["kind"],
                     "timings": timings}
 
@@ -1372,6 +1465,12 @@ def _run_clip_index(worker_db, job, asset):
             src = proxy
             timings["perception_proxy_s"] = round(time.monotonic() - t_proxy, 2)
             timings["perception_proxy"] = "heavy" if heavy else "streamed"
+            if not limit_s:
+                # Keep it: previews read it instead of the 4K clip (#419).
+                _keep_clip_preview_proxy(job_id, asset, proxy, timings)
+            # whisper_s below times the sound alone. It held this decode too,
+            # and 404 s of proxy read as slow transcription (#555, job 146258).
+            _t = time.monotonic()
         wav_local = None
         if info["has_audio"]:
             wav_local = os.path.join(workdir, "audio.wav")
@@ -1460,8 +1559,12 @@ def _run_clip_index(worker_db, job, asset):
             visual_storyboard=visual_storyboard,
         ).model_dump()
         worker_db.run(dbx.upsert_index, project_id, sha, index)
+        # An ahead pass leaves the clip in the tray. The mark makes the main
+        # video's own, fuller analysis run if the customer picks this clip as
+        # the footage (run_index_job).
         worker_db.run(dbx.update_asset_meta, asset["id"],
-                      {"indexed": True, "staged": None})
+                      {"ahead_sha": sha} if ahead
+                      else {"indexed": True, "staged": None})
         _mark("persist_s")
         print(f"[index {job_id}] {asset['kind']} indexed: "
               f"{info['duration']:.1f}s, {len(words)} words, "
@@ -1483,6 +1586,56 @@ AUDIO_ONLY_SKIP = "audio_only"
 def _no_picture(exc):
     """media.probe's "No video stream found in file": sound, no picture."""
     return "no video stream" in str(exc).lower()
+
+
+def _sound_without_picture(asset):
+    """An earlier attempt found this original had sound and no picture but
+    stopped before its pictured copy replaced it (meta.no_video set by the
+    proxy-only path): read it whole and give it a picture straight away."""
+    meta = asset.get("meta") or {}
+    return meta.get("no_video") is True and not meta.get("picture_from_sound")
+
+
+def _picture_for_sound(worker_db, job, asset, workdir, local_src=None):
+    """A project's MAIN upload has sound but no picture (ticket #1935: a
+    WhatsApp voice note saved as .mp4, p6691, 8 Dec 2026; the index failed
+    three times on "No video stream found in file" and the customer left).
+
+    Every stage after the upload is built on a picture, so the product gives
+    the sound one (media.give_sound_a_picture: its own waveform on a dark
+    9:16 frame, the sound unchanged in content) and the project goes on like
+    any upload: transcript, First cut, edits, export. The upload as it came
+    is kept beside it (meta.sound_only_src) and the pictured video takes the
+    original's key, so every later reader (preview, export, re-index) finds
+    a video there. Idempotent: a retry finds a video at the key and never
+    comes here; a retry that died between the copy and the upload copies
+    nothing twice.
+    """
+    key = asset["storage_key"]
+    project_id = asset.get("project_id") or job["project_id"]
+    if local_src is None or not os.path.isfile(local_src):
+        local_src = os.path.join(workdir, "sound" + os.path.splitext(key)[1])
+        storage.download_to(key, local_src)
+    kept = f"originals/{project_id}/sound_only_{os.path.basename(key)}"
+    if not storage.exists(kept):
+        storage.copy_object(key, kept)
+    out = os.path.join(workdir, "pictured.mp4")
+    print(f"[index {job['id']}] the upload has sound but no picture: giving "
+          f"it a picture (its waveform on a 9:16 frame); kept as {kept}",
+          flush=True)
+    media.give_sound_a_picture(
+        local_src, out, limit_s=float(config.MAX_DURATION_S or 0) or None,
+        cancelled_cb=lambda: _cancelled(worker_db))
+    storage.upload_file(out, key, "video/mp4")
+    worker_db.run(dbx.update_asset_bytes, asset["id"], os.path.getsize(out))
+    worker_db.run(dbx.update_asset_meta, asset["id"],
+                  {"picture_from_sound": True, "sound_only_src": kept,
+                   "no_video": False})
+    try:
+        os.remove(local_src)
+    except OSError:
+        pass
+    return out
 
 
 def run_proxy_only_job(worker_db, job, asset):
@@ -2014,8 +2167,11 @@ def _finish_setup(worker_db, project_id, session_id, info, index,
     edl_was_reset = False
     _latest = worker_db.run(dbx.latest_edl, project_id)
     if not _latest:
+        # p6737 (#2908): the upload's own dark ending (a logo outro, a fade
+        # to black) is left out of v1, so it never sits before the end card
+        from schemas import first_edl
         worker_db.run(dbx.insert_edl, project_id,
-                      default_edl(info["duration"]), "agent")
+                      first_edl(index, info["duration"]), "agent")
     elif is_canvas_program(_latest["json"]):
         # The user built a canvas program (images/clips, no main video) FIRST,
         # then uploaded a main video. Migrate to a main-video program that keeps

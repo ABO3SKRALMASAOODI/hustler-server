@@ -221,7 +221,12 @@ def asr_unsure(index, rule):
         if rule.get("end") is not None and float(span[-1].get("t1") or 0) > float(rule["end"]) + .001:
             continue
         found = True
-        ps = [w.get("p") for w in span if isinstance(w.get("p"), (int, float))]
+        # the index's words carry "confidence" (get_words, add_captions);
+        # "p" is the older name. Reading only "p" made every word look sure,
+        # so a fix of a misheard low-confidence word was refused (#2360,
+        # p6545: 'Tei' at confidence 0.70 -> 'Ți').
+        ps = [w.get("p", w.get("confidence")) for w in span
+              if isinstance(w.get("p", w.get("confidence")), (int, float))]
         if not ps or min(ps) >= UNSURE_P:
             return False
     return found

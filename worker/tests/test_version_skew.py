@@ -180,3 +180,12 @@ def test_a_skill_is_part_of_what_a_release_ships():
     import version
     files = {os.path.relpath(p, version._DIR) for p in version._source_files()}
     assert os.path.join("skills", "subject-fx.md") in files
+
+
+def test_a_pinned_library_is_part_of_what_a_release_ships():
+    """P0 #2649: a yt-dlp bump in requirements.txt did not move the
+    fingerprint, so the box kept its old images and the fix reached nobody."""
+    import version
+    files = {os.path.relpath(p, version._DIR) for p in version._source_files()}
+    assert "requirements.txt" in files
+    assert os.path.join("requirements.d", "vision.txt") in files

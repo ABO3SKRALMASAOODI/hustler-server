@@ -74,9 +74,14 @@ _RUNTIME_DATA = (".py", ".yaml", ".yml", ".json")
 # them alone is a change in what renders, so it moves the fingerprint — and
 # the Cloudflare source layer and the deploy verification with it. Every
 # image carries these files (Dockerfile ``COPY . .``, Modal add_local_dir).
-_RUNTIME_FILES = ("cost_model.json", "models.lock")
-_RUNTIME_DIRS = (("models", (".json",)), (os.path.join("motion", "lib"),
-                                         (".js",)),
+# requirements.txt (7 Dec 2026, P0 #2649): the pinned libraries ARE the
+# program too. A yt-dlp bump alone left this fingerprint unmoved, so the box
+# kept its old images and a customer's YouTube link kept failing after the fix
+# was on main. Every image COPYs it (and requirements.d/), so slot and
+# dispatcher hash the same bytes.
+_RUNTIME_FILES = ("cost_model.json", "models.lock", "requirements.txt")
+_RUNTIME_DIRS = (("models", (".json",)), ("requirements.d", (".txt",)),
+                 (os.path.join("motion", "lib"), (".js",)),
                  # The skills are what the editor reads. The box rolls only
                  # when this fingerprint moves, so a skill-only fix passed CI
                  # and reached nobody (ticket #77).

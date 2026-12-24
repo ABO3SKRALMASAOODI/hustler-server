@@ -167,9 +167,10 @@ def test_grade_refusals(tmp_path):
     ctx = Ctx(tmp_path)
     assert ft.set_grade_window(ctx, start=5, end=5).startswith("REJECTED")
     assert "changes at least one" in ft.set_grade_window(ctx, start=1, end=2)
-    assert ft.set_grade_window(ctx, start=1, end=2, saturation=5) \
-        .startswith("REJECTED")
     assert not ctx.writes
+    # #2177: a value past its range is clamped and reported, not refused
+    out = ft.set_grade_window(ctx, start=1, end=2, saturation=5)
+    assert out.startswith("EDL") and "saturation 5 -> 2" in out
 
 
 def test_brand_protection_takes_the_look_accent(tmp_path):

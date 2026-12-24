@@ -168,7 +168,9 @@ def test_haiku_purposes_are_the_films_needs_only():
         "vision_visual_search", "commons_ai_items", "broll_rendition_review", "vision_look",
         "vision_screen",
         # round 6 (p6338): the transcript's doubted words, read in their sentence before captions
-        "transcript_reading"}
+        "transcript_reading",
+        # #2470: erase_region(object=...) locating the named object
+        "object_locate"}
 
 
 def test_stock_search_descriptions_look_with_haiku_while_openai_is_out(eyes, gate):

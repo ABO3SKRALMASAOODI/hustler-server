@@ -58,9 +58,9 @@ per request. Driving the page adds a second exposure the pan never had: a
 click can NAVIGATE. Navigation goes through the same interceptor (it is just
 another request), and pop-ups/new tabs are closed on sight rather than
 followed, so the capture cannot wander into a window nothing is guarding.
-That still leaves DNS-rebinding style gaps (verdict cached, connection made
-later); egress policy on the worker remains the real fix, same caveat as
-url_media's extractor path.
+The verdict is cached and Chromium connects later on its own lookup, so every
+connection also goes through egress_guard, which dials only the address it
+checked: a rebinding host has no second lookup to answer (#3088).
 
 RESOURCES. Chromium on this ~1 vCPU box is heavy but bounded: one page, no
 GPU, --disable-dev-shm-usage (Render's /dev/shm is tiny), a hard wall-clock
@@ -81,6 +81,7 @@ from urllib.parse import urlparse
 
 import brief_tour
 import config
+import egress_guard
 import net_fetch
 
 
@@ -144,6 +145,13 @@ _TOUR_VIEWPORTS = {"portrait": (360, 640, 3.0), "landscape": (1280, 720, 1.5)}
 # main's viewport exactly: the frame size in CSS pixels, density 1. The
 # caller says which with phone_layout (agent_tools.engine_on).
 _DESKTOP_VIEWPORTS = {}
+
+
+def _browser_proxy():
+    """Chromium's way out: the proxy that pins every connection to the
+    address it checked (egress_guard, #3088). "<-loopback>" sends loopback
+    names through it too, where they are refused."""
+    return {"server": egress_guard.url(), "bypass": "<-loopback>"}
 
 
 def _guard_router(cache):
@@ -460,6 +468,7 @@ class _Screencast:
 #  Step vocabulary                                                   #
 # ---------------------------------------------------------------- #
 
+_TYPE_SPELLINGS = ("fill", "input", "enter", "type_text", "write")
 STEP_KINDS = ("click", "type", "scroll", "hover", "wait", "press", "goto",
               "tour")
 
@@ -892,6 +901,21 @@ _SECRETISH = ("password", "passwd", "secret", "token", "api_key", "apikey",
 _STEP_ALIASES = ("action", "step", "kind", "op", "command", "type")
 
 
+_EDITABLE = ("input:not([type=hidden]):not([type=checkbox])"
+             ":not([type=radio]):not([type=submit]):not([type=button])"
+             ", textarea, [contenteditable=true]")
+_SELECT_ACTIVE_JS = ("() => { const e = document.activeElement; "
+                     "if (e && typeof e.select === 'function') e.select(); }")
+
+
+def _near_label_field(page, field):
+    """The input nearest after an element that shows ``field`` (a label the
+    page drew as plain text, not a <label for>)."""
+    return page.get_by_text(field, exact=False).first.locator(
+        "xpath=following::*[self::input[not(@type='hidden') and "
+        "not(@type='checkbox') and not(@type='radio')] or self::textarea][1]")
+
+
 def _canonical_step(raw):
     """Accept the unambiguous spellings models write for a step.
 
@@ -959,6 +983,19 @@ def _norm_steps(steps):
             raise WebRecordError(f"step {i} is not an object")
         raw = _canonical_step(raw)
         do = str(raw.get("do") or "").strip().lower()
+        if do in _TYPE_SPELLINGS:
+            # #2688 (p6660): {"do": "fill", "label": "Количество серий",
+            # "value": "2"} was "not a step" four times; it is a type
+            do = "type"
+        if do == "type":
+            raw = dict(raw)
+            if raw.get("value") is not None:
+                if raw.get("text") and not (raw.get("field") or raw.get("label")
+                                            or raw.get("placeholder")):
+                    raw["field"] = raw["text"]
+                raw["text"] = raw["value"]
+            if not raw.get("selector") and not raw.get("field"):
+                raw["field"] = raw.get("placeholder") or raw.get("label")
         if do not in STEP_KINDS:
             raise WebRecordError(
                 f"step {i}: '{do or '(missing)'}' is not a step. Each step is "
@@ -967,7 +1004,7 @@ def _norm_steps(steps):
                 "{\"do\": \"wait\", \"seconds\": 1.5} — `do` is one of "
                 + ", ".join(STEP_KINDS))
         step = {"do": do}
-        for key in ("text", "selector", "url", "to", "key", "label"):
+        for key in ("text", "selector", "url", "to", "key", "label", "field"):
             val = raw.get(key)
             if val is not None:
                 step[key] = str(val)[:400]
@@ -1013,12 +1050,11 @@ def _norm_steps(steps):
         if do == "type":
             if not step.get("text"):
                 raise WebRecordError(f"step {i}: type needs `text`")
-            if not step.get("selector"):
-                raise WebRecordError(
-                    f"step {i}: type needs `selector` — the field to type "
-                    "into")
-            low = (step.get("selector", "") + " "
-                   + step.get("label", "")).lower()
+            # the field: a CSS selector, or `field` (its label, placeholder
+            # or name, as the page shows it); with neither, the field the
+            # last click focused, else the first visible one (#2688)
+            low = (step.get("selector", "") + " " + step.get("field", "")
+                   + " " + step.get("label", "")).lower()
             if any(s in low for s in _SECRETISH) or "password" in low:
                 raise WebRecordError(
                     f"step {i}: this records to a video file, so it will not "
@@ -1159,6 +1195,22 @@ class _Session:
         page = self.page
         if step.get("selector"):
             loc = page.locator(step["selector"])
+        elif step.get("do") == "type":
+            field = step.get("field")
+            if field:
+                loc = page.get_by_label(field, exact=False).or_(
+                    page.get_by_placeholder(field, exact=False)).or_(
+                    page.get_by_role("spinbutton", name=field,
+                                     exact=False)).or_(
+                    page.get_by_role("textbox", name=field, exact=False))
+                try:
+                    if loc.count() == 0:
+                        loc = _near_label_field(page, field)
+                except Exception:
+                    pass
+            else:
+                loc = page.locator(_EDITABLE + ":focus").or_(
+                    page.locator(_EDITABLE))
         else:
             label = step["text"]
             loc = page.get_by_role(
@@ -1284,6 +1336,12 @@ class _Session:
         self.note("click", cx, cy, "focus the field", box=box)
         try:
             self.page.mouse.click(cx, cy)
+            # a field that holds a value (a quantity of 1) is replaced, never
+            # appended to ("1" + "2" = "12")
+            try:
+                self.page.evaluate(_SELECT_ACTIVE_JS)
+            except Exception:
+                pass
             self.note("type", cx, cy, step["text"][:40], box=box)
             self.page.keyboard.type(step["text"][:120],
                                     delay=config.WEB_DEMO_TYPE_DELAY_MS)
@@ -3050,7 +3108,7 @@ def _record(url, workdir, orientation, wall_s, cursor, body, css=None):
     list_path, cast_len = None, 0.0
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(args=[
+            browser = p.chromium.launch(proxy=_browser_proxy(), args=[
                 "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
                 "--mute-audio", "--hide-scrollbars",
             ] + ([f"--force-device-scale-factor={DPR:g}"] if DPR != 1.0

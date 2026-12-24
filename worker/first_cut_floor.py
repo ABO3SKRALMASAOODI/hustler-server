@@ -10,6 +10,7 @@ import os
 import signal
 import subprocess
 import sys
+import uuid
 
 CLASSES = {'same_upload': 0, 'trim_only': 1, 'light_touch': 2, 'edited': 3}
 
@@ -157,6 +158,57 @@ def measure(ctx, worker_db, label):
                 os.remove(file)
 
 
+def _post_held(ctx):
+    """Post the comparison cut's progress lines, now that it is the film
+    the customer gets (#2887)."""
+    held = getattr(ctx, 'first_cut_held_says', None) or []
+    ctx.first_cut_held_says = None
+    if not held:
+        return
+    import first_cut
+    for step, label in held:
+        first_cut._say(ctx, step, label)
+
+
+def _carry_preview(ctx, worker_db, preview):
+    """Put the winning film's finished preview under the restored version.
+
+    #3547: restoring the film writes the same edit as a new version, and that
+    version was then rendered a second time before the reply (117 of 121 first
+    cuts in 28 days, 7 to 53 s each, 441 s once). Its file already exists.
+    True when it now serves the restored version; False means render it."""
+    import db
+    import storage
+    row = ctx.latest_edl() or {}
+    asset_id = (preview or {}).get('render_asset_id')
+    if not asset_id or preview.get('quality') == 'draft':
+        return False
+    key = None
+    try:
+        asset = worker_db.run(db.get_asset, asset_id) or {}
+        old = asset.get('storage_key')
+        if not old:
+            return False
+        key = f"{old.rsplit('/', 1)[0]}/{uuid.uuid4().hex}{os.path.splitext(old)[1]}"
+        storage.copy_object(old, key)
+        new = worker_db.run(db.carry_preview, ctx.project_id, asset_id,
+                            row['version'], key)
+    except Exception as exc:  # noqa: BLE001 - the ordinary render follows
+        print(f"[first_cut] preview not carried over: {type(exc).__name__}: "
+              f"{str(exc)[:160]}", flush=True)
+        return False
+    if not new:
+        # The restore repaired a cut edge: a different film, rendered as usual.
+        try:
+            storage.delete_keys([key])
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+    ctx.last_preview = {**preview, 'render_asset_id': new['id'],
+                        'edl_version': row['version']}
+    return True
+
+
 def choose(ctx, worker_db, started, start_edl, steps, applied, picked, render, build):
     """Compare a missing-footage Director film with today's chain before delivery.
 
@@ -205,6 +257,7 @@ def choose(ctx, worker_db, started, start_edl, steps, applied, picked, render, b
                                  (ctx.latest_edl() or {}).get('version')):
                 raise RuntimeError('comparison was not eligible for publication')
             rec['decision'] = 'before_style'
+            _post_held(ctx)
             ctx.director_version = None
             # No delayed footage upgrade may overwrite the winning floor.
             for name in ('director_upgrade', 'director_state'):
@@ -219,6 +272,9 @@ def choose(ctx, worker_db, started, start_edl, steps, applied, picked, render, b
         rec['unavailable'] = f'{type(exc).__name__}: {str(exc)[:120]}'
     finally:
         ctx.first_film_comparison = False
+        # the comparison's lines that were not posted describe a cut the
+        # customer does not get: they are dropped (#2887)
+        ctx.first_cut_held_says = None
         phases = dict(getattr(ctx, 'first_cut_phases', None) or {})
         phases['never_below'] = rec
         ctx.first_cut_phases = phases
@@ -226,8 +282,11 @@ def choose(ctx, worker_db, started, start_edl, steps, applied, picked, render, b
         result = ctx.apply_score(old, 'keep the better measured first film')
         if str(result).startswith('EDL v'):
             ctx.director_version = (ctx.latest_edl() or {}).get('version')
-            import first_cut
-            render = first_cut._render_cut(ctx, steps, picked)
+            if _carry_preview(ctx, worker_db, public_preview):
+                rec['preview'] = 'carried'
+            else:
+                import first_cut
+                render = first_cut._render_cut(ctx, steps, picked)
         else:
             rec['restore_error'] = 'candidate write refused; existing public preview retained'
             ctx.last_preview = public_preview

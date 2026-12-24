@@ -114,6 +114,14 @@ DECAY_TAU_F = 1.4
 # Substitute draws (devices.BUILTIN_SUBSTITUTES).
 FLASH_SUB_INTENSITY = 0.6          # fill -> full-frame flash at 0.6
 CARD_SCALE = 0.84                  # poster -> colour-field card
+# p6730 (#2897): a background swap over a window whose matte holds no
+# person (a screen recording) turned the whole film into the new world.
+# A window whose coverage level (75th percentile of the frame-by-frame
+# curve) is under EMPTY_MATTE_COVERAGE holds no person: scraps of false
+# matte in a few frames do not make one. There the picture itself is the
+# subject, a screen inside the asked background, INSET_SCALE of the frame.
+EMPTY_MATTE_COVERAGE = 0.02
+INSET_SCALE = 0.8
 CARD_RADIUS = 0.045                # card corner radius, share of width
 HALATION_KNEE = (0.62, 0.95)       # glow -> halation: luma knee
 # The "accent" colour when neither the captions nor their preset name one
@@ -552,6 +560,31 @@ def _partial(info, item):
             if w.get("status") not in (None, "ready")]
 
 
+def _empty_windows(info, item):
+    """Program spans of the item, clipped to it, where the measured person
+    matte holds no person (#2897). Decided window by window: one window
+    with a person (or matte scraps) never decides for the others."""
+    t0, t1 = float(item["start"]), float(item["end"])
+    out = []
+    for w in _overlapping((info or {}).get("windows"), t0, t1):
+        if w.get("status") not in (None, "ready"):
+            continue
+        c = w.get("coverage")
+        try:
+            if c is None or float(c) >= EMPTY_MATTE_COVERAGE:
+                continue
+            a, b = max(t0, float(w["t0"])), min(t1, float(w["t1"]))
+        except (TypeError, ValueError, KeyError):
+            continue
+        if b <= a:
+            continue
+        if out and a <= out[-1][1] + 1e-3:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
 class _Compiler:
     """fxgraph compiler for the ``subject`` and ``background`` types."""
 
@@ -600,6 +633,19 @@ class _Compiler:
         if got and got[0] == "omit":
             return got
         rung = got
+        if item.get("type") == "background":
+            empty = _empty_windows(info, item)
+            if empty:
+                st["inset_windows"] = empty
+                if not rung:
+                    span = sum(b - a for a, b in empty)
+                    whole = span >= float(item["end"]) - \
+                        float(item["start"]) - 0.05
+                    rung = ("reduced", "no person in " + (
+                        "this window" if whole else
+                        f"{span:.1f} s of this window") + " (the person "
+                        "matte is empty): the picture is composed as a "
+                        "screen inside the asked background there")
         missing = _partial(info, item)
         if missing and not rung:
             rung = ("reduced", "the person matte is missing for part of "
@@ -1448,6 +1494,8 @@ class _Emit:
             sp = sp_split[0]
             pw = sp_split[1] if len(sp_split) > 1 else None
             sa = self.mask_window(masks[0], firm=FIRM_CRISP, region=False)
+            if st.get("inset_windows"):
+                sp, sa = self.inset_subject(sp, sa)
         bg = self.background_layer(kind, pw, masks[1] if len(masks) > 1
                                    else None, pics)
         # The subject picture is the overlay's MAIN input and the new world
@@ -1460,6 +1508,35 @@ class _Emit:
         self.p.append(f"[{bl}x][{inv}]alphamerge[{bl}]")
         self.p.append(f"[{sp}][{bl}]overlay=eof_action=pass[{res}]")
         return self.lay(main, res, self.region_alpha())
+
+    def inset_subject(self, sp, sa):
+        """No person in some windows (#2897): there the whole picture is the
+        subject, scaled to INSET_SCALE and centred, its alpha the screen's
+        rectangle; elsewhere the cut-out stays. Switched by local time."""
+        f0 = self.f0 / float(self.F)
+        spans = [(max(0.0, a - f0), b - f0)
+                 for a, b in self.st.get("inset_windows") or []]
+        cond = "+".join(f"between(T,{a:.4f},{b - 0.5 / self.F:.4f})"
+                        for a, b in spans) or "0"
+        iw = max(2, int(round(self.W * INSET_SCALE / 2)) * 2)
+        ih = max(2, int(round(self.H * INSET_SCALE / 2)) * 2)
+        x, y = (self.W - iw) // 2, (self.H - ih) // 2
+        a_pic, b_pic = self.split(sp, 2)
+        ip, ia, pic, alpha = (self.lab("ip"), self.lab("ia"),
+                              self.lab("iq"), self.lab("ib"))
+        self.p.append(f"[{b_pic}]scale={iw}:{ih},pad={self.W}:{self.H}:"
+                      f"{x}:{y}:color=black,setsar=1,{self.restamp}[{ip}]")
+        self.p.append(f"[{a_pic}]setsar=1[{a_pic}s]")
+        self.p.append(f"[{a_pic}s][{ip}]blend=all_expr='if({cond},B,A)'"
+                      f"[{pic}]")
+        self.p.append(f"color=c=black:s={self.W}x{self.H}:r={self.F:.3f},"
+                      f"trim=end_frame={self.n},format=gray,"
+                      f"drawbox=x={x}:y={y}:w={iw}:h={ih}:color=white:t=fill,"
+                      f"{self.restamp}[{ia}]")
+        self.p.append(f"[{sa}]format=gray[{sa}g]")
+        self.p.append(f"[{sa}g][{ia}]blend=all_expr='if({cond},B,A)'"
+                      f"[{alpha}]")
+        return pic, alpha
 
     def background_layer(self, kind, pw, mask2, pics):
         it, st = self.it, self.st

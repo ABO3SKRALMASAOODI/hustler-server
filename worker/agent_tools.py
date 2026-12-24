@@ -155,6 +155,7 @@ from schemas import (CANVAS_DIMS, CaptionStyle, clean_fingerprint,
 from schemas import ANIM_MAX_KEYFRAMES, CAPTION_LEADING_RANGE
 from schemas import master_loudness
 from schemas import FOLLOW_MAX_SPANS
+from schemas import reframe_zooms
 from schemas import PICTURE_CARD_MAX_PANELS, PICTURE_CARD_MAX_TRACK, _source_rectangle
 from timeline import Timeline, card_text_window, insert_windows
 
@@ -802,14 +803,11 @@ class ToolContext:
         if sfx_note:
             notes.append(sfx_note)
         # Owner taste (15 Oct): black and white is a device, never a flat
-        # look. A write that makes the whole short B&W is refused unless the
-        # user's own words asked for it (mono_policy; with no user words —
-        # an MCP client, a script — it passes with a note).
-        mono_refusal, mono_note = mono_policy.check_write(
+        # look -- but the grade applies what is asked (#2607): a write that
+        # makes the whole short B&W is applied with a note naming the
+        # devices, never refused.
+        _mono_none, mono_note = mono_policy.check_write(
             self.user_message, prev["json"], normalized)
-        if mono_refusal:
-            return (f"REJECTED (EDL v{prev['version']} unchanged): "
-                    + mono_refusal.replace("REJECTED: ", "", 1))
         advisories = quality_gate.advisory_findings(
             prev["json"], normalized, self.user_message)
         if edl_signature(normalized) == edl_signature(prev["json"]):
@@ -2674,8 +2672,11 @@ def _activity_track(ctx, cached_only=False):
         return None, f"the video's proxy is not available ({str(exc)[:120]})"
     _touch_job_heartbeat(ctx, progress=18)
     try:
-        track = activity.measure(
-            proxy, budget_s=ACTIVITY_TOOL_BUDGET_S,
+        dur = float(getattr(ctx, "duration", 0) or 0)
+        # P0 #2931: a long take is measured in parallel windows, and the
+        # budget grows with the take (the heartbeat keeps the turn alive).
+        track = activity.measure_long(
+            proxy, dur, budget_s=max(ACTIVITY_TOOL_BUDGET_S, dur * 0.3),
             progress=lambda _t: _touch_job_heartbeat(ctx))
     except Exception as exc:  # noqa: BLE001
         return None, f"measuring failed ({type(exc).__name__}: {str(exc)[:140]})"
@@ -3788,6 +3789,69 @@ def _within_keep(new_keep, prev_keep):
     return out
 
 
+def _upload_canvas(ctx):
+    """A canvas of the main upload's own frame (within the canvas limits),
+    for a program whose footage is all inserts (#2606)."""
+    video = (getattr(ctx, "index", None) or {}).get("video") or {}
+    try:
+        w, h = int(video.get("width") or 0), int(video.get("height") or 0)
+        fps = float(video.get("fps") or _schemas_mod.DEFAULT_CANVAS_FPS)
+    except (TypeError, ValueError):
+        w = h = 0
+        fps = _schemas_mod.DEFAULT_CANVAS_FPS
+    if w < _schemas_mod.CANVAS_MIN_PX or h < _schemas_mod.CANVAS_MIN_PX:
+        w, h = _schemas_mod.CANVAS_DIMS["16:9"]
+    k = min(1.0, _schemas_mod.CANVAS_MAX_PX / float(max(w, h)))
+    w, h = max(2, int(round(w * k / 2)) * 2), max(2, int(round(h * k / 2)) * 2)
+    fps = min(_schemas_mod.CANVAS_FPS_MAX,
+              max(_schemas_mod.CANVAS_FPS_MIN, fps))
+    return {"width": w, "height": h, "fps": round(fps, 3),
+            "bg_color": "#000000"}
+
+
+def _drop_main_footage(ctx, desc, inserts=None):
+    """#2606 (p6636): the inserted film carries the program and the customer
+    wants the original upload gone. Removing every kept second of the main
+    video makes the edit a clip-only (canvas) program: the inserts play end
+    to end on a canvas of the upload's own frame, timed layers re-anchor,
+    and the result says so. None when no insert would be left to play
+    (then there is truly nothing to show and the caller answers)."""
+    prev = ctx.latest_edl()
+    old = prev["json"]
+    old_inserts = list(old.get("inserts") or [])
+    inserts = list(old_inserts if inserts is None else inserts)
+    if not inserts:
+        return None
+    edl = copy.deepcopy(old)
+    edl["inserts"] = copy.deepcopy(inserts)
+    canvas = _upload_canvas(ctx)
+    w, h = canvas["width"], canvas["height"]
+    edl["keep"] = []
+    edl["speed"] = []
+    edl["split_keep_boundaries"] = None
+    edl["canvas"] = canvas
+    notes = []
+    cap = edl.get("captions")
+    if isinstance(cap, dict) and cap.get("mode") == "from_transcript":
+        # the transcript was the upload's speech, which no longer plays
+        edl["captions"] = None
+        notes.append("the upload's transcript captions went with its footage")
+    old_tl = Timeline(old.get("keep") or [], old_inserts,
+                      old.get("speed") or [])
+    new_tl = Timeline([], edl.get("inserts") or [], [])
+    notes += _remap_program_items(edl, old_tl, new_tl)
+    result = ctx.write_edl(edl, desc + " — the original upload's footage "
+                           "is out; the inserted clips are the whole film")
+    if result.startswith("EDL v"):
+        result += (f"\nThe program is now the {len(inserts)} inserted "
+                   f"clip(s) end to end ({new_tl.out_duration:.2f}s) on a "
+                   f"{w}x{h} canvas; none of the original upload plays. "
+                   "restore_range brings footage back.")
+        if notes:
+            result += "\n" + "\n".join(str(n) for n in notes)
+    return result
+
+
 def _write_keep(ctx, new_keep, desc, snap_to_words=None,
                 check_regression=False, place_all=False, never_grow=False,
                 repetition_repair=False, in_sentence=False):
@@ -3812,7 +3876,11 @@ def _write_keep(ctx, new_keep, desc, snap_to_words=None,
             prev_keep=None if place_all else prev_keep)
     new_keep = [x for x in new_keep if x[1] - x[0] >= 0.05]
     if not new_keep:
-        return "REJECTED: nothing would survive that keep list."
+        dropped = _drop_main_footage(ctx, desc)
+        if dropped is not None:
+            return dropped
+        return ("REJECTED: nothing would survive that keep list, and no "
+                "inserted clip would be left to play.")
     sentence_line = ""
     if words and not (repetition_repair or in_sentence) and _sentence_snap_on(ctx, snap_to_words):
         # TRIAL_QUALITY_BUILD: the Claude lanes' editor never starts or ends
@@ -4491,8 +4559,12 @@ def cut_range(ctx, start, end, snap_to_words=None):
     cur = ctx.latest_edl()["json"]["keep"]
     new = [list(x) for x in audit.subtract_spans(cur, [[s, e]])]
     if not new:
+        dropped = _drop_main_footage(ctx, f"cut source {s:g}-{e:g}s")
+        if dropped is not None:
+            return dropped
         return ("REJECTED: cutting {:.2f}-{:.2f} would remove everything "
-                "that's currently kept.".format(s, e))
+                "that's currently kept, and no inserted clip would be left "
+                "to play.".format(s, e))
     if new == [list(x) for x in cur]:
         # 163 calls on one project came back with "may not be supported".
         return (f"NO CHANGE — source {s:g}-{e:g}s is already out of the edit, "
@@ -4606,9 +4678,23 @@ def cut_silences(ctx, min_silence_s=0.5, padding_s=0.12,
         hi = max(float(b) for _a, b in cur)
         measured = _read_liveness(ctx, gaps, within=(lo, hi)) is None
     cuts, noisy, quiet_cuts, sounded, live_kept, live_cut = [], 0, [], [], [], []
+    still_cut = []
     for g in gaps:
         cs, ce = round(g["start"] + pad, 2), round(g["end"] - pad, 2)
         if ce - cs >= 0.1:
+            if "still_parts" in g and not allow_nonquiet_n:
+                # #2357: a long stretch without words is read part by part.
+                # The parts where the picture holds still and nothing sounds
+                # are waits: cut those; every change (a page load, a scroll,
+                # a typed word, a move) stays, in order.
+                parts = [(max(a, cs), min(b, ce)) for a, b in g["still_parts"]
+                         if min(b, ce) - max(a, cs) >= max(min_s, 1.0)]
+                still_cut.extend(parts)
+                cuts.extend([list(p) for p in parts])
+                quiet_cuts.extend([list(p) for p in parts])
+                if g.get("live") is True:
+                    live_kept.append(g)
+                continue
             if g.get("live") is True and not allow_nonquiet_n:
                 live_kept.append(g)
                 continue
@@ -4621,13 +4707,19 @@ def cut_silences(ctx, min_silence_s=0.5, padding_s=0.12,
             else:
                 quiet_cuts.append([cs, ce])
     live_note = ""
+    if still_cut:
+        gone = sum(b - a for a, b in still_cut)
+        live_note = (f"CUT {len(still_cut)} wait(s) inside the footage where the "
+                     f"picture holds still and nothing sounds (~{gone:.1f}s); every "
+                     "change of the picture is kept, in order. ")
     if live_kept:
-        held = sum(g["end"] - g["start"] for g in live_kept)
+        held = sum(g["end"] - g["start"] for g in live_kept) - \
+            sum(b - a for a, b in still_cut)
         where = "; ".join(f"{g['start']:.2f}-{g['end']:.2f}s ({g.get('why')})"
                           for g in live_kept[:8])
         if len(live_kept) > 8:
             where += f" (+{len(live_kept) - 8} more)"
-        live_note = (
+        live_note += (
             f"KEPT {len(live_kept)} stretch(es) without words (~{held:.1f}s) "
             f"because they are footage, not dead air: {where}. To drop them "
             "anyway, cut_silences(allow_nonquiet=true) or cut_range.")
@@ -5244,6 +5336,19 @@ def _stabilize_caption_positions(picks, switch_cost=1.15):
                                 key=lambda b: history[idx - 1][b][0])
         start = end
     return picks
+
+
+def _locked_seat(style):
+    """The band an explicit caption seat names: its position, else the band
+    its anchor_y falls in."""
+    pos = style.get("position")
+    if pos in ("top", "middle", "bottom"):
+        return pos
+    try:
+        y = float(style.get("anchor_y"))
+    except (TypeError, ValueError):
+        return "bottom"
+    return "top" if y < 0.38 else "middle" if y < 0.66 else "bottom"
 
 
 def _caption_placement_track(ctx, edl, sidecar, preferred="bottom"):
@@ -5973,6 +6078,39 @@ def _auto_caption_emphasis(ctx, edl, limit=25):
     return out[:limit]
 
 
+def _repair_caption_span(ctx, items, i, start, end, text):
+    """Readable span for a manual caption whose end is not after its start.
+
+    A reversed pair is swapped. A zero-length one gets about 0.32 s a word
+    (at least 0.6 s, at most 4 s), stopping at the next item's start when
+    that leaves room, and moved back when it sits at the source's end."""
+    duration = float(getattr(ctx, "duration", 0) or 0)
+    if end < start:
+        start, end = end, start
+        if end - start >= 0.05:
+            return round(start, 3), round(end, 3)
+    words = max(1, len(text.split()))
+    want = min(4.0, max(0.6, 0.32 * words))
+    limit = start + want
+    for nxt in items[i + 1:]:
+        if not isinstance(nxt, dict):
+            continue
+        try:
+            ns = float(ctx.clamp(nxt.get("start", 0)))
+        except (TypeError, ValueError):
+            continue
+        if ns > start + 0.2:
+            limit = min(limit, ns)
+            break
+    if duration > 0 and limit > duration:
+        limit = duration
+        if limit - start < 0.2:
+            start = max(0.0, limit - want)
+    if limit <= start:
+        limit = start + 0.2
+    return round(start, 3), round(limit, 3)
+
+
 def add_captions(ctx, mode=None, items=None, style=None,
                  max_words_per_caption=None, emphasis_words=None,
                  motion_motif=None, min_words_per_caption=None):
@@ -6003,6 +6141,7 @@ def add_captions(ctx, mode=None, items=None, style=None,
             return "REJECTED: items must be an array of {text,start,end}."
         norm = []
         clock_repairs = []
+        span_repairs = []
         tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [],
                       edl.get("speed") or [])
         for i, it in enumerate(items):
@@ -6019,8 +6158,15 @@ def add_captions(ctx, mode=None, items=None, style=None,
                         "end": raw_end,
                         "style": item_style}
                 if raw_end <= raw_start:
-                    return (f"REJECTED: items[{i}] end must be after start "
-                            f"({raw_start:g}-{raw_end:g}s).")
+                    # A zero-length or reversed span (43.1-43.1s) is a
+                    # slip in the caller's timing, not an impossible
+                    # caption: give the line a readable span that stays
+                    # clear of the next item and inside the source.
+                    raw_start, raw_end = _repair_caption_span(
+                        ctx, items, i, raw_start, raw_end, str(it["text"]))
+                    item["start"], item["end"] = raw_start, raw_end
+                    span_repairs.append(
+                        f"item {i} -> {raw_start:g}-{raw_end:g}s")
                 # Manual captions are stored on the SOURCE clock. A common
                 # model error is to pass output seconds after a cut; those
                 # values validate numerically but compile to zero ASS events,
@@ -6064,7 +6210,36 @@ def add_captions(ctx, mode=None, items=None, style=None,
             if clock_repairs:
                 result += ("\nAUTO-CORRECTED CAPTION CLOCK: "
                            + "; ".join(clock_repairs) + ".")
+            if span_repairs:
+                result += ("\nAUTO-CORRECTED CAPTION SPANS (end was not "
+                           "after start): " + "; ".join(span_repairs) + ".")
         return result
+    if str(mode or "").strip().lower() in ("items", "manual", "custom") \
+            and not items:
+        # #2360 (p6545): mode='items' with no items was refused. The
+        # captions on screen become editable items (their own text and
+        # times); with none on screen, transcript captions are laid below.
+        got = _captions_as_items(ctx)
+        if got:
+            res = add_captions(ctx, items=got, style=style,
+                               max_words_per_caption=max_words_per_caption,
+                               emphasis_words=emphasis_words,
+                               motion_motif=motion_motif,
+                               min_words_per_caption=min_words_per_caption)
+            if isinstance(res, str) and res.startswith("EDL v"):
+                res += (f"\nCONVERTED the {len(got)} captions on screen to "
+                        "manual items (same text and times); change any one "
+                        "with add_captions(items=[...]).")
+            return res
+        # none on screen: the transcript path below lays captions and says so
+    mode_note = ""
+    if mode not in (None, "", "from_transcript", "off"):
+        # e.g. mode="items" sent without items: the caller wants captions
+        # and gave nothing to set by hand, so build them from the speech.
+        mode_note = (f"\nAPPLIED: mode {str(mode)[:40]!r} came with no "
+                     "items, so captions were built from the transcript "
+                     "(pass items=[{text,start,end}] to set lines by hand).")
+        mode = "from_transcript"
     if mode in (None, "", "from_transcript"):
         mw = None
         if max_words_per_caption is not None:
@@ -6205,7 +6380,28 @@ def add_captions(ctx, mode=None, items=None, style=None,
                         "burned-in captions during "
                         f"{int(round(burned_score * 100))}% of sampled "
                         "speaking moments; the new layer may stack words.")
-                if not placement_locked:
+                if placement_locked:
+                    # #904 (p6538): a typed turn's captions with an explicit
+                    # seat ran over the upload's printed poster text at
+                    # 23-26 s; the measured keep-out only ran when the seat
+                    # was left open. The asked seat stays everywhere else;
+                    # only the moments where it would cover text printed in
+                    # the picture move to the clearest band, and the result
+                    # says where. (A face under an asked seat stays the
+                    # customer's call.)
+                    seat = _locked_seat(parsed_style or {})
+                    track, _u, _a = _caption_placement_track(
+                        ctx, edl, spatial_track, seat)
+                    placement = [r for r in track
+                                 if r.get("position") != seat
+                                 and "source text" in str(r.get("reason"))]
+                    if placement:
+                        spatial_notes.append(
+                            "\nMOVED off the picture's own printed text (the asked "
+                            "seat is kept everywhere else): " + "; ".join(
+                                f"{r['t0']:g}-{r['t1']:g}s to {r['position']} "
+                                f"({r['reason']})" for r in placement[:8]))
+                else:
                     preferred = ((parsed_style or {}).get("position") or
                                  ("middle" if preset in ("spotlight", "lyric")
                                   else "bottom"))
@@ -6372,7 +6568,7 @@ def add_captions(ctx, mode=None, items=None, style=None,
                     {key:w.get(key) for key in ("w","t0","t1","confidence")}
                     for w in low[:40]]) + " — inspect the surrounding sentence/audio and correct before rendering."
         return (result + karaoke_note + directed_style_note
-                + "".join(spatial_notes))
+                + "".join(spatial_notes) + mode_note)
     if mode == "off":
         if motif:
             return ("REJECTED: motion_motif cannot be attached while "
@@ -6384,6 +6580,39 @@ def add_captions(ctx, mode=None, items=None, style=None,
         return result
     return ("REJECTED: mode must be 'from_transcript' or 'off', or pass "
             "items=[{text,start,end}].")
+
+
+def _captions_as_items(ctx):
+    """The captions now on screen as manual items [{text, start, end}] on
+    the SOURCE clock (consecutive states of one chunk merged), or []."""
+    try:
+        audit = json.loads(audit_captions(ctx, limit=400))
+        edl = ctx.latest_edl()["json"]
+        from timeline import Timeline
+        tl = Timeline(edl.get("keep") or [[0, ctx.duration]],
+                      edl.get("inserts") or [], edl.get("speed") or [])
+    except Exception:  # noqa: BLE001 - nothing to convert
+        return []
+    states = [st for st in (audit.get("event_page") or [])
+              if isinstance(st, dict) and st.get("text_lines")]
+    merged = []
+    for st in states:
+        text = " ".join(st["text_lines"]).strip()
+        if merged and merged[-1]["text"] == text and \
+                abs(merged[-1]["end_o"] - float(st["start"])) < 0.05:
+            merged[-1]["end_o"] = float(st["end"])
+            continue
+        merged.append({"text": text, "start_o": float(st["start"]),
+                       "end_o": float(st["end"])})
+    out = []
+    for m in merged:
+        a = tl.out_to_src(m["start_o"] + 0.005)
+        b = tl.out_to_src(max(m["start_o"] + 0.01, m["end_o"] - 0.005))
+        if a is None or b is None or b <= a:
+            continue
+        out.append({"text": m["text"], "start": round(a, 3),
+                    "end": round(b, 3)})
+    return out[:400]
 
 
 def _parse_partial_style(style, ctx=None):
@@ -6514,10 +6743,21 @@ def set_caption_fixes(ctx, replacements=None, clear=False, operation="replace"):
     """Replace the full correction set, append/upsert, clear, or inspect it."""
     edl = dict(ctx.latest_edl()["json"])
     caps = edl.get("captions")
-    if not isinstance(caps, dict) or caps.get("mode") != "from_transcript":
-        return "REJECTED: enable from_transcript captions first."
     if clear:
         operation = "clear"
+    if not isinstance(caps, dict) or caps.get("mode") != "from_transcript":
+        # #2360: nothing transcript-based to correct. A clear has nothing to
+        # clear; a correction lays transcript captions first, then applies.
+        if operation in ("clear", "list"):
+            return ("NO CHANGE: no transcript captions are on, so there are "
+                    "no corrections to " + operation + ".")
+        laid = add_captions(ctx, mode="from_transcript")
+        if not (isinstance(laid, str) and laid.startswith("EDL v")):
+            return laid
+        res = set_caption_fixes(ctx, replacements=replacements,
+                                operation=operation)
+        return "Laid transcript captions first (" + laid.split("\n")[0] + \
+            ").\n" + res
     if operation not in ("replace", "append", "clear", "list"):
         return "REJECTED: operation must be replace, append, clear, or list."
     existing = list(caps.get("corrections") or [])
@@ -7641,7 +7881,42 @@ def _search_named_youtube(ctx, query, mode):
             song_find.search_footage(query))
 
 
+def project_audio_line(ctx, exclude=()):
+    """#2330 (p6534): the user's own audio uploads in this project that are
+    not in the edit, as one line; '' when there are none. The song the user
+    named was uploaded as an mp3 and the agent fetched it from YouTube,
+    because nothing showed it the upload."""
+    try:
+        rows = ctx.db.run(lambda conn: _music_assets(conn, ctx.project_id)) or []
+        edl = ctx.latest_edl()["json"] or {}
+    except Exception:  # noqa: BLE001 - no listing here
+        return ""
+    placed = {str(m.get("storage_key")) for m in edl.get("music") or []
+              if isinstance(m, dict)}
+    files = []
+    for r in rows[:8]:
+        key = str(r.get("storage_key") or "")
+        if not key or key in placed or key in exclude:
+            continue
+        name = (r.get("meta") or {}).get("filename") or os.path.basename(key)
+        dur = f", {float(r['duration_s']):.0f}s" if r.get("duration_s") else ""
+        files.append(f'"{name}"{dur} storage_key={key}')
+    if not files:
+        return ""
+    return ("The user's own audio upload(s) in this project, not in the edit "
+            "yet: " + "; ".join(files) + ". If one is the track they mean, "
+            "use it (add_music, plan_to_music(music_id=<storage_key>)): it "
+            "is their file, no download needed.")
+
+
 def find_song(ctx, query):
+    """READ: candidate links for a named song, after the user's own uploads."""
+    out = _find_song_links(ctx, query)
+    own = project_audio_line(ctx)
+    return (own + "\n" + out) if own and isinstance(out, str) else out
+
+
+def _find_song_links(ctx, query):
     """READ: candidate web links for a song the user named. The pick is
     downloaded by fetch_url, so this tool moves no bytes itself."""
     if not song_find.available():
@@ -7796,15 +8071,32 @@ def _mark_visual_review_pending(ctx, asset_key, reviewed):
 
 
 def _pending_visual_review(ctx, asset_key):
+    """#2379: a visual acquired in this same tool batch is PLACED, never refused.
+
+    Its acquisition frames are already attached to this batch's results, so
+    the editor sees them on its next step. Holding the placement until then
+    made agents re-acquire and retry the same clip (six refusals in a row on
+    p6581) and lose the turn. The hold is released and the placement report
+    says where to look; returns that note (or None when nothing was held)."""
     pending = getattr(ctx, "_pending_visual_review_assets", None) or set()
     if str(asset_key) not in pending:
         return None
+    try:
+        pending.discard(str(asset_key))
+    except Exception:  # noqa: BLE001 - a frozen set on a test double
+        pass
     return (
-        "REJECTED: the actual pixels/motion for this newly acquired visual "
-        "asset are attached in the current tool batch but have not reached "
-        "your reasoning context yet. Place it on your NEXT step after "
-        "judging that evidence; do not select a shot blind."
+        "Placed on acquisition: this clip's own frames are attached in this "
+        "same batch. Check them on your next step; if the picture is wrong "
+        "for the moment, move_overlay/remove_overlay or remove_insert it."
     )
+
+
+def _append_note(result, note):
+    """Append a plain report line to a tool result of any shape."""
+    if isinstance(result, str):
+        return result + "\n" + note
+    return result
 
 
 def _queue_download_review(ctx, path, kind, duration_s=None, label="media",
@@ -9632,14 +9924,26 @@ def _set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
             except Exception:
                 track_notes = []
     edl = dict(ctx.latest_edl()["json"])
+    # p6728 (#2886): zooms made for the old frame's aspect follow it, so a
+    # wider frame never crops the heads the old frame showed
+    vid = (getattr(ctx, "index", None) or {}).get("video") or {}
+    refit = 0
+    if (edl.get("effects") or {}).get("zooms"):
+        edl["effects"] = copy.deepcopy(edl["effects"])
+        refit = reframe_zooms(edl, edl.get("frame"),
+                              {"ratio": frame.ratio, "mode": frame.mode},
+                              vid.get("width"), vid.get("height"))
+    refit_note = (f"; {refit} zoom(s) refitted to the new frame"
+                  if refit else "")
     if frame.ratio == "source" and frame.picture is None:
         edl["frame"] = None
-        return ctx.write_edl(edl, "output frame back to the source ratio")
+        return ctx.write_edl(edl, "output frame back to the source ratio"
+                             + refit_note)
     edl["frame"] = frame.model_dump()
-    aimed = ""
+    aimed = refit_note
     if frame.mode == "crop" and (frame.focus_x is not None or
                                  frame.focus_y is not None):
-        aimed = (f", crop centered on ({frame.focus_x if frame.focus_x is not None else 0.5:g}, "
+        aimed += (f", crop centered on ({frame.focus_x if frame.focus_x is not None else 0.5:g}, "
                  f"{frame.focus_y if frame.focus_y is not None else 0.5:g}) "
                  "of the source frame")
     follow_note = ""
@@ -10596,6 +10900,15 @@ def _follow_frame(ctx, edl, frame):
     if groups:
         bits.append(f"{groups} shot{'s' if groups != 1 else ''} with two or more "
                     "people keep their aim")
+    try:
+        import first_cut
+        spans, moved_keys = first_cut.clamp_follow_to_columns(
+            spans, first_cut.picture_columns(ctx), ww)
+    except Exception:  # noqa: BLE001 - unmeasured: the path as planned
+        moved_keys = 0
+    if moved_keys:
+        bits.append(f"{moved_keys} aim(s) kept inside the picture, clear of the "
+                    "upload's own black side bars")
     return spans, ("FOLLOW: " + "; ".join(bits) + f" — measured on {len(samples)} "
                    f"face samples ({'index' if how == 'index' else 'proxy'}). "
                    "auto_reframe(follow=false) holds one aim per shot.")
@@ -12400,6 +12713,11 @@ def set_transitions(ctx, style, duration_s=0.3, scope="scene",
                 "cut_silences — only right for a montage built from separate "
                 "clips. 'media' puts one only where B-roll, a still or a "
                 "card enters or leaves (camera changes stay hard cuts).")
+    if p in _pt.MATCHED_STYLES:
+        # p6732/p6737: per cut, from each cut's measured energy.
+        return _pt.set_junction(
+            ctx, "matched", cuts=("every" if sc == "every_cut" else None),
+            start=start, end=end)
     if p in JUNCTION_TRANSITIONS:
         # p5520: asked three times for cross-dissolves, the editor reached
         # for this tool, found dips only and told the customer it could not.
@@ -12795,7 +13113,9 @@ def _run_clean(ctx, regions, cursor=None):
                 ctx.project_id,
                 {"src_key": row["storage_key"], "out_key": key,
                  "proxy_key": pkey, "regions": regions, "cursor": cursor,
-                 "measure": regions},
+                 "measure": regions, "parent": ctx.job.get("type"),
+                 "work": {"seconds": r_dur, "fps": v.get("fps"),
+                          "mpx": r_w * r_h / 1e6}},
                 user_id=ctx.job.get("user_id"))
         except Exception as ex:
             raise ValueError(
@@ -13245,7 +13565,12 @@ def _run_patch(ctx, window, group_regions):
             ctx.project_id,
             {"mode": "patch", "src_key": src_key, "out_key": key,
              "regions": group_regions, "window": list(window),
-             "measure": True, "repaint": repaint},
+             "measure": True, "repaint": repaint,
+             "parent": ctx.job.get("type"),
+             # The proxy is 960x540 or smaller; only the original is larger.
+             "work": {"seconds": w_len, "fps": v.get("fps"),
+                      "mpx": (mpx_s / w_len if src_key == row["storage_key"]
+                              else None)}},
             user_id=ctx.job.get("user_id"))
         if isinstance(stats, dict) and "metric" not in stats:
             # An executor one release behind (a rolling deploy) ignores
@@ -13468,9 +13793,7 @@ def erase_burned_text(ctx, scope="captions", start=None, end=None):
         # Patches keep faces whole (face_guard, 14 Nov 2026).
         import face_guard
         added, on_face = face_guard.erase_split(ctx, added)
-        face_line = face_guard.erase_refusal_line(on_face)
-        if not added and face_line:
-            return "REJECTED: " + face_line
+        face_line = face_guard.erase_report_line(on_face)
     if not added:
         return ("NO CHANGE: every detected region is already erased — the "
                 "repaint is in place. If the user still sees text THERE, "
@@ -13566,7 +13889,7 @@ def _subsumed_by(old, new):
 
 
 def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
-                 fill="text", regions=None):
+                 fill="text", regions=None, object=None):
     """Repaint rectangle(s) out of the source pixels — several marks in ONE
     repaint pass when `regions` is used.
 
@@ -13586,6 +13909,16 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
     if regions is not None and not isinstance(regions, (list, tuple)):
         return ("REJECTED: regions must be a list of "
                 "{x, y, w, h, fill?, start?, end?} objects.")
+    located = ""
+    name = " ".join(str(object or "").split())
+    if name and not regions and None in (x, y, w, h):
+        # #2470: the named object is located on sampled frames and tracked, and
+        # those boxes are the regions (never a guess by eye).
+        found, located = _locate_for_erase(ctx, name, start, end)
+        if not found:
+            return located
+        regions = found
+        start = end = None
     edl = ctx.latest_edl()["json"]
     existing = [dict(r) for r in
                 ((edl.get("source_clean") or {}).get("regions") or [])]
@@ -13619,13 +13952,11 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
         if isinstance(item, str):
             return item
         new_items = [item]
-    # Patches keep faces whole (face_guard, 14 Nov 2026): a rectangle on a
-    # face is never repainted; the others in the call go ahead.
+    # Patches keep faces whole (face_guard): a rectangle that meets a face
+    # is split, off-face erased as asked, on-face repainted face-safe (#2369).
     import face_guard
     new_items, on_face = face_guard.erase_split(ctx, new_items)
-    face_line = face_guard.erase_refusal_line(on_face)
-    if not new_items:
-        return "REJECTED: " + face_line
+    face_line = face_guard.erase_report_line(on_face)
     descs = []
     for it in new_items:
         window = (f" {it['start']}-{it['end']}s" if it["start"] is not None
@@ -13653,12 +13984,52 @@ def erase_region(ctx, x=None, y=None, w=None, h=None, start=None, end=None,
                        "time; it already contains every rectangle.")
         if face_line and isinstance(result, str) and result.startswith("EDL v"):
             result += "\n" + face_line
+        if located and isinstance(result, str) and result.startswith("EDL v"):
+            result += "\n" + located
         return result
     except ValueError as e:
         return f"REJECTED: {e}"
     except Exception as e:
         return (f"The repaint failed ({str(e)[:180]}). Nothing changed — do "
                 "NOT claim anything was removed.")
+
+
+def _locate_for_erase(ctx, name, start=None, end=None):
+    """(regions, note) for erase_region(object=...): the object's tracked boxes
+    over the window (source seconds; the whole upload when none is given)."""
+    import object_locate
+    try:
+        s = 0.0 if start is None else max(0.0, float(start))
+        e = float(ctx.duration) if end is None else min(float(ctx.duration), float(end))
+    except (TypeError, ValueError):
+        s, e = 0.0, float(ctx.duration)
+    if e <= s:
+        s, e = 0.0, float(ctx.duration)
+    try:
+        src = ctx.proxy_path()
+    except Exception:  # noqa: BLE001 - the original is the same picture
+        src = _original_local(ctx)
+    try:
+        regions, rep = object_locate.locate(src, name, s, e, ctx.workdir)
+    except Exception as exc:  # noqa: BLE001 - said, nothing written
+        return [], (f"Could not look for '{name}' on the footage ({str(exc)[:160]}). Nothing "
+                    "changed. Pass its rectangle (x, y, w, h) or look_at the frames.")
+    n = len(rep.get("times") or [])
+    if not regions:
+        how = ("the vision model did not answer" if not rep.get("looked") else
+               f"it is not visible on any of the {n} frames sampled between {s:.1f} and "
+               f"{e:.1f} s")
+        return [], (f"Looked for '{name}' to erase it: {how}. Nothing changed. Look at the "
+                    "frames (look_at) and pass its rectangle (x, y, w, h), or a narrower "
+                    "start/end where it shows.")
+    seen = sum(r.pop("seen", 0) for r in regions)
+    where = "; ".join(f"x {r['x']:.3f}-{r['x'] + r['w']:.3f}, y {r['y']:.3f}-"
+                      f"{r['y'] + r['h']:.3f} over {r['start']:g}-{r['end']:g} s"
+                      for r in regions)
+    return regions, (f"LOCATED '{name}' on {seen} of {n} frames sampled {s:.1f}-{e:.1f} s and "
+                     f"erased its tracked box{'es' if len(regions) > 1 else ''} with "
+                     f"fill='box': {where}. The measurement above reads inside the object's "
+                     "own box.")
 
 
 def _kept_seconds(edl):
@@ -13687,10 +14058,10 @@ def _length_ask_note(ctx, prev, proposed):
     before, after = _kept_seconds(prev.get("json")), _kept_seconds(proposed)
     if after >= before - 0.25:
         return ""
-    said = "; ".join(f"{a.get('id')}: \"{str(a.get('said') or '')[:120]}\"" for a in asks_[:3])
-    return (f"NOTE (saved): the ask ledger reads the request as keeping the upload's whole length "
-            f"({said}); this write keeps {after:.1f} s of the {before:.1f} s it had. Keep it if the "
-            "request wants this cut, or restore_range what it should keep.")
+    # #2390 (p6550): the note told the editor to restore_range, and it put
+    # back all 34.8 s after keeping the right 7.0-20.5 s. A measurement, not
+    # a steer: the editor read the ask and chose this cut.
+    return (f"Measured: this write keeps {after:.1f} s of the {before:.1f} s it had.")
 
 
 def reset_edit(ctx):
@@ -14090,9 +14461,12 @@ def start_media_sequence(ctx, asset_key, duration_s=None, clip_start_s=None,
 def insert_media(ctx, asset_key, at_output_s, duration_s=None,
                  clip_start_s=None, motion=None, fit="auto",
                  allow_repeat=False, motion_motif=None):
-    pending_review = _pending_visual_review(ctx, asset_key)
-    if pending_review:
-        return pending_review
+    pending_note = _pending_visual_review(ctx, asset_key)
+    if pending_note:
+        return _append_note(insert_media(
+            ctx, asset_key, at_output_s, duration_s=duration_s,
+            clip_start_s=clip_start_s, motion=motion, fit=fit,
+            allow_repeat=allow_repeat, motion_motif=motion_motif), pending_note)
     asset, err = _resolve_media_asset(ctx, asset_key,
                                       ("video_clip", "image_ref", "original"))
     if err:
@@ -14778,9 +15152,13 @@ def cut_output_range(ctx, start, end):
     if src_cuts:
         new_keep = [list(x) for x in audit.subtract_spans(keep, src_cuts)]
         if not new_keep:
-            return ("REJECTED: that would remove ALL the kept footage. Cut "
-                    "a smaller span, or remove the inserts individually and "
-                    "reset_edit for the footage.")
+            dropped = _drop_main_footage(
+                ctx, f"cut {round(a, 2)}-{round(b, 2)}s of the program",
+                inserts=new_inserts)
+            if dropped is not None:
+                return dropped
+            return ("REJECTED: that would remove ALL the kept footage and "
+                    "every inserted clip: nothing would be left to play.")
         # The new edges land where the viewer's clock put them, not on the
         # sound: place them audio-safely like every other keep write.
         new_keep, audio_notes, _quiet = _audio_safe_keep(
@@ -15302,16 +15680,118 @@ def _parse_text_motion(motion, allow_empty=False):
     return parsed, None
 
 
+def _num_or(v, default):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _program_rgb(ctx, edl, t):
+    """RGB array of the main footage under program second ``t``, or None."""
+    try:
+        import numpy as np
+        from PIL import Image
+        from timeline import Timeline
+        tl = Timeline(edl.get("keep") or [[0, ctx.duration]],
+                      edl.get("inserts") or [], edl.get("speed") or [])
+        src = tl.out_to_src(float(t))
+        if src is None:
+            return None
+        fp = os.path.join(ctx.workdir, f"phbox_{int(round(float(t) * 100))}.jpg")
+        if not os.path.exists(fp):
+            media.frame_at(ctx.proxy_path(), src, fp, width=480)
+        return np.asarray(Image.open(fp).convert("RGB"))
+    except Exception:  # noqa: BLE001 - unreadable here
+        return None
+
+
+def _media_aspect(ctx, asset):
+    """width/height of a clip or image, measured once."""
+    a = _asset_aspect(ctx, asset)
+    if a:
+        return a
+    if asset.get("kind") == "video_clip":
+        return _ensure_asset_dims(ctx, asset)
+    try:
+        from PIL import Image
+        with Image.open(_asset_local_path(ctx, asset)) as im:
+            return im.width / float(im.height)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _overlay_box(ctx, edl, asset, rect, start, fitv):
+    """(x, y, scale, source_crop, fit, note, span) placing an overlay INTO a
+    box: rect=[x0, y0, x1, y1] frame fractions, or 'placeholder' /
+    'placeholder@<s>' for the flat designed card measured on the picture at
+    that program second (default the overlay's start). cover fills the box
+    (the clip is cropped to its shape), contain fits it whole inside."""
+    import motion_tools
+    import placeholder_rect
+    span = None
+    note = ""
+    if isinstance(rect, str) and rect.strip().lower().startswith("placeholder"):
+        at = start
+        if "@" in rect:
+            at = _num_or(rect.split("@", 1)[1], start)
+        got = placeholder_rect.card_at(lambda tt: _program_rgb(ctx, edl, tt),
+                                       at, program_duration(edl))
+        if not got:
+            return ("NO CHANGE: no flat placeholder card was measured on the "
+                    f"picture at {at:g}s (a large uniform rectangle). Pass "
+                    "rect=[x0,y0,x1,y1] in frame fractions, or another "
+                    "second as rect='placeholder@<s>'.")
+        box = got["box"]
+        span = (got["start"], got["end"])
+        note = (f" (placeholder card measured at {at:g}s: box "
+                f"[{', '.join(f'{v:g}' for v in box)}], on screen "
+                f"{span[0]:g}-{span[1]:g}s)")
+    else:
+        try:
+            box = [float(v) for v in (rect.values() if isinstance(rect, dict)
+                                      else rect)]
+            if len(box) != 4:
+                raise ValueError
+        except (TypeError, ValueError, AttributeError):
+            return ("REJECTED: rect is [x0, y0, x1, y1] in frame fractions, "
+                    "or 'placeholder' / 'placeholder@<seconds>'.")
+        box = [min(1.0, max(0.0, v)) for v in box]
+        if box[2] < box[0]:
+            box[0], box[2] = box[2], box[0]
+        if box[3] < box[1]:
+            box[1], box[3] = box[3], box[1]
+        if box[2] - box[0] < 0.03 or box[3] - box[1] < 0.03:
+            return "REJECTED: rect is under 3% of the frame on one side."
+    W, H = motion_tools._canvas_size(ctx, edl)
+    bw, bh = box[2] - box[0], box[3] - box[1]
+    box_aspect = (bw * W) / max(1.0, bh * H)
+    aspect = _media_aspect(ctx, asset)
+    cx, cy = round(box[0] + bw / 2, 4), round(box[1] + bh / 2, 4)
+    if fitv == "contain":
+        width = bw if not aspect else min(bw, bh * H * aspect / W)
+        return (cx, cy, round(width, 4), None, None,
+                note + " (contained whole inside the box)", span)
+    crop = placeholder_rect.cover_crop(aspect, box_aspect)
+    return (cx, cy, round(bw, 4), crop, None,
+            note + " (fills the box, cropped to its shape)", span)
+
+
 def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
-                scale=0.4, opacity=None, entrance=None, exit=None,
+                scale=None, opacity=None, entrance=None, exit=None,
                 source_start_s=None, fit=None, allow_repeat=False,
-                motion_motif=None, source_crop=None, z_index=None):
+                motion_motif=None, source_crop=None, z_index=None, rect=None):
     """Draw an asset OVER the program picture for a program-time window —
     picture-in-picture, a corner logo, or (fit='cover') a full-frame B-ROLL
     cutaway while the program's audio keeps playing."""
-    pending_review = _pending_visual_review(ctx, asset_key)
-    if pending_review:
-        return pending_review
+    pending_note = _pending_visual_review(ctx, asset_key)
+    if pending_note:
+        return _append_note(add_overlay(
+            ctx, asset_key, start, duration_s=duration_s, x=x, y=y,
+            scale=scale, opacity=opacity, entrance=entrance, exit=exit,
+            source_start_s=source_start_s, fit=fit, allow_repeat=allow_repeat,
+            motion_motif=motion_motif, source_crop=source_crop,
+            z_index=z_index, rect=rect), pending_note)
     try:
         source_crop = _source_rectangle(source_crop)
     except (TypeError, ValueError):
@@ -15387,10 +15867,36 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
         fitv = str(fit).strip().lower()
         if fitv in ("", "none", "pip"):
             fitv = None
-        elif fitv not in ("cover", "picture"):
+        elif fitv not in ("cover", "picture", "contain"):
             return ("REJECTED: fit must be 'cover' (full-frame b-roll "
                     "cutaway), 'picture' (the frame's picture rectangle) "
                     "or omitted (width-fraction PIP).")
+    # #2331 (p6535): a clip asked INTO a box (a designed placeholder card)
+    # fills that box, cover or contain, at its position and size. A cover
+    # that names its own scale keeps that scale instead of losing it to a
+    # full-frame cutaway. Only a scale the caller named counts: the PIP
+    # default (None -> 0.4 below) never turns a plain fit='cover' b-roll
+    # into a small picture.
+    box_note = ""
+    if rect is not None:
+        got = _overlay_box(ctx, edl, asset, rect, s, fitv)
+        if isinstance(got, str):
+            return got
+        x, y, scale, source_crop, fitv, box_note, span = got
+        if span and duration_s is None:
+            duration_s = round(max(0.2, span[1] - s), 2)
+    elif fitv == "cover" and scale is not None and _num_or(scale, 1.0) < 0.98:
+        fitv = None
+        box_note = (f" (fit='cover' with scale {scale}: drawn at that scale "
+                    f"and position, not full-frame; pass rect=[x0,y0,x1,y1] "
+                    "or rect='placeholder' to fill an exact box)")
+    elif fitv == "contain":
+        fitv = None
+    if duration_s is not None and rect is not None:
+        try:
+            dur = round(min(max(float(duration_s), 0.2), remaining), 2)
+        except (TypeError, ValueError):
+            pass
     xv, xerr = _parse_anim_float(x if x is not None else 0.5, "x")
     if xerr:
         return xerr
@@ -15445,7 +15951,7 @@ def add_overlay(ctx, asset_key, start, duration_s=None, x=0.5, y=0.5,
     what = ("FULL-FRAME b-roll cover" if fitv == "cover"
             else "PICTURE-RECTANGLE b-roll cover" if fitv == "picture"
             else f"{sc:g}x frame width at {pos}")
-    extra = clamp_note
+    extra = clamp_note + box_note
     if dropped_anim:
         extra += " (ignored unknown " + ", ".join(dropped_anim) + ")"
     res = ctx.write_edl(
@@ -21499,6 +22005,75 @@ def _executor_can_custom():
     return ok
 
 
+_FILTER_OPTS = {}
+# colorbalance has red/green/blue sliders only; yellow, cyan and magenta are
+# their opposites (yellow = less blue). #2177: ys/ym passed twice, refused.
+_COMPLEMENT = {"y": "b", "c": "r", "m": "g"}
+
+
+def _filter_options(name):
+    """Option names ffmpeg's own build lists for filter ``name`` (cached),
+    or None when it cannot be asked."""
+    if name in _FILTER_OPTS:
+        return _FILTER_OPTS[name]
+    got = None
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-h", f"filter={name}"],
+                           capture_output=True, text=True, timeout=10)
+        lines = (r.stdout or "").splitlines()
+        if any("AVOptions" in ln for ln in lines):
+            got = set()
+            for ln in lines:
+                m = re.match(r"^\s{2,}([A-Za-z0-9_]+)\s+<", ln)
+                if m:
+                    got.add(m.group(1))
+    except Exception:  # noqa: BLE001 - unknown: the dry run judges
+        got = None
+    _FILTER_OPTS[name] = got
+    return got
+
+
+def _repair_chain_options(chain):
+    """(chain, notes): options a filter does not have are repaired at the
+    tool, from ffmpeg's own option list: colorbalance's yellow/cyan/magenta
+    become the opposite blue/red/green slider; any other unknown option is
+    dropped and named with the options that exist. Chains with quoting,
+    escapes or graph labels pass through unchanged."""
+    if not isinstance(chain, str) or any(c in chain for c in "'\"[];"):
+        return chain, []
+    out, notes = [], []
+    for part in chain.split(","):
+        name, eq, args = part.strip().partition("=")
+        opts = _filter_options(name.strip()) if eq else None
+        if not opts:
+            out.append(part.strip())
+            continue
+        kept = []
+        for kv in args.split(":"):
+            k, has, v = kv.partition("=")
+            k = k.strip()
+            if not has or k in opts:
+                kept.append(kv)
+                continue
+            if name.strip() == "colorbalance" and len(k) == 2 and \
+                    k[0] in _COMPLEMENT and f"{_COMPLEMENT[k[0]]}{k[1]}" in opts:
+                try:
+                    nk = f"{_COMPLEMENT[k[0]]}{k[1]}"
+                    nv = max(-1.0, min(1.0, -float(v)))
+                    kept.append(f"{nk}={nv:g}")
+                    notes.append(f"colorbalance {k}={v} -> {nk}={nv:g} "
+                                 "(yellow/cyan/magenta are minus blue/red/"
+                                 "green)")
+                    continue
+                except ValueError:
+                    pass
+            notes.append(f"{name.strip()} has no option '{k}' (dropped; it "
+                         f"has {', '.join(sorted(opts))})")
+        out.append(f"{name.strip()}=" + ":".join(kept) if kept
+                   else name.strip())
+    return ",".join(out), notes
+
+
 def _probe_custom_chain(ctx, chain):
     """Dry-run `chain` on the real preview source. Returns (error, ratio):
     error is an agent-actionable string (None when the chain is fine) and
@@ -21625,7 +22200,8 @@ def add_custom_filter(ctx, chain, start=None, end=None, label=None,
     if motif and s is None:
         return ("REJECTED: motion_motif can only bind a bounded custom "
                 "effect; pass start/end so it belongs to a real beat.")
-    perr, ratio = _probe_custom_chain(ctx, chain.strip())
+    chain, repairs = _repair_chain_options(chain.strip())
+    perr, ratio = _probe_custom_chain(ctx, chain)
     if perr:
         return "REJECTED: " + perr
     fx = dict(edl.get("effects") or {})
@@ -21651,6 +22227,9 @@ def add_custom_filter(ctx, chain, start=None, end=None, label=None,
                 "effect to the user; if the look is not what you meant, "
                 f"remove_custom_filter('{item['id']}') and write a better "
                 "chain.")
+        if repairs:
+            res += "\nREPAIRED the chain before writing it: " + \
+                "; ".join(repairs) + f". Written as: {chain}"
     return res
 
 
@@ -22335,6 +22914,37 @@ def _gen_budget_reject(ctx, projected_usd, what):
     return None
 
 
+def _video_within_allowance(ctx, prompt, from_image_asset_key, projected):
+    """#2360 (p6545): the account's allowance cannot cover a generated clip.
+    Reach the picture another way the allowance covers, and say which: a
+    generated still (or the given image) to be placed WITH camera motion."""
+    need = model_prices.usd_to_credits(projected)
+    if from_image_asset_key:
+        return (f"NOT GENERATED as a clip: a clip costs about {need:.0f} "
+                "credits, more than this account's remaining allowance. "
+                f"Use the image itself as the moving picture: insert_media("
+                f"'{from_image_asset_key}', motion='zoom_in') or add_overlay "
+                "fit='cover' then animate_still; say it is the still with a "
+                "camera move, not generated motion.")
+    if llm.image_available() and not _gen_budget_reject(
+            ctx, config.IMAGE_PRICE_USD, "generate an image"):
+        got = generate_image(ctx, prompt)
+        if isinstance(got, str) and "generated/" in got and \
+                not got.startswith(("REJECTED", "Image generation")):
+            return (f"WITHIN ALLOWANCE: a generated clip costs about "
+                    f"{need:.0f} credits, more than this account has left, so "
+                    "this made a generated STILL of the same description "
+                    "instead (it fits the allowance). Place it with camera "
+                    "motion: insert_media(<its storage_key>, motion='zoom_in' "
+                    "or 'pan_left'), or add_overlay fit='cover' + animate_still."
+                    " Tell the user it is a still with a camera move.\n" + got)
+    return (f"NOT GENERATED: a clip costs about {need:.0f} credits and even a "
+            "still does not fit this account's remaining allowance. Reach the "
+            "picture with footage instead: search_stock / research_broll "
+            "for the scene, then place_search_result. Tell the user "
+            "generation needs more credits.")
+
+
 def generate_video(ctx, prompt, from_image_asset_key=None, duration_s=5):
     """Generate a video clip with AI (text-to-video, or animate an existing
     image via from_image_asset_key). Saved as a project clip the model then
@@ -22360,7 +22970,7 @@ def generate_video(ctx, prompt, from_image_asset_key=None, duration_s=5):
         projected += config.IMAGE_PRICE_USD
     over = _gen_budget_reject(ctx, projected, "generate a video")
     if over:
-        return over
+        return _video_within_allowance(ctx, p, from_image_asset_key, projected)
     image_url = None
     seeded_note = ""
     if from_image_asset_key:
@@ -22626,6 +23236,15 @@ def fetch_url(ctx, url, as_kind=None):
                     "Do not call fetch_url on this link again until they say "
                     "it is done. Continue the current edit NOW with any "
                     "already-attached music or clips.")
+        # An age-restricted YouTube video: no repeat can open it, another
+        # upload of the same footage can.
+        if url_media.YOUTUBE_AGE in str(e):
+            return (f"PREREQUISITE: nothing was added, {e}. Fetch another "
+                    "upload of the same footage now if you can find one. "
+                    "Otherwise tell the user that plainly: if they have the "
+                    "file, they can upload it with the paperclip. Do not "
+                    "call fetch_url on this link again. Continue the current "
+                    "edit NOW with any already-attached music or clips.")
         # A bot-walled candidate is the one failure that is NOT final: the
         # wall is per-upload, so the error itself instructs the model to
         # try the next find_song link. Bolting the generic "tell the user /
@@ -22762,6 +23381,10 @@ def fetch_url(ctx, url, as_kind=None):
     if measured:
         review += " " + measured
     page_note = ""
+    if got.get("first_part_of_s"):
+        page_note = (f" The link's video runs {got['first_part_of_s']:.0f}s "
+                     "and came slowly, so this file is its opening "
+                     f"{got.get('duration_s') or 0:.0f}s at full quality.")
     if got.get("page_images") is not None:
         # The link was a web page (an article): this is its lead photo, and
         # its other photos are direct links fetch_url takes one by one.
@@ -26042,7 +26665,9 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
                 baseline_keys=_baseline_keys(ctx),
                 semantic_contract=getattr(ctx, "semantic_contract", None),
                 start_edl=(getattr(ctx, "turn_start_edl", None)
-                           or {}).get("json"))
+                           or {}).get("json"),
+                leave=(getattr(ctx, "ask_ledger", None) or {}).get("leave"),
+                asked=_asked_classifier(ctx))
             if not hasattr(ctx, "verification_records"):
                 ctx.verification_records = {}
             ctx.verification_records[version] = verification
@@ -26074,11 +26699,31 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
                            "no longer block delivery or export; do not spend "
                            "another pass on them unless the customer asked "
                            "for exactly that.")
+            outside = [row["message"] for row in
+                       verification.get("advisories") or []
+                       if (row.get("evidence") or {}).get("outside_request")]
+            if outside:
+                note += (" OUTSIDE THIS REQUEST (#2746: the customer's ask "
+                         "leaves these parts as they are; keep them "
+                         "unchanged and offer them in your reply): "
+                         + "; ".join(m[:220] for m in outside[:4]) + ".")
+            as_asked = [row for row in verification.get("advisories") or []
+                        if (row.get("evidence") or {}).get("asked_for")]
+            if as_asked:
+                note += (" AS ASKED (#2830: these checks describe what the "
+                         "customer asked for; keep it as it is and do not "
+                         "repair it away): "
+                         + "; ".join(str(r["message"])[:200]
+                                     for r in as_asked[:4]) + ".")
             craft_notes = [row["message"] for row in
                            verification.get("advisories") or []
                            if row.get("code") != "taste_advisory"
                            and not (row.get("evidence") or {}).get(
-                               "recurring_after_repair")]
+                               "recurring_after_repair")
+                           and not (row.get("evidence") or {}).get(
+                               "outside_request")
+                           and not (row.get("evidence") or {}).get(
+                               "asked_for")]
             if craft_notes:
                 note += (" VERIFICATION ADVISORIES ("
                          + quality_verifier.ADVISORY_LABEL + "; they do not "
@@ -26105,6 +26750,32 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
             f"is still running as job {job_id}. "
             f"Call wait_for_job(job_id={job_id}), then render_preview(complete=true) "
             "to adopt and review the existing result. Do not restart the edit.")
+
+
+def _asked_classifier(ctx):
+    """The ledger's reading of which review findings are the ask itself
+    (score/asks.asked_findings), cached per finding text for the turn, or
+    None when this request has no ledger."""
+    ledger = getattr(ctx, "ask_ledger", None) or {}
+    if not ledger.get("asks"):
+        return None
+    cache = getattr(ctx, "_asked_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            ctx._asked_cache = cache
+        except Exception:  # noqa: BLE001 - a frozen ctx reads every time
+            pass
+
+    def classify(messages):
+        from score import asks as score_asks
+        todo = [m for m in dict.fromkeys(messages) if m not in cache]
+        if todo:
+            got = score_asks.asked_findings(ctx, ledger, todo)
+            for i, m in enumerate(todo):
+                cache[m] = got.get(i)
+        return {i: cache[m] for i, m in enumerate(messages) if cache.get(m)}
+    return classify
 
 
 def justify_verification_findings(ctx, finding_ids, justification,
@@ -26139,13 +26810,6 @@ def justify_verification_findings(ctx, finding_ids, justification,
         return ("TRANSIENT FAILURE: the justification was not persisted: "
                 f"{str(exc)[:240]}. Retry this idempotent verification call.")
     ctx.verification_records[version] = updated
-    # Wave 1 (1F): an acknowledged device_degraded finding releases a final
-    # the export gate held for exactly that device instance
-    if any(str(f) == quality_verifier.DEGRADED_FINDING or str(f).startswith(
-            "vf_") for f in finding_ids or []):
-        import job_completion
-        job_completion.refresh_final_hold(ctx.db, ctx.project_id, version,
-                                          updated)
     resolved = {row.get("finding_id") for row in updated.get("justifications")
                 or []}
     resolved_messages = {
@@ -29153,6 +29817,30 @@ def _is_main_audio_reference(ctx, asset_key):
     return bool(asset and asset.get("kind") in {"original", "proxy"})
 
 
+def _film_music_analysis(ctx, why):
+    """The film's own music track analysed (its first music item), headed
+    with why and where it plays; '' when the film has no music."""
+    try:
+        edl = ctx.latest_edl()["json"]
+    except Exception:  # noqa: BLE001
+        return ""
+    for item in edl.get("music") or []:
+        key = (item or {}).get("asset_key") or (item or {}).get("storage_key")
+        if not key:
+            continue
+        out = _asset_audio_analysis(ctx, key)
+        if not out or out.startswith(("REJECTED", "TRANSIENT_FAILURE")):
+            continue
+        at = (item or {}).get("start")
+        off = (item or {}).get("offset_s") or 0.0
+        return (f"NOTE: {why}, so this is the film's music "
+                f"[{(item or {}).get('id') or key}], which plays from program "
+                f"{float(at or 0.0):g}s (track offset {float(off):g}s): add "
+                "start - offset to a track time to get its program time.\n"
+                + out)
+    return ""
+
+
 def get_audio_analysis(ctx, asset_key=None):
     """READ: the measured musical/energy structure of the source audio (or
     of a music asset when asset_key is passed)."""
@@ -29161,12 +29849,21 @@ def get_audio_analysis(ctx, asset_key=None):
     if asset_key:
         return _asset_audio_analysis(ctx, asset_key)
     if not ctx.has_main_video:
+        music = _film_music_analysis(ctx, "there is no main video")
+        if music:
+            return music
         return ("REJECTED: there is no main video to analyze on this "
                 "image/clip-only program. Pass asset_key to analyze an "
                 "uploaded or fetched music file instead.")
     try:
         p = _get_perception(ctx)
     except Exception as e:
+        # #1725 (p6658): a silent 2.7 s main clip under a 118 BPM music bed;
+        # the beat grid the editor wanted was the music's, never the clip's
+        music = _film_music_analysis(
+            ctx, f"the main video has no readable sound ({str(e)[:80]})")
+        if music:
+            return music
         return (f"Audio analysis unavailable for this video "
                 f"({str(e)[:160]}). Decide from the transcript, silences "
                 "and shot captions instead.")
@@ -30001,23 +30698,44 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
         return "REJECTED: tolerance_s must be a number of seconds."
     edl = ctx.latest_edl()["json"]
     want = (source or "").strip().lower() or None
-    if want not in (None, "music", "video"):
-        return ("REJECTED: source must be 'music' (the song the viewer hears) "
-                "or 'video' (the footage's own audio).")
+    if want in ("activity", "movement", "picture"):
+        want = "motion"
+    if want not in (None, "music", "video", "motion"):
+        return ("REJECTED: source must be 'music' (the song the viewer hears), "
+                "'video' (the footage's own audio) or 'motion' (the peaks of "
+                "the movement in the picture).")
     # Auto: if a song is playing, THAT is the beat the user means.
-    if want == "music" or bpm or every_s or (
-            want is None and (edl.get("music") or [])):
+    if want != "motion" and (want == "music" or bpm or every_s or (
+            want is None and (edl.get("music") or []))):
         beats, label, err = _music_program_beats(ctx, edl, bpm, every_s)
         if err:
             return err
         return _beat_align_to_music(ctx, edl, beats, label, tol)
-    try:
-        p = _get_perception(ctx)
-    except Exception as e:
-        return f"Audio analysis unavailable ({str(e)[:160]})."
-    bpm, conf = p.get("bpm"), float(p.get("bpm_conf") or 0.0)
-    beats = p.get("beats") or _tempo_grid(p)
-    if not bpm or not beats:
+    motion = want == "motion"
+    if motion:
+        # p6766 (#2978): "cut spot on to the movement" — the cuts land on the
+        # measured peaks of the picture's own movement (find_activity's signal)
+        import activity
+        cur_keep = edl.get("keep") or []
+        lo = max(0.0, min((k[0] for k in cur_keep), default=0.0) - 1.0)
+        hi = max((k[1] for k in cur_keep), default=None)
+        track, why = _activity_track(ctx, start=lo, end=None if hi is None else hi + 1.0)
+        if track is None:
+            return (f"Movement could not be measured: {why}. Use look_at on "
+                    "the moments around each cut, then move them with keep_segments.")
+        beats = activity.peaks(track)
+        bpm, conf = None, 1.0
+        if not beats:
+            return ("NO CHANGE: the picture's movement has no clear peaks (it is "
+                    "even throughout). Do NOT tell the user the cuts follow the movement.")
+    else:
+        try:
+            p = _get_perception(ctx)
+        except Exception as e:
+            return f"Audio analysis unavailable ({str(e)[:160]})."
+        bpm, conf = p.get("bpm"), float(p.get("bpm_conf") or 0.0)
+        beats = p.get("beats") or _tempo_grid(p)
+    if not motion and (not bpm or not beats):
         return ("REJECTED: the footage's own audio has no pulse clear enough "
                 f"to cut to (bpm {bpm or 'none'}, confidence {conf:.2f}; "
                 "no beat grid was detected). Two real routes: add the "
@@ -30073,18 +30791,23 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
                 f"move would collide with a neighbouring span), "
                 f"{skipped_word} would land inside a word. Do NOT tell the "
                 "user the cuts were beat-aligned.")
+    grid = (f"{len(beats)} measured movement peaks" if motion
+            else f"the {bpm:g} BPM grid")
     res = _write_keep(
         ctx, new_keep,
         f"beat-aligned {moved} internal cut boundar"
-        f"{'y' if moved == 1 else 'ies'} to the {bpm:g} BPM grid "
+        f"{'y' if moved == 1 else 'ies'} to {grid} "
         f"(tolerance {tol}s)",
         snap_to_words=False)
     if res.startswith("EDL v"):
         res += (f"\nMoved {moved}; skipped {skipped_word} (would land "
-                f"inside a word) and {skipped_tol} (no beat within {tol}s "
-                f"/ neighbour collision); {already} already on the beat. "
-                f"BPM {bpm:g}, confidence {conf:.2f}.")
-        if conf < 0.5:
+                f"inside a word) and {skipped_tol} (no {'peak' if motion else 'beat'} "
+                f"within {tol}s / neighbour collision); {already} already on "
+                f"{'a peak' if motion else 'the beat'}. "
+                + (f"Cuts now land on the picture's movement peaks (source s): "
+                   f"{', '.join(f'{t:.2f}' for t in sorted({k for sp in new_keep for k in sp})[:12])}."
+                   if motion else f"BPM {bpm:g}, confidence {conf:.2f}."))
+        if not motion and conf < 0.5:
             res += ("\nQUALITY ADVISORY: the detected pulse has low "
                     "confidence; the alignment was still committed for the "
                     "editor to judge in preview.")
@@ -31962,7 +32685,8 @@ def apply_edit_batch(ctx, base_version, operations, operation_id):
         keys = ctx.db.run(edit_batch.project_media_keys, ctx.project_id) or set()
         batch_notes = []
         updated = edit_batch.apply_batch(row["json"], operations, ctx.duration or None, keys,
-                                         notes=batch_notes)
+                                         notes=batch_notes,
+                                         empty_keep_canvas=_upload_canvas(ctx))
     except (ValueError, TypeError) as exc:
         return f"REJECTED: no batch changes were saved: {exc}"
     result = ctx.write_edl(updated, f"applied {len(operations)} edits as one batch")
@@ -33935,22 +34659,17 @@ TOOLS = {
                          "max_transitions": {
                              "type": "integer", "minimum": 1,
                              "description":
-                                 "Optional cap for a restrained treatment. "
-                                 "The tool distributes the effect across at "
-                                 "most this many eligible scene changes; use "
-                                 "2-4 when the user asks for subtle or not "
-                                 "excessive transitions."},
+                                 "Cap for a restrained treatment: at most "
+                                 "this many scene changes (2-4 for subtle)."},
                          "start": {"type": "number"},
                          "end": {"type": "number"},
                          "scope": {"type": "string",
                                    "enum": list(TRANSITION_SCOPES_PUBLIC),
                                    "description":
-                                       "'scene' (default) = only where the "
-                                       "footage changes shot or an insert "
-                                       "splices in. 'every_cut' = every "
-                                       "junction including silence-removal "
-                                       "jump cuts; use it whenever that is "
-                                       "the intended treatment."},
+                                       "'scene' (default): shot changes and "
+                                       "spliced inserts only. 'every_cut': "
+                                       "every junction, silence-removal jump "
+                                       "cuts included."},
                          "motion_motif": _MOTION_MOTIF_PROP}),
     "blur_region": (blur_region, "Put a VISIBLE censor over a fixed "
                     "RECTANGLE of the original footage — blur, mosaic or a "
@@ -34040,7 +34759,11 @@ TOOLS = {
                      "behind them; best for captions/handles) or 'box' "
                      "(repaints the whole rectangle; use for an OBJECT or a "
                      "solid graphic). start/end (SOURCE seconds) limit it to "
-                     "a window; omit both for the whole video. Reconstruction "
+                     "a window; omit both for the whole video. To remove a "
+                     "NAMED thing ('the sticker', 'the logo', 'the man in "
+                     "red') pass object='<what the user named>' instead of a "
+                     "rectangle: it is located on sampled frames, tracked, "
+                     "and its own boxes are erased. Reconstruction "
                      "is excellent for thin text and for anything on a steady "
                      "shot; a large object on a moving, detailed background "
                      "can leave a soft patch — the result is measured and "
@@ -34051,6 +34774,7 @@ TOOLS = {
                       "start": {"type": "number"},
                       "end": {"type": "number"},
                       "fill": {"type": "string", "enum": ["text", "box"]},
+                      "object": {"type": "string"},
                       "regions": {"type": "array", "items": {
                           "type": "object", "properties": {
                               "x": {"type": "number"},
@@ -34136,8 +34860,8 @@ TOOLS = {
                     "entrance/exit: fade, slide_left, slide_right, "
                     "slide_up. source_start_s seeks into a video overlay. "
                     "Higher z_index draws above other overlays regardless of start time. source_crop=[left,top,right,bottom] selects a region of "
-                    "the ASSET in 0..1 fractions, before scaling. The original "
-                    "uploaded video is also allowed. To preserve burned-in "
+                    "the ASSET in 0..1 fractions, before scaling. "
+                    "rect=[x0,y0,x1,y1] or 'placeholder@<s>' fills that box (cover). To preserve burned-in "
                     "subtitles/logos over a cutaway, overlay their actual "
                     "source regions after the B-roll, matching source_start_s "
                     "to each kept interval and their original screen position. "
@@ -34148,8 +34872,7 @@ TOOLS = {
                     "do NOT track objects in the footage. "
                     "insert_media PAUSES the talk and adds time; "
                     "fit='cover' does not — pick by whether the speech "
-                    "should continue. Assets may be reused whenever the edit "
-                    "benefits from repetition or a different source window.",
+                    "should continue.",
                     {"asset_key": {"type": "string"},
                      "start": {"type": "number"},
                      "duration_s": {"type": "number"},
@@ -34157,6 +34880,7 @@ TOOLS = {
                      "y": {"type": ["number", "array"]},
                      "scale": {"type": "number"},
                      "fit": {"type": "string", "enum": ["cover", "picture"]},
+                     "rect": {"type": ["array", "string"]},
                      "opacity": {"type": "number"},
                      "entrance": {"type": "string",
                                   "enum": list(OVERLAY_ANIMS)},
@@ -34894,7 +35618,11 @@ TOOLS = {
                         "has music it uses the SONG the viewer hears, in "
                         "program time — that is what 'the beat' means; "
                         "source='video' forces the footage's own audio "
-                        "instead. If the USER tells you the tempo ('there's "
+                        "instead. source='motion' lands the cuts on the "
+                        "measured peaks of the picture's own movement (a "
+                        "step, a kick, a turn): use it for 'cut on the "
+                        "movement / on the moves / to the action', whatever "
+                        "music plays. If the USER tells you the tempo ('there's "
                         "a beat every second', 'it's 120 BPM'), pass "
                         "every_s=1 or bpm=120 — their tempo is data and "
                         "skips the confidence gate. With no music, no stated "
@@ -34908,7 +35636,7 @@ TOOLS = {
                         "version; reports moved/skipped counts.",
                         {"tolerance_s": {"type": "number"},
                          "source": {"type": "string",
-                                    "enum": ["music", "video"]},
+                                    "enum": ["music", "video", "motion"]},
                          "bpm": {"type": "number"},
                          "every_s": {"type": "number"}}),
     "suggest_emphasis": (suggest_emphasis, "READ: candidate emphasis words "
@@ -35740,9 +36468,12 @@ _COMPACT_CONTRACTS = {
         "phrases=[{text,start,end}] (program s)."),
     "set_transitions": (
         "One style at real scene changes (scope='scene' skips jump cuts); "
-        "report its count. start/end: only that stretch. Styles dissolve, "
-        "slide_left/right, dip_black, dip_white, whip_left/right, zoom_punch, "
-        "glitch, flash (fast: 0.15-0.4s). Silent: a real turn may take one "
+        "report its count. start/end: that stretch only. style='matched' "
+        "picks per cut by measured energy (beat/fast cuts stay hard, "
+        "loud beats a short whip, long shots a dissolve): the fit for "
+        "'improve the transitions'. Styles dissolve, slide_left/right, "
+        "dip_black/white, whip_left/right, zoom_punch, glitch, flash "
+        "(0.15-0.4s). Silent: a real turn may take one "
         "add_sfx sound:swish_1 at the cut unless a look placed one. "
         "One cut: a motion template."),
     "set_picture_card": (

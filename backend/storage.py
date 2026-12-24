@@ -129,11 +129,18 @@ ALLOWED_IMAGE_EXT = {
 MUSIC_MAX_BYTES = int(float(os.getenv("MUSIC_MAX_MB", "500")) * 1024 * 1024)
 IMAGE_MAX_BYTES = 50 * 1024 * 1024
 
-# A browser-built 540p proxy. Our own proxies average 0.70 Mbps across 202
-# production files, so the 3-hour maximum lands near 950 MB even at the
-# browser encoder's less efficient fixed bitrate. 2 GB is the abuse guard, not
-# a working limit — a proxy anywhere near it is not a proxy.
-PROXY_MAX_BYTES = 2 * 1024 * 1024 * 1024
+# A browser-built 540p proxy is held to the same ceiling as the original it
+# stands in for, never a tighter one. It used to be capped at 2 GiB as an
+# "abuse guard" on the theory that a 540p proxy never gets near it, but the
+# browser's encoder does not hold its target bitrate on every source: ticket
+# #2938 (11 Dec 2026, user 3855, project 6750), an 8.66 GB 4K HEVC film of
+# about two hours came out as a 2.45 GB proxy after the browser had already
+# spent the transcode. The presign refused it, the slow original (2.26 MB/s)
+# went on alone for another 20 minutes, and the work was thrown away. The
+# proxy is only built when it at least halves the transfer, so the original's
+# own allowance already bounds it; a second, smaller cap only refuses work
+# that is finished.
+# The cap is therefore max_upload_bytes(), read where it is used.
 
 # PROXY-FIRST UPLOADS SHIP OFF, AND THE REASON IS THE DEPLOY ORDER.
 #
@@ -400,6 +407,16 @@ import storage_health as _health  # noqa: E402
 _prober = _health.Prober(env=creds.ENV, mode=lambda: _router.mode())
 
 
+def ensure_mode():
+    """The routing mode as the database has it now, read once at the start
+    of a job or of an upload's completion. P0 #1063 replay (13 Dec 2026): an
+    upload landed on the second store seconds after the failover, and the
+    worker, up to STORAGE_ROUTING_TTL_S behind, spent both index attempts
+    asking the dead store for it. Never raises; the last mode stands when
+    the database does not answer."""
+    _mode_feed.ensure_fresh()
+
+
 def store_prober():
     return _prober
 
@@ -418,6 +435,26 @@ def start_store_probe():
 
 def store_health():
     return _prober.status()
+
+
+STORE_DOWN_TEXT = ("Our video storage is switching over. Your upload starts "
+                   "by itself in a minute or two.")
+
+
+def upload_error(exc, text):
+    """(body, status) for an upload control call that storage failed.
+
+    ``storage_down``: the store refuses our account or does not answer, which
+    the dispatcher's failover (storage_health.Failover) is about to repair by
+    moving uploads to the other store. The Studio keeps the picked file and
+    asks again until it lands (P0 #1063: it used to give up after 15 s with
+    the provider's own words, 54 s before the switch). Any other failure
+    reads as it always did."""
+    code, kind = _health.classify(exc)
+    if kind in ("account", "timeout"):
+        return {"error": STORE_DOWN_TEXT, "storage_down": True,
+                "storage_code": code}, 503
+    return {"error": f"{text}: {exc}"}, 502
 
 
 def routing_status():
@@ -621,7 +658,7 @@ def upload_limits():
         "clip_max_bytes": CLIP_MAX_BYTES,
         "music_max_bytes": MUSIC_MAX_BYTES,
         "image_max_bytes": IMAGE_MAX_BYTES,
-        "proxy_max_bytes": PROXY_MAX_BYTES,
+        "proxy_max_bytes": max_upload_bytes(),
         # Advertises that this server understands a browser-built proxy and a
         # deferred original. The studio checks it before spending the user's
         # CPU on a transcode this API would then have no way to accept.
@@ -639,7 +676,7 @@ def validate_upload(filename, nbytes, kind):
         "music": (ALLOWED_MUSIC_EXT, MUSIC_MAX_BYTES),
         "image": (ALLOWED_IMAGE_EXT, IMAGE_MAX_BYTES),
         "clip": (ALLOWED_VIDEO_EXT, CLIP_MAX_BYTES),
-        "proxy": (ALLOWED_VIDEO_EXT, PROXY_MAX_BYTES),
+        "proxy": (ALLOWED_VIDEO_EXT, max_upload_bytes()),
     }.get(kind, (ALLOWED_VIDEO_EXT, max_upload_bytes()))
     if ext not in allowed:
         # Say where the file DOES go (R2 journeys, 30 Oct 2026: an audio-only
@@ -1431,8 +1468,9 @@ DELETE_PREFIXES = ("originals", "proxies", "audio", "thumbs", "sheets",
                    "generated_sfx", "generated_video", "fetched")
 
 
-def delete_project_objects(project_id):
-    """Delete every stored object belonging to a project across all prefixes.
+def delete_project_objects(project_id, keep=()):
+    """Delete every stored object belonging to a project across all prefixes,
+    except the keys in ``keep`` (files another project still needs).
     Returns the number of objects deleted (in the primary delete store; the
     others are wiped too, best effort). Idempotent (missing keys are a no-op)
     so it is safe to re-run."""
@@ -1440,7 +1478,8 @@ def delete_project_objects(project_id):
     for i, name in enumerate(_plan().delete):
         try:
             n = _delete_project_objects_in(store_client(name),
-                                           store_bucket(name), project_id)
+                                           store_bucket(name), project_id,
+                                           keep)
         except Exception as exc:  # noqa: BLE001
             if i == 0:
                 raise
@@ -1453,8 +1492,9 @@ def delete_project_objects(project_id):
     return total
 
 
-def _delete_project_objects_in(c, b, project_id):
+def _delete_project_objects_in(c, b, project_id, keep=()):
     total = 0
+    keep = set(keep)
     for prefix in DELETE_PREFIXES:
         token = None
         while True:
@@ -1462,7 +1502,8 @@ def _delete_project_objects_in(c, b, project_id):
             if token:
                 kw["ContinuationToken"] = token
             resp = c.list_objects_v2(**kw)
-            objs = resp.get("Contents") or []
+            objs = [o for o in resp.get("Contents") or []
+                    if o["Key"] not in keep]
             if objs:
                 c.delete_objects(Bucket=b, Delete={
                     "Objects": [{"Key": o["Key"]} for o in objs]})

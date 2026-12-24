@@ -287,3 +287,71 @@ def test_a_signed_in_page_relay_is_never_skipped(routes, s3, monkeypatch):
             method="POST", data=b"x" * ps):
         r = video.relay_upload_part(60, 7)
     assert asked == [] and (r[1] if isinstance(r, tuple) else r.status_code) == 200
+
+
+def test_the_beat_says_what_storage_holds_not_the_last_parts_place(routes, s3, monkeypatch):
+    """P0 #1355 (13 Dec 2026, p6777): parts arrive out of order. Part 972 of
+    991 was reported as 98% sent while storage held 88%."""
+    call, _, *_ = routes
+    nbytes, ps = 100 * MIB, 8 * MIB
+    s3(_S3(nbytes, ps, stored=[1, 2]))
+    beats = []
+    monkeypatch.setattr(video, "record_client_event",
+                        lambda *a, detail=None, **k: beats.append((a[2], detail)))
+    tok = _token(nbytes, ps)
+    q = f"?key={KEY}&kind=original&upload_id=u1&part_number=12&ht={tok}"
+    assert call(video.relay_upload_part_route, q, data=b"x" * ps)[0] == 200
+    (kind, detail), = [b for b in beats if b[0] == "upload_progress"]
+    assert detail["via"] == "handoff"
+    assert detail["sent_bytes"] in (2 * ps, 3 * ps)      # never 12 parts' worth
+
+
+class _CompletionCur:
+    """No asset row for the key; the landing event exists when `landed`."""
+    def __init__(self, landed):
+        self.landed, self.row = landed, None
+
+    def execute(self, sql, params=None):
+        q = " ".join(sql.split())
+        self.row = None
+        if "FROM client_events" in q:
+            assert "upload_landed" in q and params == (7, KEY)
+            self.row = {"landed": 1} if self.landed else None
+
+    def fetchone(self):
+        return self.row
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_a_late_handoff_of_a_removed_clip_is_not_a_failed_upload(
+        monkeypatch, landed):
+    """#2145 (30 Nov 2026, p6451): the clip landed, the customer took it out
+    of the tray, and the browser's handoff finished the same upload again 97 s
+    later. A file that never landed is still reported."""
+    import contextlib
+    events = []
+
+    @contextlib.contextmanager
+    def fake_vdb():
+        yield type("C", (), {"cursor": lambda self: _CompletionCur(landed)})()
+    monkeypatch.setattr(video, "vdb", fake_vdb)
+    monkeypatch.setattr(video, "_project_for_user", lambda c, p, u: {"id": p})
+    monkeypatch.setattr(video, "record_client_event",
+                        lambda *a, **k: events.append(a[2]))
+    monkeypatch.setattr(video.storage, "is_configured", lambda: True)
+    monkeypatch.setattr(video.storage, "ensure_mode", lambda: None)
+    monkeypatch.setattr(video.storage, "head_bytes", lambda key: None)
+    out, status = video.complete_upload_core(
+        60, 7, {"storage_key": KEY, "kind": "original", "filename": "a.mp4",
+                "upload_id": None, "parts": []}, studio=True)
+    if landed:
+        assert status == 200 and out["removed"] and out["asset_id"] is None
+        assert events == []
+    else:
+        assert status == 400 and events == ["upload_failed"]
+
+
+def test_a_landing_records_the_key_a_late_completion_is_matched_by():
+    import inspect
+    assert '"storage_key": key' in inspect.getsource(video.complete_upload_core)
+    assert video._clean_event_detail({"storage_key": KEY})["storage_key"] == KEY

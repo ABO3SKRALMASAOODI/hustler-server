@@ -35,7 +35,7 @@ def fake_ask(answer, seen=None):
 
 
 def test_the_palette_is_the_judges_songs_titles_only():
-    pal = P.palette()
+    pal = P.palette({})                         # the judge's palette alone (no catalog evidence)
     assert len(pal["songs"]) >= 40
     names = {(s["song"], s["artist"]) for s in pal["songs"]}
     assert ("Succession (Main Title Theme)", "Nicholas Britell") in names and ("METAMORPHOSIS", "INTERWORLD") in names
@@ -144,3 +144,35 @@ def test_the_posted_song_is_told_the_films_own_bed_and_its_mood(tmp_path):
     assert "mischievous" in text and "Passacaglia (Hip Hop)" in text and "light, mischievous, confident" in text
     assert "The mood its brief asks for comes first" in system and "never a heavy prestige theme" in system
     assert P.bed_line(None) == "" and P.bed_line({}) == ""
+
+
+def test_each_platform_takes_its_song_from_its_own_proven_catalog(tmp_path, monkeypatch):
+    """Coordinator, 9 Dec 2026: the song must come from what each platform's catalog really holds (the waves' evidence:
+    published tracks, per-account misses, "everyone" = missing on every account tried)."""
+    ev = dict(updatedAt="2026-12-17", platforms=dict(
+        tiktok=dict(published={"Cornfield Chase|Hans Zimmer": dict(track="Cornfield Chase", artist="Hans Zimmer", posts=603, accounts=["@a"])},
+                    missing={}),
+        instagram=dict(published={"Proven Only|Some Artist": dict(track="Proven Only", artist="Some Artist", posts=9, accounts=["@b"])},
+                       missing={"Succession (Main Title Theme)|Nicholas Britell": dict(track="Succession (Main Title Theme)",
+                                                                                       artist="Nicholas Britell", accounts=["@b", "@c"],
+                                                                                       everyone=True),
+                                "Cornfield Chase|Hans Zimmer": dict(track="Cornfield Chase", artist="Hans Zimmer", accounts=["@c"]),
+                                "Proven Only|Some Artist": dict(track="Proven Only", artist="Some Artist", accounts=["@d"])})))
+    path = tmp_path / "evidence.json"
+    path.write_text(json.dumps(ev))
+    monkeypatch.setattr(P, "CATALOG_EVIDENCE", str(path))
+    pal = P.palette()
+    assert ("Proven Only", "Some Artist") in {(s["song"], s["artist"]) for s in pal["songs"]}     # proven there, now offered
+    ans = dict(song="Succession (Main Title Theme)", artist="Nicholas Britell", start="0:12",
+               ranked=[dict(song="Succession (Main Title Theme)", artist="Nicholas Britell", start="0:12"),
+                       dict(song="Cornfield Chase", artist="Hans Zimmer", start="0:40"),
+                       dict(song="Proven Only", artist="Some Artist", start="0:00")])
+    rec, _ = P.choose("wf2", dict(title="t"), 30, "clean/01.mp4", ask=fake_ask(ans))
+    by = rec["by_platform"]
+    assert by["tiktok"]["song"] == "Succession (Main Title Theme)" and by["tiktok"]["catalog"] == "untried"   # best fit first
+    assert by["youtube"]["song"] == "Succession (Main Title Theme)"                                          # no evidence there
+    # Instagram: never the track missing for everyone, nor one tried there and never found; its proven track, with the
+    # accounts it was missing on for the publisher
+    assert by["instagram"]["song"] == "Proven Only" and by["instagram"]["catalog"] == "published"
+    assert by["instagram"]["missing_on"] == ["@d"] and by["instagram"]["alternates"] == []
+    assert rec["song"] == by["tiktok"]["song"] and "by_platform" in rec["how"]

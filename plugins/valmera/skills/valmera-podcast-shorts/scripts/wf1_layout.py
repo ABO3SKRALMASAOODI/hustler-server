@@ -123,6 +123,11 @@ def seat_display(l1, meta, ruler, _retry=0):
     for i in l1['items']:
         if i['k']=='word' and i.get('role')=='cap':
             groups['captions'].append(i)
+        elif i['k']=='word' and i.get('role')=='big' and i.get('hold_card'):
+            # a type card's lines stand on the card's own ground: the face behind the card is not on screen, so they
+            # keep the seat the card gave them (19 Dec, Raj 09 and 13: they were pushed below the hidden face onto
+            # the caption, one line under it)
+            continue
         elif i['k']=='word' and i.get('role')=='big':
             # a display block is every line landed together (a two-size stack shares its `on`): seated as one unit
             groups['title' if i['v'].startswith('dsp_t') else ('display',i.get('on',i['f'][0]))].append(i)

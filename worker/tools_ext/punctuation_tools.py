@@ -781,6 +781,12 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
                  end=None, scope=None, only=None):
     from fx_schemas.accents import JUNCTION_STYLES
     style = str(style or "").strip().lower().replace("-", "_")
+    # 'matched': each cut gets the device its energy calls for, measured
+    # (_energy_choices). p6732/p6737: an open "improve the transitions" became
+    # one dissolve on every cut and ghosted an anime edit's hard beat cuts.
+    matched = style in MATCHED_STYLES
+    if matched:
+        style = "dissolve"          # validated here; chosen per cut below
     # One language for transitions: what set_transitions and an editor call a
     # style means its nearest junction here.
     meant = _JUNCTION_DIALECT.get(style)
@@ -934,12 +940,22 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
         JUNCTION_DURATION.get(style, 0.4)
     d = min(max(d, 0.04), 2.0)
     items = []
+    choices = _energy_choices(ctx, edl, tl, targets, every) if matched \
+        else {}
+    hard = 0
     for t, _s, bind in targets:
+        st, dd = style, d
+        if matched:
+            pick = choices.get(round(t, 3))
+            if pick is None:
+                hard += 1           # a rhythm cut keeps its hardness
+                continue
+            st, dd = pick
         item = {"id": _new_id(edl, "jn", taken), "type": "junction",
-                "stage": "junction", "at": round(t, 2), "style": style,
-                "duration_s": round(d, 3), "device": JUNCTION_CARDS[style],
+                "stage": "junction", "at": round(t, 2), "style": st,
+                "duration_s": round(dd, 3), "device": JUNCTION_CARDS[st],
                 "bind": bind}
-        if _past_a_baked_cut(tl, t, d, baked):
+        if _past_a_baked_cut(tl, t, dd, baked):
             # the footage past this cut is the next picture, not a handle
             item["hold"] = True
         if org is not None:
@@ -977,8 +993,17 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
     # substitute is a flash on the cut) are kept as written; past the
     # photosensitivity limit the result says how fast the film flashes
     note = ""
-    if style in ("hit_flash", "box_steps", "matte_cut"):
+    if style in ("hit_flash", "box_steps", "matte_cut") or (
+            matched and any(it["style"] in ("hit_flash", "box_steps",
+                                            "matte_cut") for it in items)):
         note = _flash_note(ctx, edl, items, replaced=removed)
+    if matched:
+        from collections import Counter
+        mix = Counter(it["style"] for it in items)
+        style = "matched per cut (" + ", ".join(
+            f"{n} {k}" for k, n in mix.most_common()) + (
+            f"{', ' if mix else ''}{hard} kept hard on the rhythm"
+            if hard else "") + ")"
     ops = keep_ops + ops + [w.upsert_fx(it) for it in items] + seam_ops
     where = ", ".join(f"{it['at']:g}" for it in items[:10])
     if len(items) > 10:
@@ -1016,6 +1041,81 @@ def set_junction(ctx, style, at=None, cuts=None, origin=None, duration=None,
             "sound are unchanged. A render shows these; the Studio's live "
             "draft cannot draw them."
             + (f"\n{measured}" if measured else ""))
+
+
+MATCHED_STYLES = ("matched", "auto", "per_cut", "energy", "energy_matched")
+# the punctual devices a loud on-beat cut takes, in turn
+_BEAT_DEVICES = ("whip_up", "pixel_stretch", "zoom_blur", "whip_down")
+
+
+def _energy_choices(ctx, edl, tl, targets, every):
+    """{round(cut, 3): (style, seconds) or None}: each cut's device from what
+    it measures. A cut in a fast run (a shot under 1.2 s either side) or on
+    the film's beat is a rhythm cut: it stays hard unless the sound hits
+    there (on the beat AND in the loudest 30%), where a short whip, glitch or
+    zoom blur lands on it, never two within 0.9 s. A cut between shots of
+    1.2-3 s takes a quick whip or zoom blur; a cut between long shots, off
+    the beat, a dissolve. Every window stays inside 40% of its shorter
+    shot. Signal only: the main video's beat grid and energy
+    (perception), the program's cut times."""
+    import bisect
+    try:
+        import agent_tools
+        p = agent_tools._get_perception(ctx) or {}
+    except Exception:  # noqa: BLE001 — no sound read: shot lengths decide
+        p = {}
+    beats = sorted(float(b) for b in (p.get("beats") or [])
+                   if isinstance(b, (int, float)))
+    energy = [float(e) for e in (p.get("energy") or [])
+              if isinstance(e, (int, float))]
+    try:
+        bin_s = float(p.get("energy_bin_s") or 0.5)
+    except (TypeError, ValueError):
+        bin_s = 0.5
+    ranked = sorted(energy)
+    loud_line = ranked[int(len(ranked) * 0.7)] if ranked else None
+    mid_line = ranked[len(ranked) // 2] if ranked else None
+    cuts = sorted(float(c[0]) for c in every)
+    end = float(getattr(tl, "out_duration", 0) or (cuts[-1] + 3 if cuts
+                                                   else 0))
+    out, last_device, turn = {}, -9.0, 0
+    for t, _s, _bind in sorted(targets, key=lambda c: c[0]):
+        t = float(t)
+        k = bisect.bisect_left(cuts, t - 1e-3)
+        before = t - (cuts[k - 1] if k > 0 else 0.0)
+        nxt = next((c for c in cuts[k:] if c > t + 1e-3), end)
+        after = max(0.0, nxt - t)
+        shortest = max(0.05, min(before, after))
+        src = None
+        try:
+            src = tl.out_to_src(t)
+        except Exception:  # noqa: BLE001 — a cut inside an insert
+            src = None
+        on_beat = False
+        if src is not None and beats:
+            j = bisect.bisect_left(beats, src)
+            on_beat = any(abs(beats[i] - src) <= 0.09
+                          for i in (j - 1, j) if 0 <= i < len(beats))
+        loud = False
+        if src is not None and energy and loud_line is not None:
+            e = energy[min(len(energy) - 1, max(0, int(src / bin_s)))]
+            loud = e >= loud_line and e > mid_line
+        cap = 0.4 * shortest
+        if shortest < 1.2 or on_beat:
+            if on_beat and loud and t - last_device >= 0.9:
+                out[round(t, 3)] = (_BEAT_DEVICES[turn % len(_BEAT_DEVICES)],
+                                    max(0.08, min(0.2, cap)))
+                turn += 1
+                last_device = t
+            else:
+                out[round(t, 3)] = None
+        elif shortest < 3.0:
+            out[round(t, 3)] = (("whip_up", "zoom_blur")[turn % 2],
+                                max(0.1, min(0.28, cap)))
+            turn += 1
+        else:
+            out[round(t, 3)] = ("dissolve", max(0.2, min(0.55, cap)))
+    return out
 
 
 # Styles that lay the outgoing and incoming pictures over each other for the
@@ -1203,20 +1303,21 @@ TOOL_SPECS = {
          "as_insert": {"type": "boolean"}}),
     "set_junction": (
         set_junction,
-        "Transitions at real cuts in ONE call, every change of picture "
-        "baked into an upload included: never per cut. Length and sound "
-        "never move. dissolve (both pictures "
-        "at once; 0.2-0.5 s on moving footage), slide (direction left|right|up|down), film_strip "
-        "(both pictures travel as one), fade_black (through black), fadegrays, "
+        "Transitions at real cuts (baked-in ones too) in ONE call, never "
+        "per cut; length and sound never move. matched: a device per cut "
+        "by measured energy (rhythm cuts hard, loud beats a short whip, "
+        "long shots a dissolve), for 'improve the transitions'. dissolve "
+        "(0.2-0.5 s on motion), slide ("
+        "left|right|up|down), film_strip, fade_black, fadegrays, "
         "pixelize, radial, slices, "
         "wipe_left/right/up/down, iris, columns, staircase, box_steps, bands, "
-        "letter_window (origin = a motion item id), matte_cut, "
+        "letter_window (origin=motion id), matte_cut, "
         "double_exposure, pixel_stretch, hit_flash, whip_up/down, zoom_blur, "
         "radial_blur, datamosh; 'none' removes. Whole film by default; "
-        "start/end (program seconds) for a range; at= one cut; cuts='scene' "
+        "start/end (program s) a range; at= one cut; cuts='scene' "
         "(default: real picture changes; jump cuts bare)|'every'|"
         "[seconds]. Again on those cuts replaces them; "
-        "style='none' with a range or only=<style> takes some off. origin: "
+        "'none' with a range or only=<style> takes some off. origin: "
         "centre|face|point:x,y|<motion id>. Craft: read_skill transitions.",
         {"style": {"type": "string"},
          "at": {"type": ["number", "array"], "items": {"type": "number"}},

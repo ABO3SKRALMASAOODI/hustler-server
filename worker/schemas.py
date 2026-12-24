@@ -1563,6 +1563,21 @@ class StylizeItem(BaseModel):
     end: Optional[float] = None
     intensity: Optional[float] = None      # None = the kind's default (0.5)
     motion_motif: Optional[MotionMotif] = None
+    # stabilize only (#2469): "vidstab" renders from a two-pass steadied copy
+    # of the source (steady_source.py) smoothed over smoothing_s seconds on
+    # each side; None is the older in-graph deshake pass.
+    method: Optional[Literal["deshake", "vidstab"]] = None
+    smoothing_s: Optional[float] = None
+
+    @model_serializer(mode="wrap")
+    def _drop_unset_stabilize(self, handler):
+        # an entry without them dumps as it always did (no new null keys in
+        # every stored stylize item, so version diffs see no change)
+        d = handler(self)
+        for k in ("method", "smoothing_s"):
+            if d.get(k) is None:
+                d.pop(k, None)
+        return d
 
 
 # ── Custom filter chains (round 96) ─────────────────────────────────────────
@@ -2785,6 +2800,9 @@ class Master(BaseModel):
 # file themselves. Bounds are what a file can physically be, not policy.
 EXPORT_MIN_SIZE_MB = 1.0
 EXPORT_MIN_VIDEO_KBPS = 50
+# The output frame rates an export may ask for (p6786 #3009: "export 60 fps 4K" answered NO CHANGE).
+EXPORT_MIN_FPS = 12.0
+EXPORT_MAX_FPS = 60.0
 
 
 def export_number(value):
@@ -2832,6 +2850,11 @@ def export_input(data):
         out["video_kbps"] = int(round(kbps))
     elif "video_kbps" in data:
         out["video_kbps"] = None
+    fps = export_number(data.get("fps", data.get("frame_rate")))
+    if fps:
+        out["fps"] = fps
+    elif "fps" in data or "frame_rate" in data:
+        out["fps"] = None
     return out
 
 
@@ -2847,6 +2870,9 @@ class Export(BaseModel):
     model_config = {"allow_inf_nan": False}
     max_size_mb: Optional[float] = Field(default=None, gt=0)
     video_kbps: Optional[int] = Field(default=None, gt=0)
+    # The delivered frame rate (finals and previews): a slower source gets motion-interpolated frames, a faster
+    # one is decimated (renderer.conform_frame_rate). None keeps the source's own rate.
+    fps: Optional[float] = Field(default=None, gt=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -2867,6 +2893,11 @@ class Export(BaseModel):
     def _rate_floor(cls, value):
         return None if value is None else max(int(value),
                                               EXPORT_MIN_VIDEO_KBPS)
+
+    @field_validator("fps")
+    @classmethod
+    def _fps_range(cls, value):
+        return None if value is None else round(min(max(float(value), EXPORT_MIN_FPS), EXPORT_MAX_FPS), 3)
 
 
 # Output ratios that are social-feed formats. An EDL that leaves
@@ -2998,6 +3029,15 @@ class NoiseClean(BaseModel):
 CLEAN_FILLS = ("text", "box")
 
 
+def _fp_region(r):
+    """One region's identity. ``face`` joins only when set, so every
+    fingerprint written before it (#2369) stays byte-identical."""
+    row = {k: r.get(k) for k in ("x", "y", "w", "h", "start", "end", "fill")}
+    if r.get("face"):
+        row["face"] = True
+    return row
+
+
 def patch_fingerprint(src_sha, regions, window):
     """Identity of one repainted WINDOW (round 92): which video, which
     rectangles, which span. Content-addresses the patch clips so re-erasing
@@ -3015,9 +3055,7 @@ def patch_fingerprint(src_sha, regions, window):
     (patch_clip_key)."""
     payload = json.dumps(
         {"w": [round(float(window[0]), 2), round(float(window[1]), 2)],
-         "r": [{k: r.get(k) for k in
-                ("x", "y", "w", "h", "start", "end", "fill")}
-               for r in (regions or [])]}, sort_keys=True)
+         "r": [_fp_region(r) for r in (regions or [])]}, sort_keys=True)
     return hashlib.sha1(f"{src_sha}|patch|{payload}".encode()).hexdigest()
 
 
@@ -3042,9 +3080,8 @@ def clean_fingerprint(src_sha, regions, cursor=None):
     replace, so without it a project whose captions were erased would keep
     rendering the erased copy of the video the user just swapped out.
     """
-    payload = json.dumps([{k: r.get(k) for k in
-                           ("x", "y", "w", "h", "start", "end", "fill")}
-                          for r in (regions or [])], sort_keys=True)
+    payload = json.dumps([_fp_region(r) for r in (regions or [])],
+                         sort_keys=True)
     # Round 51: the cursor pass is a SECOND way the source can be derived, and
     # it shares this one identity because there is one derived file. Appending
     # only when a cursor pass exists is what keeps every fingerprint written
@@ -3106,6 +3143,10 @@ class CleanRegion(BaseModel):
     end: Optional[float] = None
     fill: Literal["text", "box"] = "text"
     kind: Optional[str] = None          # what the detector called it
+    # #2369: the part of an erase that lies on a face. inpaint repaints only
+    # the mark's persistent ink there, from neighbouring frames' clean plate,
+    # never a whole box and never the moving features of the face.
+    face: Optional[bool] = None
 
 
 # ── The cursor pass (round 51) ──────────────────────────────────────────────
@@ -3210,6 +3251,20 @@ class EDL(BaseModel):
     # Empty list, so edl_signature drops it and every pre-round-37 EDL keeps
     # its signature and its cached renders.
     caption_mutes: List[List[float]] = Field(default_factory=list)
+
+    @field_validator("caption_mutes", mode="before")
+    @classmethod
+    def _mute_pairs(cls, v):
+        # p6700: [{"start": 13.1, "end": 14.7}] was refused as "EDL shape
+        # invalid"; a span written as an object is the same span.
+        if isinstance(v, list):
+            out = []
+            for row in v:
+                if isinstance(row, dict) and "start" in row and "end" in row:
+                    row = [row["start"], row["end"]]
+                out.append(row)
+            return out
+        return v
     # round 39 — burned-in text/objects repainted OUT of the source pixels.
     # None on every EDL written before it existed, and edl_signature drops
     # None, so historical signatures and their cached renders are untouched.
@@ -3235,6 +3290,8 @@ class EDL(BaseModel):
         # stores and compares) byte-identically: an unset export is absent.
         data = handler(self)
         ex = data.get("export") if isinstance(data, dict) else None
+        if isinstance(ex, dict) and ex.get("fps") is None:
+            ex.pop("fps", None)         # an export written before fps existed dumps as it did
         if isinstance(data, dict) and (ex is None or (
                 isinstance(ex, dict) and not any(ex.values()))):
             # an export that names no target is no export
@@ -3981,10 +4038,19 @@ def validate_edl(data, duration=None, *, render_fragment=False):
         # 1.22 - 1.0 + 0.01 is just below 0.23. A valid proof boundary must
         # not fail because its duration rounded to the other side of that bit.
         overlay_limit = max(0.2, prog_dur - ov.start + 0.01)
-        if not (0.2 <= ov.duration_s <= overlay_limit + 1e-9):
-            raise EDLValidationError(
-                f"overlays[{i}].duration_s {ov.duration_s} must be 0.2s to "
-                f"the end of the program ({round(prog_dur - ov.start, 2)}s).")
+        # An overlay that runs past the end of the program is held to the
+        # end, and one shorter than the 0.2 s floor is held for 0.2 s: both
+        # deliver what was asked. Refusing them failed whole batches over a
+        # rounding sliver (#2666: duration 3.02 on a 3.0 s program, refused
+        # three times in a row and the customer's request never landed).
+        # Keyframed properties are trimmed with the window.
+        if ov.duration_s > overlay_limit + 1e-9:
+            ov.duration_s = _r(max(0.2, prog_dur - ov.start))
+            for prop in ("x", "y", "scale", "opacity", "rotation"):
+                setattr(ov, prop, clip_anim(getattr(ov, prop),
+                                            ov.duration_s))
+        elif ov.duration_s < 0.2:
+            ov.duration_s = 0.2
         ov.x = _norm_anim(ov.x, f"overlays[{i}].x", -0.5, 1.5,
                           max_t=ov.duration_s)
         ov.y = _norm_anim(ov.y, f"overlays[{i}].y", -0.5, 1.5,
@@ -5105,6 +5171,34 @@ class VideoInfo(BaseModel):
     height: int
     has_audio: bool
     vfr_normalized: bool = False
+    # p6737 (#2908): where the upload's own dark ending starts (a fade to
+    # black, a platform's logo outro), measured; None when it ends on
+    # picture. The first EDL ends there so no film carries it.
+    dark_tail_s: Optional[float] = None
+
+
+def first_edl(index, duration):
+    """EDL v1 of a fresh upload: the whole video, ending on its last picture
+    when the index measured a dark tail with no words in it."""
+    edl = default_edl(duration)
+    try:
+        video = (index.get("video") if isinstance(index, dict)
+                 else getattr(index, "video", None)) or {}
+        t = (video.get("dark_tail_s") if isinstance(video, dict)
+             else getattr(video, "dark_tail_s", None))
+        words = (index.get("words") if isinstance(index, dict)
+                 else getattr(index, "words", None)) or []
+        if t is None or float(t) < 1.0 or float(t) >= float(duration) - 0.2:
+            return edl
+        t = float(t)
+        for w in words:
+            w1 = w.get("t1") if isinstance(w, dict) else getattr(w, "t1", 0)
+            if float(w1 or 0) > t + 0.05:
+                return edl
+        edl["keep"] = [[0.0, _r(t)]]
+    except Exception:  # noqa: BLE001 — the whole video is always a v1
+        return default_edl(duration)
+    return edl
 
 
 class VideoIndex(BaseModel):
@@ -5168,3 +5262,95 @@ class VideoIndex(BaseModel):
     source_screen: Optional[dict] = None
     # Identical Director signal measurements prepared beside transcription.
     director_preparation: Optional[dict] = None
+
+
+# ── Zooms follow an output-frame change (p6728, #2886) ───────────────────
+# A zoom's magnification (1 + strength) is relative to how the picture is
+# fitted to the frame. The first cut reframes a landscape upload in a 9:16
+# pad frame with a path zoom of 1 + 2.16 = 3.16, which is exactly the cover
+# zoom of 16:9 in 9:16. The user then chose 1:1 and 16:9 (pad_blur) in the
+# Studio: the same 3.16 cropped the picture to 56% and 32% of its height and
+# cut the subjects' heads. Changing the frame re-solves every zoom for the
+# new frame so it keeps the share of the cover it had.
+
+_PAD_MODES = ("pad", "pad_blur")
+
+
+def _frame_ar(frame, src_ar):
+    ratio = str((frame or {}).get("ratio") or "source")
+    if ratio == "source" or ":" not in ratio:
+        return src_ar
+    a, b = (float(x) for x in ratio.split(":", 1))
+    return a / b if a > 0 and b > 0 else src_ar
+
+
+def _pad_rect(src_ar, out_ar):
+    """The output-frame rect a contained (pad) picture lands in."""
+    if src_ar >= out_ar:
+        fh = out_ar / src_ar
+        return 0.0, (1.0 - fh) / 2.0, 1.0, (1.0 + fh) / 2.0
+    fw = src_ar / out_ar
+    return (1.0 - fw) / 2.0, 0.0, (1.0 + fw) / 2.0, 1.0
+
+
+def reframe_zooms(edl, old_frame, new_frame, src_w, src_h):
+    """Re-solve ``edl``'s zooms (in place) after its output frame changed
+    from ``old_frame`` to ``new_frame``; returns how many were changed.
+
+    Only a frame whose picture was CONTAINED (pad / pad_blur, an explicit
+    ratio) carries zooms tied to its aspect. The rule: a zoom never shows
+    less of the picture across its short side (the height of a landscape
+    upload: the heads) than it did before the change. A taller frame never
+    crops more, so its zooms stay; a wider one lowers each zoom just enough.
+    Into another pad frame the aim stays on the same point of the picture."""
+    try:
+        sw, sh = float(src_w or 0), float(src_h or 0)
+    except (TypeError, ValueError):
+        return 0
+    old_frame, new_frame = old_frame or {}, new_frame or {}
+    if sw <= 0 or sh <= 0 or old_frame.get("mode") not in _PAD_MODES \
+            or str(old_frame.get("ratio") or "source") == "source":
+        return 0
+    src_ar = sw / sh
+    o_ar = _frame_ar(old_frame, src_ar)
+    n_ar = _frame_ar(new_frame, src_ar)
+    new_pad = new_frame.get("mode") in _PAD_MODES or \
+        str(new_frame.get("ratio") or "source") == "source"
+    if new_pad and abs(o_ar - n_ar) < 1e-3:
+        return 0
+    # the cover zoom of each frame, relative to how its picture is fitted
+    o_cover = max(src_ar / o_ar, o_ar / src_ar)
+    n_cover = max(src_ar / n_ar, n_ar / src_ar) if new_pad else 1.0
+    orect, nrect = _pad_rect(src_ar, o_ar), _pad_rect(src_ar, n_ar)
+
+    def mag(s, floor):
+        m_old = 1.0 + float(s)
+        shown = min(1.0, o_cover / m_old)    # share of the short side shown
+        m = min(m_old, max(1.0, n_cover / shown))
+        return round(min(max(m - 1.0, floor), ZOOM_STRENGTH_MAX), 3)
+
+    def aim(v, axis):
+        if v is None or not new_pad:
+            return v
+        a0, a1 = (orect[0], orect[2]) if axis == "x" else (orect[1], orect[3])
+        b0, b1 = (nrect[0], nrect[2]) if axis == "x" else (nrect[1], nrect[3])
+        pf = (float(v) - a0) / max(1e-6, a1 - a0)
+        return round(min(max(b0 + pf * (b1 - b0), 0.0), 1.0), 3)
+
+    import json as _json
+    changed = 0
+    for z in ((edl.get("effects") or {}).get("zooms") or []):
+        if not isinstance(z, dict) or z.get("mode") == "shake":
+            continue
+        before = _json.dumps(z, sort_keys=True)
+        if z.get("strength") is not None:
+            z["strength"] = mag(z["strength"], ZOOM_STRENGTH_MIN)
+        for d in [z] + [p for p in z.get("path") or []
+                        if isinstance(p, dict)]:
+            if d is not z and d.get("s") is not None:
+                d["s"] = mag(d["s"], 0.0)
+            for key, axis in (("cx", "x"), ("cy", "y")):
+                if d.get(key) is not None:
+                    d[key] = aim(d[key], axis)
+        changed += _json.dumps(z, sort_keys=True) != before
+    return changed

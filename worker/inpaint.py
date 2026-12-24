@@ -67,6 +67,7 @@ DEFAULT_MIN_VOTES = 0.22
 DEFAULT_SAMPLES = 28
 
 # Plate quality gates.
+FACE_PERSIST = 0.6           # share of samples a mark on a face is ink in (#2369)
 PLATE_MIN_CLEAN = 3          # clean samples needed before a pixel is trusted
 PLATE_STATIC_MAD = 7.0       # mean abs deviation (0-255) for "same shot"
 
@@ -323,6 +324,13 @@ class _Region:
         # 'box' repaints the whole rectangle (an object, a logo shape, a word
         # printed on a sign — anything that is not thin ink on a background).
         self.fill = "box" if str(spec.get("fill") or "text") == "box" else "text"
+        # #2369: the part of an erase that lies on a face. Only ink that stays
+        # put across the window (a burned-in mark) is repainted; a face's
+        # eyes, mouth and chin move, so they never enter the mask.
+        self.face = bool(spec.get("face"))
+        if self.face:
+            self.fill = "text"
+        self.persist = None           # band-coordinate bool mask, face regions
         self.escalated = False    # stroke repaint -> whole box
         self.plate = None
         self.plate_ok = None        # bool mask: plate is trustworthy here
@@ -378,6 +386,8 @@ class _Region:
         else:
             m[self.iy0:self.iy1, self.ix0:self.ix1] = ink_mask(inner,
                                                                dilate=dilate)
+        if self.face and self.persist is not None:
+            m[~self.persist] = 0
         return m
 
     def repaint_mask(self, band):
@@ -532,6 +542,11 @@ def _build_plate(path, region, W, H, dur, samples=22):
         return
     arr = np.stack(stack).astype(np.float32)
     ink = np.stack(masks)
+    if region.face:
+        # A burned-in mark is ink in most samples; a feature of a moving face
+        # is not. Dilated so the glyph's antialiased rim goes with it.
+        persist = (ink.mean(axis=0) >= FACE_PERSIST).astype(np.uint8)
+        region.persist = cv2.dilate(persist, np.ones((5, 5), np.uint8)) > 0
     clean = ~ink
     counts = clean.sum(axis=0)
     # Is this the same picture in every sample? If the camera moves, frame A's
@@ -573,6 +588,8 @@ def _build_plate(path, region, W, H, dur, samples=22):
         scope = np.zeros(ok.shape, bool)
         scope[region.iy0:region.iy1, region.ix0:region.ix1] = True
         repair = (~ok) & scope
+        if region.face and region.persist is not None:
+            repair &= region.persist
         if repair.any() and (~repair).any():
             if (region.repaint or 0) >= 2 and region.fill == "box":
                 # a whole box is a hole TELEA wedges a dark neighbour into
@@ -769,7 +786,7 @@ def clean_video(src, regions, out_full, out_proxy=None, *, progress_cb=None,
         # sit on a solid bar, BEFORE the plate is built (the plate depends on
         # which pixels count as ink). Never the other way round: a caller that
         # explicitly asked for 'box' means it.
-        if r.fill == "text" and _has_backing_bar(src, r, W, H, dur):
+        if r.fill == "text" and not r.face and _has_backing_bar(src, r, W, H, dur):
             _grow_to_bar(src, r, W, H, dur)
             r.fill = "box"
             r.escalated = True
@@ -942,7 +959,7 @@ def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
     if not regs:
         raise ValueError("no regions to patch")
     for r in regs:
-        if r.fill == "text" and _has_backing_bar(src, r, W, H, dur):
+        if r.fill == "text" and not r.face and _has_backing_bar(src, r, W, H, dur):
             _grow_to_bar(src, r, W, H, dur)
             r.fill = "box"
             r.escalated = True

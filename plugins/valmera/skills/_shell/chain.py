@@ -12,6 +12,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
 
 import brand
 
@@ -496,6 +497,20 @@ def model_env():
     return " ".join(f"{k}='{v}'" for k, v in env.items())
 
 
+def _placement_check():
+    """The podcast skill's placement_check, whoever called: the podcast runner puts its scripts folder on the path, and
+    any other caller (a batch driver, a test, another skill's shell) finds it beside this shell, so the device layout
+    of a podcast film never stops on an import."""
+    try:
+        import placement_check
+    except ModuleNotFoundError:
+        scripts = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "valmera-podcast-shorts", "scripts")
+        if scripts not in sys.path:
+            sys.path.append(scripts)
+        import placement_check
+    return placement_check
+
+
 def lay_devices(ctx, l1_path):
     """The devices a scene asks for are laid out before the engine draws it (worker/scene/palette: the Director's
     per-moment asks under ``devices``, and the alien bank's asks under ``alien``). Every render path of every workflow
@@ -518,7 +533,7 @@ def lay_devices(ctx, l1_path):
     h = hashlib.sha256(json.dumps(source,sort_keys=True).encode())
     wk = brand.worker_dir()
     if shared:
-        from placement_check import file_digest
+        file_digest = _placement_check().file_digest
         for entries in ((doc.get("assets") or {}).values(), doc.get("pool") or []):
             for record in entries:
                 path = os.path.join(ctx.supply,record.get("path") or "")
@@ -667,6 +682,11 @@ def hear_devices(ctx, l1, beats, replan, name="l1_heard.json"):
     l1["sound_design"] = rep
     if beats is not None:
         beats["sound_design"] = rep
+        # a cue the Director read that landed on a picture change or on its own spoken word is an event the taste check
+        # counts with its sound (the story's hook, turn and payoff are moments of the film, not strays)
+        bound = {int(b["f"]) for b in rep.get("picture_bindings") or [] if isinstance(b, dict) and isinstance(b.get("f"), (int, float))}
+        if bound:
+            beats["events"] = sorted(set(int(f) for f in beats.get("events") or []) | bound)
     on = {int(e["f"]) for e in ev}
     heard = sorted({int(s["event_f"]) for s in sounds if any(abs(int(s.get("event_f", -99)) - f) <= 2 for f in on)})
     return dict(events=len(ev), sounds=len(l1["sound"]), on_devices=len(heard), frames=heard)
@@ -686,17 +706,67 @@ def measure_devices(ctx, film, scene_path):
         getattr(ctx, "log", print)(f"devices measure not written: {str(e)[:200]}")
 
 
+VERIFY_ROUNDS = 2       # a film whose devices measure broken is laid and drawn again at most this many times
+
+
+def verify_devices(ctx, film, scene_path, l1_path=None, rnd=0):
+    """Every laid device measured on the drawn frames (worker/scene/palette/verify.py: skin in the faces, each word
+    against its ground, bars with their word, grids filled, frozen spans, words on words or on the watermark). With
+    ``l1_path`` the repairs it names are written into that scene's asks (the same device with corrected parameters, or
+    its next device). Returns the measurement, or {} when it could not run (the film is kept as drawn)."""
+    out = os.path.join(ctx.supply, f"devices_verify.{rnd}.json")
+    try:
+        wk = brand.worker_dir()
+        if not os.path.isfile(os.path.join(wk, "scene", "palette", "verify.py")):
+            return {}
+        rep = f" --repair-l1 '{l1_path}' --round {int(rnd)}" if l1_path else ""
+        sh(ctx, ["zsh", "-c", f"cd '{wk}' && {model_env()} PYTHONPATH=.. FFMPEG_BIN='{brand.FF}' '{PY}' -m scene.palette.verify --film '{film}' "
+                              f"--scene '{scene_path}' --log '{os.path.join(ctx.supply, 'devices_log.json')}' --out '{out}'{rep}"],
+           timeout=1800)
+        with open(out) as f:
+            return json.load(f)
+    except Exception as e:  # noqa: BLE001 - an unmeasured film is drawn as it is, and the record says so
+        getattr(ctx, "log", print)(f"devices not verified: {str(e)[:300]}")
+        return {}
+
+
 def render(ctx, script, sc):
-    """The engine draws the L1 film. Always through heavy.sh."""
+    """The engine draws the L1 film. Always through heavy.sh. Every device it laid is then measured on the frames, and a
+    device that measures broken is repaired (corrected parameters or its next device) and the film drawn again: the
+    unchanged segments are kept by hash, so a repair redraws only the seconds it changed (9 Dec, Raj Shamani: 17 of 21
+    films shipped a broken device and nothing looked at a frame)."""
     out = os.path.join(ctx.supply, "film_engine.mp4")
     kind = engine_kind()
     if not os.path.exists(out):
         if kind == "scene":
             wk = brand.worker_dir()
+
+            def draw(scene):
+                sh(ctx, ["zsh", "-c", f"cd {wk} && PYTHONPATH=.. {PY} -m scene.run --local --l1 {scene} --work {ctx.supply} --out {out}.part.mp4"],
+                   label=f"wf-render-{ctx.run_id}", heavy=True, timeout=7200)
+                os.replace(out + ".part.mp4", out)
             scene = lay_devices(ctx, sc['l1'])
-            sh(ctx, ["zsh", "-c", f"cd {wk} && PYTHONPATH=.. {PY} -m scene.run --local --l1 {scene} --work {ctx.supply} --out {out}.part.mp4"],
-               label=f"wf-render-{ctx.run_id}", heavy=True, timeout=7200)
-            os.replace(out + ".part.mp4", out)
+            draw(scene)
+            record = {"rounds": []}
+            for rnd in range(VERIFY_ROUNDS + 1):
+                last = rnd == VERIFY_ROUNDS
+                got = verify_devices(ctx, out, scene, None if last else sc['l1'], rnd)
+                if not got:
+                    break
+                record["rounds"].append(dict(measured=got.get("measured"), failures=[
+                    {k: x.get(k) for k in ("id", "dev", "check", "detail", "frames")} for x in got.get("failures") or []],
+                    applied=got.get("applied") or []))
+                record["devices"] = got.get("devices")
+                if last or not got.get("repairs") or not any(not x.get("kept") for x in got.get("applied") or []):
+                    break
+                again = lay_devices(ctx, sc['l1'])
+                if again == scene:
+                    break
+                scene = again
+                draw(scene)
+            record["repaired"] = sum(len([x for x in r["applied"] if not x.get("kept")]) for r in record["rounds"])
+            with open(os.path.join(ctx.supply, "devices_verify.json"), "w") as f:
+                json.dump(record, f, indent=1)
             measure_devices(ctx, out, scene)
         else:
             sh(ctx, [PY, "engine.py", "render", "--l1", sc["l1"], "--work", ctx.supply, "--out", out + ".part.mp4"],
@@ -729,6 +799,10 @@ def cached_finish(ctx, programme, final, *, receipt=None, caption_scene=None, **
     from shell import jload, jsave
     key = dict(programme=file_sha(programme), receipt=receipt, options=options)
     if caption_scene:
+        brand.put_worker_on_path()
+        stories = os.path.join(os.path.dirname(brand.HERE), "valmera-stories")
+        if stories not in sys.path:
+            sys.path.insert(0, stories)
         import caption_pixels
         key["caption_scene"] = file_sha(caption_scene)
         key["caption_renderer"] = file_sha(caption_pixels.__file__)
@@ -953,7 +1027,7 @@ def music_version(ctx, rd, sc):
         if os.path.isfile(clean):
             does["encoded_card_bed"].update(brand.encoded_card_score(final, clean, chk["programme_s"], chk["outro_s"]))
     music = dict(picked_by_valmera=True, title=ch.get("title"), author=ch.get("author"), license=ch.get("license"), credit=ch.get("credit"),
-                 page_url=ch.get("page_url"), cid=ch.get("cid"), why=ch.get("why"), chosen_by=ch.get("chosen_by"), tried=rep.get("tried"), does=does,
+                 page_url=ch.get("page_url"), cid=ch.get("cid"), why=ch.get("why"), chosen_by=ch.get("chosen_by"), carries=ch.get("carries"), tried=rep.get("tried"), does=does,
                  tracks=ch.get("tracks"), pool=ch.get("pool"), entry=ch.get("entry"),
                  checks={k: chk.get(k) for k in ("length_ok", "endcard_ok", "mark_ok", "lufs", "lra", "true_peak_dbtp", "loud_ok")}, removable=True,
                  note="CC-BY: the credit line goes wherever the film is published; film_clean.mp4 is the same film without music")

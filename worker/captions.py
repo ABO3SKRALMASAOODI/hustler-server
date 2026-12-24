@@ -1144,8 +1144,11 @@ def _wget(w, key):
 
 
 def _spoken_index_words(index):
-    """Index words minus hesitation fillers (never burned; see compiled_events)."""
-    return [w for w in (index.get("words") or [])
+    """Index words minus hesitation fillers (never burned; see compiled_events)
+    and minus the transcript's measured noise (#944: a decoder loop or a
+    110-letter token is not speech; transcript_noise)."""
+    import transcript_noise
+    return [w for w in transcript_noise.speech_words(index.get("words") or [])
             if not (w.get("filler") if isinstance(w, dict)
                     else getattr(w, "filler", False))]
 
@@ -1971,7 +1974,8 @@ def _premium_chunks_v2(out_words, max_w, chunk_chars, p):
     chunks = []
     for region in regions:
         chunks.extend(_chunk_region_v2(region, max_w, chunk_chars, p))
-    return _merge_orphans(chunks, max_w)
+    return _merge_orphans(chunks, max_w,
+                          room=0 if p.get("strict_cap") else 1)
 
 
 # A one-word page of a connector ('and', 'that', 'on') is no caption: it
@@ -1994,9 +1998,15 @@ def _orphan(chunk):
     return str(chunk[0].get("w") or "").rstrip("\"'”’) ")[-1:] not in "?!"
 
 
-def _joinable(a, b, max_w):
-    """May page ``a`` and the page ``b`` right after it become one?"""
-    if not a or not b or len(a) + len(b) > max_w:
+def _joinable(a, b, max_w, room=1):
+    """May page ``a`` and the page ``b`` right after it become one?
+
+    One word over the cap is allowed: a lone connector riding on a full
+    card reads as one line, where on its own it flashes. p6728 (2-word
+    first-cut captions): 'y', 'de' and 'Que' stood alone because every
+    neighbour already held two words."""
+    cap = max_w + room if max_w >= 2 else max_w   # a one-word design stays one
+    if not a or not b or len(a) + len(b) > cap:
         return False
     last, first = a[-1], b[0]
     if last.get("place") != first.get("place") or _cut_between(last, first):
@@ -2010,7 +2020,7 @@ def _joinable(a, b, max_w):
     return gap < ORPHAN_JOIN_GAP_S
 
 
-def _merge_orphans(chunks, max_w):
+def _merge_orphans(chunks, max_w, room=1):
     """Join every orphan connector page to a neighbour (see ORPHAN_WORDS):
     forward when it opens the next thought ('and | the next level'),
     backward when it trails the last ('it's | not'), whichever is allowed
@@ -2026,9 +2036,9 @@ def _merge_orphans(chunks, max_w):
         # never across a sentence end: a word that ends its sentence ('on.')
         # trails the last page only, one that opens a sentence leads the next
         fwd = nxt is not None and not _ends_sentence(out[i][0]) and \
-            _joinable(out[i], nxt, max_w)
+            _joinable(out[i], nxt, max_w, room)
         back = prv is not None and not _ends_sentence(prv[-1]) and \
-            _joinable(prv, out[i], max_w)
+            _joinable(prv, out[i], max_w, room)
         if fwd and back:
             gf = float(nxt[0]["t0"]) - float(out[i][0]["t1"])
             gb = float(out[i][0]["t0"]) - float(prv[-1]["t1"])
@@ -2900,6 +2910,43 @@ def events_premium(out_words, style=None, max_words=None,
     return events
 
 
+# Advance of a bold caption face we do not bundle (DejaVu Sans Bold, the
+# plain path's default), per font-size px: its capitals run about 0.67.
+PLAIN_BOLD_CHAR_W = 0.68
+
+
+def _plain_fit_tag(s, play_res, lines):
+    """A plain (no-preset) caption line wider than the frame's text width
+    is cut by the frame edge: one long word cannot wrap, and the line budget
+    never goes under 8 characters. Measure each line at the size style_line
+    sets (outline included) and, when the widest does not fit, set the font
+    size that fits for this event ("{\\fsN}"); '' when it already fits.
+    Ticket #2635: 'ABOUT' at xl x 2.1 on a 480 px wide 9:16 preview."""
+    if not lines:
+        return ""
+    W, H = play_res
+    fx = W / BASE_PLAY_RES[0]
+    f = max(fx, H / BASE_PLAY_RES[1])
+    px = max(10, round(FONT_SIZES.get(s["size"], 40) * f * _size_scale(s)))
+    usable = W - 2 * max(10, round(60 * fx))
+    raw_outline = 2.4 if s.get("outline_width") is None \
+        else float(s["outline_width"])
+    outline = max(0.0, raw_outline * f)
+    tracking = float(s.get("tracking") or 0.0) * f
+    fam = s.get("font") or "DejaVu Sans"
+    upper = bool(s.get("uppercase"))
+    widest = max((_type_width(l.upper() if upper else l, fam, px,
+                              PLAIN_BOLD_CHAR_W, tracking)
+                  for l in lines), default=0.0)
+    if widest <= 0:
+        return ""
+    room = 0.96 * usable - 2 * outline
+    if widest <= room:
+        return ""
+    fitted = max(8, int(px * max(0.2, room) / widest))
+    return rf"{{\fs{fitted}}}"
+
+
 def events_from_items(items, tl, play_res=BASE_PLAY_RES):
     """Explicit caption items (source time) -> output-time events. A span
     crossing a cut boundary is clipped to its surviving pieces; items whose
@@ -2979,7 +3026,8 @@ def events_from_items(items, tl, play_res=BASE_PLAY_RES):
                 get("text"), item_chars, MAX_LINES, start, end):
             lines = _wrap(text, item_chars)[:MAX_LINES]
             events.append({"start": p_start, "end": p_end,
-                           "text": r"\N".join(_esc(l) for l in lines),
+                           "text": _plain_fit_tag(ns, play_res, lines)
+                           + r"\N".join(_esc(l) for l in lines),
                            "item_style": get("style"),
                            "motion_mode": item_motion_mode,
                            "motion_motif": item_motion_motif})

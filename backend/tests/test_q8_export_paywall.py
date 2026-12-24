@@ -118,3 +118,49 @@ def test_a_stock_cutaway_the_edit_does_not_use_leaves_the_media_list():
     assert video._unused_broll(dropped, edl) is True
     assert video._unused_broll(upload, edl) is False
     assert video._unused_broll(dropped, None) is False
+
+# ── What the line measures, on the exact timelines that got it wrong ─────────
+
+def test_the_length_is_the_film_after_its_speed_changes():
+    # #3449 (p6898 v3, 21 Dec): announced as a 60-second edit, plays 42.6 s.
+    edl = {"keep": [[0.0, 60.03]],
+           "speed": [{"id": "sp1", "start": 13.8, "end": 23.1, "factor": 2.0},
+                     {"id": "sp2", "start": 28.5, "end": 54.0, "factor": 2.0}]}
+    line = video._export_value_line(edl, 60.033)
+    assert line.startswith("Your 43-second edit is ready to download")
+    assert "cut out" not in line and "as you uploaded" not in line
+
+
+def test_the_footage_after_the_last_span_counts_as_cut_out():
+    # #3324 (p6865 v16, 17 Dec): 19.6 s of an 1095.3 s upload said "29 seconds".
+    edl = {"keep": [[28.0, 29.44], [29.56, 37.36], [38.32, 45.96],
+                    [46.14, 48.86]]}
+    line = video._export_value_line(edl, 1095.345)
+    assert line.startswith("Your 20-second edit")
+    assert "1076 seconds of the footage cut out" in line
+    # An unknown source length claims only what the spans prove.
+    assert "29 seconds of the footage cut out" in video._export_value_line(edl)
+
+
+def test_an_untouched_upload_is_not_called_an_edit():
+    # #3317 (p6864 v1, 17 Dec): the seed timeline, exported as it came.
+    seed = video.wschemas.default_edl(1748.37)
+    for edl in (seed, {"keep": [[0.0, 1748.37]]}):
+        line = video._export_value_line(edl, 1748.37)
+        assert line.startswith("Your 1748-second video is ready to download "
+                               "as you uploaded it")
+        assert "edit is ready" not in line
+    # Anything on the picture or the sound is an edit, listed or not.
+    for change in ({"effects": {"grade": {"preset": "warm"}}},
+                   {"music": [{"id": "m1", "asset_key": "music/1/a.mp3",
+                               "start": 0.0, "end": 9.0}]},
+                   {"frame": {"ratio": "9:16", "mode": "crop"}}):
+        assert "as you uploaded" not in video._export_value_line(
+            dict(seed, **change), 1748.37)
+    assert "as you uploaded" not in video._export_value_line(
+        {"keep": [[0.0, 900.0]]}, 1748.37)
+
+
+def test_a_row_the_shared_length_cannot_read_still_gets_its_line():
+    line = video._export_value_line({"keep": [{"start": 0, "end": 12}]}, 12.0)
+    assert line.startswith("Your 12-second")

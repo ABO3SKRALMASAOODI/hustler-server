@@ -557,10 +557,28 @@ class ProgramMatte:
             ok = (r["status"] == "ready"
                   and (f is None or float(f) <= QA_FLICKER_OK)
                   and (c is None or float(c) <= QA_CHATTER_OK))
+            # the chunk's coverage curve (share of the frame the person
+            # fills, frame by frame). #2897 (p6730): a screen recording has
+            # no person, only scraps of false matte in a few frames, so the
+            # window carries a robust level (75th percentile) besides its
+            # peak, and a renderer decides per window, never by one max
+            # over the whole item.
+            cov_p75 = cov_peak = None
+            curve = qa.get("coverage")
+            if isinstance(curve, list) and curve:
+                try:
+                    vals = sorted(float(v) for v in curve)
+                    cov_peak = round(vals[-1], 4)
+                    cov_p75 = round(vals[min(len(vals) - 1,
+                                             int(0.75 * len(vals)))], 4)
+                except (TypeError, ValueError):
+                    cov_p75 = cov_peak = None
             for p0, p1 in self.tl.span_to_out(a, b) if self.tl else []:
                 windows.append({"t0": round(p0, 3), "t1": round(p1, 3),
                                 "status": r["status"], "source": src,
-                                "flicker": f, "edge_chatter": c, "ok": ok})
+                                "flicker": f, "edge_chatter": c, "ok": ok,
+                                "coverage": cov_p75,
+                                "coverage_peak": cov_peak})
         windows.sort(key=lambda w: w["t0"])
         n_ready = sum(1 for _k, r in rows if r["status"] == "ready")
         status = ("ready" if n_ready == len(rows) else

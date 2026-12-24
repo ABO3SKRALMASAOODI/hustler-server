@@ -127,7 +127,12 @@ def render(ass_path, W, H, times, fontsdir, ffmpeg="ffmpeg", timeout=120):
     expr = "%.3f" % times[-1]
     for k in range(len(times) - 2, -1, -1):
         expr = "if(eq(N,%d),%.3f,%s)" % (k, times[k], expr)
-    vf = (f"setpts='({expr})/TB',subtitles=filename='{_ff_escape(ass_path)}'"
+    # settb first: the 1 fps colour source has a 1/1 time base, so
+    # setpts=t/TB stored whole seconds and every review time was floored
+    # (0.475 s drew the 0 s entrance frame of a zoom_blur caption at 165%,
+    # a false text-cut on a picture that was fine: ticket #2635).
+    vf = (f"settb=1/1000,setpts='({expr})/TB',"
+          f"subtitles=filename='{_ff_escape(ass_path)}'"
           f":fontsdir='{_ff_escape(fontsdir)}'")
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
            "-f", "lavfi", "-i",

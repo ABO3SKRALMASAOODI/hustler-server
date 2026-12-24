@@ -152,6 +152,21 @@ def sources_md(folder):
     out = [f"# {sc.get('title') or rec.get('idea')}", "", f"Style: {(rec.get('style') or {}).get('name')}. Delivered {rec.get('delivered')}.", ""]
     if arc:                         # the film's opening, turn and payoff, from its saved script and recording (STORY.md)
         out += ["## Story", "", *arc, ""]
+    rc = ((rec.get("checks") or {}).get("marketing") or {}).get("receipts") or (script.get("receipts") or {})
+    if not rc.get("pictures") and os.path.isfile(str(script.get("record") or "")):
+        # the receipts were written before the export's edit list was restored: the pictures are read again now
+        try:
+            sys.path.insert(0, HERE)
+            import proof as _P
+            srec = jload(script["record"], {}) or {}
+            ex = next((e for e in srec.get("exports") or [] if e.get("tag") == "final"), (srec.get("exports") or [None])[-1])
+            rc = dict(rc, pictures=_P.export_pictures(srec, ex))
+        except Exception:  # noqa: BLE001 - SOURCES keeps what the receipts hold
+            pass
+    sys.path.insert(0, HERE)
+    import source_supply as SUP
+    out += ["## Source recording (the clip every before and after is cut from)", "",
+            SUP.source_line(rc.get("source_credit") or SUP.source_credit(rc.get("source"))), ""]
     out += ["## Facts (each quote fetched and found on its page)", ""]
     for f in sc.get("facts") or []:
         out.append(f"- {f.get('claim')} - \"{f.get('quote')}\" - {f.get('url')}")
@@ -164,7 +179,12 @@ def sources_md(folder):
         seen.add(k)
         tr = f" {c['time_range'][0]:.1f}-{c['time_range'][1]:.1f} s" if c.get("time_range") else ""
         out.append(f"- {c.get('title') or c.get('name')} ({c.get('credit') or ''}; {c.get('licence') or ''}){tr}: {c.get('page')}")
-    rc = ((rec.get("checks") or {}).get("marketing") or {}).get("receipts") or {}
+    for p in rc.get("pictures") or []:           # what the product placed in the export, with the credit it kept
+        at = f" at {float(p['start']):.1f} s" if isinstance(p.get("start"), (int, float)) else ""
+        out.append(f"- {p.get('what') or p.get('asset')} ({p.get('credit') or p.get('provider') or 'credit not recorded'}; "
+                   f"{p.get('licence') or 'licence not recorded'}), in Valmera's export{at}: {p.get('page') or p.get('asset')}")
+    if not (st.get("credits") or rc.get("pictures")):
+        out.append("- Every picture is the source recording above, Valmera's own Studio and valmera.io.")
     if rc:
         out += ["", "## The recording (what Valmera really did)", "",
                 f"- Typed into the Studio, {rc.get('phase')}: \"{rc.get('typed')}\"",

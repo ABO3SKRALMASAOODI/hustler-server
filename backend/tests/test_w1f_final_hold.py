@@ -1,11 +1,6 @@
-"""Wave 1 (1F): the final-export DEGRADED gate in the backend.
-
-The worker stamps a final's unacknowledged degraded device rows on the asset
-(``degraded_hold``: quality_verifier.unacknowledged_degradations at commit,
-re-judged on every acknowledgement). The backend reads the stamp: the final
-is not downloadable, a new export request is refused with the devices named
-(re-encoding the same immutable EDL cannot fix it), and MCP's download says
-how to release it."""
+"""#3278 (16 Dec 2026): a final that drew an effect below full quality is
+delivered, and says so. It used to be held: the file was not downloadable and
+a new export of the version was refused, with no way out for the customer."""
 
 import os
 import sys
@@ -25,21 +20,10 @@ ROW = {"id": "sx1", "device": "subject_fill_flash", "rung": "substitute",
        "reason": "matte.person pending -> full_frame_flash"}
 
 
-def test_hold_reads_the_stamp_and_holds_an_unjudged_final():
-    assert video.final_degraded_hold({}) == []
-    assert video.final_degraded_hold({"degraded_hold": []}) == []
-    assert video.final_degraded_hold({"degraded_hold": [ROW, "x"]}) == [ROW]
-    # the stamp is the worker's judgement: [] releases even degraded rows
-    assert video.final_degraded_hold({"degraded_hold": [],
-                                      "devices": [ROW]}) == []
-    # before the job commits (or when its stamp failed) the render's own
-    # degraded rows hold it: never downloadable unjudged
-    assert video.final_degraded_hold({"devices": [ROW]}) == [ROW]
-    full = dict(ROW, rung="full")
-    assert video.final_degraded_hold({"devices": [full]}) == []
-    msg = video.final_hold_message([ROW])
-    assert msg.startswith("This export is held: subject_fill_flash "
-                          "(substitute)")
+def test_the_degraded_devices_are_read_from_the_renders_own_report():
+    assert video.final_degraded_devices({}) == []
+    assert video.final_degraded_devices({"devices": [
+        dict(ROW, rung="full"), ROW, "x"]}) == [ROW]
 
 
 class _GateCur:
@@ -62,15 +46,14 @@ class _GateCur:
         return self._one
 
 
-def test_a_held_final_is_not_downloadable():
+def test_a_degraded_final_is_downloadable():
     video._pipeline_probe.clear()
     gate = video._final_gate(_GateCur(), project_id=1, user_id=7)
     ok_meta = {"outro_v": video.OUTRO_VERSION,
                "trans_v": video.TRANSITION_VERSION, "wm_v": 0,
                "delivery_v": 1}
     assert gate(10, ok_meta, 3)
-    assert not gate(11, dict(ok_meta, degraded_hold=[ROW]), 3)
-    assert gate(12, dict(ok_meta, degraded_hold=[]), 3)
+    assert gate(11, dict(ok_meta, devices=[ROW], degraded_hold=[ROW]), 3)
 
 
 class _ReqCur:
@@ -111,18 +94,11 @@ def _request(cur):
         return resp.get_json(), status
 
 
-def test_a_held_version_is_not_re_encoded(quiet):
-    data, status = _request(_ReqCur({"id": 9, "meta": {
-        "degraded_hold": [ROW]}}))
-    assert status == 409 and data["code"] == "device_degraded"
-    assert data["devices"][0]["device"] == "subject_fill_flash"
-    assert quiet[-1][0][2] == "export_blocked"
-
-
-def test_an_acknowledged_or_clean_version_exports(quiet):
-    assert _request(_ReqCur({"id": 9, "meta": {"degraded_hold": []}})) == \
-        ({"job_id": 777}, 200)
+def test_a_degraded_version_exports_again_when_asked(quiet):
+    meta = {"devices": [ROW], "degraded_hold": [ROW]}
+    assert _request(_ReqCur({"id": 9, "meta": meta})) == ({"job_id": 777}, 200)
     assert _request(_ReqCur(None)) == ({"job_id": 777}, 200)
+    assert not [e for e in quiet if e[0][2] == "export_blocked"]
 
 
 def test_mcp_marks_the_verify_reads_read_only():

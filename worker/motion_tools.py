@@ -1315,6 +1315,18 @@ def _keep_out_estimated(ctx, edl, item):
                                    require_clear=face_bad, **kw)
         if face_bad and not cands:
             cands = keepout.candidates(template, spec, params0, box, variants, zones, W, H, **kw)
+        if face_bad and track:
+            # #2474: the solver predicts a moved box by scaling the first one; the template's own
+            # clamp into its safe band can still land that spot on the chin. Each candidate is
+            # estimated again at its own params, and the ones clear of the face go first.
+            def _clear(c):
+                try:
+                    nb = _bridged(keepout.nominal_ink(template, spec, dict(params0, **c[1]),
+                                                      frame=(W, H)), item)
+                except Exception:  # noqa: BLE001 - its own prediction stands
+                    nb = c[2]
+                return 0 if nb and not keepout.assess(nb, track)["hit"] else 1
+            cands = sorted(cands[:24], key=_clear)
         moved = False
         for _cost, patch, pred in cands[:3]:
             try:
@@ -3020,21 +3032,34 @@ def add_motion_graphic(ctx, template, start, end=None, params=None, html=None,
     """Place a premium browser-rendered motion graphic on the program clock."""
     at = _at()
     template = str(template or "").strip()
-    _note_left_out(at, ctx, template, params)
-    try:
-        spec = motion_templates.spec(template)
-    except ValueError as e:
-        return f"REJECTED: {e}"
+    # A near template name and the caller's words in fields the template
+    # lacks are carried onto what it has, and reported (p6460, #2159:
+    # 'chapter' and chapter_title {text, eyebrow} were both refused).
+    template, resolved = motion_templates.resolve(template)
+    if resolved:
+        at.call_note(ctx, resolved)
     if isinstance(params, str):
         try:
             params = json.loads(params) if params.strip() else {}
         except ValueError:
             return "REJECTED: params must be a JSON object."
-    params, allow_face_overlap = _hoist_face_flag(spec, params, allow_face_overlap)
+    params, carried = motion_templates.adapt_params(template, params)
+    if carried:
+        at.call_note(ctx, f"{template}: carried {', '.join(carried)}")
+    _note_left_out(at, ctx, template, params)
     try:
-        motion_templates.check_params(template, params or {}, html=html)
+        spec = motion_templates.spec(template)
     except ValueError as e:
         return f"REJECTED: {e}"
+    params, allow_face_overlap = _hoist_face_flag(spec, params, allow_face_overlap)
+    resolved = []
+    try:
+        motion_templates.check_params(template, params or {}, html=html,
+                                      notes=resolved)
+    except ValueError as e:
+        return f"REJECTED: {e}"
+    for note in resolved:
+        at.call_note(ctx, note)
     edl = json.loads(json.dumps(ctx.latest_edl()["json"]))
     # one type system: an accent (ink, font role) the editor did not pass
     # comes from the short's Look, never from the template's own default
@@ -3238,10 +3263,15 @@ def set_motion_graphic(ctx, id, start=None, end=None, params=None, html=None,
     merged.update(params or {})
     if html is not None:
         hit["html"] = html
+    resolved = []
     try:
-        hit["params"] = motion_templates.check_params(hit["template"], merged, html=hit.get("html"))
+        hit["params"] = motion_templates.check_params(hit["template"], merged,
+                                                      html=hit.get("html"),
+                                                      notes=resolved)
     except ValueError as e:
         return f"REJECTED: {e}"
+    for note in resolved:
+        _at().call_note(ctx, note)
     wrong_way = _size_direction_refusal(hit, json.loads(old_shape)[3] or {}, purpose)
     if wrong_way:
         return wrong_way

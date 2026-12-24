@@ -364,6 +364,33 @@ def identities(shot_tracks, match=0.363):
     return out
 
 
+def mean_embedding(embs):
+    """The unit mean of unit SFace embeddings (a person's one vector), or None when there are none."""
+    import numpy as np
+    vs = [np.asarray(e, np.float32).ravel() for e in embs or [] if e is not None and len(e)]
+    if not vs:
+        return None
+    vs = [v / (np.linalg.norm(v) + 1e-9) for v in vs]
+    m = np.mean(vs, axis=0)
+    return m / (np.linalg.norm(m) + 1e-9)
+
+
+def shot_people(tracks, ids, looks=4):
+    """Who one camera shot shows, a row per tracked face: {person, frames, box, eyes, looks, emb}. box and eyes frame
+    the face over the shot (track_box), looks are a few [t, x0, y0, x1, y1] across it (where to cut a picture of him
+    from), emb his SFace vector in the shot (128 numbers, or None): what names a person across the take and the
+    episode (wf1_identity)."""
+    out = []
+    for ti, tr in enumerate(tracks):
+        tb = track_box(tr["faces"])
+        smp = tb["samples"]
+        pick = [smp[int(i * (len(smp) - 1) / max(looks - 1, 1))] for i in range(min(looks, len(smp)))] if smp else []
+        emb = mean_embedding(tr.get("emb"))
+        out.append(dict(person=ids[ti], frames=len(tr["faces"]), box=tb["box"], eyes=tb["eyes"], looks=pick,
+                        emb=[round(float(x), 4) for x in emb] if emb is not None else None))
+    return out
+
+
 def turn_speakers(windows, turns, long_run=3):
     """Who carries each turn: {window index: person or None}. windows: [{"t", "who" (person or None), "on"
     ({person: activity}), "voiced"}] in order; turns: [(t0, t1)] (the captions' own speaker changes; one turn when
@@ -490,9 +517,11 @@ def read_take(ff, src, shots, dur, turns=None, det=None):
             tj = ti if ti is not None else longest
             rec["spans"].append(dict(t0=round(t0 + r0 / RATE, 3), t1=round(min(t0 + r1 / RATE, t1), 3) if r1 < m else rec["t1"],
                                      who=who, track=ti, person=people[si][ti] if ti is not None else None,
+                                     shown=people[si][tj] if tj is not None else None,
                                      box=track_box(tracks[tj]["faces"], a + r0, a + r1) if tj is not None else None))
         if not rec["spans"]:
-            rec["spans"] = [dict(t0=rec["t0"], t1=rec["t1"], who="quiet", track=None, person=None, box=None)]
+            rec["spans"] = [dict(t0=rec["t0"], t1=rec["t1"], who="quiet", track=None, person=None, shown=None, box=None)]
+        rec["people"] = shot_people(tracks, people[si])
         talk = [s for s in rec["spans"] if s["who"] == "speaker" and s["box"]]
         main = max(talk, key=lambda s: s["t1"] - s["t0"]) if talk else None
         bx = main["box"] if main else (track_box(tracks[longest]["faces"]) if longest is not None else None)

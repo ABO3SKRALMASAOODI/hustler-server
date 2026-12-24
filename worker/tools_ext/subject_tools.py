@@ -694,6 +694,17 @@ def set_background(ctx, kind, start, end, colour=None, colour2=None,
         if style:
             raise ValueError("unknown style key(s): "
                              + ", ".join(sorted(style)))
+        # p6662 (#2711): a radial_blur given colour2 was REJECTED ("colour2
+        # and angle belong to a gradient"); fields this kind does not draw
+        # are dropped and named, never a refusal
+        dropped = []
+        if kind != "gradient":
+            dropped += [k for k in ("colour2", "angle") if it.pop(k, None)
+                        is not None]
+        if kind != "source" and kind != "strobe" and it.get("source") \
+                and not source_crop:
+            it.pop("source")
+            dropped.append("source")
     except ValueError as e:
         return f"REJECTED: {e}"
     if source_crop is not None and (it.get("source") or {}).get("kind") == "source":
@@ -714,6 +725,9 @@ def set_background(ctx, kind, start, end, colour=None, colour2=None,
                     if kind in ("blur", "radial_blur")
                     else BACKGROUND_CARDS["swap"])
     notes = []
+    if dropped:
+        notes.append(f"Dropped {', '.join(dropped)}: a {kind} background "
+                     "does not draw them.")
     flash = _flash_note(ctx, [it], edl)
     if flash:
         notes.append(flash)

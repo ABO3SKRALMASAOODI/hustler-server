@@ -109,6 +109,18 @@ def _second_look(prompt, paths, ids):
         return []
 
 
+def _chosen_and_returned(ctx, key):
+    """The caller picked this exact result from its search pictures, and this call downloads and
+    places it in one step: the downloaded file's own frames ride back with the result. The
+    acquisition marks the new key "pending review" so a separate later placement waits for those
+    frames; inside this one call that mark is our own, so it is lifted here. Without this, every
+    native-turn place_search_result / place_scenes call placed nothing and downloaded a fresh copy
+    on each retry (P0 #2379: refused 3-23 times in a row, requests ended short)."""
+    pending = getattr(ctx, '_pending_visual_review_assets', None)
+    if pending:
+        pending.discard(str(key))
+
+
 def place(ctx, id, at_output_s, duration_s, mode='overlay', source_start_s=0):
     """Acquire the exact persisted result, then use the ordinary EDL writer."""
     import math
@@ -126,6 +138,7 @@ def place(ctx, id, at_output_s, duration_s, mode='overlay', source_start_s=0):
     if len(ctx.stock_added) == count:
         return acquired
     key = ctx.stock_added[-1]['storage_key']
+    _chosen_and_returned(ctx, key)
     if mode == 'overlay':
         result = at.add_overlay(ctx, key, start, duration_s=duration,
                                 source_start_s=offset, fit='cover')
@@ -176,7 +189,9 @@ def _acquire(ctx, row):
     acquired = at.add_stock_media(ctx, str(row['id']).strip())
     if len(ctx.stock_added) == count:
         return None, acquired
-    return ctx.stock_added[-1]['storage_key'], ''
+    key = ctx.stock_added[-1]['storage_key']
+    _chosen_and_returned(ctx, key)
+    return key, ''
 
 
 def _first_line(text, n=180):

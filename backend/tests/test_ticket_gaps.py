@@ -125,6 +125,52 @@ def test_a_checkout_that_loaded_is_silent(world):    # noqa: F811
     assert fired(world, gaps._checkout) == []
 
 
+def test_giving_up_on_a_slow_form_files_as_slow_not_never_loaded(world):    # noqa: F811
+    """#403, 22 Dec: leaving 10-25 s into a slow load recorded nothing. It is
+    now its own stage, and a slow form still reaches the Fixer."""
+    world.event("checkout_stage", user=2846, project=None, stage="opened")
+    eid = world.event("checkout_stage", user=2846, project=None,
+                      stage="left_slow_load", after_ms=15000, after=15)
+    at_deadline(world, gaps.CHECKOUT_WAIT)
+    got = fired(world, gaps._checkout, minutes=2)
+    assert [(f["ref"], f["severity"]) for f in got] == [(f"gap:checkout:{eid}", "P0")]
+    assert "not-loaded" not in got[0]["cause_key"]
+
+
+def test_leaving_early_or_for_the_secure_page_is_silent(world):    # noqa: F811
+    for stage in ("left_early", "hosted_while_loading"):
+        world.event("checkout_stage", user=2846, project=None, stage="opened")
+        world.event("checkout_stage", user=2846, project=None, stage=stage, after=4)
+    at_deadline(world, gaps.CHECKOUT_WAIT)
+    assert fired(world, gaps._checkout, minutes=2) == []
+
+
+def test_a_failure_that_lands_before_its_own_open_is_not_never_loaded(world):    # noqa: F811
+    """#403, 2 Dec, user 2555: setup_failed arrived 48 ms before its own
+    `opened` (lower id). That is a setup failure, filed as one, never a form
+    that never loaded."""
+    world.event("checkout_stage", user=2846, project=None, stage="setup_failed",
+                plan="pro_2026")
+    world.event("checkout_stage", user=2846, project=None, stage="opened",
+                plan="pro_2026")
+    at_deadline(world, gaps.CHECKOUT_WAIT)
+    got = fired(world, gaps._checkout, minutes=2)
+    assert [f["cause_key"] for f in got] == ["auto-gap-checkout-setup-failed"]
+
+
+def test_another_plans_exit_before_an_open_still_fires(world):    # noqa: F811
+    """#403, 4 Dec, user 3679: Pro left 0.6 s before Plus opened, and Plus
+    then sent nothing. The Plus form is still unaccounted for."""
+    world.event("checkout_stage", user=2846, project=None,
+                stage="left_before_payment", plan="pro_2026")
+    eid = world.event("checkout_stage", user=2846, project=None, stage="opened",
+                      plan="plus_2026")
+    at_deadline(world, gaps.CHECKOUT_WAIT)
+    got = fired(world, gaps._checkout, minutes=2)
+    assert [(f["ref"], f["cause_key"]) for f in got] == \
+        [(f"gap:checkout:{eid}", "auto-gap-checkout-not-loaded")]
+
+
 def turn(world, outcome="fulfilled", payload=None, **result):    # noqa: F811
     return world.job("agent_turn", project=5600, user=2846,
                      result=dict(result, outcome=outcome),
@@ -725,6 +771,22 @@ def test_842_the_turns_changed_section_render_is_the_turn_speaking(world):    # 
                     (world.clock.now, pj))
     world.clock.now += timedelta(seconds=15)
     assert not fired(world, gaps._turn_went_silent, minutes=2)
+
+
+def test_842_a_running_step_speaks_once_when_it_starts(world):    # noqa: F811
+    """23 Dec: the Studio names the step a turn is inside. Its start resets the
+    clock; a step that then runs on for minutes is still filed."""
+    job = world.job("agent_turn", state="running", project=5600, user=2846)
+    world.clock.now += timedelta(seconds=100)
+    world.c.execute(
+        "UPDATE video_jobs SET payload = COALESCE(payload, '{}'::jsonb) || "
+        "jsonb_build_object('live_step', jsonb_build_object('tool', "
+        "'cut_silences', 'claim', 1, 'at', %s::text)) WHERE id = %s",
+        (world.clock.now.strftime("%Y-%m-%dT%H:%M:%S.000Z"), job))
+    world.clock.now += timedelta(seconds=25)
+    assert not fired(world, gaps._turn_went_silent, minutes=2)
+    world.clock.now += timedelta(seconds=100)
+    assert fired(world, gaps._turn_went_silent, minutes=2)
 
 
 def test_842_a_render_of_another_project_does_not_hide_a_silence(world):    # noqa: F811

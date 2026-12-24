@@ -132,12 +132,14 @@ def test_every_pack_the_loader_lists_is_valid_and_reachable():
         assert "whole_short_mono" in p["colour_world"]["never"]
 
 
-def test_main_footage_ramp_refuses_speech_unless_asked():
+def test_main_footage_ramp_over_speech_is_made_and_says_so():
+    # p6727 (#2879): never a refusal; the voice slows with the picture
     import w2_support as S
     from tools_ext import montage_tools as MT
     ctx = S.Ctx(S.edl())
-    out = MT.set_speed_ramp(ctx, 3.0, 7.0, low=0.6)
-    assert out.startswith("REJECTED") and "allow_speech" in out
+    out = MT.set_speed_ramp(ctx, 3.0, 7.0, low=0.6, allow_duplicates=True)
+    assert out.startswith("EDL "), out
+    assert "spoken words sit under the ramp" in out
     spec = MT.TOOL_SPECS["set_speed_ramp"][2]
     assert spec["allow_speech"] == {"type": "boolean"}
 

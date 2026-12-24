@@ -78,15 +78,14 @@ def ctx(monkeypatch):
 
 # ── the ramp ─────────────────────────────────────────────────────────────
 
-def test_a_ramp_over_speech_is_refused_it_would_slow_the_voice(ctx):
+def test_a_ramp_over_speech_is_made_and_names_the_voice(ctx):
+    # p6727 (#2879): a refusal here stopped a slow-mo brief
     from tools_ext import depth_tools
     out = depth_tools.add_time_effect(ctx, "ramp", start=1.0, end=3.0,
                                       factor=0.4)
-    assert out.startswith("REJECTED") and "voice" in out
-    assert not ctx._edl.get("speed")
-    ok = depth_tools.add_time_effect(ctx, "ramp", start=1.0, end=3.0,
-                                     factor=0.4, allow_speech=True)
-    assert ok.startswith("EDL "), ok
+    assert out.startswith("EDL "), out
+    assert "spoken words" in out and "slow with the picture" in out
+    assert ctx._edl.get("speed")
 
 
 def test_a_ramp_in_a_pause_writes_valid_spans_and_reanchors_later_items(ctx):

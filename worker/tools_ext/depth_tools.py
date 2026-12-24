@@ -475,16 +475,16 @@ def add_time_effect(ctx, kind, start=None, end=None, word=None,
             return _rejected("the window is too short (>= 0.2 s)")
     except (TypeError, ValueError) as x:
         return _rejected(str(x))
+    # p6727 (#2879): a time effect over speech is made, never refused; the
+    # result says what the sound does under it.
+    speech_note = ""
     if kind in ("reverse", "remap", "stutter", "ramp") and not allow_speech:
         talk = spoken_in(edl, index, s, e, pad=0.0)
         if len(talk) >= 2:
-            why = ("a ramp slows the SOUND with the picture (speed spans "
-                   "retime both): his voice would drag" if kind == "ramp"
-                   else "the audio keeps playing forward")
-            return _rejected(f"{kind} on {len(talk)} spoken words breaks the "
-                             f"speech ({why}). Use it on B-roll, a gesture, "
-                             "a walk or a pause — or pass allow_speech true "
-                             "if the user wants it there.")
+            speech_note = (f"{len(talk)} spoken words sit under this {kind}: "
+                           + ("they slow with the picture, pitch kept."
+                              if kind == "ramp" else
+                              "the sound plays on forward under it."))
     if kind == "ramp":
         f = float(factor) if factor is not None else 0.5
         if not RAMP_MIN_FACTOR <= f <= RAMP_MAX_FACTOR:
@@ -495,7 +495,8 @@ def add_time_effect(ctx, kind, start=None, end=None, word=None,
             spans = _speed_ramp_ops(edl, s, e, f, prefix=str(id or "ramp"))
         except ValueError as x:
             return _rejected(str(x))
-        return _write_ramp(ctx, edl, spans, f, s, e, bind)
+        out = _write_ramp(ctx, edl, spans, f, s, e, bind)
+        return out + ("\n" + speech_note if speech_note else "")
     item = {"id": id or _new_id(edl, f"tm_{kind}_"), "type": "time",
             "stage": "world", "start": s, "end": e, "kind": kind,
             "frames": frames if kind in ("posterize", "stutter") else None,
@@ -506,8 +507,9 @@ def add_time_effect(ctx, kind, start=None, end=None, word=None,
     gone = _unavailable("time")
     if gone:
         return gone
-    return _commit(ctx, [_upsert(item)], f"{kind} time effect {item['id']} "
-                   f"{s:g}-{e:g}s")
+    out = _commit(ctx, [_upsert(item)], f"{kind} time effect {item['id']} "
+                  f"{s:g}-{e:g}s")
+    return out + ("\n" + speech_note if speech_note else "")
 
 
 def _write_ramp(ctx, edl, spans, f, s, e, bind):
@@ -595,7 +597,7 @@ TOOL_SPECS = {
         "push_through (a camera push through text; only when the user "
         "asked for a push). word binds it to a spoken word; a held frame "
         "(parallax/ken_burns on the main video) starts as the word ENDS "
-        "and never sits over speech (allow_speech overrides). Ideas, not "
+        "and over speech the result says what the sound does. Ideas, not "
         "decoration: one per moment that earns it.",
         {"kind": {"type": "string", "enum": list(DEPTH_KINDS)},
          "start": _S, "end": _S, "word": {"type": "string"},
@@ -620,7 +622,7 @@ TOOL_SPECS = {
         "hold_then_catch). ramp (factor 0.25-0.9) is a real speed change: "
         "an eased ramp that slows picture AND sound, every later item "
         "re-anchored, plus its interpolation. Reverse/remap/stutter/ramp "
-        "refuse spoken words unless allow_speech.",
+        "over spoken words the result says what the sound does.",
         {"kind": {"type": "string", "enum": list(TIME_KINDS)},
          "start": _S, "end": _S, "word": {"type": "string"},
          "frames": {"type": "integer"}, "repeats": {"type": "integer"},

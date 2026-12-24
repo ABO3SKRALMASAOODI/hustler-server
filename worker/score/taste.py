@@ -379,7 +379,9 @@ def captions_off(ctx):
     words = ctx.index.get("words") or []
     if not words:
         return True
-    if transcript_confidence.low_mean(words, S.CAPTION_CONFIDENCE) or len(words) < S.CAPTION_WORDS:
+    import transcript_noise
+    if transcript_confidence.low_mean(words, S.CAPTION_CONFIDENCE) or len(words) < S.CAPTION_WORDS \
+            or transcript_noise.unusable(words):
         return True
     return upload_captions(ctx) >= 0.5
 
@@ -391,7 +393,9 @@ def voiceless(ctx):
     words = ctx.index.get("words") or []
     if not ctx.wf_any or not words:
         return True
-    return transcript_confidence.low_mean(words, S.CAPTION_CONFIDENCE) or len(words) < S.CAPTION_WORDS
+    import transcript_noise
+    return transcript_confidence.low_mean(words, S.CAPTION_CONFIDENCE) or len(words) < S.CAPTION_WORDS \
+        or transcript_noise.unusable(words)
 
 
 def _display_seats(ctx, cap_y, n, named, marks):

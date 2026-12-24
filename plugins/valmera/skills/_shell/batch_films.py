@@ -53,6 +53,18 @@ def candidates(plan, wf):
             seen.add(key)
 
 
+def next_job(todo, style, used):
+    """The next idea to make for a delivery position of `style`: one fixed to that style, else one not yet styled; among
+    those, the first in rank whose source no placed or running film uses (17 Dec: films 02/03 both from one Hassabis clip
+    and 04/05 from one Amodei clip while two sources went unused: the pick took the first idea of the style, whatever its
+    source). A batch takes a used source again only when no other is left."""
+    for fits in ((lambda j: j[2] == style), (lambda j: j[2] is None)):
+        rows = [j for j in todo if fits(j)]
+        if rows:
+            return next((j for j in rows if (j[1] or {}).get("source") not in used), rows[0])
+    return None
+
+
 def film_id(batch, index):
     return batch.name + "-" + hashlib.sha256(f"{batch.name}/{index}".encode()).hexdigest()[:6]
 
@@ -221,19 +233,23 @@ def build_wave(wf, root, batch, target, slots, tried, recorded_only=False):
     films = {}
     errors = (shell.jload(batch / "results.json") or {}).get("errors", {})
 
-    def place(folder, preferred=None):
+    sources = {}                     # delivery position -> the source of the film placed there
+
+    def place(folder, preferred=None, source=None):
         record = shell.jload(Path(folder) / "film.json")
         style = record["style"]["id"]
         matches = [n for n in range(target) if n not in films and order[n]["style"] == style]
         if record["checks"]["ok"] and matches:
-            films[preferred if preferred in matches else matches[0]] = str(folder)
+            pos = preferred if preferred in matches else matches[0]
+            films[pos] = str(folder)
+            sources[pos] = source
 
     todo = []
     for i, idea in items:
         rid = film_id(batch, i)
         saved = next((batch / "masters" / rid).glob("*/film.json"), None)
         if saved:
-            place(saved.parent)
+            place(saved.parent, source=idea.get("source"))
             continue
         if i in tried:
             continue
@@ -264,9 +280,8 @@ def build_wave(wf, root, batch, target, slots, tried, recorded_only=False):
                 if writing >= slots:
                     break
                 needed = order[pos]
-                job = next((j for j in todo if j[2] == needed["style"]), None)
-                if job is None:
-                    job = next((j for j in todo if j[2] is None), None)
+                used = set(sources.values()) | {idea_.get("source") for _, idea_, _, _ in pending.values()}
+                job = next_job(todo, needed["style"], used)
                 if job is None:
                     continue
                 todo.remove(job)
@@ -290,7 +305,7 @@ def build_wave(wf, root, batch, target, slots, tried, recorded_only=False):
                         future = editors.submit(make_film, wf, root, batch, i, idea)
                         pending[future] = (i, idea, "finish", pos)
                     elif finished(result):
-                        place(result, pos)
+                        place(result, pos, idea.get("source"))
                         errors.pop(str(i), None)
                     else:
                         errors[str(i)] = "The private cut still has measured defects; continuing with the next source."
@@ -298,6 +313,27 @@ def build_wave(wf, root, batch, target, slots, tried, recorded_only=False):
                     errors[str(i)] = str(exc)
     shell.jsave(str(batch / "results.json"), dict(films=films, errors=errors))
     return [Path(films[i]) for i in sorted(films)]
+
+
+DISCOVER_WAITS = (60.0, 300.0, 900.0, 1800.0, 3600.0)
+
+
+def discover_again(wf, root, batch, topic, count, previous):
+    """A replacement round's discovery. A failure of its model or search calls (17 Dec: the proxy's daily cap, a 503,
+    raised out of build and killed the batch driver with three finished films in it) is recorded in results.json and
+    the round is asked again after a wait; the calls themselves wait a daily cap out until its reset (writer/llm
+    cap_reset_s). The finished films stay placed and are delivered by the same command."""
+    for k, pause in enumerate(DISCOVER_WAITS + (None,)):
+        try:
+            return discover(wf, root, batch, topic, count, previous)
+        except Exception as exc:  # noqa: BLE001 - recorded, waited out, asked again
+            if pause is None:
+                raise
+            res = shell.jload(batch / "results.json") or {}
+            res.setdefault("errors", {})["discover"] = f"attempt {k + 1}: {str(exc)[:400]}"
+            shell.jsave(str(batch / "results.json"), res)
+            print(f"discovery failed ({str(exc)[:200]}); asking again in {pause:.0f} s", flush=True)
+            time.sleep(pause)
 
 
 def build(wf, root, batch, target, slots):
@@ -309,7 +345,7 @@ def build(wf, root, batch, target, slots):
         plan = shell.jload(batch / "plan.json")
         before = len(list(candidates(plan, wf)))
         previous = [i.get("subject") or i.get("pain") or i["title"] for i in plan["ideas"]]
-        more = discover(wf, root, batch, plan.get("topic"), target - len(films), previous)
+        more = discover_again(wf, root, batch, plan.get("topic"), target - len(films), previous)
         plan["ideas"].extend(more["ideas"])
         plan["spend"].extend(more.get("spend", []))
         shell.jsave(str(batch / "plan.json"), plan)
@@ -428,6 +464,10 @@ def handoff(wf, batch, folders, out, sidecar, topic):
     return dict(delivered=str(final), films=len(listing), topic=topic, cost=shell.jload(final / "shorts.json")["cost"])
 
 
+STUDIO_RUNS = 3
+STUDIO_RERUN_WAIT_S = 60.0
+
+
 def produce(wf, root, batch, topic, out, sidecar):
     import subprocess
     _, _, _, count = CONFIG[wf]
@@ -441,7 +481,17 @@ def produce(wf, root, batch, topic, out, sidecar):
         command = [sys.executable, __file__, "studio", wf, str(root), str(batch)]
         if os.environ.get("GAUNTLET_LOCK_HELD") != "1":
             command = ["zsh", shell.V + "/ops-loop/tools/gauntlet_lock.sh", *command]
-        subprocess.run(command, check=True)
+        for k in range(STUDIO_RUNS):
+            # the studio step resumes from its own files: a stop of one run (17 Dec: a capped discovery) is run again,
+            # never the end of the batch driver
+            try:
+                subprocess.run(command, check=True)
+                break
+            except subprocess.CalledProcessError as exc:
+                if k + 1 >= STUDIO_RUNS:
+                    raise
+                print(f"studio step stopped ({exc.returncode}); running it again from its files", flush=True)
+                time.sleep(STUDIO_RERUN_WAIT_S)
         results = shell.jload(batch / "results.json")["films"]
         films = [Path(results[i]) for i in sorted(results, key=int)]
     elif wf != "wf2":

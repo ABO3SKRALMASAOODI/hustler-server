@@ -88,6 +88,7 @@ TAKE_FACE_H = 0.30       # the speaker's face, a share of the frame's height, on
 PUNCH_FACE_H = 0.40      # the payoff's punch-in: a close-up, a third tighter than the medium (a distinct framing, >12%)
 TAKE_UP = 3.0            # the take may be pushed to the taste ceiling (TASTE 4.2: never past 3x)
 PUNCH_STEP = 1.3         # the punch-in is at least this much tighter than the medium, inside the take's own pixels
+TIGHT_FACE_H = 0.50      # a bare stretch's framing change once the close-up did not read as a cut (wf1_hold_fill level 2)
 TAKE_EASE = (0.12, 0.20)  # a motivated move on the take: 12-20% in or out
 TAKE_DRIFT = 0.01        # between moves the take keeps a slow push
 BREATH_F = 27            # the programme holds 0.9 s after the last word (the clip keeps 1 s): the end card joins after it
@@ -125,9 +126,11 @@ def seat_luma(rec, kind, y0, y1):
 
 
 def ink_by_ground(items, voices, bright):
-    """Type that stands on a bright picture is set in dark ink for as long as that picture is up (white on a white
-    page does not read): every caption and display word is cut at the bright spans and its part there takes dark
-    ink, a light edge and the dark-ink caption voice. Returns the items."""
+    """Type that stands on a bright picture stays readable for as long as that picture is up (white on a white page
+    does not read): every caption and display word is cut at the bright spans. A display word's part there takes dark
+    ink, a light edge and the dark-ink voice; a caption keeps the film's one caption ink and size and stands on a dark
+    plate there (17 Dec rating: film 14's captions switched between white, cyan and black, and film 13's went near-black
+    on dark grey). Returns the items."""
     if not bright:
         return items
     voices.setdefault("capd", dict(voices["cap"], shadow={"a": 0.0, "blur": 0.0}))
@@ -148,7 +151,9 @@ def ink_by_ground(items, voices, bright):
             for key in ("x", "y", "op", "blur", "s", "grow"):
                 if isinstance(it.get(key), list):
                     n[key] = it[key][fa - a:fb - a] or it[key][-1:]
-            if any(s0 <= fa < s1 for s0, s1 in bright):
+            if any(s0 <= fa < s1 for s0, s1 in bright) and it.get("role") == "cap":
+                n["backplate"] = DARK_INK
+            elif any(s0 <= fa < s1 for s0, s1 in bright):
                 n["ink"] = "#0B0A09"
                 n["stroke"] = dict(w=float((it.get("stroke") or {}).get("w", 1.6)), c="#F6F1E7")
                 if it["v"] in voices:
@@ -178,6 +183,8 @@ def contrast(a, b):
 
 
 DARK_INK = "#0B0A09"
+HOLD_CARD_GROUND = "#14171B"   # a bare stretch's type card: the dark ground the film's own pages use
+HOLD_CARD_Y = 0.40             # its lines stand centred here, clear above the caption seat
 INK_MIN = 3.0                 # the contrast a display word's ink keeps with the ground measured under it (large type)
 
 
@@ -432,6 +439,56 @@ def fill_holes(ins, coverage, footage, pics, script, seg_f, f_first, f_last, str
     return ins, report
 
 
+STRETCH_S = 4.0           # a stretch of the take this long outside every planned window takes a spare picture that fits it
+
+
+def fill_stretches(ins, coverage, footage, pics, script, seg_f, f_first, f_last, stress, checker, rejected=(), composed_stills=()):
+    """(Ported from the coherence line, 0e8674e2b, for the 17 Dec rating's empty supply.) Long stretches of the take
+    that no planned window covers take the film's spare pictures, each checked on the
+    words actually under it (coherence round 4: Ghodsi 14 held one framing 19 s and the three films showed a picture
+    on 13-25% of their seconds, while found pictures sat unused: the planner had given those lines no window, and
+    fill_holes fills only inside windows). Spares are offered nearest-window first; the placement check reads the
+    picture against the stretch's own words, so a picture that does not fit them is not placed. (ins, report)."""
+    from wf1_coverage import shared_candidates, same_picture
+    report = dict(proposed=0, accepted=0, rejected=0, spend=[], placements=[])
+    windows = coverage.get("windows") or []
+    pool = shared_candidates(coverage, footage)
+    skip = set(rejected)
+    unused = lambda r: r["path"] not in skip and not any(same_picture(r, x[4]) for x in ins)
+    clips = {i: [c for c in lst if unused(c) and c.get("seconds")] for i, lst in pool.items()}
+    photos = {n: [r for r in lst if unused(r)] for n, lst in pics.items()}
+    if not any(clips.values()) and not any(photos.values()):
+        return ins, report
+    key_f = {i: (round(w["t0"] * FPS) + round(w["t1"] * FPS)) // 2 + LEAD_F for i, w in enumerate(windows)}
+    # placed pictures and planned windows (their own holes are fill_holes' to fill) are covered; the rest is bare take
+    spans = sorted([[r[0], r[1]] for r in ins] + [[max(f_first, round(w["t0"] * FPS) + LEAD_F),
+                                                    min(f_last, round(w["t1"] * FPS) + LEAD_F)] for w in windows])
+    merged = []
+    for a, b in spans:
+        if b <= a:
+            continue
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    blocks = [[a, b, "covered", None, {"path": f"covered:{k}"}] for k, (a, b) in enumerate(merged)]
+    filled = fill_gaps(blocks, clips, photos, script, seg_f, f_first, f_last, stress,
+                       gap_s=STRETCH_S, hold_s=1.4, rest_s=1.0, key_f=key_f)
+    new = [r for r in filled if r[2] != "covered"]
+    if not new:
+        return ins, report
+    for r in new:
+        r[4] = dict(r[4], window=None, gap_fill=True, stretch_fill=True, clause=None, clause_t=None, illustration=None,
+                    claim=None, example=None)
+    accepted, result = checker(new)
+    for row in accepted:
+        if row[4]["path"] in composed_stills:
+            row[4]["verified_motion"] = False
+    report.update(proposed=len(new), accepted=len(accepted), rejected=len(new) - len(accepted),
+                  spend=list(result.get("spend") or []), placements=list(result.get("placements") or []))
+    return sorted([*ins, *accepted], key=lambda r: r[0]), report
+
+
 def clip_cover_up(rec):
     """The upscale a clip needs to fill the phone (cover): its height or its width onto the frame's, whichever binds."""
     pw, ph = float(rec.get("w") or W), float(rec.get("h") or H)
@@ -636,7 +693,7 @@ def follow_seat(flash, shifts):
     return pieces
 
 
-def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None):
+def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None, closes=()):
     """The take as framings, in film frames: [{f: [a, b], faces, who, cut, punch}]. Each of the show's camera shots
     is split where the person speaking changes, each part framed on the one who speaks it (wf1_speaker: a two-shot
     is cut between its two people as an editor cuts it), and at each `punch` frame (the payoff's cut-in to a
@@ -654,18 +711,22 @@ def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None):
                 continue
             box = sp.get("box")
             faces = [dict(box=box["box"], eyes=box["eyes"], samples=box.get("samples", []), score=1.0)] if box and sp.get("who") != "quiet" else None
-            segs.append(dict(f=[fa, fb], faces=faces, who=sp.get("who") or "speaker", cut=k, punch=False))
+            # person: the talker (wf1_speaker's identity, speaker spans only); shown: whose face the framing shows
+            segs.append(dict(f=[fa, fb], faces=faces, who=sp.get("who") or "speaker", cut=k, punch=False,
+                             person=sp.get("person") if sp.get("who", "speaker") == "speaker" else None, shown=sp.get("shown")))
     for i, sg in enumerate(segs):                     # a quiet stretch (or a reading with no face) keeps its neighbour's framing
         if sg["faces"] is None:
             same = [x for x in segs[:i][::-1] if x["cut"] == sg["cut"] and x["faces"]] or \
                    [x for x in segs[i + 1:] if x["cut"] == sg["cut"] and x["faces"]]
             sg["faces"] = same[0]["faces"] if same else list(cuts[sg["cut"]].get("faces") or [])
+            sg["shown"] = same[0].get("shown") if same else sg.get("shown")
     out = []
     for sg in segs:
         if out and out[-1]["cut"] == sg["cut"] and out[-1]["faces"] == sg["faces"]:
             out[-1]["f"][1] = sg["f"][1]
             if out[-1]["who"] != "speaker":
                 out[-1]["who"] = sg["who"]
+                out[-1]["person"] = sg.get("person")
         else:
             out.append(dict(sg, f=list(sg["f"])))
     for p in sorted(int(x) for x in punch or ()):
@@ -683,7 +744,29 @@ def take_pieces(cuts, dur, punch=(), fps=FPS, lead=LEAD_F, until=None):
             k = next((k for k in range(i + 1, len(out)) if out[k]["who"] == "speaker" and p <= out[k]["f"][0] < end), None)
             if k is not None:
                 out[k]["punch"] = True
+    # A stretch the film check found bare (wf1_hold_fill.breaks): the framing changes there and back, a real cut, so
+    # one framing never holds through it (17 Dec rating: 7.8 and 10.6 s of one face). The change goes the other way on
+    # a framing that is already the close-up.
+    for x, y in sorted((int(a), int(b)) for a, b in closes or ()):
+        i = next((i for i, pc in enumerate(out) if pc["f"][0] <= x < pc["f"][1]), None)
+        if i is None:
+            continue
+        a, b = out[i]["f"]
+        y = min(y, b)
+        if y - x < 9:
+            continue
+        mid = dict(out[i], f=[x, y], punch=not out[i]["punch"], hold_break=True)
+        out[i:i + 1] = ([dict(out[i], f=[a, x])] if x > a else []) + [mid] + ([dict(out[i], f=[y, b])] if b > y else [])
     return out
+
+
+def live_panel(piece, cover, faces, head, active_panel, inserts):
+    """Whether the take's framing is shown as a fitted live panel on a page (a landscape single in close-up whose
+    shoulders and gestures do not fit the portrait cover). Never on the payoff's punch-in: the payoff is his face, full
+    bleed (17 Dec rating, film 14: the best line, "will pay you twice, at least 1.5x", shrank him to a strip on grey)."""
+    if piece.get("punch") or piece.get("who") != "speaker" or active_panel or inserts or cover >= .65:
+        return False
+    return any(face[2] > .82 * cover for face in faces or []) or bool(head and head[1] - head[0] > cover)
 
 
 def medium_face_h(faces, ph, up=TAKE_UP):
@@ -1389,8 +1472,19 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     if story_turn_f and all(not (w["t0"] - 2 <= story_turn_f/FPS <= w["t1"] + 2)
                             for w in coverage["windows"]) and all(abs(f-story_turn_f)>3*FPS for f in punches):
         punches.append(story_turn_f)
+    hold_fill = d.get("hold_fill") or {}
     pieces = take_pieces(tshots, float(take["dur"]), punch=punches,
-                         until=f_voice_end)
+                         until=f_voice_end, closes=hold_fill.get("breaks") or ())
+    # the opening and the payoff on the person who says them, by face (wf1_identity): the show's camera on a listener
+    # there is reframed on the talker in a wide shot, or the cut to his own framing is retimed onto the line
+    import wf1_identity
+    identity = d.get("speaker_identity") or {}
+    talker_lines = [dict(what="opening", f=[0, LEAD_F + int(wf1_identity.SLIP_MAX_S * FPS)],
+                         person=wf1_identity.talker_at(identity, script, LEAD_F, FPS, LEAD_F))]
+    if punches:
+        talker_lines.append(dict(what="payoff", f=[turn_f, f_voice_end],
+                                 person=wf1_identity.talker_at(identity, script, turn_f + 1, FPS, LEAD_F)))
+    pieces, talker_rows = wf1_identity.on_the_talker(pieces, tshots, talker_lines, fps=FPS, lead=LEAD_F)
     for k, pc in enumerate(pieces):
         key = P.video("main" if k == 0 else f"own:cut{k}", dict(path=take["path"], w=take["w"], h=take["h"], fps=take.get("fps") or FPS, seconds=take["dur"]))
         fm = F.face_meta(dict(faces=pc["faces"] or take.get("faces") or []))
@@ -1399,7 +1493,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             fm = [f for f in fm if f[3] >= 0.5 * tall]
         up = float(d.get("take_up", TAKE_UP))
         meta[key] = dict(pw=int(take["w"]), ph=int(take["h"]), faces=fm, max_up=up,
-                         face_h=PUNCH_FACE_H if pc["punch"] else medium_face_h(fm, int(take["h"]), up))
+                         face_h=(TIGHT_FACE_H if pc.get("hold_break") and hold_fill.get("tight") else PUNCH_FACE_H)
+                         if pc["punch"] else medium_face_h(fm, int(take["h"]), up))
         pc["key"] = key
         if fm:
             meta[key]["track"] = next((f["samples"] for f in pc["faces"] if f.get("samples")), [])
@@ -1425,6 +1520,12 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                                ffmpeg=sup["ffmpeg"])
         placement_report["gap_fill"] = {k: v for k, v in fill.items() if k != "spend"}
         placement_report["spend"].extend(fill["spend"])
+        # the film's unused pictures, each checked on the words under it, fill bare take outside every window before any
+        # designed card (wf1_hold_fill) does
+        ins, stretch = fill_stretches(ins, coverage, footage, pics, script, seg_f, LEAD_F+FPS, f_last, stress, checker,
+                                      placement_report.get("rejected_paths") or [], composed_stills)
+        placement_report["stretch_fill"] = {k: v for k, v in stretch.items() if k != "spend"}
+        placement_report["spend"].extend(stretch["spend"])
     from wf1_coverage import action_holds
     from placement_check import legacy_detail
     def detail(row, action):
@@ -1525,7 +1626,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                                      for a,b,row in jcuts]
     coverage_report['speaker_moves']=resolved_moves
     coverage_report['stress_moves']=signal_moves
-    coverage_report['take_pieces']=[dict(f=pc["f"], who=pc["who"], punch=pc["punch"], cut=pc["cut"]) for pc in pieces]
+    coverage_report['take_pieces']=[dict(f=pc["f"], who=pc["who"], punch=pc["punch"], cut=pc["cut"], person=pc.get("person"),
+                                         **{k: pc[k] for k in ("slip", "repaired") if pc.get(k)}) for pc in pieces]
     coverage_report['speaker_on_camera']=take.get("on_camera")
     # The Director's devices that stand on the speaker (a lamp relights his take, the world goes negative round him, a
     # spotlight finds his face) need him on screen over their span: the take holds there and the cutaways step round it
@@ -1826,6 +1928,8 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         for fa, fb in zip(edges, edges[1:]):
             k = sum(1 for c in tcuts if c <= (fa+fb)/2)
             t0, t1 = max(fa-LEAD_F,0)/FPS, min(max(fb-LEAD_F,1)/FPS,float(take["dur"]))
+            if pieces[k].get("slip"):                    # a framing retimed onto its line plays the talker's own frames
+                t0, t1 = t0 + pieces[k]["slip"], min(t1 + pieces[k]["slip"], float(take["dur"]))
             if argument and word_frame(argument["first"]) <= fa < argument_end:
                 from scene.motion import fit_panel
                 caveat = fa >= word_frame(argument["close"])
@@ -2108,15 +2212,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                 cut_pts.append(fa)
                 continue
             stack = next((span for span in stacks if span[0] <= fa < span[1]), None)
-            active_panel = stack or (panel if panel and panel[0] <= fa < panel[1] else None)
+            # the payoff's punch-in is his face full bleed, never a panel of him on a page (17 Dec rating, film 14)
+            active_panel = stack or (panel if panel and panel[0] <= fa < panel[1] and not pieces[k].get("punch") else None)
             info = meta[pieces[k]["key"]]
             # A landscape single already in close-up cannot fit shoulders and gestures in
             # the portrait cover. Keep the camera's own composition in a fitted live panel.
             cover = min(1., (W/H) / (info["pw"]/info["ph"]))
             from scene.continuity import tracked_head_span
             head = None if any(lo < fb and fa < hi for lo,hi in depth_spans) else tracked_head_span(info.get("track", []), t0, t1)
-            if (cover < .65 and not active_panel and not any(not r.get("episode_excerpt") for r in reading.get("inserts", [])) and pieces[k]["who"] == "speaker" and
-                    (any(face[2] > .82*cover for face in info["faces"]) or (head and head[1]-head[0] > cover))):
+            if live_panel(pieces[k], cover, info["faces"], head, active_panel,
+                          any(not r.get("episode_excerpt") for r in reading.get("inserts", []))):
                 from scene.motion import fit_panel
                 face = max(info["faces"], key=lambda f:f[2]*f[3])
                 width = min(1., max(cover, 2*face[2]))
@@ -2191,14 +2296,23 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     # with a director the sections it prints in black and white are the mono ones, whatever the style; else the style's rule
     mono_dir = [(a_, min(b_, f_voice_end)) for a_, b_, s_ in secs if str(s_.get("surface")).lower() in ("mono", "gate") and
                 min(b_, f_voice_end) - a_ >= 12] if secs else None
-    # the take itself takes the section's finish too (low saturation while he tells of the past), cut at the joins
-    take_past = (mono_dir if mono_dir is not None else
-                 section_spans(past, seg_f, f_voice_end) if st["mono"] == "past" and by_section else [])
+    # the take is the interview as it is recorded today: it keeps its own colour, whatever the story tells (9 Dec, Raj
+    # Shamani 17: the past grade over 87% of the take passed today's studio off as the first episode)
+    take_past = []
+    # a found picture takes the past finish only where the story is told in the past AND the picture shows that past
+    # (archive, a photograph of the time): a model reads the pictures' provenance against the story (wf1_past)
+    import wf1_past
+    past_pics = wf1_past.past_pictures(
+        script["segments"], sorted(past), [(seg_at(r[0]), r[4]) for r in ins],
+        interview={k: script.get(k) for k in ("source_title", "channel", "upload_date", "title") if script.get(k)},
+        cache_dir=sup["work"]) if past and ins else {}
 
-    def is_mono(f0):
+    def is_mono(f0, rec=None):
+        if not (seg_at(f0) in past and rec is not None and past_pics.get(rec.get("path")) is True):
+            return False
         if mono_dir is not None:
-            return any(a_ <= f0 < b_ for a_, b_ in mono_dir)
-        return st["mono"] == "all" or (st["mono"] == "past" and by_section and seg_at(f0) in past)
+            return st["mono"] == "all" or any(a_ <= f0 < b_ for a_, b_ in mono_dir)
+        return st["mono"] in ("all", "past")
 
     def note(f0, f1, kind, name, rec, mode):
         # origin: the candidate this picture is (a copy the check cut clear of another editor's text is placed under a
@@ -2213,7 +2327,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                                w=rec.get("w"), h=rec.get("h"), upscaled_from=rec.get("upscaled_from"), rung=rec.get("rung"),
                                how=rec.get("how"), source_size=rec.get("source_size"),
                                illustration=rec.get('illustration'), source_evidence=rec.get('source') or dict(url=rec.get('page'),title=rec.get('title'),channel=rec.get('credit')),
-                               finish="black and white" if is_mono(f0) else None, motion_p90=rec.get('placed_motion_p90'),
+                               finish="black and white" if is_mono(f0, rec) else None, motion_p90=rec.get('placed_motion_p90'),
                                verified_motion=rec.get('verified_motion') is True,
                                source=(rec.get("source") or {}).get("url") if kind == "clip" else rec.get("page"), time_range=rec.get("time_range")))
 
@@ -2258,7 +2372,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         # A verified action's row already ends where the action ends (wf1_coverage.action_holds); the take returns
         # after it, and the row's credits end with it.
         n = f1 - f0
-        mono = is_mono(f0)
+        mono = is_mono(f0, rec)
         evidence = bool(source_ink or rec.get("action_box") or rec.get("attribution") or rec.get("reframe") or rec.get("full_source") or archive_event(rec)) or rec.get("provider") == "primary-document"
         if evidence:
             P.page([f0, f1], "#171B23", "#0D1015", grain=.018)
@@ -2398,7 +2512,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         source_ink = clipped_source_ink(rec) if kind == "clip" else []
         if rec.get("action_box") or rec.get("reframe") or rec.get("full_source") or rec.get("provider") == "primary-document" or source_ink or archive_event(rec) or (rec.get("attribution") and rec.get("verified_motion") is False):
             return window(f0, f1, kind, name, rec, key, source_ink)             # the approved document crop is already the editorial rectangle
-        bal = None if is_mono(f0) else clip_balance(take.get("still"), rec.get("still") if kind == "clip" else rec.get("path"))
+        bal = None if is_mono(f0, rec) else clip_balance(take.get("still"), rec.get("still") if kind == "clip" else rec.get("path"))
         gk = dict(grade=bal) if bal else {}               # matched to the take it cuts against, part of the way (round1 colour)
         if kind == "clip":                                   # moving footage fills the phone, whatever its size (fill_size)
             it = P.shot([f0, f1], key, None, src=list(rec["src"]), **gk)
@@ -2424,7 +2538,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                         pass
                 meta[key] = m
         drive_ids.add(it["id"])
-        if is_mono(f0):
+        if is_mono(f0, rec):
             mono_spans.append((f0, f1))
         if seat_luma(rec, kind, cap_y - 0.06, cap_y + 0.02) > 0.6:      # a bright ground under the seat: dark ink while it is up
             bright.append((f0, f1))
@@ -2437,7 +2551,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             if kind == "clip" or rec.get('provider') in ('interview-frame', 'primary-document'):
                 continue                                     # composed in its own layout below
             key = keys[rec["path"]]
-            bed_of(f0, f1, key, kind, rec, is_mono(f0))
+            bed_of(f0, f1, key, kind, rec, is_mono(f0, rec))
             aspect = float(rec.get("w") or W)/float(rec.get("h") or H)
             width = .91
             height = min(.38, width*W/H/aspect)
@@ -2448,7 +2562,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                     s=[r4(1+.025*(1-smooth(min(j/6,1)))) for j in range(n)],
                     shadow=dict(a=.62,blur=.03,dx=.004,dy=.014))
             if kind=="clip":kw['src']=list(rec['src'])
-            if is_mono(f0):kw['look']='mono_silver'
+            if is_mono(f0, rec):kw['look']='mono_silver'
             P.card([f0,f1],key,[cx-width/2,cy-height/2,cx+width/2,cy+height/2],**kw)
             note(f0,f1,kind,name,rec,"print")
 
@@ -3185,6 +3299,56 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
             omit += F.said_span(clock, seg, text)
         P.events.append(a)
         shown.append((a, b, text))
+    # The bare stretches the film check named, filled with a designed type moment of what is said there
+    # (wf1_hold_fill): the film's dark ground over the take, the words in its display face, the key line in its accent.
+    hold_cards = []
+    for card in hold_fill.get("cards") or []:
+        a, b = max(int(card["f"][0]), 1), min(int(card["f"][1]), f_end - 1)
+        if b - a < 12:
+            continue
+        # a display row on the same frames keeps its words (its caption words were handed to it): the card moves to
+        # the stretch's frames clear of it when there are enough, else the layout pass seats both
+        # busy: the display rows and every type device that draws words over these frames (a performed row runs to its
+        # bound, a Director's word device over its own span; 19 Dec, Raj 13: a card sat on "ANY OF THAT")
+        import palette_menu
+        typed = [(x, y) for x, y, _ in shown]
+        typed += [(int(q["at"]["f"]), int(q.get("bound") or q["at"]["f"])) for q in devices
+                  if isinstance(q.get("at"), dict) and isinstance(q["at"].get("f"), int)]
+        typed += [(int(q["f"][0]), int(q["f"][1])) for q in pre
+                  if q.get("dev") in palette_menu.REPLACES and isinstance(q.get("f"), list) and len(q["f"]) == 2]
+        busy = sorted((x, y) for x, y in typed if x < b and a < y)
+        if busy:
+            free = [(lo, hi) for lo, hi in ((a, busy[0][0]), (busy[-1][1], b)) if hi - lo >= 24]
+            if free:
+                a, b = max(free, key=lambda r: r[1] - r[0])
+        lines = [cased(t) for t in card["lines"]]
+        key = min(int(card.get("key") or 0), len(lines) - 1)
+        P.block([a, b], [0.0, 0.0, 1.0, 1.0], HOLD_CARD_GROUND, z=6, hold_card=True)
+        rows = []
+        for k, t in enumerate(lines):
+            cap = float(P.voices["dsp"]["px"]) * (1.0 if k == key else 0.52)
+            P.R.voices["_fit"] = dict(P.voices["dsp"])
+            try:
+                px = max(CAP_PX * 1.05, min(cap, P.R.fit_px("_fit", t, DISPLAY_W * W, cap)))
+            finally:
+                P.R.voices.pop("_fit", None)
+            rows.append((t, px))
+        heights = [0.74 * px / H for _, px in rows]
+        gap = 0.022
+        total = sum(heights) + gap * (len(rows) - 1)
+        y = HOLD_CARD_Y - total / 2
+        for k, (t, px) in enumerate(rows):
+            y += heights[k]
+            vk = f"hold{a}_{k}"
+            P.voices[vk] = dict(P.voices["dsp"], px=float(px))
+            # one text group: the layout moves the card's lines together, in their reading order (19 Dec, Raj 09:
+            # one line was seated apart, below the caption)
+            land(a, b, t, vk, r4(y), pal["accent"] if k == key else pal["ink"], delay=0 if k == key else min(2, b - a - 1),
+                 stroke="#0B0A09", on=a, hold_card=True, text_group=f"hold-card-{a}")
+            y += gap
+        P.events.append(a)
+        shown.append((a, b, " ".join(card["lines"])))
+        hold_cards.append(dict(f=[a, b], lines=card["lines"], kind=card.get("kind")))
     shown.sort()
     for a, b, text, pic in labels:
         if demo_span and a < demo_span[1] and demo_span[0] < b:
@@ -3254,7 +3418,9 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     omit += [w for w in device_omit if id(w) not in kept]
     lines = F.caption_build(P, caption_clock, "cap", cap_y, f_end=min(f_voice_end + 8, f_end), z=5,
                             hold=caption_holds, omit=omit, phrase_ends=sorted(ends),
-                            accents=d.get("caption_accents") or (), accent_ink=pal["accent"], cue_starts=cue_starts, reveal_words=reveal_words)
+                            accents=d.get("caption_accents") or (), accent_ink=None, cue_starts=cue_starts, reveal_words=reveal_words)
+    # one caption style a film: the film's caption ink on every page (the display words carry the accent), never a page
+    # in the accent colour (17 Dec rating: film 13's yellow pages, film 14's cyan ones)
     for i,off in gaps:
         onset = Clock.f(caption_clock.words[i]["t0"])-1
         for cap in P.items:
@@ -3269,12 +3435,17 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         if captions:
             last_caption = max(captions,key=lambda it:it["f"][1])
             if last_caption["f"][1] >= f_voice_end-1:
-                if applied_close or closing:
-                    # The subtitle owns the complete sentence and its reading breath.
-                    # End it on the first card-join frame after the source word releases.
-                    last_caption["f"][1] = caption_handoff
-                else:
-                    last_caption["f"][1] = f_end
+                # every word of the closing page is held together, never its last item alone (17 Dec rating, film 13:
+                # "we're" stayed on the seat while the rest of the payoff line was seated over his brows)
+                page = [it for it in captions if it["f"][1] == last_caption["f"][1]
+                        or (isinstance(it.get("page"), int) and it.get("page") == last_caption.get("page"))]
+                for it in page:
+                    if applied_close or closing:
+                        # The subtitle owns the complete sentence and its reading breath.
+                        # End it on the first card-join frame after the source word releases.
+                        it["f"][1] = max(it["f"][1], caption_handoff)
+                    else:
+                        it["f"][1] = max(it["f"][1], f_end)
     take_keys = {pc["key"] for pc in pieces}
     live_shots = [it["f"] for it in P.items if it.get("k") == "shot" and it.get("pic") in take_keys]
     for word in list(P.items):
@@ -3293,7 +3464,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                 ground = ground_at(word["f"][0], cap_y-.06, cap_y+.02)
                 if plate := caption_plate(ground, word["ink"]):
                     word["backplate"] = plate
-            word["chunk"] = f'caption-{word["f"][1]}'
+            word["chunk"] = f'caption-p{word["page"]}' if isinstance(word.get("page"), int) else f'caption-{word["f"][1]}'
             for cue,(end,role,index) in live_beats.items():
                 a,b = word["f"]
                 if role == "figure" and a <= cue < b <= end and d.get("caption_ends"):
@@ -3335,6 +3506,17 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     l1["sound_beats"] = [dict(f=int(word_frame(b["w"])), role=b.get("role"), energy=b.get("energy"))
                          for b in (dr.get("beats") or []) if isinstance(b, dict) and isinstance(b.get("w"), int)
                          and b.get("role") in ("hook", "turn", "payoff", "close") and word_frame(b["w"]) is not None]
+    # the story's moments for the sound (worker/score/sound.py _story_moment_cues): the Director's hook, turn, number and
+    # payoff beats, and the film's own hook, turn and payoff where it has no Director; each is heard on the real change
+    # on screen nearest it (17 Dec rating: one sound across 32-40 cuts)
+    moments = [dict(f=int(word_frame(b["w"])), role=b.get("role")) for b in (dr.get("beats") or [])
+               if isinstance(b, dict) and isinstance(b.get("w"), int) and word_frame(b["w"]) is not None
+               and b.get("role") in ("hook", "turn", "payoff", "figure", "close")]
+    roles = {m["role"] for m in moments}
+    for role, f in (("hook", LEAD_F + 1), ("turn", story_turn_f), ("payoff", turn_f)):
+        if role not in roles and f is not None:
+            moments.append(dict(f=int(f), role=role))
+    l1["story_moments"] = sorted(moments, key=lambda m: m["f"])
     l1["workflow_text_layout"] = True
     l1["picture_bound_sound"] = True
     l1["story_cues"] = (d["retained_story_cues"] if "retained_story_cues" in d
@@ -3355,18 +3537,16 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
     l1["speaker_layout"] = {pc["key"]: meta[pc["key"]] for pc in pieces if meta[pc["key"]]["faces"]}
     # A name super on the interview follows both the audible turn and the visible
     # camera asset. The palette resolves actual picture spans after its other cuts.
+    # Its name is the face's (wf1_identity): a turn the script labelled from the words alone is corrected from the
+    # face that talks, and a turn whose voice is off camera has its super moved to where its owner talks.
     turns = script.get("speaking_turns") or d.get("claims") or []
-    credits = []
-    for turn in turns:
-        if not (turn.get("speaker") and all(type(turn.get(k)) in (int,float) for k in ("start","end"))):
-            continue
-        first, last = [round((turn[k]-script.get("source_start",0))*FPS)+LEAD_F for k in ("start","end")]
-        for pc in pieces:
-            a, b = max(first, pc["f"][0]), min(last, pc["f"][1])
-            if a < b and pc["who"] == "speaker":
-                credits.append(dict(f=[a,b], pic=pc["key"], name_super=turn["speaker"],
-                                    source_evidence=dict(url=script.get("source_url"), time_s=turn["start"])))
+    credits, super_rows = wf1_identity.place_supers(turns, pieces, identity, fps=FPS, lead=LEAD_F,
+                                                    source_start=script.get("source_start", 0), url=script.get("source_url"))
     l1["interview_credits"] = credits
+    coverage_report["speaker_identity"] = dict(
+        people={k: {f: v for f, v in r.items() if f in ("name", "how", "why", "talk_s", "seen_s", "similarity")}
+                for k, r in (identity.get("people") or {}).items()},
+        cast=identity.get("cast"), fault=identity.get("fault") or identity.get("why"), supers=super_rows, talker=talker_rows)
     title_layout = seat_display(l1, meta, P.R)
     caps = [i for i in l1["items"] if i["k"] == "word" and i.get("role") == "cap"]
     if caps:
@@ -3390,6 +3570,10 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
         # a picture the film placed is its scene asset; one it did not is its path, which the palette reads from the pool
         by_id = {pid: keys.get(path) or path for pid, path in (dr.get("pictures") or {}).items()}
         asks, notes = DR.palette_asks(dr, word_frame, seg_span, by_id.get, f_end)
+        # a memory finish (gate, projector, tape, bloom...) is laid only over the pictures that show the past the story
+        # tells; the present (the take, today's pictures) keeps its colour (wf1_past)
+        asks, past_notes = wf1_past.past_finishes(asks, [tuple(p["f"]) for p in P.pictures if p.get("finish") == "black and white"])
+        notes = list(notes) + past_notes
         owned = list(model_spans) + ([demo_span] if demo_span else [])
         if thought:
             owned.append((word_frame(thought["first"]), word_frame(thought["last"]+1) or f_end))
@@ -3432,6 +3616,11 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                  title_layout=title_layout, caption_restarts=restarts, face_metadata=meta,
                  finishes=dict(black_and_white=len([p for p in P.pictures if p.get("finish")]), flashes=len(flashes), dark_ink_spans=len(bright),
                                take_past=[list(sp) for sp in take_past], past_share=round(past_share, 3),
+                               past_pictures=past_pics,
+                               past_look_share=round(len({f for p in P.pictures if p.get("finish") == "black and white"
+                                                          for f in range(int(p["f"][0]), int(p["f"][1]))}
+                                                         | {f for a in asks if wf1_past.memory_surface(a) and isinstance(a.get("f"), list)
+                                                            for f in range(int(a["f"][0]), int(a["f"][1]))}) / max(f_end, 1), 3),
                                balanced=sum(1 for it in l1["items"] if it.get("k") == "shot" and it.get("grade") and it.get("pic") not in {pc["key"] for pc in pieces})),
                  devices=dict(by=dr.get("by"), asked=[a["dev"] for a in asks], notes=why, layouts=sorted(set(layouts_used)),
                               sections=[dict(f=[a_, b_], words=[s_.get("start"), s_.get("end")], surface=s_.get("surface"),
@@ -3439,5 +3628,7 @@ def build(script, sup, style_id, direction=None, *, read_report=None):
                  alien=dict(asked=[a["dev"] for a in asks if a["dev"] in ("rhyme", "diecut", "lamp", "arc", "answer")]),
                  perform=[dict(dev=x["dev"], beat=x.get("beat"), at=x.get("at")) for x in devices],
                  sound_design=dict(l1.get("sound_design") or {}),       # with its dropped list: a refusal is measured, never guessed
+                 hold_fill=dict(level=hold_fill.get("level"), cards=hold_cards,
+                                breaks=[pc["f"] for pc in pieces if pc.get("hold_break")]) if hold_fill else None,
                  look=[f for f in look_f if 0 <= f < f_end])
     return l1, beats

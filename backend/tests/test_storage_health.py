@@ -345,3 +345,61 @@ def test_a_pass_that_never_ends_says_where_it_is_stuck():
     prober._pass_started = 4000.0
     st = prober.status()
     assert st["stalled_s"] == 1000 and "stack" in st
+
+
+def test_overlapping_round_trips_on_one_instance_never_read_as_a_404():
+    """P0 #3363 (19 Dec 2026): right after a deploy the next store "failed"
+    two probes with a HeadObject 404 while it was healthy. Two round trips
+    sharing one probe key (same host and pid) overlapped: the other's delete
+    landed between this one's put and head."""
+    store = FakeStore()
+    other = sh.Prober(env=ENV, mode=lambda: "next",
+                      client_for=lambda cfg: store, log=lambda m: None,
+                      instance="web-58", sleep=lambda s: None)
+    put = store.put_object
+    nested = []
+
+    def put_then_other_round_trip(Bucket, Key, Body, **kw):
+        put(Bucket=Bucket, Key=Key, Body=Body, **kw)
+        if not nested:
+            nested.append(1)
+            assert other._probe("next", True)["ok"] is True
+    store.put_object = put_then_other_round_trip
+    prober = sh.Prober(env=ENV, mode=lambda: "next",
+                       client_for=lambda cfg: store, log=lambda m: None,
+                       instance="web-58", sleep=lambda s: None)
+    res = prober._probe("next", True)
+    assert res["ok"] is True, res
+    assert store.objects == {}
+
+
+def test_a_head_that_lags_its_put_is_read_again_and_a_lost_write_still_fails():
+    waits = []
+
+    class Lagging(FakeStore):
+        misses = 2
+
+        def head_object(self, Bucket, Key):
+            if self.misses:
+                self.misses -= 1
+                self.calls.append("head")
+                raise ClientError("404")
+            return super().head_object(Bucket, Key)
+
+    store = Lagging()
+    prober = sh.Prober(env=ENV, mode=lambda: "next",
+                       client_for=lambda cfg: store, log=lambda m: None,
+                       instance="t", sleep=waits.append)
+    assert prober._probe("next", True)["ok"] is True
+    assert len(waits) == 2 and store.objects == {}
+
+    class Lost(FakeStore):
+        def put_object(self, Bucket, Key, Body, **kw):
+            self._gate("put")          # answers 200, keeps nothing
+
+    lost = Lost()
+    prober = sh.Prober(env=ENV, mode=lambda: "next",
+                       client_for=lambda cfg: lost, log=lambda m: None,
+                       instance="t", sleep=lambda s: None)
+    res = prober._probe("next", True)
+    assert res["ok"] is False and res["kind"] == "missing"

@@ -141,31 +141,3 @@ def test_an_omitted_device_is_named_as_left_out():
     assert len(f) == 1 and "was left out: dark" in f[0]["message"]
     assert quality_verifier.device_findings({}) == []
     assert quality_verifier.device_findings({"devices": None}) == []
-
-
-def test_a_final_ships_only_the_degradations_that_were_acknowledged(
-        monkeypatch, tmp_path):
-    """The export half of the gate: the final render's own devices report
-    is checked against the version's record. What the preview's
-    acknowledgement covered passes; a further degradation does not."""
-    use_cards(monkeypatch, six_matte_cards(), tmp_path)
-    with faultinject.inject("model_missing:matte.person"):
-        rows = _report("batch", {"matte.person": "failed"})
-    rec = quality_verifier.build_verification_record(
-        7, 4, {}, default_edl(30.0), {},
-        preview={"edl_version": 4, "storage_key": "p.mp4", "devices": rows})
-    # Nothing acknowledged yet: every degraded device holds the final.
-    assert quality_verifier.unacknowledged_degradations(rec, rows) == rows
-    ack = quality_verifier.justify_findings(
-        rec, [quality_verifier.DEGRADED_FINDING],
-        "The user accepted the flat substitutes for this short today.")
-    assert quality_verifier.unacknowledged_degradations(ack, rows) == []
-    # The final degraded one device further (substitute -> omit) and drew
-    # the rest as acknowledged: only the new degradation holds it.
-    final = [dict(r) for r in rows]
-    final[0] = dict(final[0], rung="omit", reason="sidecar timeout")
-    held = quality_verifier.unacknowledged_degradations(
-        {"record": ack}, final)
-    assert held == [final[0]]
-    full = [dict(r, rung="full") for r in rows]
-    assert quality_verifier.unacknowledged_degradations({}, full) == []

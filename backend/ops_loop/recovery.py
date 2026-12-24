@@ -38,6 +38,9 @@ OFFLINE_GRACE = timedelta(minutes=30)
 UPLOAD_BPS = 1.02e6
 UPLOAD_MARGIN = 1.5
 UPLOAD_GRACE_MAX = timedelta(hours=2)
+# A phone exports a Photos video afresh on every pick: the same name, and a size
+# that moves a little (8 bytes of 189,874,050; 0.15% of 375,819,828).
+FRESH_COPY = 0.01
 MAX_WATCHED = 1000
 MAX_TRIES = 5
 
@@ -91,7 +94,31 @@ def _same_upload(w, row, detail):
             or str(detail.get("bytes")) == str(size))
 
 
+def _fresh_copies(cur, w, now):
+    """(project, size) of every transfer that is a new pick of the file this
+    silent upload was sending: the same name, within FRESH_COPY of its size.
+    A landing row names no file, so the pick's own start row is what ties them."""
+    ref = str(w.get("ref") or "")
+    if not ref.startswith("stopped:"):
+        return set()
+    cur.execute("""SELECT again.project_id, again.detail->>'bytes' AS bytes
+                     FROM client_events was JOIN client_events again
+                       ON again.user_id = was.user_id
+                      AND again.detail->>'filename' = was.detail->>'filename'
+                    WHERE was.id = %s
+                      AND again.kind IN ('upload_started', 'upload_resumed')
+                      AND COALESCE(again.detail->>'kind', 'original') <> 'proxy'
+                      AND again.created_at > was.created_at - interval '2 days'
+                      AND again.created_at <= %s
+                      AND abs((again.detail->>'bytes')::numeric
+                              - (was.detail->>'bytes')::numeric)
+                          <= %s * (was.detail->>'bytes')::numeric""",
+                (int(ref.split(":", 1)[1]), now, FRESH_COPY))
+    return {(r["project_id"], str(r["bytes"])) for r in cur.fetchall()}
+
+
 def _upload(cur, w, now):
+    copies = _fresh_copies(cur, w, now)
     cur.execute("""SELECT kind, project_id, detail FROM client_events
                     WHERE user_id = %s AND kind = ANY(%s)
                       AND created_at > %s AND created_at <= %s
@@ -101,7 +128,8 @@ def _upload(cur, w, now):
     moving = False
     for r in cur.fetchall():
         d = r.get("detail") if isinstance(r.get("detail"), dict) else {}
-        if not _same_upload(w, r, d):
+        if not (_same_upload(w, r, d)
+                or (r["project_id"], str(d.get("bytes"))) in copies):
             continue
         if r["kind"] in LANDED and not d.get("original_pending"):
             return RECOVERED
@@ -143,8 +171,8 @@ def _job(cur, w, now):
 
 def _request(cur, w, now):
     """A request that ended short is behind the customer when a later turn did
-    it, or when they went on with what it gave them: watched it or asked for the
-    export. In 14 days 7 requests were called stuck with the customer already
+    it, or when they went on with what it gave them: watched it, asked for the
+    export, or had their assistant work on it. In 14 days 7 requests were called stuck with the customer already
     doing that. The ticket stays open: the cause is still fixed."""
     if _job(cur, w, now) == RECOVERED:
         return RECOVERED
@@ -153,6 +181,21 @@ def _request(cur, w, now):
                       AND created_at > %s AND created_at <= %s LIMIT 1""",
                 (w["project_id"], w["user_id"], list(WENT_ON),
                  _aware(w["at"]), now))
+    if _one(cur):
+        return RECOVERED
+    # Their own assistant editing or rendering this project is going on with it.
+    # Account 3702 said "only add the files, edit nothing" in the Studio (requests
+    # 145700 and 145717) and edited over MCP 3-7 minutes later: both paged as stuck.
+    cur.execute("""SELECT 1 FROM video_jobs
+                    WHERE project_id = %s AND user_id = %s
+                      AND type = 'mcp_tool' AND state = 'done'
+                      AND updated_at > %s AND updated_at <= %s
+                      AND (payload->>'mutation' = 'true'
+                           OR payload->>'tool' = 'render_preview')
+                      AND COALESCE(result->'tool_outcome'->>'status',
+                                   'success') = 'success'
+                    LIMIT 1""",
+                (w["project_id"], w["user_id"], _aware(w["at"]), now))
     return RECOVERED if _one(cur) else STUCK
 
 

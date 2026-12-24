@@ -247,12 +247,26 @@ def _render_both(tmp_path, monkeypatch, dissolves, gap=0.0, fps=30,
 @needs_ffmpeg
 def test_many_blocks_share_one_picture_chain_and_the_same_frames(
         tmp_path, monkeypatch):
+    # Real cuts (a source gap at each): a seamless join is one block since
+    # #2494 (render_plan.join_contiguous_keeps), see the test below.
     (d1, _r1, a, g1), (d2, _r2, b, g2) = _render_both(
-        tmp_path, monkeypatch, dissolves=False)
+        tmp_path, monkeypatch, dissolves=False, gap=0.2)
     assert g1.count("boxblur") == 1             # one backdrop for 24 blocks
     assert g2.count("boxblur") == 24
     assert d1 == pytest.approx(d2, abs=1e-3)
     assert a.shape == b.shape
+    assert np.array_equal(a, b)
+
+
+@needs_ffmpeg
+def test_seamless_montage_pieces_render_as_one_block(tmp_path, monkeypatch):
+    """#2494: 24 pieces of one take split at its shot cuts with no source
+    gap play as one block (one chain, one backdrop) and the same frames."""
+    (d1, _r1, a, g1), (d2, _r2, b, g2) = _render_both(
+        tmp_path, monkeypatch, dissolves=False)
+    assert g1.count("boxblur") == 1 and g2.count("boxblur") == 1
+    assert "split=24" not in g2
+    assert d1 == pytest.approx(d2, abs=1e-3)
     assert np.array_equal(a, b)
 
 

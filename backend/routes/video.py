@@ -21,7 +21,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import psycopg2
 from psycopg2.extras import RealDictCursor, Json
@@ -31,6 +31,7 @@ from flask import Blueprint, Response, request, jsonify, current_app
 from video_services.direct_edits import command_identity, read_receipt, receipt_meta
 from routes.auth import token_required
 from credits import check_and_reserve, get_balance
+import analysis_ahead
 import plan_gate
 import mp4probe
 import provider_creds
@@ -63,8 +64,8 @@ from video_services.chat_jobs import parse_client_event as _event_request_args
 from video_services import held_request as _held_request
 from video_services import upload_handoff
 from video_services import chat_display
+from video_services import live_step
 from video_services.render_export import (
-    deterministic_final_failure as _deterministic_final_failure,
     export_edl_error as _service_export_edl_error,
 )
 
@@ -370,6 +371,12 @@ def _register_link_original(cur, project, project_id, user_id, url, text):
     the index (and with it the fetch) after checkout. Returns a dict for the
     response, or None when the project already has a main video.
 
+    A link whose import failed is not a main video (ticket #3101, 13 Dec
+    2026): it has no bytes and no index job at work, and its failure note
+    asks for "a different link". The next link gets its own asset, as a file
+    uploaded at that point does, so its import, progress and failure note
+    are its own.
+
     The project row is locked FOR NO KEY UPDATE, never FOR UPDATE (ticket
     #12, 30 Oct 2026). The caller records two client events on a SECOND
     connection before this transaction commits, and every client_events
@@ -382,8 +389,18 @@ def _register_link_original(cur, project, project_id, user_id, url, text):
     on the same project, and lets the foreign-key check through."""
     cur.execute("SELECT id FROM projects WHERE id = %s FOR NO KEY UPDATE",
                 (project_id,))
-    cur.execute("""SELECT 1 FROM assets WHERE project_id = %s
-                   AND kind = 'original' LIMIT 1""", (project_id,))
+    cur.execute("""SELECT 1 FROM assets a WHERE a.project_id = %s
+                   AND a.kind = 'original'
+                   AND NOT (a.bytes IS NULL
+                            AND COALESCE(a.meta->>'link_src', '') <> ''
+                            AND NOT EXISTS (
+                                SELECT 1 FROM video_jobs j
+                                WHERE j.project_id = a.project_id
+                                  AND j.type = 'index'
+                     AND COALESCE(j.payload->>'proxy_only', '') <> 'true'
+                                  AND j.state IN ('queued', 'running')
+                                  AND j.payload->>'asset_id' = a.id::text))
+                   LIMIT 1""", (project_id,))
     if cur.fetchone():
         return None
     from urllib.parse import urlparse
@@ -424,6 +441,14 @@ def _register_link_original(cur, project, project_id, user_id, url, text):
                     "to send it again."),
                  Json({"kind": "link_import", "asset_id": asset_id})))
     return out
+
+
+def _relinks_failed_import(original, text):
+    """Does this message paste a video link while the project's main video is
+    a link that never came in? (The caller has checked no index is live.)"""
+    meta = original.get("meta") or {}
+    return bool(original.get("bytes") is None and meta.get("link_src")
+                and _url_fetch_enabled() and _pasted_video_link(text)[0])
 
 
 def _image_edit_enabled():
@@ -484,8 +509,15 @@ def _concierge_stage(idx_state):
 
 def _parse_act(raw):
     """Parse the concierge's {act, reply} JSON. Falls back to treating the
-    whole output as a chat reply (act=False) when it isn't valid JSON — so a
-    model that ignored the format instruction still produces a sane chat turn."""
+    whole output as a chat reply (act=False) when it isn't JSON at all — so a
+    model that ignored the format instruction still produces a sane chat turn.
+
+    A JSON object cut off by the token cap (P0 #77, 7 Dec: Haiku 5.5 spent its
+    600 tokens thinking and returned ``{"act": true, "reply": "Starting the
+    fix: I'll cut everything after``) is repaired, never posted raw: the act
+    flag it already wrote is kept, and a reply cut mid-sentence is replaced
+    by the plain acknowledgement (act) or dropped so the next provider answers
+    (chat)."""
     s = (raw or "").strip()
     if s.startswith("```"):
         s = s.strip("`").strip()
@@ -497,7 +529,22 @@ def _parse_act(raw):
             return str(obj.get("reply") or "").strip(), bool(obj.get("act"))
     except Exception:
         pass
-    return raw, False
+    if not s.startswith("{"):
+        return raw, False
+    for tail in ('"}', '}', '"', ''):
+        try:
+            obj = json.loads(s + tail)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and "act" in obj:
+            act = bool(obj.get("act"))
+            reply = str(obj.get("reply") or "").strip()
+            cut = tail.startswith('"') or not reply
+            if act:
+                return ("On it — starting that now." if cut else reply), True
+            return ("" if cut else reply), False
+    return "", False
+
 
 
 def _concierge_reply(stage, history, attachments, index_error=None,
@@ -895,6 +942,21 @@ def _concierge_create(create_kwargs):
     return resp
 
 
+def _concierge_claude_body(system, turns, plain=False):
+    """The concierge's Messages body. Claude Haiku 5.5 thinks by default and
+    its thinking counts against max_tokens: at 600, 9 of 27 concierge replies
+    from 28 Nov to 7 Dec used all 600 and came back cut off or empty (P0 #77).
+    A one-line acknowledgement needs no thinking: it is turned off at low
+    effort, and the cap leaves room for a model that thinks anyway."""
+    body = {"model": CONCIERGE_CLAUDE_MODEL,
+            "max_tokens": max(CONCIERGE_MAX_TOKENS, 1500),
+            "system": system, "messages": turns}
+    if not plain:
+        body["thinking"] = {"type": "disabled"}
+        body["output_config"] = {"effort": "low"}
+    return body
+
+
 def _concierge_claude(msgs, want_act):
     """The same conversation on the Messages API. Plain HTTP: the concierge
     needs one text answer, and this process holds no other Claude client."""
@@ -913,18 +975,33 @@ def _concierge_claude(msgs, want_act):
         turns.pop(0)
     if not turns:
         turns = [{"role": "user", "content": "(no message)"}]
-    r = requests.post(
-        CONCIERGE_CLAUDE_URL,
-        headers={"x-api-key": provider_creds.key("ANTHROPIC_API_KEY"),
-                 "anthropic-version": "2023-06-01",
-                 "content-type": "application/json"},
-        json={"model": CONCIERGE_CLAUDE_MODEL, "max_tokens": 600,
-              "system": system, "messages": turns},
-        timeout=(3.05, CONCIERGE_TIMEOUT_S))
-    if not r.ok:
-        raise RuntimeError(f"claude concierge HTTP {r.status_code}: "
-                           f"{r.text[:200]}")
-    body = r.json()
+    # p6660 (#2687): an answer the token ceiling cut is asked once more with
+    # twice the room; a model that refuses the thinking-off / effort fields
+    # still answers with its defaults and the full token room.
+    limit = max(CONCIERGE_MAX_TOKENS, 1500)
+    plain = False
+    body = {}
+    for _attempt in range(3):
+        payload = _concierge_claude_body(system, turns, plain=plain)
+        payload["max_tokens"] = limit
+        r = requests.post(
+            CONCIERGE_CLAUDE_URL,
+            headers={"x-api-key": provider_creds.key("ANTHROPIC_API_KEY"),
+                     "anthropic-version": "2023-06-01",
+                     "content-type": "application/json"},
+            json=payload,
+            timeout=(3.05, CONCIERGE_TIMEOUT_S))
+        if (r.status_code == 400 and not plain
+                and ("thinking" in r.text or "effort" in r.text)):
+            plain = True
+            continue
+        if not r.ok:
+            raise RuntimeError(f"claude concierge HTTP {r.status_code}: "
+                               f"{r.text[:200]}")
+        body = r.json()
+        if body.get("stop_reason") != "max_tokens":
+            break
+        limit *= 2
     raw = "".join(block.get("text", "") for block in body.get("content") or []
                   if block.get("type") == "text").strip()
     usage = body.get("usage") or {}
@@ -1439,8 +1516,11 @@ def _unused_broll(asset, edl):
     return True
 
 
-def _removed_between_keeps(keep):
-    """Seconds of source left out between the kept spans, in source order."""
+def _removed_between_keeps(keep, source_s=None):
+    """Seconds of source left out around and between the kept spans.
+
+    ``source_s`` is the upload's measured length; without it the time after
+    the last kept span is unknown and is not counted."""
     spans = []
     for k in keep:
         try:
@@ -1457,16 +1537,22 @@ def _removed_between_keeps(keep):
         if a > reach:
             removed += a - reach
         reach = max(reach, b)
+    # #3324: a 20 s pick from the head of an 18-minute upload was announced
+    # as "29 seconds cut out"; the 1,046 s after the last span were left out.
+    if spans and source_s and float(source_s) > reach:
+        removed += float(source_s) - reach
     return removed
 
 
-def _export_value_line(edl_json):
-    """Q8 (30 Oct): what the trial user's finished edit is, in one line, for
-    the export paywall ("Your 36-second vertical edit is ready to download:
-    a hook title, captions and 3 B-roll cutaways."). Only what the EDL
-    holds; None when it cannot say."""
-    if not isinstance(edl_json, dict):
-        return None
+def _export_length_s(edl_json):
+    """How long the exported film plays: the shared program length (speed
+    changes and inserts included, #3449), or the plain sum of the spans for a
+    row that length cannot read."""
+    try:
+        return wschemas.program_duration(edl_json)
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError,
+            ZeroDivisionError):
+        pass
     total = 0.0
     for k in edl_json.get("keep") or []:
         try:
@@ -1480,6 +1566,33 @@ def _export_value_line(edl_json):
             total += max(0.0, float((ins or {}).get("duration_s") or 0))
         except (TypeError, ValueError):
             continue
+    return total
+
+
+def _is_the_upload(edl_json, source_s):
+    """True when this version is the uploaded video whole, with nothing on it:
+    its program equals the seed the project started from."""
+    if not source_s:
+        return False
+    try:
+        if _removed_between_keeps(edl_json.get("keep"), source_s) >= 0.5:
+            return False
+        sig = _program_signature(edl_json)
+        end = max(float(k[1]) for k in edl_json["keep"])
+        return bool(sig) and sig == _program_signature(
+            wschemas.default_edl(end))
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError):
+        return False
+
+
+def _export_value_line(edl_json, source_s=None):
+    """Q8 (30 Oct): what the trial user's finished edit is, in one line, for
+    the export paywall ("Your 36-second vertical edit is ready to download:
+    a hook title, captions and 3 B-roll cutaways."). Only what the EDL
+    holds; None when it cannot say."""
+    if not isinstance(edl_json, dict):
+        return None
+    total = _export_length_s(edl_json)
     ratio = str(((edl_json.get("frame") or {}).get("ratio")) or "")
     shape = {"9:16": "vertical ", "1:1": "square ", "16:9": "landscape "}.get(ratio, "")
     have = []
@@ -1499,7 +1612,7 @@ def _export_value_line(edl_json):
     # 22 s pick of shots from a 137 s upload with no speech, was announced as
     # "the pauses cut". Back-to-back spans (a film split at its shot changes
     # for dissolves, p5725: 12 spans covering 0-98 s whole) cut nothing.
-    removed = _removed_between_keeps(edl_json.get("keep") or [])
+    removed = _removed_between_keeps(edl_json.get("keep") or [], source_s)
     if removed >= 1.0:
         secs = int(round(removed))
         have.append(f"{secs} second{'s' if secs != 1 else ''} of the footage "
@@ -1507,6 +1620,11 @@ def _export_value_line(edl_json):
     if not total:
         return None
     length = f"{int(round(total))}-second "
+    if _is_the_upload(edl_json, source_s):
+        # #3317: an export of the untouched upload was called "your edit"
+        return (f"Your {length}video is ready to download as you uploaded "
+                "it, with no edits yet. Choose a plan and the full-quality "
+                "export starts right away.")
     line = f"Your {length}{shape}edit is ready to download"
     if have:
         line += ": " + (", ".join(have[:-1]) + " and " + have[-1]
@@ -2206,6 +2324,22 @@ def _delete_project_rows(cur, project_id, session_id):
         cur.execute("DELETE FROM chat_sessions WHERE id = %s", (session_id,))
 
 
+def _shared_upload_keys(cur, keys):
+    """Which of ``keys`` a remaining project still needs: its own row, or a
+    recognised re-upload whose copy is not made yet (meta.dedup_src; an
+    account on the wall has no copy until checkout)."""
+    keys = [k for k in keys if k]
+    if not keys:
+        return set()
+    cur.execute("""SELECT storage_key AS key FROM assets
+                   WHERE storage_key = ANY(%s)
+                   UNION
+                   SELECT meta->>'dedup_src' FROM assets
+                   WHERE meta->>'upload_state' = 'pending'
+                     AND meta->>'dedup_src' = ANY(%s)""", (keys, keys))
+    return {r["key"] for r in cur.fetchall()}
+
+
 @video_bp.route("/projects/<int:project_id>", methods=["DELETE"])
 @token_required
 def delete_project(user_id, project_id):
@@ -2256,15 +2390,34 @@ def delete_project(user_id, project_id):
                                      "accounting is being finalized — try "
                                      "deleting it again in a moment.",
                             "code": "accounting_pending"}), 409
+        cur.execute("""SELECT storage_key, meta->>'dedup_src' AS src
+                       FROM assets WHERE project_id = ANY(%s)
+                         AND kind = 'original'""", (family_ids,))
+        uploads = cur.fetchall()
         for c in children:
             _delete_project_rows(cur, c["id"], c["chat_session_id"])
         _delete_project_rows(cur, project_id, p["chat_session_id"])
+        # P0 #3576 / #1590 (24 Dec 2026): a customer deleted a project and put
+        # the same video in a new one. /uploads/dedup had just promised the
+        # new project this project's file, and the wipe below took it: three
+        # analyses failed and the player had nothing to load. Read after the
+        # row deletes: they wait for a dedup that is being written, which
+        # holds the upload's row.
+        own = {u["storage_key"] for u in uploads}
+        borrowed = {u["src"] for u in uploads if u["src"]} - own
+        needed = _shared_upload_keys(cur, own | borrowed)
+        # A file an earlier delete kept for this project goes with it.
+        leftover = borrowed - needed
     # DB deletion has committed. Now wipe storage (best-effort; orphans moppable).
     objects_deleted = 0
     try:
         if storage.is_configured():
             for pid in family_ids:
-                objects_deleted += storage.delete_project_objects(pid)
+                objects_deleted += storage.delete_project_objects(
+                    pid, keep=needed)
+            for key in leftover:
+                storage.delete_key(key)
+                objects_deleted += 1
     except Exception as e:
         print(f"[delete_project] object delete failed for {project_id}: {e}")
     return jsonify({"ok": True, "objects_deleted": objects_deleted})
@@ -2371,7 +2524,8 @@ def create_upload(user_id, project_id):
                 always_multipart=upload_handoff.enabled())
     except Exception as e:
         current_app.logger.exception("presign failed")
-        return jsonify({"error": f"Could not prepare upload: {e}"}), 502
+        body, status = storage.upload_error(e, "Could not prepare upload")
+        return jsonify(body), status
     out["kind"] = kind
     # How big a file we could take through our own servers if this browser
     # turns out not to be able to reach storage directly. Carried on the
@@ -2618,7 +2772,8 @@ def resume_upload(user_id, project_id):
                                  "starting it again.", "gone": True}), 410
     except Exception as e:
         current_app.logger.exception("resume failed")
-        return jsonify({"error": f"Could not resume the upload: {e}"}), 502
+        body, status = storage.upload_error(e, "Could not resume the upload")
+        return jsonify(body), status
     out["kind"] = kind
     out["relay_max_bytes"] = storage.RELAY_MAX_BYTES
     upload_handoff.attach(out, user_id, project_id, kind, nbytes)
@@ -2645,6 +2800,21 @@ def _landed_upload_asset(cur, project_id, key):
     if not row or (row.get("meta") or {}).get("upload_state") == "pending":
         return None
     return row["id"]
+
+
+def _landed_then_removed(cur, project_id, key):
+    """True when this upload landed and its clip was taken out again.
+
+    #2145 (30 Nov 2026): a clip landed, the customer removed it from the
+    tray (row and object deleted), and 97 s later the background handoff
+    finished the same upload a second time. With no row and no object that
+    read as a lost file, and was reported as a failed upload."""
+    cur.execute("""SELECT 1 AS landed FROM client_events
+                   WHERE project_id = %s AND kind = 'upload_landed'
+                     AND detail->>'origin' = 'server'
+                     AND detail->>'storage_key' = %s
+                   LIMIT 1""", (project_id, key))
+    return cur.fetchone() is not None
 
 
 def _relay_part_landed(user_id, project_id, part_number, asset_id, when):
@@ -2679,14 +2849,35 @@ def relay_upload_part_route(project_id):
         if status == 200 and not already and part.isdigit() and int(part) % \
                 upload_handoff.BEAT_EVERY_PARTS == 0:
             # Its sign of life for the intake, as a page's beat is.
+            beat = {"bytes": claims["n"], "kind": claims["t"], "via": "handoff"}
+            held = upload_handoff.stored_bytes(storage, claims)
+            if held is not None:
+                beat["sent_bytes"] = held
+                _note_original_progress(project_id, claims["k"],
+                                        held / max(1, int(claims["n"])))
             record_client_event(claims["u"], project_id, "upload_progress",
-                                detail={"bytes": claims["n"], "kind": claims["t"],
-                                        "via": "handoff",
-                                        "sent_bytes": min(claims["n"], int(part)
-                                                          * claims["s"])},
-                                origin="server")
+                                detail=beat, origin="server")
         return out
     return _relay_upload_part_signed_in(project_id=project_id)
+
+
+def _note_original_progress(project_id, key, frac):
+    """The share of a pending original that storage holds, on its asset: the
+    Studio's notice and the export answer read it there. Without it a transfer
+    the browser carried from 88% to 93% still read 88% (project 6777)."""
+    try:
+        with vdb() as conn:
+            conn.cursor().execute(
+                """UPDATE assets SET meta = meta || %s
+                   WHERE project_id = %s AND kind = 'original'
+                     AND storage_key = %s
+                     AND meta->>'upload_state' = 'pending'
+                     AND COALESCE((meta->>'upload_progress')::float, 0) < %s""",
+                (Json({"upload_progress": round(min(0.999, frac), 4)}),
+                 project_id, key, round(min(0.999, frac), 4)))
+    except Exception as e:  # noqa: BLE001 (display only, never the part)
+        print(f"[uploads] project {project_id}: progress note failed: {e}",
+              flush=True)
 
 
 @token_required
@@ -2812,7 +3003,8 @@ def handoff_complete(project_id):
         "kind": claims.get("t"), "bytes": claims.get("n"), "to": to,
         "parts": len(parts)}, origin="server")
     if to == "original-ready":
-        return _original_ready(user_id, project_id, payload)
+        return _start_waiting_export(
+            user_id, project_id, _original_ready(user_id, project_id, payload))
     payload["storage_key"] = claims["k"]
     payload.setdefault("kind", claims.get("t") or "original")
     out, status = complete_upload_core(user_id, project_id, payload,
@@ -2884,10 +3076,19 @@ def dedup_upload(user_id, project_id):
             cur = conn.cursor()
             if not _project_for_user(cur, project_id, user_id):
                 return jsonify({"error": "Project not found"}), 404
-            # A dedup hit relies on the index worker to copy the old object to
-            # the new key. Free accounts intentionally start no worker jobs,
-            # so they must take the ordinary upload path and land real bytes.
-            if _subscribe_gate_applies(cur, user_id):
+            # Every account (P0 #401, 14 Dec 2026). Accounts without a plan
+            # used to be told "not known" here, from before the free trial
+            # analysed their videos: user 3907 picked the 1.65 GB file they had
+            # landed two hours earlier and sent it all again, and that second
+            # transfer died in a background tab at 283 MB. The wall below is
+            # the one a finished upload meets, so only the transfer is saved.
+            # A project that already holds its video answers as create_upload
+            # does, so that route keeps saying it.
+            cur.execute("""SELECT 1 FROM assets
+                           WHERE project_id = %s AND kind = 'original'
+                           LIMIT 1""", (project_id,))
+            if cur.fetchone() and _more_uploads_walled(cur, user_id,
+                                                       project_id):
                 return jsonify({"dedup": False})
             cur.execute("""SELECT a.id, a.storage_key, a.bytes, a.duration_s,
                                   a.width, a.height, a.fps, a.meta
@@ -2926,6 +3127,16 @@ def dedup_upload(user_id, project_id):
         new_key = storage.new_original_key(project_id, ext, "original")
         with vdb() as conn:
             cur = conn.cursor()
+            # The matched upload must still be there, and stay until this row
+            # names it: its project can be deleted while we compare bytes
+            # (P0 #3576). The lock makes that delete wait, then see this row.
+            cur.execute("SELECT 1 FROM assets WHERE id = %s FOR KEY SHARE",
+                        (match["id"],))
+            if not cur.fetchone():
+                return jsonify({"dedup": False})
+            cur.execute("SELECT id, chat_session_id FROM projects "
+                        "WHERE id = %s FOR UPDATE", (project_id,))
+            project = cur.fetchone()
             cur.execute("""INSERT INTO assets (project_id, kind, storage_key,
                                                bytes, duration_s, width,
                                                height, fps, meta)
@@ -2939,14 +3150,30 @@ def dedup_upload(user_id, project_id):
                                "dedup_src": match["storage_key"],
                                "declared_bytes": nbytes})))
             asset_id = cur.fetchone()["id"]
-            job_id = _enqueue(cur, project_id, user_id, "index",
-                              {"asset_id": asset_id,
-                               "dedup_src": match["storage_key"]})
+            # Exactly what complete_upload_core does with a finished upload:
+            # the trial admission or the wall. A walled asset keeps its source
+            # in meta.dedup_src; the index that checkout starts copies it.
+            wall_why = {}
+            job_id = message_id = None
+            if _upload_wall(cur, user_id, project_id, nbytes, why=wall_why):
+                message_id = _record_upload_subscription_lock(
+                    cur, project["chat_session_id"], asset_id)
+            else:
+                job_id = _enqueue(cur, project_id, user_id, "index",
+                                  {"asset_id": asset_id,
+                                   "dedup_src": match["storage_key"]})
         record_client_event(user_id, project_id, "upload_deduped", detail={
             "filename": filename, "bytes": nbytes,
             "src_asset_id": match["id"]}, origin="server")
-        return jsonify({"dedup": True, "asset_id": asset_id,
-                        "index_job_id": job_id, "kind": "original"})
+        result = {"dedup": True, "asset_id": asset_id,
+                  "index_job_id": job_id, "kind": "original"}
+        if message_id is not None:
+            result.update(_upload_subscription_payload(asset_id, message_id))
+            record_client_event(
+                user_id, project_id, "subscription_upload_locked",
+                detail={"asset_id": asset_id, "surface": "upload",
+                        "deduped": True, **wall_why}, origin="server")
+        return jsonify(result)
     except Exception:
         current_app.logger.exception("dedup check failed")
         return jsonify({"dedup": False})
@@ -3250,6 +3477,7 @@ def complete_upload_core(user_id, project_id, data, studio=False):
     """
     if not storage.is_configured():
         return {"error": "Video storage is not configured yet"}, 503
+    storage.ensure_mode()
 
     key = data.get("storage_key") or ""
     kind = data.get("kind") or "original"
@@ -3377,6 +3605,12 @@ def complete_upload_core(user_id, project_id, data, studio=False):
 
     nbytes = storage.head_bytes(key)
     if nbytes is None:
+        with vdb() as conn:
+            removed = _landed_then_removed(conn.cursor(), project_id, key)
+        if removed:
+            return {"ok": True, "assembled": True, "removed": True,
+                    "asset_id": None, "index_job_id": None,
+                    "kind": kind}, 200
         record_client_event(user_id, project_id, "upload_failed", detail={
             "reason": "object missing in storage after upload",
             "filename": filename, "kind": kind, "stage": "head"},
@@ -3516,10 +3750,16 @@ def complete_upload_core(user_id, project_id, data, studio=False):
             # honestly and automatically gains the index when it finishes.
             job_id = _enqueue(cur, project_id, user_id, "index",
                               {"asset_id": asset_id})
+        elif studio and staged and kind == "clip":
+            # Nothing joins the timeline before Send; the perception pass
+            # need not wait for it (ticket #3203).
+            analysis_ahead.maybe_enqueue(
+                cur, user_id, project_id, asset_id,
+                _subscribe_gate_applies(cur, user_id), _enqueue)
 
     record_client_event(user_id, project_id, "upload_landed", detail={
         "asset_id": asset_id, "index_job_id": job_id, "kind": asset_kind,
-        "staged": staged, "bytes": nbytes,
+        "staged": staged, "bytes": nbytes, "storage_key": key,
     }, origin="server")
     result = {"asset_id": asset_id, "index_job_id": job_id,
               "kind": asset_kind, "staged": staged}
@@ -3990,7 +4230,69 @@ def original_upload_progress(user_id, project_id):
                 methods=["POST"])
 @token_required
 def original_upload_ready(user_id, project_id):
-    return _original_ready(user_id, project_id, request.get_json() or {})
+    return _start_waiting_export(
+        user_id, project_id,
+        _original_ready(user_id, project_id, request.get_json() or {}))
+
+
+WAITING_EXPORT_DAYS = 7
+
+
+def _waiting_export(cur, project_id):
+    """The version of the export that asked for this project's original before
+    it had landed and has not started since, or None. The newest saved
+    version: an edit made while waiting is what the customer wants now."""
+    cur.execute("""
+        SELECT b.created_at,
+               (SELECT MAX(version) FROM edls WHERE project_id = %s) AS version
+          FROM client_events b
+         WHERE b.project_id = %s AND b.kind = 'export_blocked'
+           AND b.detail->>'code' = 'original_uploading'
+           AND b.detail->>'origin' = 'server'
+           AND b.created_at > now() - make_interval(days => %s)
+           AND NOT EXISTS (SELECT 1 FROM client_events s
+                            WHERE s.project_id = b.project_id
+                              AND s.kind IN ('export_job_started',
+                                             'export_waiting_resumed')
+                              AND s.created_at >= b.created_at)
+         ORDER BY b.id DESC LIMIT 1""",
+                (project_id, project_id, WAITING_EXPORT_DAYS))
+    row = cur.fetchone()
+    return int(row["version"]) if row and row.get("version") else None
+
+
+def _start_waiting_export(user_id, project_id, ready=None):
+    """Start the export that was waiting for this original. Returns `ready`.
+
+    P0 #1355 (13 Dec 2026, project 6777): a customer paid, pressed Download and
+    was told the original had to finish uploading first. Nothing remembered the
+    request, so landing the file would still have left them without a video."""
+    status = ready[1] if isinstance(ready, tuple) else 200
+    if status != 200:
+        return ready
+    try:
+        with vdb() as conn:
+            cur = conn.cursor()
+            version = _waiting_export(cur, project_id)
+            if version is not None and not _subscribe_gate_applies(cur, user_id):
+                out = _request_final(cur, user_id, project_id, version,
+                                     reuse_existing=True)
+                body, code = out if isinstance(out, tuple) else (out, 200)
+                # An edit running now holds it back; /exports/ready asks again
+                # when that edit is done. Any other answer settles the wait.
+                if (body.get_json(silent=True) or {}).get("code") != \
+                        "edit_in_progress":
+                    record_client_event(
+                        user_id, project_id, "export_waiting_resumed",
+                        detail={"version": version, "status": code},
+                        origin="server")
+                print(f"[uploads] project {project_id}: the original landed, "
+                      f"waiting export of v{version} answered {code}",
+                      flush=True)
+    except Exception as e:  # noqa: BLE001 (the upload itself has landed)
+        print(f"[uploads] project {project_id}: waiting export did not start: "
+              f"{type(e).__name__}: {e}", flush=True)
+    return ready
 
 
 def _original_ready(user_id, project_id, data):
@@ -4003,6 +4305,7 @@ def _original_ready(user_id, project_id, data):
     adopted, because a project whose export would die is better described as
     still missing its video than as ready.
     """
+    storage.ensure_mode()
     asset_id = data.get("asset_id")
     upload_id = data.get("upload_id")
     parts = data.get("parts") or []
@@ -4527,13 +4830,19 @@ def project_state(user_id, project_id):
                          {"edl_version": edl["version"],
                           "source": "user_edit", "self_heal": True})
 
+        if not account_walled and not source_purged:
+            _resume_failed_export(cur, user_id, project_id, edl, original)
+
         # A proxy-only job (upload_proxy.py) is an index row but not an
         # analysis: the Studio sees it as "upload_proxy", never as "index"
         # (its progress bar and "Analyzing" copy belong to a real analysis).
         cur.execute("""
             SELECT DISTINCT ON (jtype) id, jtype AS type, state, progress,
-                   error, updated_at
+                   error, updated_at, heartbeat_at, created_at, total_claims,
+                   live_step
             FROM (SELECT id, state, progress, error, updated_at,
+                         heartbeat_at, created_at, total_claims,
+                         payload->'live_step' AS live_step,
                          CASE WHEN type = 'index'
                                    AND COALESCE(payload->>'proxy_only', '')
                                        = 'true'
@@ -4544,6 +4853,11 @@ def project_state(user_id, project_id):
         jobs = {r["type"]: {
             "id": r["id"], "state": r["state"], "progress": r["progress"],
             "error": r["error"], "updated_at": r["updated_at"].isoformat(),
+            # A turn inside one long step writes nothing but its heartbeat:
+            # the Studio reads it to know the turn is alive (ticket #842).
+            "heartbeat_at": (r["heartbeat_at"].isoformat()
+                             if r["heartbeat_at"] else None),
+            **live_step.for_job(r),
         } for r in cur.fetchall()}
 
         # Self-heal on open, two cases, both BOUNDED to 2 index jobs per
@@ -5191,6 +5505,7 @@ def post_message(user_id, project_id, data=None):
         # The account may have upgraded after uploading. No index job existed
         # while it was locked, so the first post-upgrade request becomes the
         # durable auto-resume prompt and starts analysis exactly once.
+        relink = False
         if original and not indexed:
             cur.execute("""SELECT id FROM video_jobs
                            WHERE project_id = %s AND type = 'index'
@@ -5206,10 +5521,14 @@ def post_message(user_id, project_id, data=None):
                                  "I'll start this video as soon as one "
                                  "finishes.",
                         "code": "busy_capacity"}), 429
-                _enqueue(cur, project_id, user_id, "index",
-                         {"asset_id": original["id"],
-                          "subscription_unlocked": True})
-            defer_until_index = True
+                relink = _relinks_failed_import(original, text)
+                if not relink:
+                    _enqueue(cur, project_id, user_id, "index",
+                             {"asset_id": original["id"],
+                              "subscription_unlocked": True})
+            # A new link in place of one that never came in is imported below
+            # as the first one was; anything else waits for this index.
+            defer_until_index = not relink
 
         # The plan gate — round 50: "this account has spent its 50 free
         # credits and holds no plan". It hangs off `indexed` for the SAME
@@ -5393,7 +5712,8 @@ def post_message(user_id, project_id, data=None):
             _stage = _concierge_stage(idx_job["state"] if idx_job else None)
             _history = list(reversed(cur.fetchall()))
             _link, _link_why = (_pasted_video_link(text)
-                                if _stage == "no_video" and _url_fetch_enabled()
+                                if (_stage == "no_video" or relink)
+                                and _url_fetch_enabled()
                                 else (None, None))
             _imported = None
             if _link:
@@ -5921,7 +6241,7 @@ def _text_backing_ids(edl, removed_id):
 
 
 def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
-                  speech_spans=None):
+                  speech_spans=None, src_wh=None):
     """Apply one UI operation to an EDL dict. Returns (new_edl, desc) or
     raises ValueError with a user-facing message. Mirrors the agent tools'
     snapping semantics (worker/agent_tools.py).
@@ -5933,9 +6253,17 @@ def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
     if op == "set_frame":
         ratio = str(args.get("ratio") or "source")
         mode = str(args.get("mode") or "crop")
+        old_frame = edl.get("frame")
+        # p6728 (#2886): zooms made for the old frame's aspect follow it, so
+        # a wider frame never crops the heads the old frame showed
+        refit = (wschemas.reframe_zooms(edl, old_frame,
+                                        {"ratio": ratio, "mode": mode},
+                                        *src_wh) if src_wh else 0)
+        refit_note = (f"; {refit} zoom(s) refitted to the new frame"
+                      if refit else "")
         if ratio == "source":
             edl["frame"] = None
-            return edl, "output frame back to source"
+            return edl, "output frame back to source" + refit_note
         frame = {"ratio": ratio, "mode": mode}
         # Subject-aware crop focus (round 36) — same field the agent's
         # auto_reframe writes. Round 54 gave the STUDIO a way to send one too:
@@ -5950,7 +6278,7 @@ def _apply_edl_op(edl, op, args, assets_by_id, src_dur=None,
         if mode == "crop" and ("focus_x" in frame or "focus_y" in frame):
             aim = (f", aimed at {round(frame.get('focus_x', 0.5) * 100)}%"
                    f"/{round(frame.get('focus_y', 0.5) * 100)}%")
-        return edl, f"output frame {ratio} ({mode}{aim})"
+        return edl, f"output frame {ratio} ({mode}{aim}){refit_note}"
 
     if op == "split_keep":
         # Split the take under the playhead into two clips — the CapCut
@@ -7213,7 +7541,9 @@ def user_edl_write(user_id, project_id):
             new_edl, desc = _apply_edl_op(edl_row["json"], op, args,
                                           assets_by_id,
                                           src_dur=source_duration,
-                                          speech_spans=speech_spans)
+                                          speech_spans=speech_spans,
+                                          src_wh=((original or {}).get("width"),
+                                                  (original or {}).get("height")))
             if op != "split_keep":
                 new_edl, desc = _reanchor_after_op(edl_row["json"], new_edl, desc)
             normalized = wschemas.validate_edl(
@@ -7830,8 +8160,6 @@ def _final_gate(cur, project_id, user_id):
             return False
         if asset_id in small_finals:
             return False
-        if final_degraded_hold(meta):
-            return False          # a degraded device nobody acknowledged
         answer = answers.get(asset_id)
         if deployed and not _rules_vouched(meta, answer, deployed):
             return False          # no worker on today's rules has seen it
@@ -7843,36 +8171,15 @@ def _final_gate(cur, project_id, user_id):
     return ok
 
 
-def final_degraded_hold(meta):
-    """The final-export DEGRADED gate (Wave 1, 1F; INTERFACES_W1.md §6.3):
-    the device rows of a final that rendered below full quality and that its
-    version's verification record has not acknowledged. The worker computes
-    them with quality_verifier.unacknowledged_degradations when the final
-    commits and again whenever the editor acknowledges a finding, and
-    stamps them on the asset (``degraded_hold``, [] when every one is
-    acknowledged), so this read needs no query. Until that stamp exists (the
-    moments between the render storing the asset and its job committing, or
-    a commit whose stamp failed) every degraded row of the render's own
-    ``devices`` report holds it: a degraded device never ships unjudged.
-    [] = downloadable."""
-    meta = meta or {}
-    if "degraded_hold" in meta:
-        held = meta.get("degraded_hold")
-        return [r for r in held if isinstance(r, dict)] \
-            if isinstance(held, list) else []
-    rows = meta.get("devices")
-    return [r for r in rows if isinstance(r, dict)
-            and r.get("rung") != "full"] \
+def final_degraded_devices(meta):
+    """The effects a final rendered below full quality, from the render's own
+    ``devices`` report. They are told to the caller with the file and never
+    keep it: a finished 188 s export was refused over 29 dissolves our own
+    encoder had dropped (p6839, #3278, 16 Dec 2026)."""
+    rows = (meta or {}).get("devices")
+    return [{k: r.get(k) for k in ("id", "device", "rung", "reason")}
+            for r in rows if isinstance(r, dict) and r.get("rung") != "full"] \
         if isinstance(rows, list) else []
-
-
-def final_hold_message(held):
-    names = ", ".join(f"{r.get('device') or r.get('id')} ({r.get('rung')})"
-                      for r in held[:4])
-    return ("This export is held: " + names
-            + (" and more" if len(held) > 4 else "")
-            + " rendered below full quality. Ask the editor to fix it, or "
-              "to confirm it is acceptable, then export again.")
 
 
 @video_bp.route("/projects/<int:project_id>/edls", methods=["GET"])
@@ -7982,12 +8289,44 @@ def _ready_exports(cur, user_id, limit=5):
     return out
 
 
+def _landed_waiting_exports(cur, user_id):
+    """Projects whose original has landed while the export that waited for it
+    has not started: an edit was running at that moment. The Studio asks for
+    ready exports every minute, so it starts once the edit is done."""
+    cur.execute("""
+        SELECT DISTINCT b.project_id
+          FROM client_events b
+         WHERE b.user_id = %s AND b.kind = 'export_blocked'
+           AND b.detail->>'code' = 'original_uploading'
+           AND b.detail->>'origin' = 'server'
+           AND b.created_at > now() - make_interval(days => %s)
+           AND EXISTS (SELECT 1 FROM client_events r
+                        WHERE r.project_id = b.project_id
+                          AND r.kind = 'upload_original_ready'
+                          AND r.created_at >= b.created_at)
+           AND NOT EXISTS (SELECT 1 FROM client_events s
+                            WHERE s.project_id = b.project_id
+                              AND s.kind IN ('export_job_started',
+                                             'export_waiting_resumed')
+                              AND s.created_at >= b.created_at)
+           AND NOT EXISTS (SELECT 1 FROM video_jobs j
+                            WHERE j.project_id = b.project_id
+                              AND j.type IN ('agent_turn', 'final')
+                              AND j.state IN ('queued', 'running'))
+         LIMIT 3""", (int(user_id), WAITING_EXPORT_DAYS))
+    return [r["project_id"] for r in cur.fetchall()]
+
+
 @video_bp.route("/exports/ready", methods=["GET"])
 @token_required
 def ready_exports(user_id):
     with vdb() as conn:
         cur = conn.cursor()
-        return jsonify({"exports": _ready_exports(cur, user_id)})
+        exports = _ready_exports(cur, user_id)
+        landed = _landed_waiting_exports(cur, user_id)
+    for project_id in landed:
+        _start_waiting_export(user_id, project_id)
+    return jsonify({"exports": exports})
 
 
 @video_bp.route("/projects/<int:project_id>/edls/<int:version>", methods=["GET"])
@@ -8051,6 +8390,84 @@ def _adopt_landed_original(user_id, project_id, original):
     return status == 200
 
 
+# A page beats every 30-60 s while it sends; a hand-off every 16 parts.
+ORIGINAL_SENDING_WINDOW_MIN = 10
+
+
+def _original_is_sending(cur, project_id):
+    """Whether anything sent bytes of this project's uploads lately."""
+    cur.execute("""SELECT 1 FROM client_events
+                   WHERE project_id = %s
+                     AND kind IN ('upload_progress', 'upload_resumed',
+                                  'upload_started')
+                     AND COALESCE(detail->>'kind', 'original') = 'original'
+                     AND created_at > now() - make_interval(mins => %s)
+                   LIMIT 1""", (project_id, ORIGINAL_SENDING_WINDOW_MIN))
+    return cur.fetchone() is not None
+
+
+# An export that failed is rendered again when its project is open (#1932).
+EXPORT_RESUME_AFTER = timedelta(hours=1)
+EXPORT_RESUME_EVERY = timedelta(hours=24)
+
+
+def _resume_failed_export(cur, user_id, project_id, edl, original):
+    """Queue the export the customer asked for again after it failed.
+
+    p6604's v84 failed on 7 and 8 Dec on two renderer faults. Both were fixed
+    and live within hours, but nothing rendered the film again: for a week
+    the customer opened the project, read "render failed", and on 14 Dec
+    deleted it and started over. Analysis and previews already resume when a
+    project is open; the export now does too, while its version is still the
+    current edit. An hour after the failure and at most once a day, so a
+    release has time to land and a lasting fault never loops. Returns the
+    new job id, or None."""
+    if not edl:
+        return None
+    cur.execute("""SELECT id, state, payload, updated_at < NOW() - %s AS settled
+                   FROM video_jobs
+                   WHERE project_id = %s AND type = 'final'
+                   ORDER BY id DESC LIMIT 1""",
+                (EXPORT_RESUME_AFTER, project_id))
+    last = cur.fetchone()
+    payload = (last or {}).get("payload") or {}
+    if (not last or last["state"] != "failed" or not last["settled"]
+            or str(payload.get("edl_version")) != str(edl["version"])):
+        return None
+    if ((original or {}).get("meta") or {}).get("upload_state") == "pending":
+        return None      # the landing upload starts its own export (#1355)
+    if _export_edl_error(edl["json"], (original or {}).get("duration_s")):
+        return None
+    # Two tabs poll at once: decide under the lock _request_final takes.
+    cur.execute("SELECT pg_advisory_xact_lock(%s)", (project_id,))
+    cur.execute("""SELECT 1 FROM video_jobs
+                   WHERE project_id = %s
+                     AND (id > %s AND type = 'final'
+                          OR type = 'agent_turn'
+                             AND state IN ('queued', 'running')
+                          OR type = 'final' AND payload ? 'resumes_job'
+                             AND created_at > NOW() - %s)
+                   LIMIT 1""", (project_id, last["id"], EXPORT_RESUME_EVERY))
+    if cur.fetchone():
+        return None
+    cur.execute("""SELECT 1 FROM assets
+                   WHERE project_id = %s AND kind = 'render'
+                     AND meta->>'variant' = 'final'
+                     AND meta->>'edl_version' = %s LIMIT 1""",
+                (project_id, str(edl["version"])))
+    if cur.fetchone():
+        return None
+    job_id = _enqueue(cur, project_id, user_id, "final",
+                      {"edl_version": edl["version"],
+                       **_flash_flag(edl["json"]),
+                       "resumes_job": last["id"]})
+    # No client event: export_job_started reads as the customer's own step
+    # forward (ops_loop/recovery.py), and nobody has the film yet.
+    print(f"[state] project {project_id}: export of v{edl['version']} "
+          f"(failed job {last['id']}) resumed as job {job_id}", flush=True)
+    return job_id
+
+
 def _request_final(cur, user_id, project_id, version, render_group=None,
                    reuse_existing=False):
     """One export gate shared by individual and explicit batch requests."""
@@ -8085,7 +8502,13 @@ def _request_final(cur, user_id, project_id, version, render_group=None,
                 cur.execute("SELECT json FROM edls WHERE project_id = %s "
                             "AND version = %s", (project_id, version))
                 row = cur.fetchone()
-                value = _export_value_line((row or {}).get("json"))
+                cur.execute("""SELECT duration_s FROM assets
+                               WHERE project_id = %s AND kind = 'original'
+                                 AND duration_s IS NOT NULL
+                               ORDER BY id DESC LIMIT 1""", (project_id,))
+                source = cur.fetchone() or {}
+                value = _export_value_line((row or {}).get("json"),
+                                           source.get("duration_s"))
             except Exception:  # noqa: BLE001 — the default line stands
                 value = None
             body["subscription_message"] = _record_plans_message(
@@ -8181,38 +8604,37 @@ def _request_final(cur, user_id, project_id, version, render_group=None,
         meta = {**meta, "upload_state": "ready"}
     if meta.get("upload_state") == "pending":
         pct = int(round(float(meta.get("upload_progress") or 0) * 100))
+        sending = _original_is_sending(cur, project_id)
         record_client_event(
             user_id, project_id, "export_blocked",
             detail={"code": "original_uploading", "version": version,
-                    "upload_progress": pct}, origin="server")
+                    "upload_progress": pct, "sending": sending},
+            origin="server")
+        name = str(meta.get("filename") or "").strip()[:120]
         return jsonify({
-            "error": "Your original video is still uploading in the "
-                     f"background ({pct}% done). Exports render from the "
-                     "full-resolution file, so this needs to finish "
-                     "first — your edit is saved and nothing is lost.",
+            "error": (f"Your original video is still uploading ({pct}% done). "
+                      "The full-quality export starts by itself when it "
+                      "finishes. Your edit is saved."
+                      if sending else
+                      f"{pct}% of your original video has arrived and the "
+                      "upload has stopped. Select "
+                      f"{name or 'the same file'} again: only the rest is "
+                      "sent, and the full-quality export then starts by "
+                      "itself. Your edit is saved."),
             "code": "original_uploading",
+            "sending": sending,
+            "filename": name or None,
             "upload_progress": pct}), 409
     cur.execute("""SELECT id, meta FROM assets WHERE project_id=%s AND kind='render'
                    AND meta->>'variant'='final' AND meta->>'edl_version'=%s
                    ORDER BY id DESC LIMIT 1""", (project_id, str(version)))
     existing = cur.fetchone()
-    # The final-export DEGRADED gate (Wave 1, 1F): this version's final
-    # rendered a device below full quality and nobody acknowledged it.
-    # Re-encoding the same immutable EDL cannot change that; the editor
-    # fixes the cause (a new version) or acknowledges it.
-    held = final_degraded_hold((existing or {}).get("meta") or {})
-    if held:
-        devices = [{k: r.get(k) for k in ("id", "device", "rung", "reason")}
-                   for r in held[:6]]
-        record_client_event(
-            user_id, project_id, "export_blocked",
-            detail={"code": "device_degraded", "version": version,
-                    "devices": devices}, origin="server")
-        return jsonify({"error": final_hold_message(held),
-                        "code": "device_degraded", "devices": devices}), 409
     if render_group or reuse_existing:
         if existing and _final_gate(cur, project_id, user_id)(
                 existing["id"], existing.get("meta") or {}, version):
+            degraded = final_degraded_devices(existing.get("meta"))
+            if degraded:
+                review["degraded_devices"] = degraded[:6]
             return jsonify(asset_id=existing["id"], reused=True, **review)
     cur.execute("""SELECT id, payload FROM video_jobs
                    WHERE project_id = %s AND type = 'final'
@@ -8227,32 +8649,13 @@ def _request_final(cur, user_id, project_id, version, render_group=None,
             origin="server")
         return jsonify({"error": "A final render is already in progress",
                         "code": "already_running"}), 409
-    # A final renders an immutable EDL. Re-enqueueing the exact version
-    # after a deterministic safety failure (black frames, invalid timing,
-    # impossible duration) cannot improve it; it only repeats a long
-    # encode and teaches the user to hammer Download. Require a new edit.
-    cur.execute("""SELECT id, error, result FROM video_jobs
-                   WHERE project_id = %s AND type = 'final'
-                     AND state = 'failed'
-                     AND CASE WHEN payload->>'edl_version' ~ '^[0-9]+$'
-                              THEN (payload->>'edl_version')::int
-                              ELSE -1 END = %s
-                   ORDER BY id DESC LIMIT 1""", (project_id, version))
-    prior_failure = cur.fetchone()
-    if _deterministic_final_failure(prior_failure):
-        record_client_event(
-            user_id, project_id, "export_blocked",
-            detail={"code": "edit_required", "version": version,
-                    "failed_job_id": prior_failure["id"]},
-            origin="server")
-        return jsonify({
-            "error": "This edit did not pass the export safety check. "
-                     "The timeline needs to be repaired before exporting; "
-                     "pressing Download again on the same version will "
-                     "not fix it.",
-            "code": "edit_required",
-            "failed_job_id": prior_failure["id"],
-        }), 409
+    # A failed final never closes its version for good (#1932). Every
+    # renderer-side failure kind (an ffmpeg exit, an unreadable input, a
+    # budget) is our code meeting this timeline, and a release can fix it:
+    # p6604's v84 was refused here for days after the ffmpeg fault that
+    # failed it (sub-frame slivers on rotated 4K) was fixed and live. A
+    # timeline that is itself invalid is caught by the preflight above
+    # before any render, so Download always renders again.
     # Download is an explicit, user-confirmed durable request. Other work
     # by this account may affect when a worker claims it, but must never
     # refuse it before it reaches the queue: production project 1139 had
@@ -8466,7 +8869,7 @@ def render_preview_endpoint(user_id, project_id):
 #               fires before a project even exists, so those users were
 #               indistinguishable from someone who signed up and walked away —
 #               65 of 214 accounts sit in that bucket.
-CLIENT_EVENT_KINDS = {"player_error", "player_error_probe", "player_composition_fallback", "player_composition_ready",
+CLIENT_EVENT_KINDS = {"export_waiting_resumed", "player_error", "player_error_probe", "player_composition_fallback", "player_composition_ready",
                       "player_recovered", "attach_failed",
                       "upload_started", "upload_rejected", "upload_failed",
                       "upload_deduped",
@@ -9555,6 +9958,17 @@ def filmstrip(user_id, project_id):
                    else {"available": False, "state": "building"})
 
 
+def _playable_key(asset):
+    """Where this asset's bytes are now. A video recognised as one the account
+    already landed has its own object only once its index copied it (P0 #401,
+    14 Dec 2026: an account on the wall has no index, and its player waited
+    forever); until then the earlier upload is the same file."""
+    meta = asset.get("meta") or {}
+    if meta.get("upload_state") == "pending" and meta.get("dedup_src"):
+        return meta["dedup_src"]
+    return asset["storage_key"]
+
+
 @video_bp.route("/assets/<int:asset_id>/url", methods=["GET"])
 @token_required
 def asset_url(user_id, asset_id):
@@ -9587,7 +10001,7 @@ def asset_url(user_id, asset_id):
             "relay_path": (f"/assets/{asset_id}/stream?t="
                            f"{_stream_token(user_id, asset_id)}"),
             "expires_in": STREAM_TOKEN_TTL_S})
-    url = storage.presign_get(a["storage_key"], download_name=name)
+    url = storage.presign_get(_playable_key(a), download_name=name)
     if download:
         record_client_event(
             user_id, a["project_id"], "download_url_ready", asset_id=asset_id,
@@ -9675,7 +10089,7 @@ def asset_stream(asset_id):
                         "code": "media_purged"}), 410
     first, last, suffix = _byte_range(request.headers.get("Range"))
     if suffix is not None:
-        total = a.get("bytes") or storage.head_bytes(a["storage_key"])
+        total = a.get("bytes") or storage.head_bytes(_playable_key(a))
         if not total:
             return jsonify({"error": "Could not read the video"}), 502
         first, last = max(0, int(total) - suffix), int(total) - 1
@@ -9683,7 +10097,7 @@ def asset_stream(asset_id):
     last = cap if last is None else min(last, cap)
     if last < first:
         return Response(status=416, headers={"Accept-Ranges": "bytes"})
-    got = storage.open_range(a["storage_key"], first, last)
+    got = storage.open_range(_playable_key(a), first, last)
     if got is None:
         return jsonify({"error": "Could not read the video"}), 502
     if got.get("unsatisfiable"):

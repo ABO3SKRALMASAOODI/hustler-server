@@ -1,5 +1,6 @@
 """Regressions from the independent WF1 round-four teardown."""
 import importlib.util
+import sys
 from pathlib import Path
 import numpy as np
 import pytest
@@ -9,6 +10,8 @@ from score import audibility
 from score import music
 
 path = Path(__file__).resolve().parents[2]/'plugins/valmera/skills/valmera-podcast-shorts/scripts/wf1_coverage.py'
+# wf1_coverage imports its sibling wf1_record: last on the path, so no worker module is shadowed
+sys.path.append(str(path.parent))
 spec = importlib.util.spec_from_file_location('wf1_coverage_test',path)
 C = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(C)

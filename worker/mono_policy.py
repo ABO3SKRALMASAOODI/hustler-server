@@ -20,10 +20,9 @@ grade over the whole short (the 'mono_noir' look did exactly that: grade
   ``asked(text)``      True when the user's own words ask for black and white
                        (None when there are no user words: an MCP client or a
                        script, where the reply can only advise);
-  ``check_write``      the write gate: a write that makes the program flat
-                       B&W is refused when the user's turn did not ask for it,
-                       with the devices that do the job named; with no user
-                       words it passes with an advisory note.
+  ``check_write``      never refuses: a write that makes the program flat
+                       B&W is applied, with a note naming the devices and
+                       isolate_colour (#2607).
 
 Pure: imports nothing from the worker, so the backend may load it by path.
 """
@@ -172,18 +171,18 @@ def whole_mono(edl):
 
 
 def check_write(user_text, before, after):
-    """(refusal or None, note or None) for a write from ``before`` to
-    ``after``. Only a write that MAKES the program flat B&W is judged; an
-    edit that was already flat B&W keeps it (the user asked earlier)."""
+    """(None, note or None) for a write from ``before`` to ``after``.
+
+    The write is ALWAYS applied (owner, 16 Nov: a refusal is a bug). The
+    agent's model read the user's words and chose the grade; this module
+    does not second-guess that with a word list (#2607: "black/white/gold"
+    was refused twice). A write that newly makes the program flat B&W gets
+    a short note naming the devices, so a model that reached for the flat
+    look without an ask can choose a device instead, and a model that was
+    asked keeps it. ``user_text`` is kept for callers and ignored."""
     why = whole_mono(after)
     if not why or whole_mono(before):
         return None, None
-    ask = asked(user_text)
-    if ask:
-        return None, None
-    if ask is False:
-        return (f"REJECTED: {why}, and the user did not ask for black and "
-                "white. In this product B&W is a device, never a flat look. "
-                + DEVICES_LINE + "."), None
-    return None, (f"NOTE (taste): {why}. Keep it only if the user asked for "
-                  "black and white; otherwise " + DEVICES_LINE + ".")
+    return None, (f"NOTE (look): {why}; applied. If one colour should stay "
+                  "(gold, the brand colour) in the grey world, isolate_colour "
+                  "keeps it. When B&W was not the ask: " + DEVICES_LINE + ".")

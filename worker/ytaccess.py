@@ -81,7 +81,18 @@ def access_blocked(detail):
     d = (detail or "").lower()
     return (bot_walled(d) or "http error 403" in d
             or "403 forbidden" in d or "403: forbidden" in d
-            or sabr_only(d))
+            or sabr_only(d) or embed_refused(d))
+
+
+def embed_refused(detail):
+    """The owner keeps the video off other websites. Only the embedded player
+    (web_embedded, the first rung) is told so; the video plays on YouTube and
+    the other clients get it. 17 Dec 2026, ticket 3292: "contains content from
+    LaLiga, who has blocked it from display on this website or application"
+    ended the fetch of a video the default client had at 1080p."""
+    d = (detail or "").lower()
+    return ("on this website or application" in d
+            or "playback on other websites has been disabled" in d)
 
 
 def sabr_only(detail):
@@ -96,6 +107,24 @@ def sabr_only(detail):
     d = (detail or "").lower()
     return ("sabr-only" in d or "only images are available" in d
             or "requested format is not available" in d)
+
+
+def age_restricted(detail):
+    """YouTube serves this video only to a signed-in adult. It is a property
+    of the VIDEO: no player client and no other egress changes it, and only
+    an account session does (measured 15 Dec 2026, ticket 10: the same answer
+    from 12 clients). yt-dlp words it "Sign in to confirm your age ... Use
+    --cookies", which bot_walled also matches, so ask this one first."""
+    return "confirm your age" in (detail or "").lower()
+
+
+def route_down(detail):
+    """The proxy itself refused or could not be reached: nothing was learned
+    about the video. (15 Dec 2026: the spent fallback's "Tunnel connection
+    failed: 402 Payment Required" was reported as the link's own failure.)"""
+    d = (detail or "").lower()
+    return ("unable to connect to proxy" in d or "proxyerror" in d
+            or "tunnel connection failed" in d)
 
 
 def stale_cookies(detail):

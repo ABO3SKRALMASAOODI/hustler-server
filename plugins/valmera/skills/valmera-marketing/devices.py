@@ -916,17 +916,48 @@ def cta(l1, *, f0, f1, export, lib, src0=0.0):
 #   site    the real valmera.io front page (the recording's own photograph) under the website as the largest line
 
 SPLIT_LABELS = ("RAW CLIP", "1 SENTENCE IN VALMERA")
-SPLIT_S = 2.8                  # the hook: the split reads in two seconds, its picture lands in the third
-STUDIO_IN_F = 16               # the Studio arriving: 6 frames whole (the clip in its player, the composer), then onto the composer
+SPLIT_S = 3.4                  # the hook: both versions, labelled, long enough to read the pair and see the picture land
+                               # (9 Dec: 2.8 s with the raw clip hidden; film 05's stacked 3.3 s read)
+STUDIO_IN_F = 10               # the Studio arriving: 6 frames whole (the clip in its player, the composer), then onto the composer
 WORD_F = 5                     # a typed word every 5 frames: a fast typist, every word still seen
+TYPE_F = 42                    # the whole typing at most (17 Dec: 9-12 s of Studio for two long sentences; the beat is ~3.5 s:
+                               # arriving, typing, the line held, Send, the push), a long sentence's photographs sampled
+COMPOSER_PAD = 0.008           # the composer's band on a photograph: its field's own bounds and this much of the screen around
 READ_F = 12                    # the whole sentence held before Send
 SENT_F = 14                    # Send, the sentence in its bubble
 PUSH_F = 18                    # the result: seated under the sent sentence (SEAT_F), then growing out of the Studio to full frame
 SEAT_F = 6                     # the sentence and its result read together before the result takes the frame (26 Nov)
+SENT_S = 1.0                   # the sent screen and the push at the frame's width: the right-aligned bubble and the player
+                               # whole (17 Dec: held at the typing's 1.15, the bubble's right edge left the frame in 4 films)
 SITE_S = 3.4                   # the website: its name and a page to recognise, with the landing
-SITE_OVER_S = 2.0              # the website lands under the speaker's last line (his payoff is said over valmera.io), and the
-                               # programme ends 1.4 s after his last word: no dead air before the brand's card
+SITE_OVER_S = 2.0              # the most the website may overlap the export's stretch: proof.site_handover lands it in the
+                               # pause after his last word (17 Dec: landing 2 s early cut every speaker off mid-sentence)
 LATER_LABEL = "{} LATER"       # the recording's own time to the result, as a label over the push
+
+
+def typing_frames(n_words):
+    """The frames the typed words take: WORD_F a word, never more than TYPE_F in all."""
+    return min(WORD_F * max(int(n_words), 1), TYPE_F)
+
+
+def composer_band(ui, name):
+    """[top, bottom] (fractions of the photograph's height) of the composer on one Studio photograph: the typed field's
+    own measured bounds (studio.py writes them per typed word, type_NN_field.json, read into ui["fields"]), padded; a
+    photograph without them keeps a band around the composer's line. Only this band of a photograph is shown: the reply
+    paragraphs, the analysis progress and the download banners above it are the product's small print, unreadable at
+    phone size (17 Dec: 4-6 s of "Analyzing speech, silences & scenes" and the green "full-quality MP4 is ready" banner)."""
+    comp = float(ui.get("composer_y") or 0.942)
+    band = [comp - 0.04, comp + 0.04]
+    stem = os.path.splitext(os.path.basename(str(name)))[0]
+    parts = stem.split("_")
+    if len(parts) == 3 and parts[0] == "type":
+        rows = ((ui.get("fields") or {}).get(parts[1]) or {}).get("words") or []
+        k = int(parts[2]) if parts[2].isdigit() else len(rows)
+        row = rows[min(max(k - 1, 0), len(rows) - 1)] if rows else None
+        if isinstance(row, dict) and len(row.get("box") or []) == 4:
+            band = [float(row["box"][1]), float(row["box"][3])]
+    top, bottom = max(band[0] - COMPOSER_PAD, 0.0), min(band[1] + COMPOSER_PAD, 1.0)
+    return [r4(top), r4(bottom)] if bottom > top else [r4(comp - 0.04), r4(min(comp + 0.04, 1.0))]
 
 
 def showcase_marks(hook, window, n_words, lead_f=3, site_s=SITE_S, over_s=SITE_OVER_S, board_f=0):
@@ -935,7 +966,7 @@ def showcase_marks(hook, window, n_words, lead_f=3, site_s=SITE_S, over_s=SITE_O
     the window's end; its picture gives way to the website `over_s` before, so the speaker's last line is said over it."""
     f_h = int(round((float(hook[1]) - float(hook[0])) * FPS))
     f_t = f_h + STUDIO_IN_F
-    f_send = f_t + WORD_F * max(int(n_words), 1) + READ_F
+    f_send = f_t + typing_frames(n_words) + READ_F
     f_b = f_send + (8 if board_f else SENT_F)   # a Shorts board: the sent screen gives way to the board
     f_p = f_b + int(board_f)                    # the export starts here, as a card, on its own voice
     f_x = f_p + PUSH_F                          # full frame
@@ -1042,6 +1073,45 @@ def matched_grade(l1, *, f0, f1, upload, export, edl, export_at, region, lib, wi
                 labels=labels, export_crop=detail)
 
 
+SPLIT_TOP = TOP_Y              # the raw clip's top, under the watermark's band
+SPLIT_GAP = 0.02               # between the raw clip's bottom and the export's top
+SPLIT_BOTTOM = 0.975
+SPLIT_MAX_W = 0.93
+SPLIT_RAW_H = 0.20             # the raw clip's height at most: the export, the larger, takes the rest
+SPLIT_PAD = 0.018              # a label's inset from its card's corner
+
+
+def split_boxes(upload, export):
+    """The split's two cards, stacked, never overlapping: the raw clip as uploaded on top, Valmera's export below it,
+    each whole and under its own label (9 Dec 2026: the raw card was a ~135 px sliver behind the export in 4 of 5
+    films, covered from 0.5 s in 02 and 1.0 s in 04; the references keep both versions side by side, labelled, for the
+    whole opening, and the stacked opening of film 05 read at once)."""
+    ua = float(upload["h"]) / float(upload["w"])            # height over width
+    rw = SPLIT_MAX_W
+    rh = rw * W * ua / H
+    if rh > SPLIT_RAW_H:
+        rh = SPLIT_RAW_H
+        rw = rh * H / (W * ua)
+    up_box = [r4(0.5 - rw / 2), r4(SPLIT_TOP), r4(0.5 + rw / 2), r4(SPLIT_TOP + rh)]
+    ea = float(export["h"]) / float(export["w"])
+    ey0 = up_box[3] + SPLIT_GAP
+    eh = SPLIT_BOTTOM - ey0
+    ew = eh * H / (W * ea)
+    if ew > SPLIT_MAX_W:
+        ew = SPLIT_MAX_W
+        eh = ew * W * ea / H
+    ex_box = [r4(0.5 - ew / 2), r4(ey0), r4(0.5 + ew / 2), r4(ey0 + eh)]
+    return up_box, ex_box
+
+
+def proof_room(up_box, ex_box):
+    """How far the export card may grow about its centre and stay inside the frame, below the raw clip's label."""
+    cx, cy = (ex_box[0] + ex_box[2]) / 2, (ex_box[1] + ex_box[3]) / 2
+    hw, hh = (ex_box[2] - ex_box[0]) / 2, (ex_box[3] - ex_box[1]) / 2
+    lim = min((cx - 0.02) / hw, (0.98 - cx) / hw, (cy - (up_box[3] + SPLIT_GAP)) / hh, (SPLIT_BOTTOM - cy) / hh)
+    return max(1.0, min(lim, PROOF_W / (2 * hw)))
+
+
 def split(l1, *, f0, f1, upload, export, edl_b, export_at, lib, focus=(0.5, 0.42), land_f=None, proof_f=None, caption_proof=None):
     """The hook: the clip as uploaded and Valmera's export of it side by side at the same instant (the export's own
     edit list maps every frame), each under its label; the export is the larger, in front. `land_f`: the frame the
@@ -1084,34 +1154,39 @@ def split(l1, *, f0, f1, upload, export, edl_b, export_at, lib, focus=(0.5, 0.42
                    export_at=r4(export_at), upload_at=r4(src_at(tlb, export_at)), labels=labels,
                    caption_proof=caption_proof, export_crop=[0., top, 1., top+crop_h])
         return rec
-    ew = 0.55
-    eh = ew * W * export["h"] / export["w"] / H
-    ex_box = [r4(0.955 - ew), r4(0.255), r4(0.955), r4(0.255 + eh)]
-    rw = 0.50
-    rh = rw * W * upload["h"] / upload["w"] / H
-    ry0 = 0.50 - rh / 2
-    up_box = [r4(0.035), r4(ry0), r4(0.035 + rw), r4(ry0 + rh)]
+    up_box, ex_box = split_boxes(upload, export)
+    ew = ex_box[2] - ex_box[0]
     n = f1 - f0
     land = [r4(v) for v in MF.settle(8, 0.94)] + [1.0] * max(n - 8, 0)     # frame 0 already reads: both cards whole, both labels set
     P.synced("up", [f0, f1], tlb, export_at, up_key, up_box, z=2, radius=0.008, shadow=dict(a=0.40, blur=0.03, dx=0, dy=0.012))
     push = None
-    if proof_f is not None and f0 + 6 <= f0 + int(proof_f) <= f1 - PROOF_PUSH_F - 6:
+    # the export may push in onto its proof only where it grows without covering the raw clip (stacked: it already
+    # fills the lower pane, so the before and the after stay side by side, whole, for the whole split)
+    room = proof_room(up_box, ex_box)
+    if room > 1.0 + 1e-3 and proof_f is not None and f0 + 6 <= f0 + int(proof_f) <= f1 - PROOF_PUSH_F - 6:
         p0 = f0 + int(proof_f) + 2
         ease = MF.ease_io(PROOF_PUSH_F)
         u = [0.0] * (p0 - f0) + list(ease) + [1.0] * max(f1 - p0 - PROOF_PUSH_F, 0)
         u = u[:n]
-        k = PROOF_W / ew
+        k = room
         cx, cy = (ex_box[0] + ex_box[2]) / 2, (ex_box[1] + ex_box[3]) / 2
         land = [r4(a * (1 + (k - 1) * q)) for a, q in zip(land, u)]
-        push = dict(f=[p0, p0 + PROOF_PUSH_F], x=[r4(cx + (0.5 - cx) * q) for q in u], y=[r4(cy + (0.5 - cy) * q) for q in u],
+        push = dict(f=[p0, p0 + PROOF_PUSH_F], x=[r4(cx) for q in u], y=[r4(cy) for q in u],
                     fade=[r4(1.0 - min(1.0, q * 2.5)) for q in u])
     P.card("ex", [f0, f1], ex_key, ex_box, t0=export_at, z=3, radius=0.012, shadow=dict(a=0.5, blur=0.035, dx=0, dy=0.014), s=land,
            **(dict(x=push["x"], y=push["y"]) if push else {}))
     R.voices[L.k("dv_l")]["px"] = 44
     lab_cap = R.cap(L.k("dv_l")) / H
-    labs = [L.text("lab_up", [f0, f1], SPLIT_LABELS[0], L.k("dv_l"), up_box[0] + 0.01, up_box[1] - 0.014, DIM, 1.0)]
-    R.voices[L.k("dv_u")]["px"] = R.fit_px(L.k("dv_u"), SPLIT_LABELS[1], (ex_box[2] - ex_box[0]) * W, 46)
-    labs.append(L.text("lab_ex", [f0, f1], SPLIT_LABELS[1], L.k("dv_u"), ex_box[0], ex_box[1] - 0.014, INK, 1.0))
+    # each label on its own dark pill at its card's top-left corner, inside the card: both read from frame 0, under the
+    # watermark's band and clear of the other card
+    R.voices[L.k("dv_u")]["px"] = R.fit_px(L.k("dv_u"), SPLIT_LABELS[1], (ex_box[2] - ex_box[0]) * W - 2 * SPLIT_PAD * W, 46)
+    labs = []
+    for name, label, voice, ink, box in (("up", SPLIT_LABELS[0], L.k("dv_l"), INK, up_box), ("ex", SPLIT_LABELS[1], L.k("dv_u"), INK, ex_box)):
+        cap, wid = R.cap(voice) / H, R.width(voice, label) / W
+        x0, y_b = box[0] + SPLIT_PAD, box[1] + SPLIT_PAD + cap + 0.012
+        P.block(f"lab_{name}.pill", [f0, f1], [r4(x0 - 0.012), r4(y_b - cap - 0.012), r4(x0 + wid + 0.012), r4(y_b + 0.012)], "#07080B",
+                z=4, op=0.72)
+        labs.append(L.text("lab_" + name, [f0, f1], label, voice, x0, y_b, ink, 1.0))
     if push:                                   # the labels step back as the proof fills the frame
         for it in labs:
             if isinstance(it, dict):
@@ -1120,7 +1195,7 @@ def split(l1, *, f0, f1, upload, export, edl_b, export_at, lib, focus=(0.5, 0.42
         L.hit("impact_1", land_f, "impact")
     rec = L.lay([f0, f1])
     rec.update(device="split", land_f=land_f, frames=[f0, f1], upload_box=up_box, export_box=ex_box, export_at=r4(export_at),
-               proof_push=push["f"] if push else None, proof_w=PROOF_W if push else r4(ew),
+               proof_push=push["f"] if push else None, proof_w=r4(ew * room) if push else r4(ew),
                upload_at=r4(src_at(tlb, export_at)), labels=list(SPLIT_LABELS), label_cap=r4(lab_cap))
     return rec
 
@@ -1148,13 +1223,16 @@ def studio_screen(l1, *, marks, ui, typed, export, lib, later=None, upload=None,
     bub = ui.get("bubble")
     sent_y = sent_b = None
     if bub and 0.0 <= float(bub[0]) < float(bub[1]) <= 1.0:
-        sent_y = TOP_Y + 0.03 - (float(bub[0]) - 0.5) * ch * 1.15
-        sent_b = sent_y + (float(bub[1]) - 0.5) * ch * 1.15
+        sent_y = TOP_Y + 0.03 - (float(bub[0]) - 0.5) * ch * SENT_S
+        sent_b = sent_y + (float(bub[1]) - 0.5) * ch * SENT_S
     P.page("ground", [f0, f_p + PUSH_F], "#0A0A0C", "#0A0A0C")     # the base picture under the screen (the screen covers it)
     shots = list(ui["typing"])
     words = typed.split()
     # where each photograph shows: the empty composer, then one per word, then the sent screen
-    spans = [(f0, f_t)] + [(f_t + WORD_F * k, f_t + WORD_F * (k + 1)) for k in range(len(words))]
+    n_w = max(len(words), 1)
+    t_f = typing_frames(n_w)
+    at = [f_t + int(round(t_f * k / n_w)) for k in range(n_w + 1)]
+    spans = [(f0, f_t)] + [(at[k], at[k + 1]) for k in range(len(words))]
     spans[-1] = (spans[-1][0], f_send)
     ys, ss = [], []
     for f in range(f0, f_p):
@@ -1170,25 +1248,32 @@ def studio_screen(l1, *, marks, ui, typed, export, lib, later=None, upload=None,
             ys.append(seat(s, 0.74))
         elif sent_y is not None:                    # sent: the bubble settles up into its place under the mark
             q = MF.ease_io(8)[min(f - f_send, 7)]
-            s = 1.15
+            s = 1.15 + (SENT_S - 1.15) * q          # and the screen eases back to the frame's width: the bubble whole
             ys.append(r4(sent_y + 0.04 * (1.0 - q)))
         else:                                       # sent: the frame rises to the bubble
             q = MF.ease_io(8)[min(f - f_send, 7)]
-            s = 1.15
+            s = 1.15 + (SENT_S - 1.15) * q
             ys.append(r4(seat(s, 0.74) + q * 0.30))
         ss.append(r4(s))
+    def band_card(iid, f, key, band, y_track, s_track):
+        """Only the photograph's band [top, bottom] (its composer, or the sent sentence's bubble), seated where it sits
+        on the whole screen: the frame shows the clip, the typed line and Send, never the product's small print."""
+        bc = (band[0] + band[1]) / 2
+        bh = (band[1] - band[0]) * ch
+        P.card(iid, f, key, [0.0, r4(0.5 - bh / 2), 1.0, r4(0.5 + bh / 2)], z=2, x=0.5, crop=[0.0, band[0], 1.0, band[1]],
+               y=[r4(y + (bc - 0.5) * ch * sc) for y, sc in zip(y_track, s_track)], s=s_track)
+
     keys = []
     for j, (a, b) in enumerate(spans[:len(shots)]):
         if b <= a:
             continue
         k = P.image(f"dv_ui{j:02d}", os.path.join(ui["dir"], shots[j]), int(iw), int(ih))
         keys.append(k)
-        P.card(f"ui{j:02d}", [a, b], k, box, z=2, x=0.5, y=ys[a - f0:b - f0], s=ss[a - f0:b - f0])
-    # while the sentence lands, the screen above the composer steps back (a dark veil, the product's screen untouched
-    # under it): the eye goes to the typed line, not to the chat above it (17 Nov: a first cut's reply filled the frame)
-    v0, v1 = f_t + 4, f_send + 6
-    P.block("focus", [v0, v1], [0.0, 0.0, 1.0, 0.655], "#050608", z=4,
-            op=[r4(0.72 * min(1.0, (f - v0 + 1) / 8.0, (v1 - f) / 6.0)) for f in range(v0, v1)])
+        band_card(f"ui{j:02d}", [a, b], k, composer_band(ui, shots[j]), ys[a - f0:b - f0], ss[a - f0:b - f0])
+    # The Studio reads at its own contrast the whole time: nothing is laid over the screen. The push in on the
+    # composer (to 1.15, above) is what takes the eye to the typed line. (9 Dec: a dark veil at 72% over the screen above
+    # the composer, laid for the whole typing span, left the recorded UI faded and its text grey: the viewer could not
+    # read what the product was doing.)
     k = P.image("dv_uis", os.path.join(ui["dir"], ui["sent"]), int(iw), int(ih))
     y_all, s_all = ys + [ys[-1]] * PUSH_F, ss + [ss[-1]] * PUSH_F
     f_sent_end = marks["board"][0] if board and marks.get("board") else f_p + PUSH_F
@@ -1197,7 +1282,10 @@ def studio_screen(l1, *, marks, ui, typed, export, lib, later=None, upload=None,
     screen_end = f_p + PUSH_F
     if sent_b is not None and not (board and marks.get("board")):
         screen_end = f_sent_end = f_p + SEAT_F + 1
-    P.card("ui_sent", [f_send, f_sent_end], k, box, z=2, x=0.5, y=y_all[f_send - f0:f_sent_end - f0], s=s_all[f_send - f0:f_sent_end - f0])
+    sent_band = ([max(float(bub[0]) - COMPOSER_PAD, 0.0), min(float(bub[1]) + COMPOSER_PAD, 1.0)] if sent_b is not None
+                 else composer_band(ui, ui["sent"]))
+    band_card("ui_sent", [f_send, f_sent_end], k, [r4(v) for v in sent_band], y_all[f_send - f0:f_sent_end - f0],
+              s_all[f_send - f0:f_sent_end - f0])
     if board and marks.get("board"):            # the Shorts board the sentence made: the whole screen, a slow push in
         bw, bh = float(board["w"]), float(board["h"])
         bch = W / bw * bh / H

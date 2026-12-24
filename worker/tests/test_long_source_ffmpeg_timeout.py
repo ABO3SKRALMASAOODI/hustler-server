@@ -44,5 +44,5 @@ def test_run_applies_the_scaled_timeout(monkeypatch):
         raise Stop
     monkeypatch.setattr(media, "_oom_kill_count", boom)
     import inspect
-    src = inspect.getsource(media.run)
+    src = inspect.getsource(media._run_once)
     assert "expected_out_s) * 1.5 + 600" in src

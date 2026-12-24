@@ -31,6 +31,8 @@ way the source's frame times round.
 
 import math
 import subprocess
+import threading
+import time
 
 import numpy as np
 
@@ -236,7 +238,7 @@ def _shot_row(first, last, fps, duration, lo, hi, peak, best):
             "best": round(best[1] / fps, 2), "flat": bool(best[0] < FLAT_STD)}
 
 
-def measure(src, *, ffmpeg=None, info=None):
+def measure(src, *, ffmpeg=None, info=None, deadline=None):
     """The map of ``src`` (a local path or a signed URL). Raises only for a
     source that cannot be read at all; the caller keeps the index's shots."""
     import media
@@ -252,6 +254,17 @@ def measure(src, *, ffmpeg=None, info=None):
            "-f", "rawvideo", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL)
+    # A map cut short would claim the rest of the film has no cuts, so one
+    # that cannot finish by ``deadline`` (time.monotonic) is not returned.
+    late = threading.Event()
+    clock = None
+    if deadline is not None:
+        def stop():
+            late.set()
+            proc.kill()
+        clock = threading.Timer(max(0.0, deadline - time.monotonic()), stop)
+        clock.daemon = True
+        clock.start()
     try:
         diffs, away, tiny, whole = [], [], [], []
         samples = []                    # (frame index, full analysis frame)
@@ -280,6 +293,10 @@ def measure(src, *, ffmpeg=None, info=None):
     finally:
         proc.stdout.close()
         proc.wait()
+        if clock is not None:
+            clock.cancel()
+    if late.is_set():
+        raise TimeoutError("no time left to map the picture")
     if i == 0:
         raise ValueError("no picture could be decoded")
     # away[k] was measured at frame k+3 for the change at frame k+1
@@ -319,7 +336,7 @@ def measure(src, *, ffmpeg=None, info=None):
             "cuts": [cut_grid(c, fps) for c in cuts], "shots": shots}
 
 
-def run_on(local, info=None):
+def run_on(local, info=None, deadline=None):
     """``measure`` for the frames job: never raises, and leaves a very long
     source to the index (one decode must fit the job's own timeout)."""
     import media
@@ -327,7 +344,7 @@ def run_on(local, info=None):
         info = info or media.probe(local)
         if float(info.get("duration") or 0.0) > SOURCE_MAX_S:
             return None
-        return measure(local, info=info)
+        return measure(local, info=info, deadline=deadline)
     except Exception as ex:  # noqa: BLE001 — a measurement never fails a job
         print(f"[picture_map] not measured: {type(ex).__name__}: {ex}",
               flush=True)

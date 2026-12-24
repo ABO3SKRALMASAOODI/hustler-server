@@ -154,7 +154,7 @@ def test_the_opening_beat_is_the_exports_longest_landing_with_the_speakers_words
     monkeypatch.setattr(P, "upload_words", lambda rec: [(14.0, "and"), (15.35, "we"), (15.4, "have"), (15.7, "a"), (16.0, "black"), (16.3, "hole"),
                                                         (19.0, "later")])
     hook = P.hook_beat(rec, path)
-    assert hook["t"] == [15.3, 18.1] and hook["landing"] == 15.6         # the 3 s picture at 15.6, entered 0.3 s before it
+    assert hook["t"] == [15.3, round(15.3 + P.D.SPLIT_S, 3)] and hook["landing"] == 15.6         # the 3 s picture at 15.6, entered 0.3 s before it
     assert hook["says"] == "we have a black hole"
     assert hook["upload_at"] == 15.3
     assert P.hook_beat(dict(rec, exports=[dict(rec["exports"][0], edl_version=9)]), path) is None   # no edit list: no beat

@@ -34,6 +34,69 @@ import schemas
 import queue_admission
 
 # ------------------------------------------------------------------ #
+#  NUL characters never reach Postgres (ticket #2740)                  #
+# ------------------------------------------------------------------ #
+# Postgres text and jsonb cannot hold U+0000. A model reply, a caption a
+# model wrote or a tool's output can carry one, and psycopg2 then raised
+# "A string literal cannot contain NUL (0x00) characters." on the write,
+# which failed the whole agent turn (job 144248, 8 Dec: a finished Serbian
+# subtitle request lost at its last write). The character carries nothing a
+# customer can see, so every string the worker sends is written without it:
+# plain str parameters (the adapter below) and Json values (the same strip
+# applied to the object before it is serialised, keys included, since jsonb
+# also refuses the escaped form "\u0000").
+
+def _strip_nul(value):
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, dict):
+        return {_strip_nul(k): _strip_nul(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_strip_nul(v) for v in value) \
+            if not hasattr(value, "_fields") else value
+    return value
+
+
+class _NulFreeText:
+    """psycopg2 adapter for str: QuotedString without U+0000."""
+
+    def __init__(self, value):
+        if "\x00" in value:
+            value = value.replace("\x00", "")
+        if "\\u0000" in value:
+            # JSON text made with json.dumps for a jsonb column: rewrite it
+            # only when it parses and really holds a U+0000 somewhere
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                cleaned = _strip_nul(parsed)
+                if cleaned != parsed:
+                    value = json.dumps(cleaned)
+        self._quoted = psycopg2.extensions.QuotedString(value)
+
+    def prepare(self, conn):
+        self._quoted.prepare(conn)
+
+    def getquoted(self):
+        return self._quoted.getquoted()
+
+
+psycopg2.extensions.register_adapter(str, _NulFreeText)
+
+_json_dumps_original = Json.dumps
+
+
+def _json_dumps_nul_free(self, obj):
+    return _json_dumps_original(self, _strip_nul(obj))
+
+
+if not getattr(Json.dumps, "_nul_free", False):
+    _json_dumps_nul_free._nul_free = True
+    Json.dumps = _json_dumps_nul_free
+
+# ------------------------------------------------------------------ #
 #  Connections                                                         #
 # ------------------------------------------------------------------ #
 
@@ -374,6 +437,12 @@ def _serial_priority_sql(alias):
           THEN 0 ELSE 1 END"""
 
 
+# An index job that analyses a staged clip before the customer presses Send
+# (backend/analysis_ahead.py). It also carries ``proxy_only``, so every reader
+# that means "this upload's analysis" already leaves it out.
+AHEAD_SQL = "COALESCE({a}.payload->>'ahead', '') = 'true'"
+
+
 def claim_job(conn, types, max_attempts):
     # Previews (always a user or agent actively waiting) jump the queue over
     # finals, and both jump over indexing — a turn's render_preview never
@@ -481,6 +550,7 @@ def claim_job(conn, types, max_attempts):
                       SELECT 1 FROM video_jobs waiting
                       WHERE waiting.project_id <> video_jobs.project_id
                         AND waiting.type = 'index'
+                        AND COALESCE(waiting.payload->>'ahead', '') <> 'true'
                         AND waiting.state = 'queued'
                         AND waiting.attempts < %s)
                     OR (
@@ -488,6 +558,7 @@ def claim_job(conn, types, max_attempts):
                       WHERE ahead.project_id = video_jobs.project_id
                         AND ahead.id <> video_jobs.id
                         AND ahead.type = 'index'
+                        AND COALESCE(ahead.payload->>'ahead', '') <> 'true'
                         AND ((ahead.state = 'running'
                               AND ahead.heartbeat_at >= NOW()
                                   - make_interval(secs => %s))
@@ -497,6 +568,50 @@ def claim_job(conn, types, max_attempts):
                        < %s)"""
         params.extend([max_attempts, config.STALE_AFTER_S, max_attempts,
                        config.INDEX_FAIR_SHARE_PER_PROJECT])
+    ahead_where = ""
+    if "index" in types:
+        # Clips analysed ahead of the customer's Send (ticket #3203;
+        # backend/analysis_ahead.py): a few at a time, one more while nobody
+        # has work of their own (#555), behind everybody's own analyses
+        # (ORDER BY below). An analysis somebody waits for does not
+        # repeat the decode its ahead twin is in the middle of: it starts
+        # when the twin ends and finds the result.
+        ahead_where = f"""
+                  AND (NOT ({AHEAD_SQL.format(a="video_jobs")}) OR (
+                    SELECT COUNT(*) FROM video_jobs ahead_live
+                    WHERE ahead_live.type = 'index'
+                      AND ahead_live.id <> video_jobs.id
+                      AND ahead_live.state = 'running'
+                      AND ahead_live.heartbeat_at >= NOW()
+                          - make_interval(secs => %s)
+                      AND {AHEAD_SQL.format(a="ahead_live")})
+                    < CASE WHEN EXISTS (
+                        SELECT 1 FROM video_jobs own
+                        WHERE NOT ({AHEAD_SQL.format(a="own")})
+                          AND (own.state = 'queued'
+                               OR (own.state = 'running'
+                                   AND own.heartbeat_at >= NOW()
+                                       - make_interval(secs => %s))))
+                      THEN %s ELSE %s END)
+                  AND ({AHEAD_SQL.format(a="video_jobs")} OR NOT EXISTS (
+                    SELECT 1 FROM video_jobs twin
+                    JOIN assets twin_asset
+                      ON twin_asset.project_id = twin.project_id
+                     AND twin_asset.id::text = twin.payload->>'asset_id'
+                     AND twin_asset.kind = 'video_clip'
+                    WHERE twin.type = 'index'
+                      AND video_jobs.type = 'index'
+                      AND twin.project_id = video_jobs.project_id
+                      AND twin.state = 'running'
+                      AND twin.heartbeat_at >= NOW()
+                          - make_interval(secs => %s)
+                      AND {AHEAD_SQL.format(a="twin")}
+                      AND twin.payload->>'asset_id'
+                          = video_jobs.payload->>'asset_id'))"""
+        params.extend([config.STALE_AFTER_S, config.STALE_AFTER_S,
+                       config.INDEX_AHEAD_MAX_LIVE,
+                       config.INDEX_AHEAD_MAX_LIVE_IDLE,
+                       config.STALE_AFTER_S])
     render_group_where = """
                   AND (video_jobs.payload->>'render_group' IS NULL OR NOT EXISTS (
                     SELECT 1 FROM video_jobs ahead
@@ -541,6 +656,8 @@ def claim_job(conn, types, max_attempts):
                              SELECT 1 FROM video_jobs prereq
                              WHERE prereq.project_id = video_jobs.project_id
                                AND prereq.type = 'index'
+                               AND COALESCE(prereq.payload->>'ahead', '')
+                                   <> 'true'
                                AND (prereq.state = 'running'
                                     OR (prereq.state = 'queued'
                                         AND prereq.attempts < %s)))))
@@ -562,10 +679,12 @@ def claim_job(conn, types, max_attempts):
                   {remote_where}
                   {serial_where}
                   {index_fair_where}
+                  {ahead_where}
                   {render_group_where}
                   {admission_where}
                 ORDER BY CASE type WHEN 'preview' THEN 0
                                    WHEN 'final' THEN 1 ELSE 2 END,
+                         CASE WHEN {AHEAD_SQL.format(a="video_jobs")} THEN 1 ELSE 0 END,
                          COALESCE(u.is_subscribed, 0) DESC,
                          /* continuity priority: finish the logical request
                             before starting its queued follow-up */
@@ -574,6 +693,24 @@ def claim_job(conn, types, max_attempts):
                                      video_jobs.payload->>'logical_turn_continuation',
                                      'false') = 'true'
                               THEN 0 ELSE 1 END,
+                         /* one Send queues all its clips in one instant: the
+                            main video first, then those already analysed in
+                            the tray (a second each: five ready clips sat
+                            160-344 s behind others' decodes on 16 Dec), then
+                            the lightest, so most of a batch is ready in
+                            minutes and its 4K takes do not hold back the
+                            small ones (ticket #3203) */
+                         CASE WHEN video_jobs.type = 'index'
+                              THEN video_jobs.created_at END NULLS FIRST,
+                         CASE WHEN video_jobs.type = 'index' THEN (
+                              SELECT CASE WHEN batch.meta->>'ahead_sha' = batch.sha256
+                                          THEN 0 ELSE COALESCE(batch.bytes, 0) END
+                              FROM assets batch
+                              WHERE batch.project_id = video_jobs.project_id
+                                AND batch.kind = 'video_clip'
+                                AND batch.id::text
+                                    = video_jobs.payload->>'asset_id')
+                              END NULLS FIRST,
                          video_jobs.id
                 FOR UPDATE OF video_jobs SKIP LOCKED
                 LIMIT 1
@@ -2064,6 +2201,28 @@ def get_or_enqueue_preview_check_job(conn, project_id, user_id, payload):
         row = cur.fetchone()
         if row:
             return row["id"], False
+        # A FINISHED proof of the same immutable EDL, ranges and renderer is
+        # the answer itself: adopt it instead of rendering it again. Ticket
+        # #1991 (5 customers, 28 Nov - 11 Dec): on long programs the batch
+        # outlives one call's wait, the slice ends, and the next slice's
+        # render_preview enqueued an identical batch because only queued or
+        # running jobs were joined (p6743: v74 rendered 3x, ~10 min each;
+        # p6607: v18 4x), so the proof never reached the editor.
+        cur.execute("""SELECT id FROM video_jobs
+                       WHERE project_id = %s AND type = 'preview_check'
+                         AND state = 'done'
+                         AND payload->>'edl_version' = %s
+                         AND payload->'check_ranges' = %s::jsonb
+                         AND COALESCE(payload->>'render_signature', '') = %s
+                         AND result ? 'render_asset_id'
+                         AND NOT (result ? 'superseded_by')
+                         AND updated_at > NOW() - INTERVAL '6 hours'
+                       ORDER BY id DESC LIMIT 1""",
+                    (project_id, str(version), Json(ranges),
+                     str(body.get("render_signature") or "")))
+        row = cur.fetchone()
+        if row:
+            return row["id"], False
         failed = _failed_render_for_request(cur, project_id, 'preview_check', body)
         if failed is not None:
             return failed, False
@@ -2255,9 +2414,31 @@ _REMOTE_LAUNCHES_STOPPED = False
 _ACTIVE_LOCK = threading.Lock()
 
 
+# Jobs this process still works on whose row a heartbeat found no longer
+# 'running': a newer edit replaced the preview, or the customer stopped it.
+# The progress write answers the same question, but a step that writes no
+# progress never asked it: on 15 Dec 2026 three replaced previews of p6839
+# each went on reading the same 23 camera windows for 20 minutes beside the
+# preview the customer was waiting for (#419, job 145634).
+LOST_JOBS = set()
+
+
 def track_job(job_id):
     with _ACTIVE_LOCK:
         ACTIVE_JOBS.add(job_id)
+        LOST_JOBS.discard(job_id)
+
+
+def job_lost(job_id):
+    """True once a heartbeat saw this job's row stop running. Memory only."""
+    return job_id in LOST_JOBS
+
+
+def _note_beat(ids, alive):
+    """Keep what a beat learnt: ``alive`` is the ids whose row still runs."""
+    with _ACTIVE_LOCK:
+        LOST_JOBS.difference_update(alive)
+        LOST_JOBS.update((set(ids) - set(alive)) & ACTIVE_JOBS)
 
 
 def mark_remote_dispatch(job_id, total_claims):
@@ -2331,9 +2512,77 @@ def unmark_remote_owned(job_id):
         REMOTE_LAUNCHING_JOBS.discard(job_id)
 
 
+# The step (tool call) each agent turn is inside right now: job id ->
+# [tool, monotonic start, written]. The Studio's step row is written when a
+# tool RETURNS, so during one long call (a 23-minute repaint, p6907; a
+# 9-minute silence trim, p6743) the customer was shown the step before it
+# (ticket #842). The heartbeat, which already runs every 20 s on its own
+# connection, writes the running step onto the job row, once per step: a
+# short step costs nothing.
+LIVE_STEPS = {}
+LIVE_STEP_AFTER_S = 8.0
+
+
+def live_step_start(job_id, tool):
+    if job_id is None or not tool:
+        return
+    with _ACTIVE_LOCK:
+        LIVE_STEPS[job_id] = [str(tool)[:80], time.monotonic(), False]
+
+
+def live_step_end(job_id):
+    with _ACTIVE_LOCK:
+        LIVE_STEPS.pop(job_id, None)
+
+
+def _live_steps_due(ids):
+    """[(job id, tool, seconds running, entry)] of steps not yet written."""
+    now = time.monotonic()
+    with _ACTIVE_LOCK:
+        return [(i, s[0], now - s[1], s) for i in ids
+                for s in [LIVE_STEPS.get(i)]
+                if s and not s[2] and now - s[1] >= LIVE_STEP_AFTER_S]
+
+
+def write_live_step(conn, job_id, tool, running_s):
+    """Name the running step on the job row. The start is on the database's
+    clock, like the step rows it is compared with; the claim and the start
+    keep a retried or copied payload from showing a dead run's step."""
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE video_jobs
+                       SET payload = COALESCE(payload, '{}'::jsonb)
+                           || jsonb_build_object('live_step',
+                                jsonb_build_object(
+                                  'tool', %s::text,
+                                  'claim', total_claims,
+                                  'at', to_char(
+                                    (NOW() - make_interval(secs => %s))
+                                      AT TIME ZONE 'UTC',
+                                    'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+                       WHERE id = %s AND state = 'running'""",
+                    (tool, max(0.0, float(running_s)), job_id))
+        return cur.rowcount > 0
+
+
+def _write_live_steps(hdb, ids):
+    """After a good beat. Display only: a miss is retried on the next beat
+    and never counts against the heartbeat."""
+    for job_id, tool, running_s, entry in _live_steps_due(ids):
+        try:
+            hdb.run(write_live_step, job_id, tool, running_s)
+            entry[2] = True
+        except Exception as e:  # noqa: BLE001
+            print(f"[heartbeat] running step of job {job_id} not written "
+                  f"({str(e)[:120]})", flush=True)
+            hdb.reset()
+            return
+
+
 def untrack_job(job_id):
     with _ACTIVE_LOCK:
         ACTIVE_JOBS.discard(job_id)
+        LIVE_STEPS.pop(job_id, None)
+        LOST_JOBS.discard(job_id)
         REMOTE_OWNED_JOBS.discard(job_id)
         REMOTE_LAUNCHING_JOBS.discard(job_id)
         REMOTE_DISPATCH_CLAIMS.pop(job_id, None)
@@ -2496,8 +2745,11 @@ def heartbeat_forever():
                 with conn.cursor() as cur:
                     cur.execute("""UPDATE video_jobs
                                    SET heartbeat_at = NOW()
-                                   WHERE id = ANY(%s) AND state = 'running'""",
+                                   WHERE id = ANY(%s) AND state = 'running'
+                                   RETURNING id""",
                                 (ids,))
+                    alive = {r["id"] if isinstance(r, dict) else r[0]
+                             for r in cur.fetchall()}
                     if remote_executions_table_ready(conn):
                         # On an executor process these ids have a matching
                         # durable handoff row. A local Render job simply
@@ -2514,11 +2766,15 @@ def heartbeat_forever():
                                          AND r.state IN
                                              ('submitted', 'running')""",
                                     (ids,))
-            hdb.run(_beat)
+                return alive
+            alive = hdb.run(_beat)
+            if alive is not None:
+                _note_beat(ids, alive)
             if fails:
                 print(f"[heartbeat] recovered after {fails} failed beat(s) — "
                       f"{len(ids)} job(s) still alive", flush=True)
             fails, last_ok = 0, time.time()
+            _write_live_steps(hdb, ids)
         except Exception as e:
             fails += 1
             hdb.reset()
@@ -2935,6 +3191,43 @@ def publish_first_film_comparison(conn, project_id, asset_id, version):
         return bool(cur.fetchone())
 
 
+def carry_preview(conn, project_id, asset_id, version, storage_key):
+    """The finished, checked preview of an identical earlier edit, on record
+    for ``version`` under its own copy of the file. Returns the new row, or
+    None when the two saved edits differ or the preview is not a complete one:
+    the caller renders then."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO assets (project_id, kind, storage_key, bytes,
+                                duration_s, width, height, fps, sha256, meta)
+            SELECT a.project_id, a.kind, %s, a.bytes, a.duration_s, a.width,
+                   a.height, a.fps, a.sha256,
+                   a.meta || jsonb_build_object('edl_version', %s::int,
+                                                'carried_from', a.id)
+              FROM assets a
+              JOIN edls was ON was.project_id = a.project_id
+                           AND was.version = (a.meta->>'edl_version')::int
+              JOIN edls now ON now.project_id = a.project_id
+                           AND now.version = %s
+             WHERE a.id = %s AND a.project_id = %s AND a.kind = 'render'
+               AND a.meta->>'variant' = 'preview'
+               AND a.meta->>'quality' = 'approval'
+               AND jsonb_typeof(a.meta->'picture_qc') = 'object'
+               AND jsonb_typeof(a.meta->'audio_qc') = 'object'
+               AND was.json = now.json
+            RETURNING *""", (storage_key, int(version), int(version),
+                             int(asset_id), project_id))
+        return cur.fetchone()
+
+
+def update_asset_bytes(conn, asset_id, nbytes):
+    """The object at the asset's key was replaced (a sound-only upload given
+    a picture): record its real size, which streaming and capacity read."""
+    with conn.cursor() as cur:
+        cur.execute("UPDATE assets SET bytes = %s WHERE id = %s",
+                    (int(nbytes), asset_id))
+
+
 def update_asset_meta(conn, asset_id, patch):
     """Shallow-merge patch into assets.meta."""
     with conn.cursor() as cur:
@@ -3023,6 +3316,19 @@ def update_asset_probe(conn, asset_id, duration_s, width, height, fps, sha256):
                     (duration_s, width, height, fps, sha256, asset_id))
 
 
+def update_asset_measured(conn, asset_id, duration_s, width, height, fps):
+    """What the probe measured, before the content hash is known. A large
+    upload is hashed for many minutes beside its analysis; until this row had
+    a duration, its deadline was a short clip's (#555, job 146676)."""
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE assets
+                       SET duration_s = %s, width = COALESCE(%s, width),
+                           height = COALESCE(%s, height),
+                           fps = COALESCE(%s, fps)
+                       WHERE id = %s""",
+                    (duration_s, width, height, fps, asset_id))
+
+
 def index_exists(conn, sha256):
     """Whether an index row exists, without shipping its 2-5 MB JSON."""
     if not sha256:
@@ -3050,6 +3356,7 @@ def live_index_job(conn, project_id, asset_id=None):
     with conn.cursor() as cur:
         cur.execute(f"""SELECT id, state, progress FROM video_jobs
                         WHERE project_id = %s AND type = 'index'
+                          AND COALESCE(payload->>'proxy_only', '') <> 'true'
                           AND (state = 'running'
                                OR (state = 'queued' AND attempts < %s))
                           {asset_where}
@@ -3077,6 +3384,7 @@ def last_index_failure(conn, project_id, asset_id):
     with conn.cursor() as cur:
         cur.execute("""SELECT state, error FROM video_jobs
                        WHERE project_id = %s AND type = 'index'
+                         AND COALESCE(payload->>'proxy_only', '') <> 'true'
                          AND payload->>'asset_id' = %s
                        ORDER BY id DESC LIMIT 1""",
                     (project_id, str(asset_id)))

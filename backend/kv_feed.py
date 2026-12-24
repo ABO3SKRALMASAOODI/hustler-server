@@ -253,6 +253,21 @@ class Feed:
         """Read synchronously in the calling thread (tools and tests)."""
         return self._read()
 
+    def ensure_fresh(self, max_age_s=2.0):
+        """Read in the calling thread when the value is older than
+        ``max_age_s``: for the start of work that must not run on a value
+        changed since the last tick. The fetch is bounded; a feed that is
+        off or already failing keeps what it has, and nothing is raised."""
+        try:
+            if self._closed or self._failures or (
+                    self._enabled is not None and not self._enabled()):
+                return
+            at = self._read_at
+            if at is None or self._clock() - at > float(max_age_s):
+                self._read()
+        except Exception:  # noqa: BLE001 — the last good value stands
+            pass
+
     # -- the value -----------------------------------------------------------
     def get(self):
         """The last good value, at once. Before the first good read: the

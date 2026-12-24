@@ -118,3 +118,41 @@ def test_a_peak_the_guard_could_not_hold_is_delivered_not_failed(monkeypatch, tm
     assert report['passes'] == 1
     assert path.read_bytes() == b'corrected'
     assert not list(tmp_path.glob('master_guard_*'))
+
+
+def test_a_later_pass_further_from_the_target_is_not_what_ships(monkeypatch, tmp_path):
+    """Ticket #3183, p6602's own sound: the third pass stood at -14.9 LUFS
+    under the ceiling, the fourth and fifth fell to -16.0, and the fifth shipped."""
+    path = tmp_path / 'film.mp4'
+    path.write_bytes(b'film')
+    levels = iter([{'i': -27.8, 'tp': -10.2}, {'i': -17.1, 'tp': -1.7},
+                   {'i': -15.6, 'tp': -1.1}, {'i': -14.9, 'tp': -1.9},
+                   {'i': -15.5, 'tp': -1.2}, {'i': -16.0, 'tp': -2.4}])
+    monkeypatch.setattr(mastering, 'measure', lambda _: next(levels))
+    monkeypatch.setattr(mastering.true_peak, 'guard', lambda *a, **k: {})
+    passes = []
+
+    def encode(command, **kw):
+        passes.append(1)
+        Path(command[-1]).write_bytes(b'pass%d' % len(passes))
+    monkeypatch.setattr(mastering.subprocess, 'run', encode)
+    report = mastering.guard(str(path), str(tmp_path), bitrate='128k')
+    assert report['i'] == -14.9 and report['tp'] == -1.9
+    assert report['passes'] == 5 and report['held'] is False
+    assert path.read_bytes() == b'pass3'
+    assert not list(tmp_path.glob('master_guard_*'))
+
+
+def test_a_pass_that_recovers_still_wins(monkeypatch, tmp_path):
+    path = tmp_path / 'film.mp4'
+    path.write_bytes(b'film')
+    levels = iter([{'i': -15.4, 'tp': -1.9}, {'i': -16.8, 'tp': -1.6},
+                   {'i': -14.2, 'tp': -1.5}])
+    monkeypatch.setattr(mastering, 'measure', lambda _: next(levels))
+    monkeypatch.setattr(mastering.true_peak, 'guard', lambda *a, **k: {})
+    monkeypatch.setattr(mastering.subprocess, 'run',
+                        lambda cmd, **kw: Path(cmd[-1]).write_bytes(b'corrected'))
+    report = mastering.guard(str(path), str(tmp_path), bitrate='128k')
+    assert report['held'] is True and report['i'] == -14.2
+    assert path.read_bytes() == b'corrected'
+    assert not list(tmp_path.glob('master_guard_*'))

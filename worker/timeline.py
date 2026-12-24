@@ -306,12 +306,35 @@ class Timeline:
             pre.append(acc)
             acc += L
         self.pre_duration = acc
+        self.ins = self._ins_on_cuts(pre + [acc])
         self.inserted_total = sum(d for _, d in self.ins)
         # Final-program start of each segment: its pre-insert start shifted
         # by every insert at or before that boundary.
         self.offsets = [
             p + sum(d for at, d in self.ins if at <= p + 1e-6) for p in pre]
         self.out_duration = acc + self.inserted_total
+
+    def _ins_on_cuts(self, cuts):
+        """self.ins with every position moved onto the exact cut it names.
+
+        The saved at_output_s is keep_boundaries()' figure, rounded to 0.01 s
+        at every step, while the cuts here are exact. A cut at 823.105 s is
+        saved as 823.11, which read as AFTER the cut: the renderer spliced the
+        insert one whole kept segment late, and the footage behind it kept the
+        clock of a program without the insert (P0 #77, project 6878, 21 Dec
+        2026: 0.2 s inserts, six failed preview checks). A position that names
+        no cut is left as it is."""
+        if not self.segs or not self.ins:
+            return self.ins
+        named = keep_boundaries(self.segs, self.speed)
+        out = []
+        for at, d in self.ins:
+            if min(abs(at - c) for c in cuts) > 1e-6:
+                j = min(range(len(named)), key=lambda k: abs(named[k] - at))
+                if abs(named[j] - at) <= 0.02 + 1e-6:
+                    at = cuts[j]
+            out.append((at, d))
+        return out
 
     def insert_positions(self):
         """[(final_start, duration)] for each insert, in program order."""

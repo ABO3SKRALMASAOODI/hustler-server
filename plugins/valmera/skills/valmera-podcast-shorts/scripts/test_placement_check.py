@@ -367,8 +367,9 @@ def test_the_measured_holds_send_their_windows_back_to_research_once(tmp_path, m
     sc = dict(beats=dict(pictures=[dict(window=0), dict(window=1)], coverage=dict(real_seconds=9.0, missing_windows=[2])), spend=[])
     assert wf._rebuild_holds(ctx, {}, sc, dict(film=str(film))) is True
     assert asked[0]["weak_windows"] == [1] and asked[0]["real_seconds"] == 9.0 and rebuilt == [1]
-    assert sc["beats"]["measured_before_research"] == measured and pack["holds_researched"] is True
-    assert wf._rebuild_holds(ctx, {}, sc, dict(film=str(film))) is False             # once a short: the film stands
+    assert sc["beats"]["measured_before_research"] == measured and pack["holds_researched"] == 1
+    # the second pass takes the windows' next depiction rung; with no rung left the film stands
+    assert wf._rebuild_holds(ctx, {}, sc, dict(film=str(film))) is False
     assert len(asked) == 1
     # too few cuts: every window with fewer pictures than its clause wants is researched
     few = dict(measured, holds=[], cuts_per_10s=1.0)

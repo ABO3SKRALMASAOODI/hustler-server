@@ -120,6 +120,34 @@ def test_a_customer_who_went_on_with_the_result_pages_nobody(world, kind):    # 
     assert t["status"] == "open" and t["severity"] == "P1"
 
 
+@pytest.mark.parametrize("payload", [
+    {"tool": "set_grade_window", "mutation": True},
+    {"tool": "render_preview", "mutation": False}])
+def test_a_request_their_assistant_went_on_from_pages_nobody(world, payload):    # noqa: F811
+    """Account 3702: "only add the files, edit nothing", then edits over MCP."""
+    partial(world)
+    world.ticks(3)
+    world.job("mcp_tool", state="done", project=5600, user=2846, payload=payload)
+    world.ticks(11)
+    t = world.ticket(REQUEST)
+    assert t["status"] == "open" and t["severity"] == "P1"
+
+
+@pytest.mark.parametrize("project, payload, result", [
+    (5600, {"tool": "look_at", "mutation": False}, None),
+    (5498, {"tool": "set_grade_window", "mutation": True}, None),
+    (5600, {"tool": "set_grade_window", "mutation": True},
+     {"tool_outcome": {"status": "transient_failure"}})])
+def test_looking_failing_or_other_work_leaves_a_request_stuck(
+        world, project, payload, result):    # noqa: F811
+    partial(world)
+    world.ticks(3)
+    world.job("mcp_tool", state="done", project=project, user=2846,
+              payload=payload, result=result)
+    world.ticks(11)
+    assert world.ticket(REQUEST)["severity"] == "P0"
+
+
 def test_a_customer_who_left_after_a_short_request_pages(world):    # noqa: F811
     partial(world)
     world.ticks(12)

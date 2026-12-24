@@ -31,6 +31,7 @@ else) on every frame it is fully on screen.
 Pure measurement: returns rectangles in fractions of the frame, never
 writes an EDL.
 """
+import bisect
 import math
 import os
 import subprocess
@@ -100,9 +101,32 @@ def _lines(gray, axis, step=STEP, min_side=MIN_SIDE):
     return out
 
 
+class _ByPos:
+    """Segments (pos, a, b) sorted by pos, so the ones at ``pos`` ± tol are a
+    bisect away instead of a scan of every segment.
+
+    A busy frame (a phone video full of text and UI, ticket #555) carries
+    thousands of edge segments; _pairs asked _covered about each of them for
+    every pair of parallel sides, 1.8 billion comparisons on one 4.5-minute
+    upload, and the source layout alone took 223 s of a 600 s analysis."""
+
+    __slots__ = ("segs", "keys")
+
+    def __init__(self, segs):
+        self.segs = sorted(segs, key=lambda s: s[0])
+        self.keys = [s[0] for s in self.segs]
+
+    def near(self, pos, tol):
+        i = bisect.bisect_left(self.keys, pos - tol)
+        j = bisect.bisect_right(self.keys, pos + tol)
+        return self.segs[i:j]
+
+
 def _covered(segs, pos, lo, hi, tol):
-    """Share of [lo, hi] covered by the segments lying at ``pos`` ± tol."""
-    spans = sorted((max(a, lo), min(b, hi)) for p, a, b in segs
+    """Share of [lo, hi] covered by the segments lying at ``pos`` ± tol.
+    ``segs`` is a list of (pos, a, b) or a _ByPos index of one."""
+    near = segs.near(pos, tol) if isinstance(segs, _ByPos) else segs
+    spans = sorted((max(a, lo), min(b, hi)) for p, a, b in near
                    if abs(p - pos) <= tol and min(b, hi) > max(a, lo))
     got, cur = 0, lo
     for a, b in spans:
@@ -122,6 +146,14 @@ def _pairs(A, B, size_a, size_b, tol, flush):
     speaker in front of it matches its colour). [(p0, p1, a, b)] in work
     pixels along (A's axis, B's axis)."""
     out = []
+    B = B if isinstance(B, _ByPos) else _ByPos(B)
+    memo = {}
+
+    def cover(pos, lo, hi):
+        key = (pos, lo, hi)
+        if key not in memo:
+            memo[key] = _covered(B, pos, lo, hi, tol)
+        return memo[key]
     A = [s for s in A if flush * size_a < s[0] < size_a - 1 - flush * size_a]
     for i, s1 in enumerate(A):
         for s2 in A[i + 1:]:
@@ -139,8 +171,8 @@ def _pairs(A, B, size_a, size_b, tol, flush):
                         continue
                     if a <= flush * size_b or b >= size_b - 1 - flush * size_b:
                         continue          # a side on the frame's own edge
-                    ca = _covered(B, a, p0, p1, tol)
-                    cb = _covered(B, b, p0, p1, tol)
+                    ca = cover(a, p0, p1)
+                    cb = cover(b, p0, p1)
                     if min(ca, cb) >= .6 and ca + cb >= 1.5 and \
                             (best is None or ca + cb > best[0]):
                         best = (ca + cb, a, b)

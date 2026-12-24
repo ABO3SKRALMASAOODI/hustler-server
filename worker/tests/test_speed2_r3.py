@@ -129,3 +129,25 @@ def test_rejected_floor_restore_never_returns_a_private_comparison(monkeypatch):
     result=floor.choose(ctx,None,0,{'json':{}},[],[],{'how':'director'},'public candidate',build)
     assert result[-1]=='public candidate'
     assert ctx.last_preview==public
+
+
+def test_first_cut_renders_a_canvas_program_without_reframing(monkeypatch):
+    # P0 #76: a website demo is a 1080x1920 canvas program; reframing it is
+    # refused, which left the First cut unrendered and blocked
+    from types import SimpleNamespace
+    import first_cut
+    calls=[]
+    def execute(ctx,name,args):
+        calls.append(name)
+        if name=='auto_reframe':
+            return 'REJECTED (EDL v11 unchanged): the output aspect of a canvas program is fixed by its canvas'
+        return 'Preview v11 ready'
+    monkeypatch.setattr(first_cut.agent_tools,'execute',execute)
+    monkeypatch.setattr(first_cut,'_await_running_render',lambda ctx,steps,render:render)
+    monkeypatch.setattr(first_cut,'_clear_corner_mark',lambda *a:False)
+    monkeypatch.setattr(first_cut.config,'FIRST_CUT_DRAFT_FIRST',False,raising=False)
+    edl={'canvas':{'width':1080,'height':1920},'inserts':[{'id':'ins1'}]}
+    ctx=SimpleNamespace(versions_written=11,latest_edl=lambda:{'version':11,'json':edl},index={},project_id=1)
+    result=first_cut._render_cut(ctx,[],None)
+    assert 'auto_reframe' not in calls
+    assert 'render_preview' in calls and result=='Preview v11 ready'

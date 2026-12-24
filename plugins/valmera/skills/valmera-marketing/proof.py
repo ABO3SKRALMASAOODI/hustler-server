@@ -50,6 +50,9 @@ _inventory_spec.loader.exec_module(VI)
 _devices_spec = importlib.util.spec_from_file_location("_wf2_devices", os.path.join(HERE, "devices.py"))
 D = importlib.util.module_from_spec(_devices_spec)
 _devices_spec.loader.exec_module(D)
+_supply_spec = importlib.util.spec_from_file_location("_wf2_source_supply", os.path.join(HERE, "source_supply.py"))
+SUP = importlib.util.module_from_spec(_supply_spec)
+_supply_spec.loader.exec_module(SUP)
 SKILLS = os.path.dirname(HERE)
 STORIES = os.path.join(SKILLS, "valmera-stories")
 # this folder's own film.py (the three built styles) must not shadow the stories' film.py that reel.py and wf3.py import
@@ -65,6 +68,7 @@ import delivered as DL  # noqa: E402
 import film as F  # noqa: E402
 import pictures as PX  # noqa: E402
 import reel as R  # noqa: E402
+import spoken_numbers  # noqa: E402
 import wf3 as W3  # noqa: E402
 import writer  # noqa: E402
 sys.modules.update(_held)
@@ -162,17 +166,79 @@ def boundaries(words, gap_s=0.7):
 
 
 def sources():
-    """The clips the owner already works from: podcast sources downloaded by the podcast workflow, with captions."""
+    """The clips the owner already works from: podcast sources downloaded by the podcast workflow, with captions, and the
+    one or two sources marketing fetched for itself (source_supply.CACHE_ROOT, the same layout)."""
     out = []
-    for d in sorted(os.listdir(SRC_ROOT)) if os.path.isdir(SRC_ROOT) else []:
-        s = os.path.join(SRC_ROOT, d, "source")
-        vid = next((os.path.join(s, n) for n in ("podcast.mp4", "source.mp4") if os.path.exists(os.path.join(s, n))
-                    and os.path.getsize(os.path.join(s, n)) > 50e6), None)
-        cap = os.path.join(s, "captions.en-orig.json3")
-        if vid and os.path.exists(cap):
-            yt = next((x for x in d.split("-") if len(x) == 11), d.split("-")[0])
-            out.append(dict(id=yt, file=vid, captions=cap))
+    for root in dict.fromkeys((SRC_ROOT, SUP.CACHE_ROOT)):
+        for d in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            s = os.path.join(root, d, "source")
+            vid = next((os.path.join(s, n) for n in ("podcast.mp4", "source.mp4") if os.path.exists(os.path.join(s, n))
+                        and os.path.getsize(os.path.join(s, n)) > SUP.MIN_BYTES), None)
+            cap = os.path.join(s, "captions.en-orig.json3")
+            if vid and os.path.exists(cap):
+                yt = (jload(os.path.join(s, "info.json"), {}) or {}).get("id") or next((x for x in d.split("-") if len(x) == 11), d.split("-")[0])
+                out.append(dict(id=yt, file=vid, captions=cap))
     return out
+
+
+BATCH_SOURCES = 5         # a batch's pool holds at least this many different sources, and one more per film past five (one per film)
+
+
+def pool_size(count):
+    """The sources a batch of `count` candidates (films + 3) draws from: one per film, never fewer than BATCH_SOURCES
+    (17 Dec: the pool was capped at five whatever the batch, and the pick took two films from one clip twice)."""
+    return max(int(count) - 3, BATCH_SOURCES)
+
+
+def batch_sources(ctx, srcs, want, supply=None):
+    """A batch's pool of sources: at least `want` different ones, fetched as needed (9 Dec 2026: five films for five
+    editors' pains all came from one Tyson clip and read as one clip five times). A fetch that fails leaves the pool
+    as it is; the batch goes on with the sources it has."""
+    srcs = list(srcs)
+    supply = supply or SUP.supply
+    tries = 0
+    while len({s["id"] for s in srcs}) < want and tries < want + 2:
+        tries += 1
+        have = {s["id"] for s in srcs}
+
+        def taken(vid, have=have):
+            return vid in have or DL.find([f"yt:{vid}"])[0] is not None
+        try:
+            got = supply(ask, taken, DL.prompt_block(ctx.workflow), log=print, fresh=True)
+        except Exception as e:  # noqa: BLE001   the batch carries on with the sources it already has
+            ctx.log(f"batch source supply: {repr(e)[:200]}")
+            break
+        if got and got.get("id") not in have:
+            srcs = [s for s in sources() if s["id"] in have | {got["id"]}] or srcs + [got]
+    return srcs
+
+
+def spread_by_source(ideas):
+    """The ideas in rank order, taken round-robin across their sources: the first films of a batch each come from a
+    different source while one is unused."""
+    by, order = {}, []
+    for i in ideas:
+        k = i.get("source")
+        if k not in by:
+            by[k] = []
+            order.append(k)
+        by[k].append(i)
+    out = []
+    while any(by.values()):
+        for k in order:
+            if by[k]:
+                out.append(by[k].pop(0))
+    return out
+
+
+def supply_source(ctx):
+    """No source on this Mac (the podcast workflow deletes its work folder, the janitor its old sources): marketing
+    fetches one itself through the podcast workflow's fetch stage, a recent high-interest interview a model chooses
+    that no workflow delivered (source_supply.py), and keeps it cached for reruns."""
+    def delivered(vid):
+        return DL.find([f"yt:{vid}"])[0] is not None
+    SUP.supply(ask, delivered, DL.prompt_block(ctx.workflow), log=print)
+    return sources()
 
 
 LOOK_V = 1                # the measures below; a cached look of another version is measured again
@@ -469,12 +535,42 @@ def idea_frames(menu, files, per=IDEA_FRAMES, w=384):
     return out
 
 
+# The film's body is the export as the product delivered it, so the typed sentence asks for the whole edit a creator
+# wants, not one element. 9 Dec 2026: each sentence asked for one thing ("title the term", "show what he describes with
+# pictures"), the product delivered that thing only, and 4 of 5 films played 11-21 s of an uncaptioned crop with a 2.6 s
+# dead pause kept. The sentence now asks for the whole edit, and the export check holds the product to the captions and
+# the cut pauses like any asked element (a result short of them gets a follow-up in the same session; the export stays
+# exactly as the product delivered it).
+ASK_MAX_CHARS = 160
+# 17 Dec, film 04: a 45-s film whose export held one framing of one talking head from 2 s to 40 s (no picture, no
+# punch-in): the references change the picture 4.5-8.5 times in 10 s. The whole edit a creator wants includes the
+# camera moving with the speech, which the product has (punch_in_on_emphasis), so the sentence asks for it and the
+# export check holds the export to it.
+WHOLE_EDIT_ASK = ("the whole edit a creator wants from this clip, in one sentence: a vertical short with captions on his "
+                  "speech, the dead pauses cut, punch-ins on the words he stresses, and the one technique this idea shows "
+                  "(e.g. 'Make it a vertical short with bold captions, cut the pauses, punch in on his key words, and show "
+                  "the black hole as he names it')")
+WHOLE_EDIT_SEE = ("Captions on the speech for the whole export, word for word as he says it",
+                  "No dead pause: the silences between his sentences are cut",
+                  "The framing changes with his speech: punch-ins on the words he stresses, so no stretch of 5 s or more "
+                  "holds one unchanged framing")
+
+
+def whole_edit_must_see(must_see, n_asks):
+    """Every ask's must-see list, with the whole edit a creator wants (captions, no dead pause) always in it."""
+    rows = [list(m or []) for m in (must_see or [])]
+    rows += [[] for _ in range(max(int(n_asks) - len(rows), 1 if not rows else 0))]
+    return [m + [x for x in WHOLE_EDIT_SEE if x not in m] for m in rows]
+
+
 def ideas(ctx):
     able = able_cards(ctx)
-    srcs = sources()
+    srcs = sources() or supply_source(ctx)
     if not srcs:
-        raise RuntimeError(f"no source clip with captions under {SRC_ROOT}")
+        raise RuntimeError(f"no source clip with captions under {SRC_ROOT} or {SUP.CACHE_ROOT}")
     count = ctx.args.get("batch_candidates")
+    if count:                 # a batch: its films from different sources (candidates = films + 3)
+        srcs = batch_sources(ctx, srcs, pool_size(count))
     recordings = {} if count else recorded_pool(srcs)
     rows = ledger_rows(ctx)
     used = {}
@@ -520,9 +616,9 @@ def ideas(ctx):
                "does about it, one sentence a viewer can check in the film, \"source\": a clip id, \"t0\": seconds, \"t1\": seconds (25 to 45 s "
                "of one speaker making one complete point, starting and ending on a sentence; the before is that clip as the camera "
                "recorded it, unedited, and its picture is clean and sharp so the export looks premium), \"asks\": [two different "
-               "sentences to type, each under 80 characters, plain words as an editor types "
-               "them, each asking for a vertical short], \"must_see\": [for each ask, the list of things that must be visible in the "
-               "export for the film to show it honestly], \"hook\": the first spoken line, under 12 words, a pain or a stake, never a "
+               "sentences to type, each under " + str(ASK_MAX_CHARS) + " characters, plain words as an editor types "
+               "them, each asking for " + WHOLE_EDIT_ASK + "], \"must_see\": [for each ask, the list of things that must be visible in the "
+               "export for the film to show it honestly, the captions and the cut pauses included], \"hook\": the first spoken line, under 12 words, a pain or a stake, never a "
                "greeting, \"style\": one style id, \"format\": one of " + FORMAT_MENU + ", \"device\": for a tutorial, the editing device that shows "
                "Valmera's real edit happening, one of " + DEVICE_MENU + ", \"why\": one line}. Whatever the format, "
                "the film tells ONE story a stranger follows from its first two seconds: one continuous thought of the "
@@ -532,10 +628,13 @@ def ideas(ctx):
         content += "\nChoose new pains or techniques beyond these already researched for this collection: " + json.dumps(ctx.args["batch_previous"])
     if count:
         content = content.replace("three items, best first", f"{count} items, each a different editing pain or technique, best first")
+        content += ("\nThis is a collection: spread its films over the clips, each from a different clip while one is unused, "
+                    "so the films never read as one clip again and again.")
     if recordings:
         content += ("\n# Existing REAL synthetic Studio recordings\n" + json.dumps(recordings, ensure_ascii=False)
                     + "\nFor each idea select recording_id from this menu. Build a NEW editing-pain argument around "
-                    "that actual result, not a story about the speaker. Use its typed sentence verbatim as the first "
+                    "that actual result, not a story about the speaker. Prefer the recordings whose typed sentence asked for "
+                    "the whole edit (captions on the speech, the pauses cut, a technique). Use its typed sentence verbatim as the first "
                     "ask and its source window unchanged. Its export will still undergo the full visual check. "
                     "Choose different recordings across the ranked ideas. Do not claim it was recorded today.")
     if seen:
@@ -552,11 +651,14 @@ def ideas(ctx):
             i.update(source=prior["source"], t0=prior["t0"], t1=prior["t1"],
                      asks=[prior["typed"]], recording=prior["record"])
         if i.get("source") in by and len(i.get("asks") or []) >= 1:
+            i["must_see"] = whole_edit_must_see(i.get("must_see"), len(i["asks"]))
             i["style"] = i.get("style") if i.get("style") in ids else able[0]["id"]
             i["file"] = by[i["source"]]["file"]
             out.append(i)
     if not out:
         raise RuntimeError(f"the ideas call returned nothing usable: {json.dumps(got)[:400]}")
+    if count:
+        out = spread_by_source(out)
     return dict(source=dict(kind="the owner's podcast sources and the marketing references", sources=[s["file"] for s in srcs]),
                 ideas=out, chosen=out[0].get("title"), spend=[use])
 
@@ -796,7 +898,10 @@ def img(b64):
     return dict(type="image", source=dict(type="base64", media_type="image/jpeg", data=b64))
 
 
-CHECK_V = 8           # the export check reads the spoken words too (EDL keep ranges on the source's captions); the end card is the brand's;
+CHECK_V = 10          # 10 (17 Dec, film 05): an asked colour match of the pictures is measured on the export (colourfulness)
+                      # 9 (17 Dec): each element names the typed sentence it belongs to (best_delivered), and an export is judged
+                      # by what it shows, never refused for the jobs that failed beside it
+                      # 8: the export check reads the spoken words too (EDL keep ranges on the source's captions); the end card is the brand's;
                       # 6 (20 Nov): its "looks" is read on 720 px frames beside the measured picture (it called a soft 4x VHS upscale
                       # "a clean vertical cut" from 288 px frames). A record, never a reason to refuse the recording
                       # 7 (20 Nov): the after is the stretch that holds the landings the sentence names (the after held the trash
@@ -804,10 +909,66 @@ CHECK_V = 8           # the export check reads the spoken words too (EDL keep ra
 LOOK_CHECK_FRAMES = 4     # full-size frames of the export the check reads its look from
 
 
+def stack_edl(run, project_id, version):
+    """One EDL version from the recording stack's own database (the batch's shared stack stays up while its films are
+    made), or None when the stack or the row is not there."""
+    try:
+        import psycopg2
+        st = json.load(open(os.path.join(G, "runs", str(run), "stack.json")))
+        with psycopg2.connect(st["db_url"], connect_timeout=10) as c, c.cursor() as cur:
+            cur.execute("SELECT json FROM edls WHERE project_id=%s AND version=%s", (int(project_id), int(version)))
+            row = cur.fetchone()
+        return row[0] if row else None
+    except Exception:  # noqa: BLE001 - no stack: the caller has no snapshot to read
+        return None
+
+
+def restore_edl(rdir, version):
+    """The path of a recording's EDL snapshot records/<sid>/edl/v<NNN>.json, restored when it is missing. 17 Dec (8a4af3):
+    the session's browser froze after its export was downloaded, the process ended before the snapshots were written,
+    and the film's supply stopped on a missing v024.json although the session had handed the same version to the
+    workflow (live/<sid>/turn_<i>/edl/) and the stack's database still held it. Read from those, in that order, and
+    kept beside the record; None when no copy exists anywhere."""
+    if version is None:
+        return None
+    name = f"v{int(version):03d}.json"
+    own = os.path.join(rdir, "edl", name)
+    if os.path.exists(own):
+        return own
+    edl = None
+    live = os.path.join(os.path.dirname(os.path.dirname(rdir)), "live", os.path.basename(rdir))
+    for turn in sorted(os.listdir(live)) if os.path.isdir(live) else []:
+        p = os.path.join(live, turn, "edl", name)
+        if turn.startswith("turn_") and os.path.isfile(p):
+            edl = jload(p)
+            if edl:
+                break
+    if not edl:
+        rec = jload(os.path.join(rdir, "record.json"), {}) or {}
+        j = jload(os.path.join(rdir, "journey.json"), {}) or {}
+        pid = next((s.get("project") for s in j.get("steps") or [] if s.get("project")), None) or rec.get("project_id")
+        if rec.get("run") and pid:
+            edl = stack_edl(rec["run"], pid, version)
+    if not edl:
+        return None
+    os.makedirs(os.path.dirname(own), exist_ok=True)
+    jsave(own, edl)
+    return own
+
+
+def record_edl(record_path, ex):
+    """The EDL of a recording's export (the version it was exported at), restored when its snapshot is missing; raises
+    FileNotFoundError only when no copy exists anywhere."""
+    path = restore_edl(os.path.dirname(record_path), ex.get("edl_version"))
+    if not path:
+        raise FileNotFoundError(f"no EDL v{ex.get('edl_version')} for {record_path}")
+    return json.load(open(path))
+
+
 def export_edl(ex):
     """The export's own edit list (records/<sid>/edl/v<NNN>.json beside its file's folder), or None."""
     d = os.path.join(os.path.dirname(os.path.dirname(ex["file"])), "edl")
-    if ex.get("edl_version") is not None and os.path.exists(os.path.join(d, f"v{int(ex['edl_version']):03d}.json")):
+    if ex.get("edl_version") is not None and restore_edl(os.path.dirname(d), ex["edl_version"]):
         return jload(os.path.join(d, f"v{int(ex['edl_version']):03d}.json"), {})
     if os.path.isdir(d) and os.listdir(d):
         return jload(os.path.join(d, sorted(os.listdir(d))[-1]), {})
@@ -866,7 +1027,7 @@ def hook_beat(rec, record_path):
     export or its edit list is not on disk."""
     ex = next((e for e in rec.get("exports") or [] if e.get("tag") == "final"), (rec.get("exports") or [None])[-1])
     try:
-        edl = json.load(open(os.path.join(os.path.dirname(record_path), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(record_path, ex)
     except (OSError, ValueError, KeyError, TypeError):
         return None
     if not os.path.isfile(str(ex.get("file") or "")):
@@ -913,13 +1074,61 @@ def review_times(ex, edl, words):
     return [math.floor(i * 1000 / fps) / 1000 for i in sorted(indices)]
 
 
+COLOUR_MATCH_MIN = 0.5     # a picture whose colourfulness is under half the footage's is not matched to it
+
+
+def colourfulness(path, spans, per=3):
+    """Hasler and Suesstrunk's colourfulness (0 grey, ~15 a sepia or tinted print, 30-60 full-colour footage) of a file's
+    frames in `spans` ([[start, end]] seconds), `per` frames a span; None when nothing could be read."""
+    import numpy as np
+    vals = []
+    for a, b in spans or ():
+        try:
+            a, b = float(a), float(b)
+        except (TypeError, ValueError):
+            continue
+        for k in range(per):
+            t = a + (b - a) * (k + 0.5) / per
+            r = subprocess.run([PX.FF, "-v", "error", "-ss", f"{max(t, 0.0):.3f}", "-i", path, "-frames:v", "1",
+                                "-vf", "scale=72:128", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, timeout=60)
+            x = np.frombuffer(r.stdout, np.uint8)
+            if len(x) < 72 * 128 * 3:
+                continue
+            x = x[: 72 * 128 * 3].reshape(-1, 3).astype(np.float32)
+            rg, yb = x[:, 0] - x[:, 1], 0.5 * (x[:, 0] + x[:, 1]) - x[:, 2]
+            vals.append(float(np.hypot(rg.std(), yb.std()) + 0.3 * np.hypot(rg.mean(), yb.mean())))
+    return round(sum(vals) / len(vals), 1) if vals else None
+
+
+def measure_colour_matches(file, elements):
+    """An element the check marked as a colour match of inserted pictures to the footage is measured on the export
+    (17 Dec, film 05: sepia lab and trial-room pictures and a pale tan protein render under full-colour footage were
+    called "matched" because both read warm): a picture far less colourful than the footage is not matched to it. The
+    element keeps the check's words and gains the measure; visible is the measure's."""
+    for e in elements:
+        cm = e.get("colour_match") if isinstance(e, dict) else None
+        if not isinstance(cm, dict):
+            continue
+        pics, foot = colourfulness(file, cm.get("pictures")), colourfulness(file, cm.get("footage"))
+        if pics is None or foot is None:
+            continue
+        e["colour_measured"] = dict(pictures=pics, footage=foot)
+        if foot > 0 and pics < COLOUR_MATCH_MIN * foot:
+            e["visible"] = False
+            e["how"] = (f"{e.get('how') or ''} Measured: the pictures' colourfulness is {pics} against the footage's {foot}: "
+                        "they are tinted or washed out beside full-colour footage, not matched to it.").strip()
+    return elements
+
+
 def export_check(ctx, rec, ask_text, must_see):
     """The export against the sentence, element by element, on its actual shot and word boundaries and the upload's frames."""
     ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1] if rec.get("exports") else None)
     if not ex:
         return dict(ok=False, v=CHECK_V, why="no export")
-    if rec.get("failures") or rec.get("state") != "done":
-        return dict(ok=False, v=CHECK_V, why="the session failed: " + "; ".join(str(f.get("kind")) for f in rec.get("failures") or []), export=ex)
+    # 17 Dec (e45807, 5b6622): six preview jobs failed beside a delivered export, a turn's end was missed by the driver,
+    # and the check returned "the session failed" without looking: the exports were thrown away. An export is judged by
+    # what it shows; what failed beside it is kept as a note for the product lane, never as the verdict.
+    beside = [dict(kind=f.get("kind"), step=f.get("step"), detail=str(f.get("detail"))[:300]) for f in rec.get("failures") or []]
     up = rec["upload"]
     if ex["w"] >= ex["h"]:
         return dict(ok=False, v=CHECK_V, why=f"the export is {ex['w']}x{ex['h']}, not vertical", export=ex)
@@ -970,8 +1179,8 @@ def export_check(ctx, rec, ask_text, must_see):
               "the sentence, not by one edge word. Every Valmera export ends on Valmera's own end card and carries its small watermark: "
               "that is the brand, never a defect, and never part of the after you choose. You also choose the seconds the film will show.")
     content.append(dict(type="text", text=(
-        "Return JSON only: {\"elements\": [{\"asked\": a part of the typed sentence, \"visible\": true|false, \"seconds\": [export seconds where "
-        "it shows], \"how\": what is seen, \"caption_line\": for an asked caption change, transcribe one complete visible line verbatim, else null, \"caption_y\": its vertical centre as a fraction of frame height}], \"all_visible\": true|false, \"after\": [start, end] export seconds, 2 to 4 s, before the end card: "
+        "Return JSON only: {\"elements\": [{\"asked\": a part of the typed sentence, \"ask\": the number of the typed sentence it is part of (1 for the first; the latest one that asks it), \"visible\": true|false, \"seconds\": [export seconds where "
+        "it shows], \"how\": what is seen, \"caption_line\": for an asked caption change, transcribe one complete visible line verbatim, else null, \"caption_y\": its vertical centre as a fraction of frame height, \"colour_match\": when this part asks inserted pictures to match the footage's colour or look, {\"pictures\": [[start, end] export seconds of each inserted picture], \"footage\": [[start, end] export seconds of the speaker's own footage]}, else null}], \"all_visible\": true|false, \"after\": [start, end] export seconds, 2 to 4 s, before the end card: "
         "the stretch that holds the most of the asked change landing (each picture, title, caption or cut the sentence asks for, "
         "entered a breath before the first one lands and ended once the last is seen; when not all fit in 4 s, the ones that read "
         "best), so the film's after shows every landing its narration will name, \"tease_s\": the export second of its most striking "
@@ -983,14 +1192,25 @@ def export_check(ctx, rec, ask_text, must_see):
         "framing, unreadable or misspelled captions, a black frame; never the end card, never a planner's note]}")))
     got, use = ask(system, content, what="export check", effort="low", model=CHECK_MODEL, max_tokens=6000)
     got = got if isinstance(got, dict) else {}
-    vis = [e for e in got.get("elements") or [] if isinstance(e, dict)]
+    vis = measure_colour_matches(ex["file"], [e for e in got.get("elements") or [] if isinstance(e, dict)])
+    if any(e.get("colour_measured") and not e.get("visible") for e in vis):
+        got["all_visible"] = False
     ok = bool(vis) and all(e.get("visible") for e in vis) and bool(got.get("all_visible")) and not got.get("defects")
     return dict(ok=ok, v=CHECK_V, why=None if ok else ("not visible: " + "; ".join(str(e.get("asked")) for e in vis if not e.get("visible"))
                                              + ("; defects: " + "; ".join(map(str, got.get("defects") or [])) if got.get("defects") else "")),
-                export=ex, upload=up, **got, look_measured=measured, spend=[use])
+                export=ex, upload=up, **got, look_measured=measured, spend=[use],
+                **(dict(failed_beside=beside) if beside else {}))
 
 
 # ----------------------------------------------------------------- the script
+
+def shown_asks(rec):
+    """The typed sentences the film shows: the first, and each follow-up that changed the edit (17 Dec, film 04: a
+    follow-up the product answered without changing the export was typed out on screen for seconds; it made nothing the
+    film shows, so it is not shown)."""
+    asks = [a for a in rec.get("asks") or [] if a.get("text")]
+    return asks[:1] + [a for a in asks[1:] if a.get("changed") is not False]
+
 
 def receipts(rec, chk, ask_text):
     """The facts a film may state about its recording. Every sentence typed in the session is here: `typed` is the first
@@ -998,7 +1218,7 @@ def receipts(rec, chk, ask_text):
     and `exports` every export the session kept with its sha256; the film says and shows them all (typed_line)."""
     ex = chk["export"]
     up_words, ex_words = spoken(rec, ex)
-    asks = [a for a in rec.get("asks") or [] if a.get("text")] or [dict(text=ask_text, phase="before_first_result")]
+    asks = shown_asks(rec) or [dict(text=ask_text, phase="before_first_result")]
     extra = {}
     if len(asks) > 1:
         extra = dict(follow_ups=[dict(typed=a["text"], phase="after seeing the result before it, in the same Studio session",
@@ -1007,7 +1227,9 @@ def receipts(rec, chk, ask_text):
     return dict(typed=asks[0]["text"], **extra, asks=[dict(text=a["text"], phase=a.get("phase"), follow_up=bool(a.get("follow_up"))) for a in asks],
                 exports=[dict(tag=e.get("tag"), sha256=e.get("sha256"), edl_version=e.get("edl_version"), seconds=e.get("dur"))
                          for e in rec.get("exports") or []],
-                upload_says=up_words, export_says=ex_words, phase="before the first result", first_result_s=rec.get("first_result_s"), session_s=rec.get("seconds"),
+                upload_says=up_words, export_says=ex_words, phase="before the first result", first_result_s=rec.get("first_result_s"),
+                first_result_work_s=rec.get("first_result_work_s"), first_result_shared_s=rec.get("first_result_shared_s"),
+                session_s=rec.get("seconds"),
                 upload=dict(seconds=rec["upload"]["dur"], w=rec["upload"]["w"], h=rec["upload"]["h"], sha256=rec["upload"]["sha256"]),
                 export=dict(seconds=ex["dur"], w=ex["w"], h=ex["h"], sha256=ex["sha256"], edl_version=ex.get("edl_version")),
                 visible=[dict(asked=e.get("asked"), how=e.get("how"), seconds=e.get("seconds"),
@@ -1015,7 +1237,80 @@ def receipts(rec, chk, ask_text):
                 looks=chk.get("looks"), product=dict(name="Valmera", url="valmera.io", be_sha=rec.get("be_sha"), fe_sha=rec.get("fe_sha"),
                                                      edit_model=rec.get("models"), recorded_at=rec.get("recorded_at"),
                                                      stack="local Gauntlet stack, synthetic account", account=rec.get("account")),
-                source=rec.get("source"), cost_usd=rec.get("cost_usd"), reused_from=rec.get("reused_from"))
+                source=rec.get("source"), source_credit=SUP.source_credit(rec.get("source")), pictures=export_pictures(rec, ex),
+                cost_usd=rec.get("cost_usd"), reused_from=rec.get("reused_from"))
+
+
+def export_pictures(rec, ex):
+    """Every picture and clip the product placed in the export shown (its edit list's media), with the credit the
+    product kept for it (the edit item's own credit, else the project's asset row: provider, author, licence, page).
+    SOURCES.md credits them all (9 Dec 2026: the stock pictures of the exports carried no credits)."""
+    d = os.path.dirname(str(rec.get("journey") or ""))
+    v = (ex or {}).get("edl_version")
+    edl = (jload(restore_edl(d, v) or "", {}) or {}) if (d and v is not None) else {}
+    rows = {a.get("storage_key"): a for a in rec.get("assets") or [] if a.get("storage_key")}
+    own = ("original", "proxy", "audio", "thumb", "sheet", "render")      # the upload and what the product made of it
+    assets = {k: (a.get("meta") or {}) for k, a in rows.items() if a.get("kind") not in own}
+    out, seen = [], set()
+
+    def walk(o):
+        if isinstance(o, dict):
+            key = o.get("asset_key")
+            cr = o.get("credit") if isinstance(o.get("credit"), dict) else {}
+            if (key or cr) and (key not in seen or not key):
+                meta = assets.get(key) or {}
+                row = rows.get(key)
+                own_pic = bool(key) and ((row or {}).get("kind") in own if row else
+                                         not str(key).startswith(("fetched/", "generated/", "library/", "stock/")))
+                if own_pic and not cr:
+                    pass                                         # the project's own upload: the source recording
+                elif key or cr:
+                    seen.add(key)
+                    out.append(dict(asset=key, start=o.get("start"), seconds=o.get("duration_s"),
+                                    what=cr.get("title") or meta.get("description"),
+                                    credit=cr.get("line") or cr.get("author") or meta.get("credit"),
+                                    licence=cr.get("license") or meta.get("license") or meta.get("license_note"),
+                                    provider=cr.get("provider") or meta.get("provider"),
+                                    page=cr.get("page_url") or meta.get("page_url") or meta.get("source_url")))
+            for k, x in o.items():
+                if k != "credit":
+                    walk(x)
+        elif isinstance(o, list):
+            for x in o:
+                walk(x)
+    walk(edl)
+    if not edl:
+        # 17 Dec (8a4af3, film 01): no copy of the export's edit list anywhere, and SOURCES said "every picture is the
+        # source recording" over three stock pictures. Every picture the project fetched or made is credited then.
+        for key, a in rows.items():
+            if a.get("kind") in own or key in seen or str(key).endswith((".cube", ".lut")):
+                continue
+            meta = a.get("meta") or {}
+            if not (meta or str(key).startswith(("fetched/", "generated/", "library/", "stock/"))):
+                continue
+            seen.add(key)
+            out.append(dict(asset=key, start=None, seconds=None, what=meta.get("description") or meta.get("title"),
+                            credit=meta.get("credit") or meta.get("author"), licence=meta.get("license") or meta.get("license_note"),
+                            provider=meta.get("provider"), page=meta.get("page_url") or meta.get("source_url"), placed="fetched for the edit"))
+    for p in out:
+        p["licence"] = p.get("licence") or provider_licence(p.get("provider"), p.get("page"))
+    return [p for p in out if not str(p.get("asset") or "").endswith((".cube", ".lut"))]
+
+
+# The licence every picture of a stock library carries (its own terms page), for a placed picture whose row kept the
+# provider or its page but not the licence (17 Dec, film 05: a Pexels render, "licence not recorded").
+PROVIDER_LICENCES = {"pexels": "Pexels License (pexels.com/license)", "pixabay": "Pixabay Content License (pixabay.com/service/license-summary)",
+                     "unsplash": "Unsplash License (unsplash.com/license)", "mixkit": "Mixkit License (mixkit.co/license)",
+                     "coverr": "Coverr License (coverr.co/license)", "videvo": "Videvo License (videvo.net/terms)"}
+
+
+def provider_licence(provider, page=None):
+    """The licence of a picture from its library: its provider's name, else its page's host. None when unknown."""
+    from urllib.parse import urlparse
+    names = [str(provider or "").strip().lower()]
+    host = urlparse(str(page or "")).netloc.lower()
+    names += [part for part in host.split(".") if part]
+    return next((PROVIDER_LICENCES[n] for n in names if n in PROVIDER_LICENCES), None)
 
 
 def norm_words(s):
@@ -1162,13 +1457,15 @@ def script_problems(sc, ask_text, rc):
     b, a = pr.get("before_after"), pr.get("after_after")
     if not (isinstance(b, int) and isinstance(a, int) and 0 <= b < a <= len(segs) - 2):
         p.append("proof.before_after and proof.after_after must be segment indexes with before < after < the last segment")
-    if any(ch.isdigit() for s in segs for ch in str(s.get("say", ""))):
-        p.append("digits in say: write numbers as words")
+    # a numeral left in a spoken line is written out as it is said (speak_say, before this check), never refused; a
+    # typed sentence with a figure is said in that spoken form too
     want = norm_words(ask_text)
-    if not any(" ".join(want) in " ".join(norm_words(s.get("say", ""))) for s in segs):
+    spoken_want = norm_words(spoken_numbers.say_numbers(ask_text))
+    if not any(" ".join(w) in " ".join(norm_words(s.get("say", ""))) for s in segs for w in (want, spoken_want)):
         p.append(f"no segment says the typed sentence word for word: {ask_text!r}")
     for f in (rc or {}).get("follow_ups") or []:       # the film never says one sentence did what two did
-        if not any(" ".join(norm_words(f["typed"])) in " ".join(norm_words(s.get("say", ""))) for s in segs):
+        if not any(" ".join(norm_words(t)) in " ".join(norm_words(s.get("say", ""))) for s in segs
+                   for t in (f["typed"], spoken_numbers.say_numbers(f["typed"]))):
             p.append(f"no segment says the follow-up typed after the first result word for word: {f['typed']!r}")
     have = json.dumps(rc)
     for s in segs:
@@ -1398,6 +1695,12 @@ def script(ctx, ideas_out):
                 old = {}
             else:
                 continue                 # checked by this check and not shown: never shown
+        if stt.get(tag, {}).get("delivered_best") and old.get("v") == CHECK_V and os.path.isfile(stt[tag].get("record") or ""):
+            # a resume of a film made from its recording's best export (best_delivered): the same export, the same claims
+            drec = jload(stt[tag]["record"], {})
+            shown = asks_of(drec)
+            chosen = (dict(idea, follow_ups=shown[1:]) if len(shown) > 1 else idea, ask_text, drec, old, tag)
+            break
         rec = record(ctx, idea, k, ask_text)
         asks = asks_of(rec) or [ask_text]
         if old.get("v") == CHECK_V and old.get("stack_v") == STACK_V:
@@ -1420,6 +1723,11 @@ def script(ctx, ideas_out):
                 idea = dict(idea, follow_ups=asks[1:])
             chosen = (idea, ask_text, rec, chk, tag)
             break
+    if not chosen:
+        # 17 Dec (8e5851, a08b31): every turn's export was checked short of everything typed, and the film stopped. The
+        # film is made from the recording's best export with the sentences it plainly delivered; what it did not
+        # deliver is not claimed, and goes to the product lane.
+        chosen = best_delivered(ctx, [(t[0], t[1], t[2], t[3]) for t in tries], stt, keep, spend)
     if not chosen:
         raise RuntimeError("no recording delivered what its sentence asked, visibly: " + "; ".join(
             f"{v['check'].get('why')}" for v in stt.values() if isinstance(v, dict) and v.get("check")))
@@ -1458,6 +1766,9 @@ def script(ctx, ideas_out):
     for attempt in range(4):
         sc, use = write(ctx, idea, card, rc, notes, inventory, hook=hook)
         spend.append(use)
+        spoken = spoken_numbers.speak_segments(sc.get("segments"))     # 9 Dec: a numeral in say is written out, never refused
+        if spoken:
+            ctx.log("numerals written as spoken: " + "; ".join(spoken)[:600])
         fixed = anchor_show(sc)
         fill_display_phrases(sc)
         if fixed:
@@ -1485,6 +1796,113 @@ def script(ctx, ideas_out):
                 words=writer.words_of(sc), spend=spend)
 
 
+def _ask_n(element, n_asks):
+    """The typed sentence (1-based) a checked element belongs to: the check's own attribution, or the only sentence."""
+    try:
+        k = int(element.get("ask"))
+        return k if 1 <= k <= n_asks else None
+    except (TypeError, ValueError):
+        return 1 if n_asks == 1 else None
+
+
+def delivered_count(chk, n_asks):
+    """How many of the typed sentences, in order from the first, the checked export plainly shows: a sentence counts when
+    the check found at least one part of it and every part of it visible. Defects are kept apart (they are the product
+    lane's, and the film never claims a fix that is not seen)."""
+    els = [e for e in (chk or {}).get("elements") or [] if isinstance(e, dict)]
+    k = 0
+    for i in range(1, n_asks + 1):
+        mine = [e for e in els if _ask_n(e, n_asks) == i]
+        if not mine or not all(e.get("visible") for e in mine):
+            break
+        k = i
+    return k
+
+
+def product_lane_note(ctx, row):
+    """An unmet ask or a defect the product showed, for the product lane: the batch's record (product-lane.jsonl in the
+    batch folder) and the workflow's own ledger, which outlives the batch."""
+    row = dict(row, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), run_id=ctx.run_id)
+    root = getattr(ctx, "state_root", None) or os.path.dirname(ctx.run_dir)
+    paths = [os.path.join(root, "product-lane.jsonl")]
+    batch = os.environ.get("VALMERA_FILM_BATCH")
+    if batch:
+        paths.append(os.path.join(root, "batches", batch, "product-lane.jsonl"))
+    for p in paths:
+        try:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "a") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+
+def best_delivered(ctx, tries, stt, keep, spend):
+    """When no recording's export showed everything typed in its session: the best export any recording kept, with the
+    sentences it plainly delivered (delivered_count, from the first). Each typed turn's export is a candidate (its own
+    check, made again when it predates CHECK_V); the most sentences delivered win, then the fewest defects, then the
+    fewest unseen parts, then the latest turn. The film shows that export for those sentences only (its record is
+    record_delivered.json beside the session's record); the unmet asks and the defects go to the product lane. None when
+    no export delivered even the first sentence (the batch then records a different sentence on the same source)."""
+    best = None
+    for ii, idea, ask_text, must in tries:
+        tag = f"i{ii}"
+        rp = (stt.get(tag) or {}).get("record")
+        rec = jload(rp or "", {}) or {}
+        asks = asks_of(rec)
+        if not rec.get("exports") or not asks:
+            continue
+        live = live_dir(ctx, rec.get("sid") or "")
+        rdir = os.path.dirname(rp)
+        for i in range(1, len(asks) + 1):
+            ex = next((e for e in rec["exports"] if e.get("tag") == f"ask{i}"), None)
+            if ex is None and i == len(asks):
+                ex = next((e for e in rec["exports"] if e.get("tag") == "final"), None)
+            if not ex or not os.path.isfile(str(ex.get("file") or "")):
+                continue
+            chk = jload(os.path.join(live, f"check_{i}.json"), {}) or {}
+            if not (chk.get("v") == CHECK_V and (chk.get("export") or {}).get("sha256") == ex.get("sha256")):
+                try:
+                    chk = dict(export_check(ctx, dict(rec, exports=[dict(ex, tag="final")]), check_text(asks[:i]), must),
+                               stack_v=STACK_V)
+                except Exception as e:  # noqa: BLE001 - one turn's check failing leaves the others
+                    ctx.log(f"recording {tag} turn {i}: the check failed: {repr(e)[:200]}")
+                    continue
+                spend += chk.pop("spend", [])
+                os.makedirs(live, exist_ok=True)
+                jsave(os.path.join(live, f"check_{i}.json"), chk)
+            k = delivered_count(chk, i)
+            els = [e for e in chk.get("elements") or [] if isinstance(e, dict)]
+            score = (k, -len(chk.get("defects") or []), -sum(1 for e in els if not e.get("visible")), i)
+            ctx.log(f"recording {tag} turn {i}: delivers {k} of {i} typed sentences; defects {len(chk.get('defects') or [])}")
+            if k >= 1 and (best is None or score > best[0]):
+                best = (score, ii, idea, ask_text, rec, rdir, tag, i, ex, chk, asks)
+    if not best:
+        return None
+    (k, _, _, i), ii, idea, ask_text, rec, rdir, tag, i, ex, chk, asks = best
+    els = [e for e in chk.get("elements") or [] if isinstance(e, dict)]
+    shown = [e for e in els if (_ask_n(e, i) or 0) <= k and (_ask_n(e, i) or 0) >= 1]
+    unmet = [dict(asked=e.get("asked"), ask=_ask_n(e, i), observed=e.get("how"), seconds=e.get("seconds"))
+             for e in els if e not in shown or not e.get("visible")]
+    kept = [e for e in rec["exports"] if e.get("tag") in {f"ask{n}" for n in range(1, i + 1)}]
+    drec = dict(rec, asks=list(rec.get("asks") or [])[:k], exports=kept + [dict(ex, tag="final")],
+                delivered_from=dict(turn=i, sentences=k, typed=len(asks)))
+    dpath = os.path.join(rdir, "record_delivered.json")
+    jsave(dpath, drec)
+    dchk = dict(chk, ok=True, why=None, elements=shown, all_visible=True, export=dict(ex, tag="final"), upload=rec.get("upload"),
+                delivered=dict(turn=i, sentences=k, typed=len(asks)), unmet=unmet)
+    stt[tag] = dict(stt.get(tag) or {}, ok=True, check=dchk, record=dpath, asks=asks[:k], delivered_best=True)
+    jsave(keep, stt)
+    product_lane_note(ctx, dict(kind="marketing recording", sid=rec.get("sid"), typed=asks, export=f"ask{i}",
+                                delivered=asks[:k], unmet=unmet, defects=chk.get("defects") or [],
+                                failed_beside=chk.get("failed_beside") or []))
+    ctx.log(f"recording {tag}: the film shows turn {i}'s export for the {k} sentence(s) it delivered of {len(asks)} typed; "
+            f"{len(unmet)} unmet part(s) and {len(chk.get('defects') or [])} defect(s) go to the product lane")
+    if k > 1:
+        idea = dict(idea, follow_ups=asks[1:k])
+    return idea, ask_text, drec, dchk, tag
+
+
 def same_upload(rec, roots):
     """Real exports the product made from this exact upload (same sha256) in other synthetic Studio sessions under
     `roots`: [{sid, record, typed, export, export_sha256, edl}], vertical, finished, never this one."""
@@ -1498,7 +1916,7 @@ def same_upload(rec, roots):
             if r.get("sid") in seen or (r.get("upload") or {}).get("sha256") != sha or r.get("state") != "done" or r.get("failures"):
                 continue
             ex = next((e for e in r.get("exports") or [] if e.get("tag") == "final"), None)
-            edl = os.path.join(root, sid, "edl", f"v{int((ex or {}).get('edl_version') or 0):03d}.json")
+            edl = restore_edl(os.path.join(root, sid), (ex or {}).get("edl_version")) or ""
             if not ex or ex.get("h", 0) <= ex.get("w", 0) or not os.path.isfile(ex.get("file", "")) or not os.path.isfile(edl):
                 continue
             seen.add(r.get("sid"))
@@ -1528,12 +1946,68 @@ def siblings(ctx, idea, rec, tag, stt, keep):
 
 
 # The music step's brief for a showcase (chain.music_version hands it to the chooser, a model when one is available).
-# The references under a speaker and a product screen (marketing-rebuild/SPEC.md section 4): a steady beat low under the
-# voice and forward where nobody speaks; the 16 Nov showcase got an epic orchestral cue under a podcast ("Turkish series").
+# The chooser is the podcast story path's (music_film: the signal's shortlist, the model's reading of the speaker's own
+# lines, the audition); the brief says who watches and what the film must make them feel. 9 Dec: the old line asked for
+# "a steady modern beat (hip-hop or electronic)" with no line of the speaker to read, and all five films got a funk loop.
 SHOWCASE_DIRECTION = ("showcase: a podcast speaker's own words carry the film (Valmera's edit of his clip): the raw clip and the edit side "
                       "by side, then the Valmera Studio on a phone being typed into, the edit full frame on his voice, then the website. "
-                      "The music sits like the references' under a speaker and a product screen: a steady modern beat (hip-hop or "
-                      "electronic) low under his voice, filling the screen's stretch and the website; never an epic, orchestral or drama cue.")
+                      "It is made for video editors watching a tool do their work: the music is driven and inspiring, with momentum "
+                      "that builds through the typing and lifts as the finished edit takes the frame, low under his voice and forward "
+                      "where nobody speaks. It must feel like progress and craft, never a funk or groove loop, never a jokey beat.")
+
+
+def showcase_lines(words, hook, win, marks, fps=None, lead_f=None):
+    """The showcase's spoken lines on the film's own clock, [[second, text]]: the export's words (export_words) where
+    showcase_supply's voice plays them, the split from hook[0] + lead on frame lead_f, the export stretch from win[0]
+    on the export's first frame. The music step reads them (music_film.lines_of) as it reads a narrated film's lines."""
+    fps = float(fps or F.FPS)
+    lead_f = int(marks.get("lead_f", F.LEAD_F) if lead_f is None else lead_f)
+    lead = lead_f / fps
+    pieces = [(float(hook[0]) + lead, (marks["split"][1] - lead_f) / fps, lead),
+              (float(win[0]), (marks["export_voice"][1] - marks["export_voice"][0]) / fps, marks["export"][0] / fps)]
+    timed = sorted((t0 + float(t) - a, str(w)) for a, n, t0 in pieces for t, w in words if a <= float(t) < a + n)
+    out, cur, at, last = [], [], None, None
+    for t, w in timed:
+        if cur and (t - last > 0.7 or len(cur) >= 16):
+            out.append([round(at, 2), " ".join(cur)])
+            cur, at = [], None
+        at = t if at is None else at
+        cur.append(w)
+        last = t
+        if w[-1:] in ".?!":
+            out.append([round(at, 2), " ".join(cur)])
+            cur, at = [], None
+    if cur:
+        out.append([round(at, 2), " ".join(cur)])
+    return out
+
+
+def showcase_spoken(words, win, marks, fps=None, lead_f=None):
+    """The speaker's own words where the export plays full frame (from the push's end to the website), as the
+    Director reads a narrated film's: {words: [{w, start, end, seg}] on the voice's clock (the film's less LEAD_F),
+    segments: [sentence text], duration}. 17 Dec: the showcase handed the Director no words ("no spoken words were
+    supplied") and every film got 0 devices; the speaker's words are the film's words."""
+    fps = float(fps or F.FPS)
+    lead_f = int(marks.get("lead_f", F.LEAD_F) if lead_f is None else lead_f)
+    lead = lead_f / fps
+    a, n = float(win[0]), (marks["export_voice"][1] - marks["export_voice"][0]) / fps
+    lo, hi = marks["push"][1] / fps, marks["site"][0] / fps
+    timed = sorted((marks["export"][0] / fps + float(t) - a, str(w)) for t, w in words if a <= float(t) < a + n)
+    timed = [(t, w) for t, w in timed if lo <= t < hi]
+    out, segs, cur = [], [], []
+    for k, (t, w) in enumerate(timed):
+        nxt = timed[k + 1][0] if k + 1 < len(timed) else hi
+        if cur and (t - out[-1]["end"] - lead > 0.7 or len(cur) >= 16):
+            segs.append(" ".join(cur))
+            cur = []
+        out.append(dict(w=w, start=round(t - lead, 3), end=round(min(nxt, t + 0.6) - lead, 3), seg=len(segs)))
+        cur.append(w)
+        if w[-1:] in ".?!":
+            segs.append(" ".join(cur))
+            cur = []
+    if cur:
+        segs.append(" ".join(cur))
+    return dict(words=out, segments=segs, duration=round((marks["dur_f"] - lead_f) / fps, 3))
 
 
 def showcase_script(idea, card, rec, rc, chk, stt, tag, spend):
@@ -1595,16 +2069,17 @@ SENTENCE_PAUSE_S = 0.3          # a pause this long between two words ends a sen
 
 
 def site_handover(ex, win, over_s):
-    """Seconds before the export's stretch ends at which the website takes the picture: SITE_OVER_S, moved into the
-    nearest pause between words within 0.6 s of it, so the picture never gives way inside a word (27 Nov, film 03: the
-    site cut in on "look at the"). The voice runs on to the stretch's end either way."""
-    t = float(win[1]) - over_s
-    near = [p for p in pauses(ex["file"], max(float(win[0]), t - 1.5), min(float(win[1]), t + 1.5), min_s=0.1)
-            if p[1] >= t - 0.6 and p[0] <= t + 0.6]
+    """Seconds before the export's stretch ends at which the website takes the picture: in the pause after the
+    speaker's last word, never inside his last line (17 Dec: the card landed SITE_OVER_S before the stretch's end, so in
+    all five films it took the picture mid-sentence, in 03 over the joke's punchline). The stretch ends inside a pause
+    (showcase_window); the site lands 0.12 s into that pause, at most `over_s` before the end. No pause measured near the
+    end: it lands where the voice ends."""
+    end = float(win[1])
+    near = [p for p in pauses(ex["file"], max(float(win[0]), end - 1.5), end + 0.3, min_s=0.1) if p[0] <= end + 0.05]
     if not near:
-        return over_s
-    a, b = min(near, key=lambda p: abs((p[0] + p[1]) / 2 - t))
-    return round(min(max(float(win[1]) - (a + min(0.1, (b - a) / 2)), 1.0), over_s + 0.6), 3)
+        return 0.0
+    a, _b = max(near, key=lambda p: p[0])
+    return round(min(max(end - (a + 0.12), 0.0), float(over_s)), 3)
 
 
 def showcase_window(ex, body, pics=(), lo=SHOWCASE_S[0], hi=SHOWCASE_S[1], reach=4.0, asked=()):
@@ -1767,6 +2242,34 @@ def caption_example(edl, words, visible, body):
     return min(examples, key=lambda e: e["seen_s"]) if examples else None
 
 
+def held_hook(hook, win, body, span=None, snap=None):
+    """(hook, window): the split held for the whole opening and the export's stretch that follows it without replaying
+    it. 17 Dec: the split lasted one caption phrase (2.47, 1.27, 3.4, 0.57, 1.97 s; film 04's was the single word
+    "possibilities") and the export then started from its own first frame, so every hook played again 9-24 s later.
+    The references hold both versions side by side for the opening thought. The hook keeps its start and lasts
+    D.SPLIT_S at least (pulled back when the export ends first); the export's stretch, when it holds the hook's seconds,
+    starts where the hook stopped and keeps its length where the export has it. snap(t) -> t moves a new end between
+    words."""
+    span = float(span or D.SPLIT_S)
+    h0, h1 = float(hook[0]), float(hook[1])
+    if h1 - h0 < span:
+        h1 = min(float(body), h0 + span)
+        h0 = max(0.0, min(h0, h1 - span))
+        if snap:
+            t = float(snap(h1))
+            if span - 0.3 <= t - h0 <= span + 0.4 and t <= float(body):
+                h1 = t
+    w0, w1 = float(win[0]), float(win[1])
+    if w0 < h1 and w1 > h0:
+        keep = max(w1 - w0, SHOWCASE_S[0])
+        w0 = h1
+        if w1 - w0 < SHOWCASE_S[0] and w1 < float(body):
+            w1 = min(float(body), w0 + keep)
+            if snap and w1 < float(body):
+                w1 = min(float(snap(w1)), float(body))
+    return [round(h0, 3), round(h1, 3)], [round(w0, 3), round(w1, 3)]
+
+
 def showcase_hook(ex, body, pics, span=None, visible=()):
     """[start, end] export seconds of the split hook. When the export builds a proof (a checklist of three questions, a
     stack), the split ends on it whole: PROOF_LEAD_S inside the last second it is seen whole (proof_span) (26 Nov, the
@@ -1810,6 +2313,8 @@ def ui_shots(rec):
         with Image.open(os.path.join(d, board)) as im:
             out["board"] = dict(path=os.path.join(d, board), w=im.size[0], h=im.size[1])
     out["field"] = jload(os.path.join(d, "type_00_field.json"), {})
+    # every typed sentence's field bounds, per word (devices.composer_band shows only the composer's band)
+    out["fields"] = {f[5:7]: jload(os.path.join(d, f), {}) for f in files if f.startswith("type_") and f.endswith("_field.json")}
     if "site.png" in files:
         with Image.open(os.path.join(d, "site.png")) as im:
             out["site"] = dict(path=os.path.join(d, "site.png"), w=im.size[0], h=im.size[1])
@@ -1819,20 +2324,22 @@ def ui_shots(rec):
 def showcase_ui(rec):
     """Play every submitted instruction in order, from the recording's own typing and Send photographs."""
     ui = ui_shots(rec)
-    asks = rec.get("asks") or []
-    if not ui or len(asks) <= 1:
+    asks = [a for a in rec.get("asks") or [] if a.get("text")]
+    shown = [i for i, a in enumerate(asks) if a in shown_asks(rec)]
+    if not ui or len(shown) <= 1:
         return ui
     folder = ui["dir"]
     sequence = []
-    for i, ask in enumerate(asks):
+    for n, i in enumerate(shown):
+        ask = asks[i]
         prefix = f"type_{i:02d}_"
         shots = [prefix + f"{word:02d}.png" for word in range(len(ask["text"].split()) + 1)]
         sent = prefix + "sent.png"
         if not all(os.path.isfile(os.path.join(folder, name)) for name in [*shots, sent]):
             return None
         # Between two instructions, typed_line's separator holds the real preceding Send screen.
-        sequence.extend(shots if i == 0 else shots[1:])
-        if i + 1 < len(asks):
+        sequence.extend(shots if n == 0 else shots[1:])
+        if n + 1 < len(shown):
             sequence.append(sent)
     return dict(ui, typing=sequence, sent=sent)
 
@@ -1886,12 +2393,24 @@ def player_rect(png, upload):
         return None
 
 
+LATER_SHARED_MAX = 0.10   # the share of the working seconds that may have shared the machine for a time to be printed
+
+
 def later_label(rec):
-    """The recording's own time from the upload to its first result, as the push's label ("3 MIN"), or None."""
-    s = rec.get("first_result_s")
+    """The product's own work time to its first result, as the push's label ("3 MIN"), or None.
+
+    It is the recorder's job clock (studio.JobClock: the seconds a job of the project was running), never the time from
+    upload to result: on 9 Dec five recordings shared one local queue and the films printed "23 / 35 MIN LATER" for
+    30-s clips. On 17 Dec the job clock itself still printed "22 MIN LATER": the jobs ran, but at a fraction of their
+    speed beside four other recordings, so the running time was made by contention. A time is printed only when the
+    clock also measured that the machine was the product's alone for nearly all of it (first_result_shared_s, at most
+    LATER_SHARED_MAX of the working seconds); a record without that measure shows no time: no honest measure supports it."""
+    s, shared = rec.get("first_result_work_s"), rec.get("first_result_shared_s")
     try:
-        s = float(s)
+        s, shared = float(s), float(shared)
     except (TypeError, ValueError):
+        return None
+    if s <= 0 or shared > LATER_SHARED_MAX * s:
         return None
     return f"{max(int(round(s / 60.0)), 1)} MIN" if s >= 45 else f"{int(round(s))} SEC"
 
@@ -1973,10 +2492,11 @@ def scale_supply(ctx, script, sup_dir, pk, rec, plan):
     mins = int(round(float(rec["upload"]["dur"]) / 60.0))
     pack = dict(sid=ctx.sid, words=words, narration=voice, ffmpeg=PX.FF, sounds=PX.sound_facts(), pictures={}, credits=[], footage=[], voices=[],
                 work=os.path.join(sup_dir, "finish"), fit=[],
-                # the label over the push is the recording's own time from Send to the finished films (the board's turn and the editors)
+                # the label over the push is the product's own work from Send to the finished films (the board's turn and the
+                # editors; the job clock, never the queue's wait)
                 product=dict(paths=[plan["hero"]["file"]], window=win, marks=mk, ui=ui, variant="scale", tiles=tiles,
-                             later=later_label(dict(first_result_s=float((rec.get("asks") or [{}])[0].get("seconds") or 0)
-                                                    + float((rec.get("shorts") or {}).get("seconds") or 0))),
+                             later=later_label(dict(first_result_work_s=rec.get("after_send_work_s"),
+                                                     first_result_shared_s=rec.get("after_send_shared_s"))),
                              hero=tiles[0], sub=f"from a {mins}-min podcast", upload_at=0.0, cta_s=D.SITE_S, cta_said=None))
     rec_ = dict(narration_s=None, voice=None, gate=None, pictures=0, subjects=0, missing=[], spend=[], product=pack["product"], footage=None,
                 format="showcase", variant="scale", shorts=len(tiles), hero=dict(project_id=plan["hero"].get("project_id"),
@@ -1995,7 +2515,7 @@ def showcase_supply(ctx, script, sup_dir, pk):
     if plan:                      # a Shorts board carried to films: the scale film
         return scale_supply(ctx, script, sup_dir, pk, rec, plan)
     ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-    edl = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+    edl = record_edl(script["record"], ex)
     prod = os.path.join(sup_dir, "footage", "product")
     os.makedirs(prod, exist_ok=True)
     body = export_program_seconds(ex, edl)    # 27 Nov: a Pro export ends on the edit, not on a card (41.2 s cut to 35.6)
@@ -2028,9 +2548,12 @@ def showcase_supply(ctx, script, sup_dir, pk):
             a, b = thought
             gaps = pauses(ex["file"], a+1.5, min(a+5., b-2.5), min_s=.15) if b-a >= 5. else []
             if gaps:
-                gap = min(gaps, key=lambda g: abs(sum(g)/2 - (a+D.SPLIT_S)))
+                gap = min([g for g in gaps if sum(g)/2 >= a + D.SPLIT_S - 0.3] or gaps, key=lambda g: abs(sum(g)/2 - (a+D.SPLIT_S)))
                 cut_at = round(sum(gap)/2*F.FPS)/F.FPS
                 hook, win = [a, cut_at], [cut_at, b]
+    if not D.tone_region(edl, *hook):
+        # the stacked pair held for the opening, and the export picks up where it stopped (no replay)
+        hook, win = held_hook(hook, win, body, snap=lambda t: quiet_snap(ex["file"], t, span=0.25))
     grade = D.tone_region(edl, *hook)
     win, hook = list(map(float, win)), list(map(float, hook))
     if caption and not hook[0] <= caption["seen_s"] < hook[1]:
@@ -2184,7 +2707,7 @@ def product_crop(record_path, rec, t):
     overriding it in its seconds). None when the product did not crop (a fit, a canvas) or the list is missing."""
     ex = next((e for e in rec.get("exports") or [] if e.get("tag") == "final"), (rec.get("exports") or [{}])[-1])
     try:
-        edl = json.load(open(os.path.join(os.path.dirname(record_path), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(record_path, ex)
         fr = edl.get("frame") or {}
         if fr.get("mode") != "crop":
             return None
@@ -2222,7 +2745,7 @@ def product_clips(script, out):
     b = min(quiet_snap(ex["file"], b), a + 4.0, body)
     ba, bb = [float(x) for x in (chk.get("before") or [1.0, 4.0])]
     try:          # the before is the same moment as the after (owner, 17 Nov: one continuous thought, never a topic jump)
-        edl = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(script["record"], ex)
         tl = D.program(edl)[0]
         ba = D.src_at(tl, a)
         bb = min(ba + min(b - a, 3.0), up["dur"] - 0.1)
@@ -2253,7 +2776,7 @@ def export_landings(script):
     try:
         rec = json.load(open(script["record"]))
         ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-        edl = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(script["record"], ex)
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         return []
     rows = [dict(t=round(float(o["start"]), 3), kind="picture") for o in D.MF.pictures_of(edl)]
@@ -2361,7 +2884,7 @@ def export_events(record_path, rec, ex, body):
     where its picture measurably changes (cut_times). Read from the recording's files; what cannot be read is left out."""
     hard, soft = [], []
     try:
-        edl = json.load(open(os.path.join(os.path.dirname(record_path), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(record_path, ex)
         tl, _ = D.program(edl)
         hard += [float(x) for x in list(tl.offsets)[1:]]
         for o in D.MF.pictures_of(edl) + D.MF.titles_of(edl):
@@ -3098,7 +3621,7 @@ def recording_words(script):
         t0, t1 = float(rec["source"]["t0"]), float(rec["source"]["t1"])
         up = [(round(t - t0, 3), w) for t, w in json3_words(src["captions"]) if t0 <= t <= t1]
         ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-        edl = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl = record_edl(script["record"], ex)
     except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration):
         return {}
     out, at = [], 0.0
@@ -3564,7 +4087,7 @@ def lay_devices(ctx, l1, sc, pack, clock, script, knobs):
     try:
         rec = json.load(open(script["record"]))
         ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-        edl_b = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl_b = record_edl(script["record"], ex)
         up = rec["upload"]
         upload = dict(path=up["file"], w=int(up["w"]), h=int(up["h"]), fps=float(up.get("fps") or 30.0), dur=float(up["dur"]))
         edl_a = dict(keep=[[0.0, round(float(up["dur"]), 3)]])        # the upload as it came in: the sentence was typed before any cut
@@ -3655,7 +4178,7 @@ def lay_hook(ctx, l1, pack, script):
     try:
         rec = json.load(open(script["record"]))
         ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-        edl_b = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+        edl_b = record_edl(script["record"], ex)
         up = rec["upload"]
         upload = dict(path=up["file"], w=int(up["w"]), h=int(up["h"]), fps=float(up.get("fps") or 30.0), dur=float(up["dur"]))
         body = D.media(pack["ffmpeg"], os.path.join(os.path.dirname(pack["product"]["paths"][0]), "export_body.mp4"))
@@ -3684,7 +4207,7 @@ def showcase_score(ctx, script, pack):
     if pack["product"].get("variant") == "scale":
         return scale_score(ctx, script, pack, upload)
     ex = next((e for e in rec["exports"] if e["tag"] == "final"), rec["exports"][-1])
-    edl = json.load(open(os.path.join(os.path.dirname(script["record"]), "edl", f"v{int(ex['edl_version']):03d}.json")))
+    edl = record_edl(script["record"], ex)
     body = D.media(pack["ffmpeg"], pack["product"]["paths"][0])
     lib = dict(pack.get("sounds") or {})
     lib.update(PX.sound_facts(("typing_2", "click_1", "tick_1", "whoosh_soft_1")))
@@ -3701,11 +4224,19 @@ def showcase_score(ctx, script, pack):
     out = os.path.join(ctx.supply, "l1.json")
     jsave(out, l1)
     l1_audio = os.path.join(ctx.supply, "l1_audio.json")
-    jsave(l1_audio, F.audio_scene(l1, pack))
+    # the music is chosen from what he says, like every other film's: his words on the film's clock (no caption carries
+    # them in this plan, the export plays its own)
+    jsave(l1_audio, dict(F.audio_scene(l1, pack), lines=showcase_lines(export_words(rec, ex, edl), prod["hook"], prod["window"],
+                                                                       beats["marks"])))
     jsave(os.path.join(ctx.supply, "beats.json"), beats)
+    # the Director's words: the speaker's own, where the export plays (wf3.with_director lays its devices there)
+    sp = showcase_spoken(export_words(rec, ex, edl), prod["window"], beats["marks"])
+    spoken = os.path.join(ctx.supply, "words_spoken.json")
+    jsave(spoken, dict(voice="the recording", duration=sp["duration"], words=sp["words"]))
     taste = dict(ok=True, problems=[], min_text_px=min(d["min_text_px"] for d in beats["devices"] if d.get("min_text_px")), sounds=len(l1["sound"]))
     devices = dict(device="studio", format="showcase", laid=beats["devices"], faults=[], typed_line="studio")
     return dict(l1=out, l1_audio=l1_audio, turn_s=round(beats["reveal"][1] / F.FPS, 3), beats={k: v for k, v in beats.items() if k != "look"},
+                spoken=dict(words=spoken, segments=sp["segments"]),
                 taste=taste, frames=l1["dur_f"], items=len(l1["items"]), direction=dict(format="showcase"), pace=beats["pace"],
                 recording_spans=[beats["export"]], instruction_panel=dict(typed=typed_line(script["receipts"]), device="studio"), devices=devices,
                 picture_check=dict(model=None, rounds=[], misfits_left=[], note="showcase: every picture is the recording's own"), spend=[])

@@ -406,7 +406,15 @@ def prepare(ctx, args, inline_max_bytes):
     content. `video.storage_key` is presigned THERE, not here: the worker's S3
     endpoint can be the internal one, and a URL the caller cannot reach is
     worse than no URL."""
-    kind = (args.get("kind") or "timeline").strip().lower()
+    kind = (args.get("kind") or "").strip().lower()
+    if not kind:
+        # An asset_key names the clip the caller wants to watch. Defaulting
+        # to "timeline" ignored it and rendered the edit instead; on an empty
+        # canvas that render cannot exist, so the caller got a failed preview
+        # for a clip that was sitting in storage (ticket #2636, project 6649).
+        kind = "asset" if args.get("asset_key") else "timeline"
+    # The resolved kind travels with the args to the encode child.
+    args = dict(args, kind=kind)
     if kind not in KINDS:
         return {"text": f"kind must be one of: {', '.join(KINDS)}.",
                 "is_error": True}

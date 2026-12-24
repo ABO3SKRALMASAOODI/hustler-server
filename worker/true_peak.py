@@ -40,8 +40,20 @@ MEASURE_TIMEOUT_S = 300
 # When the limiter passes cannot pull the encode under the ceiling (p6602,
 # job 142735, 5 Dec 2026: three passes all stayed at -0.9 dBTP and the
 # preview failed twice), a plain gain trim by the measured excess lowers the
-# true peak with it: the codec's overshoot scales with the level it rides on.
+# true peak with it. Ticket #3183 (15 Dec 2026): not with FFmpeg's default AAC
+# coder (twoloop). On p6602's sound a -0.8 dB trim measured -1.5 dBTP lossless
+# and +3.7 dBTP once encoded, at 128k to 256k and with PNS/TNS/IS/MS off alike;
+# the "fast" coder kept it at -1.6. So the trim encodes with "fast", and a pass
+# that is not enough is followed by a deeper one from the same file, where the
+# old loop repeated the same gain three times.
 TRIM_PASSES = 3
+TRIM_CODER = "fast"
+# A draft preview's correction passes use it too (#93, p6895): on the box twoloop took 20.5 s a pass
+# on 12.5 minutes of sound, "fast" 7.6 s, as close to the uncompressed sound at 128k (SI-SDR 24.0/24.3
+# dB against 23.0/24.9), with less overshoot to correct. Exports keep FFmpeg's default coder.
+DRAFT_CODER = "fast"
+# Each pass moves by the measured excess, at least this much.
+TRIM_MIN_STEP_DB = 0.25
 
 _TP_RE = re.compile(r"True peak:\s*\n\s*Peak:\s*(-?[0-9.]+|-inf)\s*dBFS")
 
@@ -87,11 +99,15 @@ def next_limit(limit_dbfs, measured_dbtp, target=TARGET_DBTP):
     return float(limit_dbfs) - max(0.25, float(measured_dbtp) - target)
 
 
-def _reencode(src, dst, limit_dbfs, bitrate, timeout):
+def coder_args(coder):
+    return ["-aac_coder", coder] if coder else []
+
+
+def _reencode(src, dst, limit_dbfs, bitrate, timeout, coder=None):
     cmd = ["ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
            "-i", src, "-map", "0:v?", "-map", "0:a:0",
            "-c:v", "copy", "-af", limiter_chain(limit_dbfs),
-           "-c:a", "aac", "-b:a", bitrate,
+           "-c:a", "aac", *coder_args(coder), "-b:a", bitrate,
            "-movflags", "+faststart", dst]
     subprocess.run(cmd, capture_output=True, timeout=timeout, check=True)
 
@@ -103,9 +119,47 @@ def _trim(src, dst, gain_db, bitrate, timeout):
            "-c:v", "copy", "-af",
            f"volume={float(gain_db):.3f}dB,"
            "aformat=sample_fmts=fltp:channel_layouts=stereo",
-           "-c:a", "aac", "-b:a", bitrate,
+           "-c:a", "aac", "-aac_coder", TRIM_CODER, "-b:a", bitrate,
            "-movflags", "+faststart", dst]
     subprocess.run(cmd, capture_output=True, timeout=timeout, check=True)
+
+
+def sound_alone(path, workdir):
+    """The file's sound on its own (packets copied, nothing re-encoded), or ``path`` itself when it
+    has no sound or could not be separated. The correction passes run on this small file.
+
+    Ticket #93 (p6895, 21 Dec 2026): a 12.5-minute preview spent 119-190 s in these passes, about
+    its own encode again, and p6777's 75-minute previews up to 35 minutes. Nearly all of it is
+    the AAC coder (DRAFT_CODER); the repeated picture copies and measurements cost 8 s of 197."""
+    out = os.path.join(workdir, "sound_guard.m4a")
+    try:
+        subprocess.run(["ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin", "-i", path,
+                        "-map", "0:a:0", "-c:a", "copy", out],
+                       capture_output=True, timeout=600, check=True)
+        whole, sound = _duration(path), _duration(out)
+        if whole and sound and os.path.getsize(out) and sound <= whole + 0.1:
+            return out
+    except Exception:  # noqa: BLE001 - the passes then run on the whole file, as before
+        pass
+    if os.path.exists(out):
+        os.remove(out)
+    return path
+
+
+def join_sound(path, sound, workdir, timeout=1800):
+    """Put the corrected sound under ``path``'s picture, both stream-copied, once."""
+    if sound == path:
+        return
+    out = os.path.join(workdir, "sound_guard_joined.mp4")
+    try:
+        subprocess.run(["ffmpeg", "-y", "-hide_banner", "-v", "error", "-nostdin",
+                        "-i", path, "-i", sound, "-map", "0:v?", "-map", "1:a:0", "-c", "copy",
+                        "-movflags", "+faststart", out],
+                       capture_output=True, timeout=timeout, check=True)
+        os.replace(out, path)
+    finally:
+        if os.path.exists(out):
+            os.remove(out)
 
 
 def _duration(path):
@@ -120,7 +174,7 @@ def _duration(path):
 
 def guard(path, bitrate="192k", workdir=None, ceiling=CEILING_DBTP,
           target=TARGET_DBTP, max_passes=MAX_PASSES, timeout=1800,
-          measured=None, meter=None):
+          measured=None, meter=None, coder=None):
     """Hold ``path``'s true peak at or under ``ceiling`` in place.
 
     Returns {"tp_in", "tp", "passes", "limit_dbfs", "held"} — ``held`` False
@@ -149,7 +203,7 @@ def guard(path, bitrate="192k", workdir=None, ceiling=CEILING_DBTP,
             if limit < FLOOR_LIMIT_DBFS:
                 break
             out = os.path.join(workdir, f"tp_guard_{n}.mp4")
-            _reencode(path, out, limit, bitrate, timeout)
+            _reencode(path, out, limit, bitrate, timeout, coder)
             dur = _duration(out)
             if base_dur and dur and abs(dur - base_dur) > 0.1:
                 # A correction must never change what plays; drop it.
@@ -174,38 +228,42 @@ def guard(path, bitrate="192k", workdir=None, ceiling=CEILING_DBTP,
     if best_tp > ceiling and math.isfinite(best_tp):
         # The limiter could not absorb the codec's overshoot: trim the
         # level by the measured excess, from the best file so far.
-        trim_total = 0.0
+        trim_base, trim_tp, trimmed_tp, gain = (best_path, best_tp, best_tp,
+                                                0.0)
+        base_limit = (report["limit_dbfs"] if report["limit_dbfs"] is not None
+                      else RENDER_LIMIT_DBFS)
         try:
             for k in range(1, TRIM_PASSES + 1):
-                gain = min(-0.1, float(target) - best_tp)
-                src = best_path or path
+                # An encode that came back louder than its source says
+                # nothing about the level: step by the source's excess then.
+                over = min(trimmed_tp, trim_tp) - float(target)
+                gain -= max(TRIM_MIN_STEP_DB, over)
                 out = os.path.join(workdir, f"tp_guard_trim_{k}.mp4")
-                _trim(src, out, gain, bitrate, timeout)
+                _trim(trim_base or path, out, gain, bitrate, timeout)
                 dur = _duration(out)
                 if base_dur and dur and abs(dur - base_dur) > 0.1:
                     os.remove(out)
                     break
-                tp = read_peak(out)
-                if tp is None:
+                trimmed_tp = read_peak(out)
+                if trimmed_tp is None:
                     os.remove(out)
                     break
                 report["passes"] += 1
-                if tp < best_tp:
-                    if best_path:
+                if trimmed_tp < best_tp:
+                    if best_path and best_path != trim_base:
                         os.remove(best_path)
-                    best_path, best_tp = out, tp
-                    trim_total += gain
-                    report["trim_db"] = round(trim_total, 2)
+                    best_path, best_tp = out, trimmed_tp
+                    report["trim_db"] = round(gain, 2)
                     # The level the next master pass must stay under.
-                    report["limit_dbfs"] = round(
-                        (report["limit_dbfs"] if report["limit_dbfs"]
-                         is not None else RENDER_LIMIT_DBFS) + gain, 2)
+                    report["limit_dbfs"] = round(base_limit + gain, 2)
                 else:
                     os.remove(out)
                 if best_tp <= ceiling:
                     break
         except Exception as exc:  # noqa: BLE001 — never fail the render
             report["error"] = str(exc)[:160]
+        if trim_base and trim_base != best_path:
+            os.remove(trim_base)
     if best_path:
         shutil.move(best_path, path)
         report["tp"] = _round(best_tp)

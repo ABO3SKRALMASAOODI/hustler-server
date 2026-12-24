@@ -139,6 +139,8 @@ def script(ctx, ideas_out):
         rep = story.check_script(sc, dos)
         json.dump(dict(script=sc, check=rep), open(os.path.join(ctx.run_dir, f"script_attempt{attempt}.json"), "w"), ensure_ascii=False, indent=1)
         ctx.log(f"script attempt {attempt}: {rep['words']} words, {rep['segments']} segments, problems {rep['problems'][:4]}")
+        if rep.get("spoken"):
+            ctx.log("numerals written as spoken: " + "; ".join(rep["spoken"])[:600])
         if rep["ok"]:
             break
         notes = "\n".join(rep["problems"])

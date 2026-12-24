@@ -61,13 +61,19 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from admin_metrics import defs
-from ops_loop import EXCLUDED_USER_IDS
+from ops_loop import EXCLUDED_USER_IDS, recovery
 
 TICK_LOCK_ID = 7_710_291_029
 WATERMARK_KEY = "ops_intake_watermark"
 OVERLAP = timedelta(minutes=10)     # late commits are still seen
 FIRST_LOOKBACK = timedelta(minutes=30)  # a fresh install never replays history
 MAX_PER_TICK = 400
+# worker/net_fetch.PolicyError's sentence (and worker/egress_guard's): the
+# worker refused a link because its address is inside our network (cloud
+# metadata, loopback, private ranges). Our own constant, never a customer's
+# words (tests/test_ops_intake.py checks the worker still says it).
+EGRESS_REFUSAL = "refusing a URL that points inside our network"
+PROBE_LOOKBACK = timedelta(days=7)
 # The webhook resumes a held request seconds after the payment; this long
 # after it, a request still waiting was dropped.
 HELD_GRACE = timedelta(minutes=3)
@@ -374,6 +380,7 @@ def _stopped_uploads(cur, since, now, p):
     customer) landing in another project ends it as well: the customer moved
     it there and it arrived (#1355, 1 Dec)."""
     q = dict(p, kinds=list(UPLOAD_ALIVE_KINDS),
+             fresh_copy=recovery.FRESH_COPY,
              silent_from=_naive(since - UPLOAD_SILENT_AFTER),
              silent_to=_naive(now - UPLOAD_SILENT_AFTER))
     cur.execute(f"""
@@ -394,6 +401,57 @@ def _stopped_uploads(cur, since, now, p):
                       ce.created_at DESC) last
          WHERE last.at <= %(silent_to)s
            AND EXISTS (SELECT 1 FROM projects pr WHERE pr.id = last.project_id)
+           -- The page started the same file again in this project at another
+           -- size: iOS rewrites a screen recording or a Photos export while it
+           -- is read, so the first read fails (NotFoundError) and the page
+           -- re-reads it whole a few bytes shorter. That is the same upload
+           -- carried on; the later transfer is judged on its own row (#401,
+           -- 12 Dec: 13,555,381 bytes stopped at 0 sent, the page re-read
+           -- 13,553,260 bytes 1.4 s later and it landed 6 s after that;
+           -- 24 Nov: IMG_2720.mov, 375,819,828 then 375,261,727, landed).
+           AND NOT EXISTS (
+                 SELECT 1 FROM client_events again
+                  WHERE again.user_id = last.user_id
+                    AND again.project_id = last.project_id
+                    AND again.kind IN ('upload_started', 'upload_resumed')
+                    AND again.detail->>'filename' IS NOT NULL
+                    AND again.detail->>'filename' = last.detail->>'filename'
+                    AND again.detail->>'bytes' <> last.detail->>'bytes'
+                    AND COALESCE(again.detail->>'kind', 'original') <> 'proxy'
+                    AND again.created_at >= last.at
+                    AND again.created_at <= last.at + interval '30 minutes')
+           -- The customer picked the file again in another project and that copy
+           -- landed. An iPhone exports a Photos video afresh on every pick, so
+           -- the copy has the same name and nearly the same size, never surely
+           -- the same bytes (#401, 21 Dec: user 3971's IMG_3507.mov could not be
+           -- read at 189,874,050 bytes, was picked again in a new project at
+           -- 189,874,058 and landed; the first page kept beating, and the watch
+           -- paged a P0 for a customer who already had their edit).
+           AND NOT EXISTS (
+                 SELECT 1 FROM client_events again
+                   JOIN client_events landed
+                     ON landed.user_id = again.user_id
+                    AND landed.project_id = again.project_id
+                    AND landed.detail->>'bytes' = again.detail->>'bytes'
+                    AND landed.created_at >= again.created_at
+                  WHERE again.user_id = last.user_id
+                    AND again.project_id <> last.project_id
+                    AND again.kind IN ('upload_started', 'upload_resumed')
+                    AND again.detail->>'filename' = last.detail->>'filename'
+                    AND COALESCE(again.detail->>'kind', 'original') <> 'proxy'
+                    AND abs((again.detail->>'bytes')::numeric
+                            - (last.detail->>'bytes')::numeric)
+                        <= %(fresh_copy)s * (last.detail->>'bytes')::numeric
+                    AND again.created_at >= (
+                          SELECT min(st.created_at) FROM client_events st
+                           WHERE st.project_id = last.project_id
+                             AND st.user_id = last.user_id
+                             AND st.detail->>'bytes' = last.detail->>'bytes'
+                             AND st.created_at > last.at - interval '2 days')
+                    AND landed.kind IN ('upload_landed', 'upload_deduped',
+                                        'upload_original_ready')
+                    AND COALESCE(landed.detail->>'original_pending',
+                                 'false') <> 'true')
            AND NOT EXISTS (
                  SELECT 1 FROM client_events done
                   WHERE done.user_id = last.user_id
@@ -660,6 +718,7 @@ def run(rcur, wcur, now=None):
     since = min(mark, now) - OVERLAP
     failures = [f for f in scan(rcur, since, now) + gaps.scan(rcur, since, now)
                 if f["ref"] not in recent]
+    failures, probes = _without_probes(rcur, failures, now)
     filed, touched = 0, {}
     for f in failures:
         # One failure's savepoint: a bad row never loses the others.
@@ -693,8 +752,48 @@ def run(rcur, wcur, now=None):
                                           "seen": len(failures),
                                           "filed": filed, "recent": recent,
                                           "watching": watching})
-    return {"seen": len(failures), "filed": filed,
-            "tickets": list(touched.values()), "left_blocked": blocked}
+    out = {"seen": len(failures), "filed": filed,
+           "tickets": list(touched.values()), "left_blocked": blocked}
+    if probes:
+        out["probes"] = probes
+    return out
+
+
+def _without_probes(cur, failures, now):
+    """Leave out the failures of accounts probing our network.
+
+    13 Dec 2026 (tickets #3052, #3069, #3080): fourteen fresh accounts in
+    three hours pasted links at the cloud metadata address (169.254.169.254
+    as decimal, hex, 0.0.0.0, LOCALHOST., a rebinding host) and asked the
+    agent for our keys. The worker refused every one and nothing leaked, but
+    each refusal, and each rebinding try that landed on a public host (HTTP
+    409), was filed as a blocked customer and paged P0s for days. An account
+    whose link the worker refused as an internal address in the last week is
+    probing us: its failures are not a customer's, so they are counted
+    (`probes`, and a log line) and not filed. A failed lookup files
+    everything, as before."""
+    users = sorted({f["user_id"] for f in failures if f.get("user_id")})
+    if not users:
+        return failures, 0
+    try:
+        cur.execute("""SELECT DISTINCT user_id FROM video_jobs
+                        WHERE user_id = ANY(%s) AND state = 'failed'
+                          AND updated_at > %s
+                          AND position(%s in COALESCE(error, '')) > 0""",
+                    (users, now - PROBE_LOOKBACK, EGRESS_REFUSAL))
+        probers = {r["user_id"] for r in cur.fetchall()}
+    except Exception as e:
+        print(f"⚠️ [ops_intake] probe lookup: {type(e).__name__}: {e}",
+              flush=True)
+        return failures, 0
+    if not probers:
+        return failures, 0
+    kept = [f for f in failures if f.get("user_id") not in probers]
+    left = len(failures) - len(kept)
+    print(f"[ops_intake] {left} failure(s) of {len(probers)} account(s) "
+          f"probing internal addresses not filed: {sorted(probers)}",
+          flush=True)
+    return kept, left
 
 
 def _tables_ready(cur):

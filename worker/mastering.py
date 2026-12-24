@@ -17,8 +17,44 @@ def measure(path):
     return {k: float(data[v]) for k, v in (('i', 'input_i'), ('tp', 'input_tp'))}
 
 
-def guard(path, workdir, bitrate='192k'):
-    first = current = measure(path)
+class Readings:
+    """Each distinct file is analysed once. The peak guard's last reading of a file, the loudness
+    check of the same bytes and the preview's audio QC were three passes over one file (#93)."""
+
+    def __init__(self, analyse=None):
+        self._analyse = analyse or audio_qc.analysis
+        self._seen = {}
+
+    def text(self, path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return self._analyse(path)
+        # A rename keeps all three, so a pass moved into place stays known.
+        key = (st.st_ino, st.st_size, st.st_mtime_ns)
+        if key not in self._seen:
+            self._seen[key] = self._analyse(path)
+        return self._seen[key]
+
+    def __call__(self, path):
+        data, _ = audio_qc._parse(self.text(path) or '')
+        if not data:
+            return None
+        return {k: float(data[v]) for k, v in (('i', 'input_i'), ('tp', 'input_tp'))}
+
+    def peak(self, path):
+        return (self(path) or {}).get('tp')
+
+
+def _miss(measured):
+    """How far a measured mix is from the loudness target, in LU."""
+    return math.inf if measured is None else abs(measured['i'] - TARGET)
+
+
+def guard(path, workdir, bitrate='192k', read=None, coder=None):
+    """`read` is the render's Readings, when it already holds measurements of this sound."""
+    read = read or measure
+    current = read(path)
     if current is None:
         return None  # no audio stream
     if not math.isfinite(current['i']):
@@ -30,8 +66,15 @@ def guard(path, workdir, bitrate='192k'):
     # bounded room to use the measured gain response after that settles.
     # The same p5574 approval mix needs three passes with FFmpeg 9, four
     # with FFmpeg 8; three stopped at -15.01 LUFS despite useful progress.
+    #
+    # The closest pass under the ceiling so far, kept aside once a later pass
+    # lands further from the target: p6602's sound (#3183) stood at -14.9
+    # LUFS / -1.9 dBTP and then shipped its fifth pass, -16.0 LUFS.
+    best, best_path = None, os.path.join(workdir, 'master_guard_best.mp4')
     for n in range(MAX_PASSES):
         if abs(current['i']-TARGET) <= TOLERANCE and current['tp'] <= -1.0:
+            if best is not None:
+                os.remove(best_path)
             return dict(report, **current, held=True)
         tmp = os.path.join(workdir, f'master_guard_{n}.mp4')
         try:
@@ -43,14 +86,14 @@ def guard(path, workdir, bitrate='192k'):
             chain = f'volume={gain:.5f}dB,' + true_peak.limiter_chain(limit_dbfs)
             subprocess.run(['ffmpeg', '-y', '-v', 'error', '-nostdin', '-i', path,
                 '-map', '0:v?', '-map', '0:a:0', '-c:v', 'copy', '-af', chain,
-                '-c:a', 'aac', '-b:a', bitrate, '-movflags', '+faststart', tmp],
+                '-c:a', 'aac', *true_peak.coder_args(coder), '-b:a', bitrate, '-movflags', '+faststart', tmp],
                 capture_output=True, check=True, timeout=1800)
             # loudnorm reports hundredths, while the default ebur128 meter
             # rounds to tenths. A -0.96 dBTP file can pass that guard as
             # -1.0 and then fail this verifier. Correct with this same meter;
             # do not relax the delivery ceiling or retry an unchanged mix.
-            peak_report = true_peak.guard(tmp, bitrate=bitrate, workdir=workdir,
-                                          meter=lambda p: (measure(p) or {}).get('tp'))
+            peak_report = true_peak.guard(tmp, bitrate=bitrate, workdir=workdir, coder=coder,
+                                          meter=lambda p: (read(p) or {}).get('tp'))
             # Keep the codec headroom the encoded bytes actually required.
             # Resetting to -2 dBFS on each loudness pass recreates the AAC
             # overshoot; the peak guard then removes the gain just added.
@@ -58,7 +101,7 @@ def guard(path, workdir, bitrate='192k'):
             if peak_report and peak_report.get('limit_dbfs') is not None:
                 limit_dbfs = min(limit_dbfs, float(peak_report['limit_dbfs']))
                 report['limit_dbfs'] = limit_dbfs
-            checked = measure(tmp)
+            checked = read(tmp)
             if checked is None or not math.isfinite(checked['i']):
                 raise ValueError('mastered sound could not be measured')
             if checked['tp'] > -1.0:
@@ -71,6 +114,8 @@ def guard(path, workdir, bitrate='192k'):
                       f"(ceiling -1.0); delivering the measured mix; "
                       f"correction={peak_report}", flush=True)
                 os.replace(tmp, path)
+                if best is not None:
+                    os.remove(best_path)
                 report['passes'] += 1
                 return dict(report, **checked, held=False)
             # Once the codec ceiling holds, limiting can absorb much of a
@@ -82,12 +127,22 @@ def guard(path, workdir, bitrate='192k'):
             if gain > .1 and achieved > .1 and limit_dbfs == previous_limit:
                 gain_response = max(.25, min(1.0, achieved / gain))
                 report['gain_response'] = gain_response
+            if current['tp'] <= -1.0 and _miss(current) < min(
+                    _miss(checked), _miss(best)):
+                os.replace(path, best_path)
+                best = current
             os.replace(tmp, path)
             current = checked
             report['passes'] += 1
         finally:
             if os.path.exists(tmp):
                 os.remove(tmp)
+    if best is not None:
+        if _miss(best) < _miss(current):
+            os.replace(best_path, path)
+            current = best
+        else:
+            os.remove(best_path)
     if abs(current['i']-TARGET) > TOLERANCE:
         # A mix that limiting keeps from converging (p6579: 24 min of
         # gunshots ended at -14.9 LUFS) still ships at its measured level,

@@ -240,3 +240,95 @@ def test_the_collection_carries_each_films_opening_turn_and_payoff(tmp_path, mon
     assert list(arc) == ["setup", "turn", "payoff"] and arc["payoff"].startswith("CAN IT SCALE?")
     readme = (final / "README.md").read_text()
     assert "**Turn** — Make a vertical short and build a checklist." in readme
+
+
+CAP_503 = ('openai 503: {"error": {"message": "Claude backend daily token cap reached (60008605/60000000); resets 00:00 '
+           'UTC. Codex remains out until its reset. Nothing was run.", "type": "local_proxy_error"}}')
+
+
+def test_a_capped_replacement_search_never_aborts_the_batch(tmp_path, monkeypatch):
+    """17 Dec (wf2-12171312-c5eab64d): a replacement film's discovery met the proxy's daily cap, raised out of build and
+    the batch driver died with three finished films. The round is waited out and asked again; the films stay."""
+    def idea(i):
+        return dict(subject=str(i), title=str(i), supply=dict(ok=True))
+    (tmp_path / "plan.json").write_text(json.dumps(dict(ideas=[idea(0)], spend=[])))
+    waves, calls, sleeps = [], [], []
+
+    def wave(wf, root, run, target, slots, tried):
+        waves.append(len(tried))
+        tried.add(len(waves))
+        return [tmp_path / str(i) for i in range(len(waves) + 2)]
+
+    def discover(wf, root, run, topic, count, previous):
+        calls.append(count)
+        if len(calls) == 1:
+            raise RuntimeError(CAP_503)
+        return dict(ideas=[idea(len(previous))], spend=[])
+    monkeypatch.setattr(batch, "build_wave", wave)
+    monkeypatch.setattr(batch, "discover", discover)
+    monkeypatch.setattr(batch.time, "sleep", sleeps.append)
+    assert len(batch.build("wf2", tmp_path, tmp_path, 4, 2)) == 4
+    assert len(calls) == 2 and sleeps == [batch.DISCOVER_WAITS[0]]
+    assert "daily token cap" in json.loads((tmp_path / "results.json").read_text())["errors"]["discover"]
+
+
+def test_the_proxy_daily_cap_is_waited_out_until_its_reset(monkeypatch):
+    """The shared model calls (_shell llm and the writer every workflow uses) wait a daily cap out until 00:00 UTC and ask
+    the same call again, instead of four tries in 150 s and a raise."""
+    import os
+    import sys
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "valmera-stories"))
+    import llm
+    import writer
+    midnight = 1797465600.0          # 2026-12-17 00:00 UTC
+    for mod in (llm, writer):
+        assert mod.cap_reset_s(503, CAP_503, now=midnight + 16 * 3600) == 8 * 3600 + mod.CAP_RESET_GRACE_S
+        assert mod.cap_reset_s(503, '{"error": {"message": "Claude backend daily call cap reached"}}') is None
+        assert mod.cap_reset_s(429, CAP_503) is None
+    import httpx
+    done = json.dumps(dict(type="response.completed", response=dict(
+        id="r1", status="completed", usage=dict(input_tokens=10, output_tokens=5),
+        output=[dict(type="message", content=[dict(type="output_text", text='{"ok": true}')])])))
+
+    class Stream:
+        def __init__(self, status, body=b"", lines=()):
+            self.status_code, self._body, self._lines, self.headers = status, body, list(lines), {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self._body
+
+        def iter_lines(self):
+            return iter(self._lines)
+    for mod in (llm, writer):
+        posts, sleeps = [], []
+
+        class Client:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def stream(self, method, url, headers=None, json=None):
+                posts.append(url)
+                if len(posts) == 1:
+                    return Stream(503, CAP_503.split(": ", 1)[1].encode())
+                return Stream(200, lines=["data: " + done, "data: [DONE]"])
+        monkeypatch.setattr(httpx, "Client", Client)
+        monkeypatch.setattr(mod.time, "sleep", sleeps.append)
+        monkeypatch.setattr(mod.openai_cache, "record", lambda *a, **k: None)
+        monkeypatch.setenv("CODEX_PROXY_LOCAL", "1")
+        monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:8787/v1")
+        monkeypatch.setattr(mod, "openai_key", lambda: "test-only", raising=False)
+        assert mod.ask_openai("s", "c")[0] == '{"ok": true}'
+        assert len(posts) == 2 and len(sleeps) == 1 and sleeps[0] > 60

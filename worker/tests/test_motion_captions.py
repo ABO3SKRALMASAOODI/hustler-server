@@ -88,7 +88,8 @@ def test_cues_keep_every_word_flag_numbers_and_mark_swaps_vs_pauses():
 
 def test_stored_max_words_narrows_but_never_widens_a_look():
     edl, index, tl = _setup("clean", max_words_per_caption=2)
-    assert max(len(c["w"]) for c in motion_captions.cues(edl, index, tl)) <= 2
+    # narrowed to 2; only a lone connector rides one over (p6728)
+    assert max(len(c["w"]) for c in motion_captions.cues(edl, index, tl)) <= 3
     edl, index, tl = _setup("lockup", max_words_per_caption=12)
     cap = motion_captions.LOOKS["lockup"]["max_words"]
     assert max(len(c["w"]) for c in motion_captions.cues(edl, index, tl)) <= cap

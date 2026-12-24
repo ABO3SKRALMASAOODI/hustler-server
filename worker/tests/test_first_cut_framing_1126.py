@@ -205,7 +205,8 @@ def test_an_accented_narrator_the_recognizer_doubts_is_still_speech():
 def test_captions_the_user_asks_for_keep_every_word_whatever_the_confidence():
     # the shared caption source never drops a transcript (a lyric video, an
     # accented speaker on whisper): only the first film's own choice reads it
-    accented = {"words": [{"w": "word", "t0": i, "t1": i + .5, "confidence": .4} for i in range(12)]}
+    accented = {"words": [{"w": w, "t0": i, "t1": i + .5, "confidence": .4} for i, w in enumerate(
+        "we sang the old song by the river every night until dawn".split())]}
     assert len(captions._spoken_index_words(accented)) == 12
 
 

@@ -32,6 +32,16 @@ if _LLM_NAME not in sys.modules:
 llm = sys.modules[_LLM_NAME]
 
 PALETTE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "platform_songs.json")
+# What each platform's catalog really holds, as the publishing waves measured it (read only; coordinator, 9 Dec 2026):
+# per platform, the tracks published from its own catalog (posts, accounts) and the per-account misses ("everyone":
+# missing on every account tried). Each platform's song is picked from that platform's proven catalog: the model ranks
+# by fit, and per platform the best-ranked track published there or never tried there is kept; a track missing for
+# everyone on a platform is never that platform's song.
+CATALOG_EVIDENCE = os.environ.get(
+    "PLATFORM_CATALOG_EVIDENCE",
+    "/Users/masaoodi/.openclaw/workspace/ig-leads/campaigns/all-accounts-wave-20261202/platform_catalog_evidence.json")
+PLATFORMS = ("tiktok", "youtube", "instagram")
+RANKED_N = 10
 USED = "platform_songs_used.jsonl"          # this workflow's recent picks, in its state folder, so a wave is not one song
 ADDED_PCT, ORIGINAL_PCT = 25, 100            # owner's standing level for platform music (publishing-rules.md)
 SKIP_KEYS = ("spend", "source", "named", "styles_banned", "window")
@@ -39,20 +49,76 @@ COVER = "whole film"                         # the song plays from the first fra
 HOW = ("Post the upload file. In the app's own sound or music catalog, search the song and artist, choose it, set its "
        "start to `start`, and make it cover the whole film: its length is the video's (`length_s`), from the first frame to "
        "the last, checked on the app's own sound timeline before posting (YouTube's camera gives a sound chosen before the "
-       "import only its own short segment: extend it to the video's end in the editor). Keep the original sound at 100% and "
+       "import only its own short segment: extend it to the video's end in the editor). Each platform takes its own song "
+       "and alternates from `by_platform` (chosen from that platform's proven catalog) when it is there. Keep the original sound at 100% and "
        "the added song at 25%. Instagram goes through the phones' Instagram app, which has the catalog. If the song is not "
        "in that platform's catalog, try the alternates in order; if none is there, use the standing music rule. Never post "
        "a file that carries a commercial recording.")
 
 
-def palette():
-    return json.load(open(PALETTE, encoding="utf-8"))
+def catalog(path=None):
+    """{platform: {"published": {key: posts}, "missing": {key: accounts}, "gone": {keys missing for everyone}}} from the
+    waves' evidence, or {} when there is none (every track is then untried on every platform)."""
+    try:
+        doc = json.load(open(path or CATALOG_EVIDENCE, encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for plat, d in (doc.get("platforms") or {}).items():
+        pub = {_key(v.get("track"), v.get("artist")): int(v.get("posts") or 0) for v in (d.get("published") or {}).values()}
+        miss = {_key(v.get("track"), v.get("artist")): list(v.get("accounts") or []) for v in (d.get("missing") or {}).values()}
+        gone = {_key(v.get("track"), v.get("artist")) for v in (d.get("missing") or {}).values() if v.get("everyone")}
+        out[str(plat).lower()] = dict(published=pub, missing=miss, gone=gone - set(pub))
+        out[str(plat).lower()]["names"] = {_key(v.get("track"), v.get("artist")): (v.get("track"), v.get("artist"))
+                                           for v in (d.get("published") or {}).values()}
+    return out
+
+
+def palette(evidence=None):
+    """The judge's songs, plus the tracks a platform's catalog has proven (published there) that the palette lacks, and
+    without the tracks missing for everyone on every platform that has evidence."""
+    pal = json.load(open(PALETTE, encoding="utf-8"))
+    ev = catalog() if evidence is None else evidence
+    if not ev:
+        return pal
+    have = {_key(s["song"], s["artist"]) for s in pal["songs"]}
+    extra = {}
+    for plat, d in ev.items():
+        for k, (song, artist) in d["names"].items():
+            if k not in have and song and artist:
+                extra.setdefault(k, dict(song=song, artist=artist, source=f"proven on {plat}", uses=[], proven=[]))["proven"].append(plat)
+    gone_all = set.intersection(*[d["gone"] for d in ev.values()]) if ev else set()
+    songs = [s for s in pal["songs"] if _key(s["song"], s["artist"]) not in gone_all] + list(extra.values())
+    return dict(pal, songs=songs)
+
+
+def per_platform(ranked, ev, platforms=PLATFORMS):
+    """Each platform's song and alternates: the model's fit ranking, kept to the tracks published on that platform or
+    never tried there; a track missing for everyone there is never kept. A platform the ranking leaves empty takes its
+    most posted proven tracks (it still gets a song)."""
+    out = {}
+    for plat in platforms:
+        d = (ev or {}).get(plat) or dict(published={}, missing={}, gone=set(), names={})
+        keep = [r for r in ranked if _key(r["song"], r["artist"]) not in d["gone"]
+                and (_key(r["song"], r["artist"]) in d["published"] or _key(r["song"], r["artist"]) not in d["missing"])]
+        if not keep and d["published"]:
+            keep = [dict(song=d["names"][k][0], artist=d["names"][k][1], start="0:00")
+                    for k, _ in sorted(d["published"].items(), key=lambda kv: -kv[1])]
+        if not keep:
+            continue
+        rows = []
+        for r in keep[:3]:
+            k = _key(r["song"], r["artist"])
+            rows.append(dict(r, catalog=("published" if k in d["published"] else "untried"),
+                             posts=d["published"].get(k), missing_on=d["missing"].get(k) or []))
+        out[plat] = dict(rows[0], alternates=rows[1:3])
+    return out
 
 
 def system_prompt(pal):
     """Static and byte-identical for every film (the cacheable prefix): the task, the rules and the whole palette."""
     songs = [dict(song=s["song"], artist=s["artist"], genre=s.get("genre"), released=s.get("released"), source=s.get("source"),
-                  reels=s.get("reels"), uses=[dict(reel=u["reel"], part=u["part"], seconds=u["seconds"], enters_at_s=u["enters_at_s"],
+                  reels=s.get("reels"), **({"proven": s["proven"]} if s.get("proven") else {}), uses=[dict(reel=u["reel"], part=u["part"], seconds=u["seconds"], enters_at_s=u["enters_at_s"],
                                                    bpm=u.get("bpm"), mood=u.get("mood")) for u in s.get("uses") or []])
              for s in pal["songs"]]
     return (
@@ -77,9 +143,12 @@ def system_prompt(pal):
         "playing), never on a quiet intro, a fade-in or a near-silent first bar that would sit unheard under the voice; "
         "use the entrances their uses show (enters_at_s) when the song's top is quiet, and the top (0:00) only when the "
         "song is full from its first second.\n\n"
+        "Songs marked proven were posted from a platform's own catalog by our accounts; they carry no reel uses.\n\n"
         "Answer with JSON only: {\"song\": exact title from the list, \"artist\": exact artist from the list, "
         "\"start\": \"m:ss\", \"alternates\": [two more {\"song\", \"artist\", \"start\"} from the list, in order, for when "
-        "the first is missing from a platform's catalog], \"why\": one sentence on why it fits this film}.\n\n"
+        "the first is missing from a platform's catalog], \"ranked\": [up to " + str(RANKED_N) + " {\"song\", \"artist\", \"start\"} "
+        "from the list, best fit first, the first three being the song and its alternates: each platform takes the best "
+        "of them its own catalog holds], \"why\": one sentence on why it fits this film}.\n\n"
         "THE SONGS:\n" + json.dumps(songs, ensure_ascii=False, separators=(",", ":")))
 
 
@@ -124,7 +193,7 @@ def _start(v):
 def check(answer, pal):
     """The model's pick and alternates, kept only where they are songs of the palette (exact title and artist)."""
     known = {_key(s["song"], s["artist"]): s for s in pal["songs"]}
-    picks = [answer] + list(answer.get("alternates") or [])
+    picks = [answer] + list(answer.get("alternates") or []) + list(answer.get("ranked") or [])
     ok = []
     for p in picks:
         if not isinstance(p, dict):
@@ -155,7 +224,8 @@ def choose(workflow, script, seconds, upload, state_root=None, ask=None, film_mu
     """platform_music.json's content for one film, or None (the reason is in the return of choose_safely).
     film_music: the film's own music record (its track and the mood it was chosen for), so the posted song carries
     the same mood as the bed it replaces."""
-    pal = palette()
+    ev = catalog()
+    pal = palette(ev)
     ask = ask or llm.ask
     content = [{"type": "text", "text": "Recently chosen for other films: " + (", ".join(recent(state_root)) or "none")
                 + "\n\nTHE FILM:\n" + film_facts(workflow, script, seconds) + bed_line(film_music)}]
@@ -164,9 +234,13 @@ def choose(workflow, script, seconds, upload, state_root=None, ask=None, film_mu
     ok = check(answer if isinstance(answer, dict) else {}, pal)
     if not ok:
         raise ValueError(f"the model's song is not in the palette: {str(text)[:200]}")
-    first = ok[0]
+    by = per_platform(ok, ev)
+    first = by.get("tiktok") or by.get("youtube") or ok[0]
+    alts = first.get("alternates") if first is not ok[0] else ok[1:3]
     rec = dict(contract=1, upload=upload, song=first["song"], artist=first["artist"], start=first["start"],
-               original_sound_pct=ORIGINAL_PCT, added_sound_pct=ADDED_PCT, alternates=ok[1:3],
+               original_sound_pct=ORIGINAL_PCT, added_sound_pct=ADDED_PCT, alternates=[dict(song=a["song"], artist=a["artist"],
+                                                                                        start=a["start"]) for a in alts or []],
+               by_platform=by, catalog_evidence=(CATALOG_EVIDENCE if ev else None),
                length_s=round(float(seconds), 2) if seconds else None, cover=COVER,
                platforms=["tiktok", "youtube", "instagram"], how=HOW,
                why=str(answer.get("why") or "")[:300], chosen_by=dict(model=use.get("model"), provider=use.get("provider")),

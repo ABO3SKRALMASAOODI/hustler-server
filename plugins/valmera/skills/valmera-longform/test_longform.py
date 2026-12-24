@@ -84,9 +84,29 @@ def test_script_check_finds_digits_and_unbacked_figures():
               design=dict(kind="number", print="$7,000", fact="f1"))], chapters=[dict(id="c1")])
     rep = story.check_script(sc, dos)
     assert not rep["ok"]
-    assert any("digits" in p for p in rep["problems"])
+    assert not any("digits" in p for p in rep["problems"])       # the numeral is written out, never a refusal
+    assert sc["segments"][0]["say"] == "It cost five thousand dollars."
     assert any("f9" in p for p in rep["problems"])
     assert rep["figures_unbacked"] == ["7000"]
+
+
+def test_a_numeral_in_a_spoken_line_is_written_out_and_the_script_holds():
+    """9 Dec 2026, run 12092205-1ec3d7: segment 45 said "Cytochrome P450" and the whole film stopped in the script
+    stage. The line is kept, said as it is spoken; the printed design keeps its digits."""
+    from wf4 import story
+    dos = dict(runtime_words=1, facts=[dict(id="f1", quote="P450 enzymes; memory fell from 481 to 333 qubits.", url="https://x")])
+    sc = dict(chapters=[dict(id="c1", turn="t"), dict(id="c2", turn="t")], segments=[
+        dict(chapter="c1", beat="turn", say="Then the enzyme. Cytochrome P450 enzymes break down most human medicines.",
+             facts=["f1"], emphasis=["P450"], design=dict(kind="number", print="481", fact="f1")),
+        dict(chapter="c2", beat="turn", say="Teams of Gemini 4 agents found a 2.5x gain, from 481 to 333 qubits.", facts=["f1"])])
+    rep = story.check_script(sc, dos)
+    assert rep["ok"], rep["problems"]
+    a, b = sc["segments"]
+    assert a["say"] == "Then the enzyme. Cytochrome P four fifty enzymes break down most human medicines."
+    assert a["emphasis"] == ["P four fifty"] and a["design"]["print"] == "481"
+    assert b["say"] == ("Teams of Gemini four agents found a two point five times gain, from four hundred eighty-one to "
+                        "three hundred thirty-three qubits.")
+    assert len(rep["spoken"]) == 2
 
 
 if __name__ == "__main__":

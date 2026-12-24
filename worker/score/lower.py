@@ -30,12 +30,19 @@ OV_MIN_S, TX_MIN_S = 0.2, 0.3      # today's minimums: schemas.validate_edl
 RATE_FLOOR = 0.5
 
 
-def natural_range(t0, t1, dur, src_dur=None):
+def natural_range(t0, t1, dur, src_dur=None, keep_end=False):
     """(t0, t1) of the upload a slot of ``dur`` seconds plays: the authored range, widened forward (back at the
-    upload's end) so it plays no slower than RATE_FLOOR."""
+    upload's end) so it plays no slower than RATE_FLOOR. keep_end: a cropped picture is framed on its source scene,
+    and the authored end is where that scene ends (p5719), so it widens back instead (forward at the upload's
+    start) and never reads into the next scene under the crop."""
     if dur <= 0 or t1 <= t0 or (t1 - t0) / dur >= RATE_FLOOR:
         return t0, t1
     need = dur * RATE_FLOOR
+    if keep_end:
+        start = t1 - need
+        if start < 0.0:
+            return 0.0, need
+        return start, t1
     end = t0 + need
     if src_dur and end > src_dur:
         end = float(src_dur)
@@ -564,7 +571,8 @@ def lower_pictures(l1, work, bake, rep):
             ov.update(asset_key=key, kind=asset["kind"])
             if asset["kind"] == "video":
                 t0, t1 = (it.get("src") or [0, 0])[:2]
-                t0, t1 = natural_range(t0, t1, dur, asset.get("duration") or asset.get("dur"))
+                t0, t1 = natural_range(t0, t1, dur, asset.get("duration") or asset.get("dur"),
+                                       keep_end=bool(still_crop(it)))
                 ov["source_start_s"] = round(t0, 6)
                 # The output run can be longer than this source interval
                 # (including merged short shots). Keep its authored pacing
@@ -681,7 +689,7 @@ def spine_probes(l1, runs, rep):
         dur = r2((b - a) / fps)
         if dur < OV_MIN_S:
             continue
-        t0, t1 = natural_range(*(it.get("src") or [0, 0])[:2], dur)
+        t0, t1 = natural_range(*(it.get("src") or [0, 0])[:2], dur, keep_end=True)
         ov = {"id": f"pn.{it['id']}"[:60], "asset_key": "main", "kind": "video", "start": r2(a / fps), "duration_s": dur,
               "fit": "cover", "source_start_s": round(t0, 6), "source_crop": [round(float(v), 4) for v in win]}
         if dur > 0 and t1 > t0 and abs((t1 - t0) - dur) > .005:
@@ -942,6 +950,34 @@ def src_at(l1, f, fps):
 CAP_IN = {"settle": "pop", "bounce": "bounce", "rise": "rise", "blur": "blur_in", "flicker": "flash"}     # the film's caption entrance, as today's renderer names it
 
 
+SEAT_DY = 0.08      # chunks whose words sit within this share of the frame height share a seat
+
+
+def _chunk_seats(groups):
+    """{chunk id: (first frame, seat height)} of every caption chunk."""
+    import numpy as np
+    seats = {}
+    for cid, parts in groups.items():
+        words = [w for ps in parts.values() for w in ps]
+        if not words:
+            continue
+        ys = [(w["y"][-1] if isinstance(w.get("y"), list) else w.get("y")) for w in words]
+        ys = [float(y) for y in ys if y is not None]
+        seats[cid] = (min(w["f"][0] for w in words), float(np.mean(ys)) if ys else None)
+    return seats
+
+
+def _until_next_in_seat(seats, cid, a, b):
+    """b, or the first frame of the next chunk that starts after a in the same seat, whichever is first."""
+    mine = seats.get(cid, (a, None))[1]
+    for other, (oa, oy) in seats.items():
+        if other == cid or not (a < oa < b):
+            continue
+        if mine is None or oy is None or abs(oy - mine) < SEAT_DY:
+            b = oa
+    return b
+
+
 def lower_captions(l1, rep, src_dur=0.0):
     """Chunks as dictated items, each at its own height. Today's renderer gives one style to an item, so the second
     voice is kept by the chunk: a chunk whose words are all in the second voice (the Score starred each of them) is
@@ -957,10 +993,14 @@ def lower_captions(l1, rep, src_dur=0.0):
     base_size = caplib.PRESETS["clean"]["base_size"]
     f = max(l1["frame"][0] / caplib.BASE_PLAY_RES[0], H / caplib.BASE_PLAY_RES[1])
     out = []
+    seats = _chunk_seats(groups)
     for cid, parts in groups.items():
         first = [p[0] for p in parts.values()]
         a = min(p["f"][0] for ps in parts.values() for p in ps)
         b = max(p["f"][1] for ps in parts.values() for p in ps)
+        # #2134 (p6572): a held chunk outlived its time and the next chunks drew in its seat ('this video' under
+        # 'me this' and 'isn't' at 4.2-4.4 s). A chunk ends where the next one starts in the same seat.
+        b = _until_next_in_seat(seats, cid, a, b)
         t0, t1 = src_at(l1, a, fps), src_at(l1, b, fps)
         if t0 is None or t1 is None:
             rep["captions_off_spine"] = rep.get("captions_off_spine", 0) + 1
@@ -1471,6 +1511,14 @@ def lower(l1, work):
     if sfx and music_gain:
         edl["master"]["recorded_music_gain_db"] = music_gain
     edl["texts"] += rep.pop("_cap_texts", [])
+    try:
+        import type_space
+        edl["texts"], moved = type_space.space_stacks(edl["texts"], *rep["frame_px"]) \
+            if rep.get("frame_px") else type_space.space_stacks(edl["texts"], *l1["frame"][:2])
+        if moved:
+            rep["texts_spaced"] = moved
+    except Exception as e:  # noqa: BLE001 - the texts as laid
+        print(f"[lower] type spacing skipped: {type(e).__name__}: {str(e)[:160]}", flush=True)
     try:                              # the film's bed (score.bed): the chosen track under the whole programme, its drop on the turn
         from . import bed
         music, bed_fx = bed.items(work, lim)

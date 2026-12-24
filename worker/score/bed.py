@@ -125,9 +125,7 @@ def prechoose(work, scout, per, index, deadline=None, model=None, fetch=None, us
         kind = "marketing" if share < 0.15 else "story" if wishes >= 4 else "podcast"
         f = {"kind": kind, "duration_s": round(est, 1), "turns": [], "pace": {"cuts10": 8.0 if kind != "podcast" else 3.0},
              "speech_share": round(share, 3), "brief": str((scout or {}).get("about") or "")[:300]}
-        ask = None
-        if model and deadline is not None and deadline - time.monotonic() > 3.0:
-            ask = _pick_call(model, min(deadline, time.monotonic() + PICK_S))
+        ask = _pick_call(model, deadline) if model and deadline is not None else None
         # No house song: by signal the same two or three tracks lead every film of a kind. Two of the four the signal
         # ranks first step back for this film, which two decided by the film itself (its length and what it is
         # about), so films of one kind draw on different parts of the library and the model picks among eight.
@@ -292,15 +290,31 @@ def _section_lufs(track, a, b):
     return float(lufs) + power(seg) - power(curve)
 
 
+def _option(text):
+    """The answer's option as a number; ValueError when there is none to read."""
+    v = json.loads(text[text.find("{"):text.rfind("}") + 1])
+    v["option"] = int(v.get("option") if v.get("option") is not None else "")
+    return v
+
+
 def _pick_call(model, deadline):
-    """music_choose's `call(system, user, schema) -> dict`, on the film's own metered stream."""
+    """music_choose's `call(system, user, schema) -> dict`, on the film's own metered stream.
+
+    The pick's seconds start when it is asked. They used to start before the library was ranked, so a ranking on a
+    busy box spent them and the model was given up on "after 0 s" (#3535: p6718, p6740, p6913). An answer with
+    nothing to read in it (p6855, p6879, p6899) is asked again in what is left of the same seconds."""
     from . import call
 
     def ask(system, user, schema):
-        r = call.stream(model, system + ' Answer with one JSON object and nothing else: {"option": number, "why": "one sentence"}.',
-                        [{"type": "text", "text": user}], max_tokens=600, effort="low", purpose="director_bed", deadline=deadline, thinking=False)
-        t = r.text or ""
-        return json.loads(t[t.find("{"):t.rfind("}") + 1])
+        until = min(deadline, time.monotonic() + PICK_S)
+        for last in (False, True):
+            r = call.stream(model, system + ' Answer with one JSON object and nothing else: {"option": number, "why": "one sentence"}.',
+                            [{"type": "text", "text": user}], max_tokens=600, effort="low", purpose="director_bed", deadline=until, thinking=False)
+            try:
+                return _option(r.text or "")
+            except (ValueError, TypeError, AttributeError):
+                if last or until - time.monotonic() < 1.5:
+                    raise
     return ask
 
 

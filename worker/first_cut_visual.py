@@ -1436,6 +1436,9 @@ def action_follow(ctx, steps, started, run):
     spans = action_spans(ctx.index, path, keep, ww, deadline=deadline)
     if not spans:
         return False
+    import first_cut
+    spans, _moved = first_cut.clamp_follow_to_columns(
+        spans, first_cut.picture_columns(ctx), ww)
     frame = dict(edl.get("frame") or {})
     frame["follow"] = spans[:schemas.FOLLOW_MAX_SPANS] \
         if hasattr(schemas, "FOLLOW_MAX_SPANS") else spans

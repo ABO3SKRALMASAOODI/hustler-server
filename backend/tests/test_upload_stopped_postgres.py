@@ -14,7 +14,7 @@ from psycopg2.extras import Json, RealDictCursor
 os.environ.setdefault("SKIP_DB_INIT", "1")
 os.environ.setdefault("DATABASE_URL", "postgresql://stub/stub")
 
-from ops_loop import intake                                  # noqa: E402
+from ops_loop import intake, recovery                                  # noqa: E402
 
 URL = os.getenv("QUEUE_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="requires isolated PostgreSQL")
@@ -206,7 +206,8 @@ def test_the_same_file_landing_in_another_project_ends_the_stop(cur):
           bytes_=2_273_721_418, project=5501, kind="original")
     event(cur, "upload_landed", GONE, bytes_=2_273_721_418, project=5501,
           kind="original", original_pending=True)
-    assert [f["ref"] for f in stopped(cur)] == [f"stopped:{eid}"]
+    # Only its small copy is there: the original has not arrived anywhere yet.
+    assert f"stopped:{eid}" in [f["ref"] for f in stopped(cur)]
     event(cur, "upload_original_ready", GONE - JUST, bytes_=2_273_721_418,
           project=5501)
     assert stopped(cur) == []
@@ -218,3 +219,72 @@ def test_another_customer_or_a_failure_elsewhere_does_not_end_it(cur):
     event(cur, "upload_failed", GONE, bytes_=900, project=5501)
     event(cur, "upload_landed", GONE, bytes_=901, project=5501)
     assert [f["ref"] for f in stopped(cur)] == [f"stopped:{eid}"]
+
+
+def test_the_same_file_re_read_at_another_size_carries_the_upload_on(cur):
+    """#401, 12 Dec: user 3864's iOS screen recording (13,555,381 bytes) could
+    not be read (NotFoundError, 0 sent); the page re-read the same file at
+    13,553,260 bytes 1.4 s later and it landed 6 s after that. The customer got
+    the film; the watch paged a P0 for the first read."""
+    name = "ScreenRecording_12-12-2026 19-13-03_1.mov"
+    event(cur, "upload_started", GONE + JUST + timedelta(seconds=30),
+          bytes_=13_555_381, kind="original", filename=name)
+    eid = event(cur, "upload_progress", GONE + JUST, bytes_=13_555_381,
+                kind="original", filename=name, sent_bytes=0)
+    assert [f["ref"] for f in stopped(cur)] == [f"stopped:{eid}"]
+    event(cur, "upload_started", GONE + JUST - timedelta(seconds=2),
+          bytes_=13_553_260, kind="original", filename=name)
+    event(cur, "upload_landed", GONE + JUST - timedelta(seconds=8),
+          bytes_=13_553_260, kind="original")
+    assert stopped(cur) == []
+
+
+def test_another_file_started_after_a_stop_does_not_end_it(cur):
+    eid = event(cur, "upload_started", GONE + JUST, bytes_=500,
+                filename="a.mov")
+    event(cur, "upload_started", GONE, bytes_=600, filename="b.mov")
+    event(cur, "upload_started", GONE, bytes_=500 + 1, filename="a.mov",
+          project=5501)
+    assert f"stopped:{eid}" in [f["ref"] for f in stopped(cur)]
+
+
+def fresh_pick(cur, size=189_874_058, name="IMG_3507.mov", land=True, user=2837):
+    """#401, 21 Dec, user 3971: the first pick could not be read and its page
+    kept beating; the customer picked the video again in a new project."""
+    old = dict(bytes_=189_874_050, kind="original", filename="IMG_3507.mov")
+    event(cur, "upload_started", GONE + timedelta(minutes=14), **old)
+    event(cur, "upload_started", GONE + timedelta(minutes=11), bytes_=size,
+          kind="original", filename=name, project=5501, user=user)
+    if land:
+        event(cur, "upload_landed", GONE + timedelta(minutes=5), bytes_=size,
+              kind="original", project=5501, user=user)
+    return event(cur, "upload_progress", GONE + JUST, sent_bytes=0,
+                 read_problem="NotFoundError", waiting_on_file=True, **old)
+
+
+def test_a_fresh_copy_landing_in_another_project_ends_the_stop(cur):
+    fresh_pick(cur)
+    assert stopped(cur) == []
+
+
+@pytest.mark.parametrize("other", [
+    {"land": False}, {"name": "IMG_3508.mov"}, {"size": 120_000_000},
+    {"user": 2846}])
+def test_anything_but_a_landed_fresh_copy_leaves_the_stop(cur, other):
+    eid = fresh_pick(cur, **other)
+    assert f"stopped:{eid}" in [f["ref"] for f in stopped(cur)]
+
+
+def test_a_fresh_copy_that_lands_after_the_stop_is_a_recovery(cur):
+    old = dict(bytes_=189_874_050, kind="original", filename="IMG_3507.mov")
+    eid = event(cur, "upload_started", timedelta(minutes=30), **old)
+    w = {"ref": f"stopped:{eid}", "source": "upload", "user_id": 2837,
+         "project_id": 5499, "bytes": 189_874_050, "file_kind": "original",
+         "at": NOW - timedelta(minutes=30)}
+    event(cur, "upload_landed", timedelta(minutes=20), bytes_=555, project=5501)
+    assert recovery._upload(cur, w, NOW) == recovery.STUCK
+    new = dict(bytes_=189_874_058, project=5501, kind="original")
+    event(cur, "upload_started", timedelta(minutes=9), filename="IMG_3507.mov", **new)
+    assert recovery._upload(cur, w, NOW) == recovery.TRYING
+    event(cur, "upload_landed", timedelta(minutes=5), **new)
+    assert recovery._upload(cur, w, NOW) == recovery.RECOVERED

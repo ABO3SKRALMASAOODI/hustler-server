@@ -53,8 +53,22 @@
   const BASE_RAW = Number(P.base_size) > 0 ? Number(P.base_size) : 0;
   const LS = Math.min(BASE_RAW || P.size, 1.6);
   const GAIN = BASE_RAW ? P.size / BASE_RAW : 1;
-  const maxW = MG.W - 140, base = 150 * LS;
-  const capFor = n => (n === 1 ? 210 : n === 2 ? 170 : 140) * LS;
+  // #2927 p6744 (11 Dec): every size here was in pixels of a 1080-px-short-side
+  // frame, and nothing held the block to the frame's height: a 852x480
+  // preview of the same title broke into two 250 px lines (510 px on a 480 px
+  // frame) and ran off the top. U scales them to this frame; fitAll keeps the
+  // block inside the frame's safe band around y.
+  const U = Math.min(MG.W, MG.H) / 1080;
+  const maxW = MG.W - 140 * U, base = 150 * LS * U;
+  const capFor = n => (n === 1 ? 210 : n === 2 ? 170 : 140) * LS * U;
+  wrap.style.left = wrap.style.right = (70 * U) + 'px';
+  wrap.style.gap = (6 * U) + 'px';
+  const SAFE_LO = MG.H * (MG.H > MG.W ? 0.08 : 0.06), SAFE_HI = MG.H * (MG.H > MG.W ? 0.86 : 0.92);
+  const baseRoom = () => {
+    const c = MG.H * P.y, b = Number(P.band_bottom), t = Number(P.band_top);
+    if (b > t && b > 0) return Math.max(MG.H * (b - t), 2 * Math.min(c - SAFE_LO, SAFE_HI - c));
+    return Math.max(MG.H * 0.2, 2 * Math.min(c - SAFE_LO, SAFE_HI - c));
+  };
   const words = [];
   // the accent as it reads on the plate (MG.accentInk): unchanged on a dark
   // plate; lifted toward white, and a thin serif accent set heavier, where
@@ -82,6 +96,19 @@
       });
     });
   };
+  // #3014 (p6756 'ROBOTĘ / TYGODNIA', p6865 'MOI / À NICE'): lines stacked at
+  // a fixed line-height let an ogonek or a capital's accent run into the
+  // next line. Each line moves down by the measured ink of its own glyphs
+  // against the line above (MG.stackGap), as phrase_build's rows do.
+  const clearLines = (f) => {
+    const els = MG.$$('.line', wrap);
+    els.forEach(el => { el.style.marginTop = '0px'; });
+    for (let i = 1; i < els.length; i++) {
+      const need = MG.stackGap(els[i - 1], els[i], { clear: 0.07 * f, pad: 0.03 * f });
+      if (need > 0.25) els[i].style.marginTop = need + 'px';
+    }
+  };
+  const sizeLines = (els, f) => { els.forEach(el => { el.style.fontSize = f + 'px'; }); clearLines(f); };
   // Size: fit the widest line to the column, capped by line count; all lines share
   // the smallest fitted size (one type size reads premium). Returns that size.
   const fitAll = (ls) => {
@@ -91,8 +118,16 @@
     // text width scales linearly with font size: measure once at 100px
     els.forEach(el => { el.style.fontSize = '100px'; });
     const wmax = Math.max(...els.map(el => el.scrollWidth), 1);
-    const f = Math.max(40, Math.min(cap, maxW * 100 / wmax));
-    els.forEach(el => { el.style.fontSize = f + 'px'; });
+    let f = Math.max(40 * U, Math.min(cap, maxW * 100 / wmax));
+    sizeLines(els, f);
+    const room = baseRoom();
+    // the cleared block must still fit its room: shrink, re-clear, repeat
+    for (let k = 0; k < 4; k++) {
+      const h = wrap.getBoundingClientRect().height;
+      if (h <= room * 1.002) break;
+      f = Math.max(f * room / h * 0.998, 1);
+      sizeLines(els, f);
+    }
     return f;
   };
   // One unbroken sentence reads small: balance it into 2-3 lines when that is clearly bigger.
@@ -187,7 +222,7 @@
     const anchor = banded ? 'band' : P.y >= 0.55 ? 'top' : P.y <= 0.45 ? 'bottom' : 'centre';
     const room = Math.max(h0, anchor === 'band' ? hi - lo : anchor === 'top' ? hi - t0
       : anchor === 'bottom' ? b0 - lo : 2 * Math.min(c0 - lo, hi - c0));
-    const gapPx = 6;
+    const gapPx = 6 * U;
     // the block's height at font f, from its measured shape at f0
     const lineH = (h0 - gapPx * (ls0.length - 1)) / ls0.length / f0;
     const fitH = n => (room - gapPx * (n - 1)) / (n * lineH);
@@ -217,9 +252,19 @@
   let fs = 100;
   const place = (pk) => {
     build(pk.ls);
-    MG.$$('.line').forEach(el => { el.style.fontSize = pk.f + 'px'; });
+    sizeLines(MG.$$('.line'), pk.f);
     fs = pk.f;
-    const h = wrap.getBoundingClientRect().height;
+    let h = wrap.getBoundingClientRect().height;
+    // a re-broken (base_size) block was sized from its uncleared shape: the
+    // room the marks take must not push it out of the frame's safe band
+    if (pk.top != null) {
+      const lo = MG.H * (MG.H > MG.W ? 0.08 : 0.06), hi = MG.H * (MG.H > MG.W ? 0.86 : 0.92);
+      if (h > hi - lo) {
+        pk.f = pk.f * (hi - lo) / h * 0.998; sizeLines(MG.$$('.line'), pk.f); fs = pk.f;
+        h = wrap.getBoundingClientRect().height;
+      }
+      if (pk.top + h > hi) pk.top = Math.max(lo, hi - h);
+    }
     wrap.style.top = (pk.top == null ? MG.H * P.y - h / 2 : pk.top) + 'px';
     // what the editor reads back (motion_engine.probe -> info): the type's
     // size and lines, and those of the layout the base size gives
