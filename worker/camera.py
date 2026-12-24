@@ -737,6 +737,49 @@ def zoom_shot(z, a, b, fps, targeted=True):
                 src=z)
 
 
+def overlay_shots(zooms, start, dur, fps, targeted=True):
+    """The programme's zooms as Shots on a full-frame overlay's OWN clock
+    (frame 0 = the overlay's first programme frame), for the zooms whose
+    window meets [start, start + dur]. A cutaway that fills the frame is the
+    picture the viewer sees, so a push-in asked at that moment moves it
+    (p6929, p6915, #3543: the zoom moved the base video under a full-frame
+    overlay and nothing changed on screen). Each zoom keeps its own curve on
+    its own window, shifted; the shot runs only on the overlay's frames.
+    Travelling zooms (follow/path) stay on the base picture."""
+    start, dur = round(float(start), 3), round(float(dur), 3)
+    shots = []
+    for z in zooms or []:
+        if (z.get("mode") or "punch") in ("follow", "path"):
+            continue
+        a, b = float(z["start"]) - start, float(z["end"]) - start
+        if b <= 0.0 or a >= dur or b - a < 0.05:
+            continue
+        local = dict(z, start=round(a, 3), end=round(b, 3))
+        for key in ("_cross_in", "_cross_out"):
+            if local.get(key):
+                local[key] = [round(float(v) - start, 3) for v in local[key]]
+        shot = zoom_shot(local, round(a, 3), round(b, 3), fps, targeted)
+        shot.a, shot.b = max(0.0, shot.a), min(dur, shot.b)
+        shots.append(shot)
+    return shots
+
+
+def cover_layers(edl, start, end):
+    """The full-frame cutaways (fit cover or picture) a zoom window meets,
+    as (id, asset_key, from_s, to_s) of the overlap: the layer the viewer
+    sees there, which the zoom moves (overlay_shots)."""
+    out = []
+    for o in (edl or {}).get("overlays") or []:
+        if o.get("fit") not in ("cover", "picture") or o.get("screen"):
+            continue
+        a = float(o.get("start") or 0.0)
+        b = a + float(o.get("duration_s") or 0.0)
+        lo, hi = max(a, float(start)), min(b, float(end))
+        if hi - lo >= 0.05:
+            out.append((o.get("id"), o.get("asset_key"), round(lo, 2), round(hi, 2)))
+    return out
+
+
 def insert_motion_shot(motion, start, dur, fps):
     """An insert's Ken Burns move as a Shot on the PROGRAM clock: 1 -> 1.25
     (zoom_in), 1.25 -> 1 (zoom_out), or a 1.15x pan across the frame,

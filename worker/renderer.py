@@ -7101,6 +7101,19 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                 ov_src = gradewin.grade_graph(parts, ov_src, f"ovt{j}_{k}",
                                               it, rect[2], rect[3])
             chain = []
+        # A full-frame cutaway is the picture on screen: the programme's
+        # zooms that meet it move it too (camera.overlay_shots; p6929, #3543).
+        cover_cam = (camera.overlay_shots(zooms, o_start, o_dur, fps,
+                                          targeted=zoom_targeted)
+                     if item.get("fit") in ("cover", "picture")
+                     and not item.get("screen") and zooms else [])
+        if cover_cam:
+            parts.append(f"[{ov_src}]{','.join(chain + [f'fps={fps}:start_time=0', 'format=yuv420p'])}"
+                         f"[ovc{j}]")
+            parts.extend(camera.camera_chain(
+                f"ovc{j}", f"ovz{j}", rect[2], rect[3], fps, cover_cam,
+                targeted=zoom_targeted, interpolation=cam_interp))
+            ov_src, chain = f"ovz{j}", []
         if alpha_geq:
             chain += alpha_geq
         elif not opacity_animated:
@@ -7114,6 +7127,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         fps3 = fxprims.fps3(fps)
         hold = None
         if item["kind"] == "image" and not look and not tone \
+                and not cover_cam \
                 and not scale_animated and not opacity_animated \
                 and not isinstance(item.get("rotation"), list) \
                 and o_dur >= HELD_STILL_MIN_S:
@@ -9700,8 +9714,12 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
             overlay_items, edl, W, H, fps, workdir,
             lambda key: _fetch(key, 'overlay_stream', next_idx),
             _overlay_input, cutaway_look_chain, cancelled_cb,
-            graph_only=lambda it: takes_tone(it) and bool(take_tone_windows(
-                edl, float(it['start']), float(it['duration_s']))))
+            graph_only=lambda it: (takes_tone(it) and bool(take_tone_windows(
+                edl, float(it['start']), float(it['duration_s'])))) or bool(
+                # a zoom moves this cutaway (camera.overlay_shots, #3543):
+                # the full graph draws it
+                camera.overlay_shots(((edl.get("effects") or {}).get("zooms")),
+                                     float(it['start']), float(it['duration_s']), fps)))
         if prepared:
             local, item, count, overlay_folder = prepared
             extra_inputs += ['-i', local]

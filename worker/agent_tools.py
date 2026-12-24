@@ -12466,6 +12466,13 @@ def add_zoom(ctx, start, end, strength=None, mode=None, cx=None, cy=None,
         result += "".join("\n" + n for n in camera_notes)
     if cap_note and result.startswith("EDL v"):
         result += "\n" + cap_note
+    covers = [] if zmode == "follow" else camera.cover_layers(edl, s, e)
+    if covers and result.startswith("EDL v"):
+        # #3543: a full-frame cutaway is the picture on screen there, and
+        # the move is drawn on it (camera.overlay_shots)
+        result += "\nOn screen: " + "; ".join(
+            f"{lo:g}-{hi:g}s shows the full-frame cutaway {oid}, and the "
+            "zoom moves that picture" for oid, _k, lo, hi in covers) + "."
     if defaulted_target and result.startswith("EDL v") \
             and zmode != "shake":
         result += ("\nQUALITY ADVISORY: no target was supplied, so this zoom "
