@@ -2200,9 +2200,17 @@ def look_at(ctx, times=None, question="", start=None, end=None,
             ctx, asset["storage_key"], question=question,
             start=0 if start is None else start, end=end,
             native_resolution=native_resolution)
+    # native_resolution on SOURCE frames reads the original upload at its
+    # own width (up to 1920 px), one full-detail image per time (p6907,
+    # #3531: a gamertag legible in the 1080p upload was unreadable on the
+    # working-size proxy, and the agent stopped).
+    native_w = None
     if native_resolution:
-        call_note(ctx, "source frames at working size: native_resolution "
-                       "reads rendered frames (rendered=true)")
+        try:
+            native_w = min(1920, int(((ctx.index or {}).get("video") or {})
+                                     .get("width") or 1920))
+        except (TypeError, ValueError):
+            native_w = 1920
 
     # An empty array is "not asked", not a request: the model fills every
     # schema field, and `times=[2, 6], output_times=[]` burned nine straight
@@ -2238,7 +2246,7 @@ def look_at(ctx, times=None, question="", start=None, end=None,
                 "seconds of the assembled program). An empty array counts "
                 "as not passed.")
     evidence_key = ("look_source", tuple(round(float(t), 3) for t in times),
-                    overlay)
+                    overlay) + (("native",) if native_w else ())
     evidence = _evidence_cache(ctx)
     if evidence_key in evidence:
         _metric(ctx, "visual_decodes_reused")
@@ -2260,7 +2268,8 @@ def look_at(ctx, times=None, question="", start=None, end=None,
         for i, t in enumerate(times):
             fp = os.path.join(ctx.workdir, f"look_{tag}_{i}_{int(t * 100)}.jpg")
             try:
-                media.frame_at(path, t, fp)
+                media.frame_at(path, t, fp, **({"width": native_w, "quality": 2}
+                                               if native_w else {}))
             except media.MediaError as ex:
                 err = str(ex)
                 continue
@@ -2269,7 +2278,15 @@ def look_at(ctx, times=None, question="", start=None, end=None,
         return got, names, err
 
     frames, frame_names, last_err = ([], [], proxy_err)
-    if proxy:
+    native_from = None
+    if native_w:
+        try:
+            frames, frame_names, last_err = _sample(
+                _original_local(ctx), "source frame", "n")
+            native_from = "the original upload" if frames else None
+        except Exception as ex:  # noqa: BLE001 — the proxy still answers
+            last_err = str(ex)
+    if proxy and not frames:
         frames, frame_names, last_err = _sample(proxy, "proxy frame", "p")
     # The proxy is a convenience, not the only copy of the footage. When it
     # yields nothing, fall back to the ORIGINAL rather than blinding the agent:
@@ -2315,9 +2332,14 @@ def look_at(ctx, times=None, question="", start=None, end=None,
     src_note = (" (SOURCE footage — the output frame crop/letterbox is "
                 "applied later at render, so do not judge aspect ratio here)"
                 if has_frame else "")
+    size_note = (f" at native size ({native_w} px wide, from {native_from}, "
+                 "one image per time)" if native_from else
+                 " (native size was asked, but the original upload could not "
+                 "be read: these are working-size frames)" if native_w else "")
     out = _deliver_frames(
         ctx, frames, frame_names, question,
-        f"Frames from the MAIN video, {s:.2f}s-{e:.2f}s{src_note}")
+        f"Frames from the MAIN video, {s:.2f}s-{e:.2f}s{size_note}{src_note}",
+        separate=bool(native_from))
     evidence.add(evidence_key)
     return out
 
@@ -33218,7 +33240,7 @@ TOOLS = {
                  "start": {"type": "number"},
                  "end": {"type": "number"},
                  "rendered": {"type": "boolean"},
-                 "native_resolution": {"type": "boolean", "description": "With rendered=true, keep width up to 1920px: each time is its own full-detail image (no contact sheet), no re-encode."},
+                 "native_resolution": {"type": "boolean", "description": "Source or rendered frames at up to 1920px wide: each time is its own full-detail image (no contact sheet), no re-encode."},
                  "overlay": {"type": "string",
                              "enum": ["none", "matte", "free_space", "beats"],
                              "description": "none when rendered=true."}}),
