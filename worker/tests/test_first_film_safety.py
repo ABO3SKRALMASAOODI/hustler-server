@@ -184,12 +184,13 @@ def test_private_view_does_not_edit_original_index_and_render_blocks_fallback_ta
 @pytest.mark.parametrize("rate,duration,admitted", [
     (None, .4, True), (1., .4, True), (.5, .8, True), (2., .4, False),
 ])
-def test_source_insert_clearance_uses_consumed_source_clock(rate, duration, admitted):
+@pytest.mark.parametrize("bucket", ["inserts", "overlays"])
+def test_source_picture_clearance_uses_consumed_source_clock(bucket, rate, duration, admitted):
     evidence = {"status": "verified", "version": 1, "safe_end_s": 9.9,
                 "source_sha256": "sha"}
-    edl = {"inserts": [{"asset_key": "original", "kind": "video",
-                       "source_start_s": 9.5, "duration_s": duration, "rate": rate}]}
-    # InsertItem.duration_s is output time. The renderer consumes duration*rate
+    edl = {bucket: [{"asset_key": "original", "kind": "video",
+                     "source_start_s": 9.5, "duration_s": duration, "rate": rate}]}
+    # duration_s is output time in both buckets. The renderer consumes duration*rate
     # of source: speeding up must not admit the unverified tail, while a slow
     # insert may occupy more output time using only the cleared source window.
     if admitted:
@@ -438,3 +439,19 @@ def test_the_dispatcher_reads_the_index_duration_at_launch(monkeypatch):
            "payload": {"asset_id": 44693, "execution_shape": {"max_duration_s": 0.0}}}
     assert remote._call_lease_s(job) == int(8352.725 * 4 + 1800)
     assert remote._call_lease_s({"type": "final"}) == remote.config.cloudflare_timeout_for("final")
+
+
+def test_a_slowed_overlay_inside_the_upload_does_not_cost_the_first_film():
+    """Tickets #3567 #3568 (jobs 146836, 146837): a 6.0 s upload whose Director film slowed one
+    overlay, 1.4 s to 4.37 s of source over 4.67 s of film. It was read as ending at 6.07 s."""
+    from schemas import validate_edl
+    edl = validate_edl({"keep": [[0., 6.]], "overlays": [
+        {"id": "ov.b01.s1", "kind": "video", "asset_key": "original", "fit": "cover",
+         "start": .67, "duration_s": .67, "source_start_s": 2.},
+        {"id": "ov.b01.s2", "kind": "video", "asset_key": "original", "fit": "cover",
+         "start": 1.33, "duration_s": 4.67, "source_start_s": 1.4,
+         "rate": 0.6363636363636364}]}, 6.0).model_dump()
+    assert edl["overlays"][1]["rate"] == pytest.approx(0.6363636363636364)
+    evidence = {"status": "verified", "version": 1, "safe_end_s": 6., "source_duration_s": 6.,
+                "source_sha256": "sha"}
+    source_screen.check_render(edl, evidence, "original", "sha")
