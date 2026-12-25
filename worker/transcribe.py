@@ -127,9 +127,8 @@ def _too_sparse(words, dur):
     HTTP success carrying no transcript for real-length audio is a failed
     transcription wearing a success code; whisper (which handles ~100
     languages, Arabic included) must get its turn. Thresholds are deliberately
-    conservative — a genuinely silent video passes through whisper's VAD in
-    seconds, so a false positive costs little, while a false negative costs a
-    user their whole edit."""
+    conservative: a file nobody speaks in is settled by _no_voice in under a
+    second, while a false negative costs a user their whole edit."""
     if not words:
         return dur >= 3.0
     if dur < 20.0:
@@ -578,6 +577,23 @@ def _mostly_unheard(wav_path, words):
     return missed > RECOVERY_WINDOW_S and missed > covered
 
 
+def _no_voice(wav_path):
+    """True when voice detection finds nobody speaking anywhere in the file.
+
+    Whisper decodes only what this detector passes, so over such a file it
+    can return nothing: loading it and asking it is minutes for the answer
+    already in hand. False whenever that was not measured."""
+    import wave
+    try:
+        with wave.open(str(wav_path), "rb") as wav:
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
+                return False
+            return next(iter(_voiced_gaps(wav, [])), None) is None
+    except Exception as e:
+        print(f"[transcribe] voice not measured ({str(e)[:120]})", flush=True)
+        return False
+
+
 def _reheard_in_spoken_language(wav_path, words, lang, dur, warnings):
     """(words, lang): the hosted transcript, asked again in the language that
     is spoken when most of the speech has no words.
@@ -639,6 +655,17 @@ def _primary_transcription(wav_path, warnings, progress_cb):
             if not _too_sparse(words, dur):
                 words, lang = _reheard_in_spoken_language(
                     wav_path, words, lang, dur, warnings)
+                _report_progress(progress_cb, 1.0)
+                return words, lang
+            # Both engines agree when nobody speaks. #555, project 6939: of
+            # 54 generated clips with music and effects but no speech, most
+            # kept the local model on the CPU for 30 to 75 s each to find no
+            # words, and the last was ready 21 minutes after Send. In 30 days
+            # that was 46% of all clip analysis; 46 of 48 such clips sampled
+            # hold no voice, which takes under a second to measure.
+            if not words and _no_voice(wav_path):
+                print(f"[transcribe] no words and no voice in {dur:.0f}s of "
+                      "audio: nobody speaks", flush=True)
                 _report_progress(progress_cb, 1.0)
                 return words, lang
             # A 2xx with (near-)zero words on minutes of audio is not a

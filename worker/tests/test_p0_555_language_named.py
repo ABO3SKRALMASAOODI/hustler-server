@@ -136,3 +136,45 @@ def test_a_second_ask_that_still_misses_the_speech_changes_nothing(tmp_path, mon
     monkeypatch.setattr(transcribe, "_detect_spoken_language", lambda p: "ro")
     words, lang = transcribe.transcribe(_wav(tmp_path), [])
     assert lang == "it" and len(words) == 40
+
+
+def test_a_clip_nobody_speaks_in_never_loads_the_local_model(tmp_path, monkeypatch):
+    """Project 6939: 54 clips of music and effects, up to 75 s of whisper each."""
+    calls = _setup(monkeypatch, lambda language, model: ([], "en"))
+    _spoken(monkeypatch, 0)
+
+    def loaded(*a, **k):
+        raise AssertionError("the local model has nothing to decode")
+    for name in ("get_model", "_detect_spoken_language", "_transcribe_whisper"):
+        monkeypatch.setattr(transcribe, name, loaded)
+    warnings = []
+    assert transcribe.transcribe(_wav(tmp_path, 45), warnings) == ([], "en")
+    assert calls == [(None, None)] and not warnings
+
+
+def test_noise_and_a_tone_hold_no_voice_for_the_real_detector(tmp_path):
+    t = np.arange(45 * 16000) / 16000
+    sound = 3000 * np.sin(2 * np.pi * 220 * t) + \
+        np.random.default_rng(1).normal(0, 800, len(t))
+    path = tmp_path / "fx.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(sound.astype("<i2").tobytes())
+    assert transcribe._no_voice(str(path)) is True
+
+
+def test_speech_the_hosted_engine_missed_still_reaches_the_local_model(tmp_path, monkeypatch):
+    """Arabic heard as nothing (projects 295/296): there is a voice in it."""
+    _setup(monkeypatch, lambda language, model: ([], "pt"))
+    _spoken(monkeypatch, 40)
+    monkeypatch.setattr(transcribe, "_detect_spoken_language", lambda p: "ar")
+    monkeypatch.setattr(transcribe, "_transcribe_whisper",
+                        lambda *a, **k: (_words(120), "ar"))
+    words, lang = transcribe.transcribe(_wav(tmp_path), [])
+    assert lang == "ar" and len(words) == 120
+
+
+def test_voice_that_could_not_be_measured_is_not_called_silence(tmp_path):
+    bad = tmp_path / "bad.wav"
+    bad.write_bytes(b"not audio")
+    assert transcribe._no_voice(str(bad)) is False
