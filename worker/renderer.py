@@ -10556,8 +10556,9 @@ def _verify_render(edl_json, out_path, out_dur, job_id, variant,
     the expectation — otherwise a container whose metadata overstates its
     content would falsely fail forever. The black check only fails when the
     output is black where the SOURCE was not, so legitimately-black uploads
-    (podcast audio over a black screen) render fine. Raises media.MediaError on
-    a real defect -> worker retries once, then surfaces."""
+    (podcast audio over a black screen) render fine, and only when the picture is
+    really missing: a dark picture, or a small one on a black canvas, is what
+    the edit asked for (#2733). Raises media.MediaError on a real defect."""
     keep = edl_json["keep"]
     if src_dur:
         keep = [[s, min(e, src_dur)] for s, e in keep if s < src_dur]
@@ -10605,11 +10606,13 @@ def _verify_render(edl_json, out_path, out_dur, job_id, variant,
             f"{variant} render picture check failed: the video stream ends "
             f"{gap:.2f}s before the sound (tolerance {tol:.2f}s) — the "
             "picture was cut short")
-    if out_dur > 1.0:
-        # Measure the PROGRAMME only. The end card is black by design, and the
-        # source it is compared against has none, so counting it is pure
-        # unmatched numerator in the out_black - src_black comparison below.
-        prog_dur = max(0.1, out_dur - outro - tail)
+    # Measure the PROGRAMME only. The end card is black by design, and the
+    # source it is compared against has none, so counting it is pure
+    # unmatched numerator in the out_black - src_black comparison below.
+    # A programme under a second is one or two frames: no share to measure (job
+    # 140344, a 0.08 s keep plus the card, failed its export as "100% black").
+    prog_dur = max(0.1, out_dur - outro - tail)
+    if prog_dur > 1.0:
         out_black = min(1.0, max(
             0.0, media.black_seconds(out_path, prog_dur,
                                      pixels=_picture_pixels(out_path))
@@ -10627,10 +10630,21 @@ def _verify_render(edl_json, out_path, out_dur, job_id, variant,
                 # frame is a real defect, so treat anything less as intended.
                 src_black = out_black
             if out_black - src_black > config.RENDER_BLACK_MAX_RATIO:
-                raise media.MediaError(
-                    f"{variant} render black-frame check failed: output is "
-                    f"{100 * out_black:.0f}% black vs {100 * src_black:.0f}% in "
-                    "the source — the render looks broken")
+                # Dark is not missing. p6669 v48 put a dark film in a small box
+                # on a black canvas: drawn right, 90% dark, and the customer's
+                # preview failed (#2733). Only frames with no picture at all
+                # are a broken render.
+                blank = min(1.0, max(0.0, media.black_seconds(
+                    out_path, prog_dur, pixels=_picture_pixels(out_path),
+                    blank=True) / prog_dur))
+                if blank > config.RENDER_BLACK_MAX_RATIO:
+                    raise media.MediaError(
+                        f"{variant} render black-frame check failed: output is "
+                        f"{100 * blank:.0f}% black vs {100 * src_black:.0f}% in "
+                        "the source — the render looks broken")
+                print(f"[render {job_id}] dark picture kept {variant}: "
+                      f"{100 * out_black:.0f}% dark, {100 * blank:.0f}% blank",
+                      flush=True)
     print(f"[render {job_id}] verified {variant}: {out_dur:.2f}s "
           f"(expected {expected:.2f}s)", flush=True)
 
