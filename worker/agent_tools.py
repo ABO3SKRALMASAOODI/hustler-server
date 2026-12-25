@@ -765,6 +765,15 @@ class ToolContext:
         # repairs what it can and says so; it never refuses).
         normalized, edge_note = _repair_cut_edges(self, prev["json"], normalized)
         notes = [edge_note] if edge_note else []
+        normalized, caption_note = _carry_manual_captions(self, prev, normalized)
+        if caption_note:
+            notes.append(caption_note)
+        try:
+            speech_note = _removed_speech_note(self, prev["json"], normalized)
+        except Exception:
+            speech_note = ""
+        if speech_note:
+            notes.append(speech_note)
         # Measurements the write carries as information; the editor's write saves (owner, 16 Nov
         # 2026: a splice over narration, a repaint or layer over a face, are the editor's decisions).
         import required_broll
@@ -3643,6 +3652,155 @@ def _measured_edge_moves(ctx, keep, prev_keep, words):
     return [{"side": side, "from": float(f["b"]), "to": float(f["t"]),
              "word": f.get("word"), "db_from": f.get("db_b"),
              "db_to": f.get("db_t")} for side, f in found]
+
+
+def _kept_extent(keep, a, b):
+    """(first, last) kept SOURCE seconds of [a, b], or None when no kept span overlaps it."""
+    hits = [(max(a, float(s0)), min(b, float(s1))) for s0, s1 in keep or [] if min(b, float(s1)) - max(a, float(s0)) > 1e-3]
+    return (min(h[0] for h in hits), max(h[1] for h in hits)) if hits else None
+
+
+CAPTION_LINEAGE_VERSIONS = 60
+CAPTION_MIN_SEEN_S = .08        # a kept sliver shorter than two frames is a flash, not a caption: it goes with the cut   # how far back restore looks for a cut range's own captions
+
+
+def _caption_lineage(ctx, before_version):
+    """Earlier EDL versions' json, newest first (a ctx may hand its own: edl_lineage())."""
+    own = getattr(ctx, "edl_lineage", None)
+    if callable(own):
+        yield from own(before_version)
+        return
+    db_ = getattr(ctx, "db", None)
+    if db_ is None or not getattr(ctx, "project_id", None):
+        return
+    for v in range(int(before_version) - 1, max(0, int(before_version) - 1 - CAPTION_LINEAGE_VERSIONS), -1):
+        try:
+            row = db_.run(dbx.get_edl_version, ctx.project_id, v)
+        except Exception:
+            return
+        if row and isinstance(row.get("json"), dict):
+            yield row["json"]
+
+
+def _carry_manual_captions(ctx, prev_row, new):
+    """(new, note): hand-timed captions follow the footage the edit keeps, on EVERY write.
+
+    A caption whose source seconds the edit no longer keeps is taken out with them; one partly kept keeps the part
+    that is seen; footage brought back brings back the captions it had (from the newest earlier version that held
+    them). An edit saved before this with such a leftover is tidied on its next write. p6933 (#3611): cut_range
+    10.8-11.68 s left the caption "as" (10.82-11.16 s) in the EDL; verification then filed invisible_manual_caption
+    three times and the customer was told the film was not cleared for export."""
+    caps = new.get("captions")
+    keep = new.get("keep") or []
+    if not isinstance(caps, list) or not keep or not getattr(ctx, "has_main_video", True):
+        return new, ""
+    prev = (prev_row or {}).get("json") or {}
+    out, dropped, trimmed = [], [], []
+    for item in caps:
+        try:
+            a, b = float(item["start"]), float(item["end"])
+        except (KeyError, TypeError, ValueError):
+            out.append(item)
+            continue
+        ext = _kept_extent(keep, a, b)
+        if ext is None or ext[1] - ext[0] < CAPTION_MIN_SEEN_S:
+            dropped.append(item)
+            continue
+        if ext[0] > a + 1e-3 or ext[1] < b - 1e-3:
+            item = dict(item, start=round(ext[0], 3), end=round(ext[1], 3))
+            trimmed.append(item)
+        out.append(item)
+    # footage the write brings back: the source seconds kept now that the previous version did not keep
+    regained = []
+    for s0, s1 in keep:
+        cursor = float(s0)
+        for p0, p1 in sorted(prev.get("keep") or []):
+            p0, p1 = float(p0), float(p1)
+            if p1 <= cursor or p0 >= float(s1):
+                continue
+            if p0 > cursor + 1e-3:
+                regained.append((cursor, p0))
+            cursor = max(cursor, p1)
+        if float(s1) > cursor + 1e-3:
+            regained.append((cursor, float(s1)))
+    restored = []
+    if regained and prev.get("keep") and (caps or isinstance(prev.get("captions"), list)):
+        have = {(str(c.get("text")), round(float(c.get("start", -1)), 2)) for c in out}
+        busy = [(float(c["start"]), float(c["end"])) for c in out if "start" in c and "end" in c]
+        for old in _caption_lineage(ctx, (prev_row or {}).get("version") or 0):
+            olds = old.get("captions")
+            if not isinstance(olds, list):
+                continue
+            for c in olds:
+                try:
+                    a, b = float(c["start"]), float(c["end"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                key = (str(c.get("text")), round(a, 2))
+                if key in have or not any(a < r1 and b > r0 for r0, r1 in regained) \
+                        or any(a < y - 1e-3 and b > x + 1e-3 for x, y in busy):
+                    continue
+                ext = _kept_extent(keep, a, b)
+                if ext is None or ext[1] - ext[0] < CAPTION_MIN_SEEN_S:
+                    continue
+                c = dict(c, start=round(ext[0], 3), end=round(ext[1], 3)) if (ext[0] > a + 1e-3 or ext[1] < b - 1e-3) else dict(c)
+                out.append(c)
+                restored.append(c)
+                have.add(key)
+                busy.append((float(c["start"]), float(c["end"])))
+            covered = all(any(x <= r0 + .05 and y >= r1 - .05 for x, y in busy) for r0, r1 in regained)
+            if restored and covered:
+                break
+    if not (dropped or trimmed or restored):
+        return new, ""
+    new = dict(new, captions=sorted(out, key=lambda c: float(c.get("start", 0))))
+
+    def said(rows):
+        return ", ".join(f'"{str(c.get("text"))[:24]}" ({float(c["start"]):.2f}-{float(c["end"]):.2f}s)' for c in rows[:4]) \
+            + (f" and {len(rows) - 4} more" if len(rows) > 4 else "")
+    bits = []
+    if dropped:
+        bits.append(f"{len(dropped)} hand-timed caption(s) on footage the edit no longer keeps went out with it: "
+                    + said(dropped))
+    if trimmed:
+        bits.append(f"{len(trimmed)} caption(s) partly on removed footage keep the part that is seen: " + said(trimmed))
+    if restored:
+        bits.append(f"{len(restored)} caption(s) of the restored footage are back: " + said(restored))
+    return new, "CAPTIONS FOLLOW THE CUT: " + "; ".join(bits) + "."
+
+
+def _removed_speech_note(ctx, prev, new):
+    """What the footage a write removes held, from the transcript: '' when it held words (the diff says those), else
+    a plain fact for the reply. p6933: the customer asked to cut a bad take after their last line; the cut took
+    0.13 s of the tail and the reply said "the bad take is cut", while the transcript has no speech after that line."""
+    words = []
+    for w in (getattr(ctx, "index", None) or {}).get("words") or []:
+        try:
+            words.append({"w": str(w.get("w") or w.get("word") or w.get("text") or "").strip(),
+                          "t0": float(w["t0"] if "t0" in w else w["start"]),
+                          "t1": float(w["t1"] if "t1" in w else w["end"])})
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    if not words or not getattr(ctx, "has_main_video", True):
+        return ""
+    prev_keep, new_keep = prev.get("keep") or [], new.get("keep") or []
+    if not prev_keep or not new_keep:
+        return ""
+    gone = [list(x) for x in audit.subtract_spans([list(x) for x in prev_keep], [list(x) for x in new_keep])]
+    gone = [g for g in gone if g[1] - g[0] >= .05]
+    if not gone:
+        return ""
+    total = sum(b - a for a, b in gone)
+    if any(w["t0"] < b - .02 and w["t1"] > a + .02 for a, b in gone for w in words):
+        return ""
+    last = max(words, key=lambda w: w["t1"])
+    tail = all(a >= last["t1"] - .02 for a, _ in gone)
+    last_w, last_t = last["w"], last["t1"]
+    where = ", ".join(f"{a:.2f}-{b:.2f}s" for a, b in gone[:3])
+    return (f"NO SPEECH REMOVED: the {total:.2f} s taken out (source {where}) holds no spoken word."
+            + (f' The transcript has no speech after its last word, "{last_w}"'
+               f" ({last_t:.2f} s): nothing was said after that line, so tell the user that rather than "
+               "that a take was removed." if tail else ""))
 
 
 def _repair_cut_edges(ctx, before, after):
