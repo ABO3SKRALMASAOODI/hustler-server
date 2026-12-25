@@ -9868,6 +9868,128 @@ def set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
     return res
 
 
+def _fit_source_lines(ctx, edl):
+    """Note ('' when nothing changed): the source's own printed lines stay whole under a crop. While a line printed on
+    the upload (a typed title, a subtitle line, a menu bar) that no crop of this frame can hold is on screen, that
+    SOURCE span is fitted (pad_blur) and the crop resumes after it (score.source_guard.fixed_line_spans, geometry).
+
+    p6932 (#3610): a chat turn's auto_reframe cropped a 16:9 Roblox clip whose opening title "MOSTRANDO A GAMEPLAY DO
+    CRAZY RUMBLE" ran 0.06-0.98 of the width; the delivered film read "GAMEPLAY DO", and the editor spent 19 minutes
+    resizing its own title instead. The first film's chain already kept such lines whole; every crop written here
+    (set_frame, auto_reframe's per-shot track, a kept track) now does too, and says which text is the source's."""
+    frame = edl.get("frame")
+    if not isinstance(frame, dict) or frame.get("picture") or str(frame.get("ratio") or "source") == "source" \
+            or not getattr(ctx, "has_main_video", False):
+        return ""
+    base = frame.get("mode") or "crop"
+    track = sorted((dict(sp) for sp in frame.get("focus_track") or []), key=lambda sp: float(sp.get("t0", 0)))
+    if base != "crop" and not any((sp.get("mode") or base) == "crop" for sp in track):
+        return ""
+    from score import source_guard
+    index = getattr(ctx, "index", None) or {}
+    video = index.get("video") or {}
+    try:
+        rw, rh = (float(n) for n in str(frame["ratio"]).split(":"))
+        rel = (rw / rh) * (float(video["height"]) / float(video["width"]))
+        dur = float(video.get("duration") or ctx.duration)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, AttributeError):
+        return ""
+    spans = source_guard.fixed_line_spans((index.get("spatial") or {}).get("samples") or [],
+                                          min(1., rel), min(1., 1 / rel), _shot_cuts(index), dur)
+    if not spans:
+        return ""
+    out, fitted = [], []
+    for sp in track:
+        t0, t1 = float(sp["t0"]), float(sp["t1"])
+        cuts = sorted({t0, t1, *[x for a, b, _ in spans for x in (a, b) if t0 < x < t1]})
+        for a, b in zip(cuts, cuts[1:]):
+            if b - a <= .01:
+                continue
+            piece = dict(sp, t0=round(a, 3), t1=round(b, 3))
+            if (sp.get("mode") or base) == "crop" and any(x <= a + 1e-6 and b <= y + 1e-6 for x, y, _ in spans):
+                piece["mode"] = "pad_blur"
+                fitted.append((a, b))
+            out.append(piece)
+    for a, b, _ in spans:          # the parts of a span no track span covers take the frame's own mode
+        if base != "crop":
+            continue
+        cursor = a
+        for sp in sorted(out, key=lambda r: r["t0"]):
+            if sp["t1"] <= cursor or sp["t0"] >= b:
+                continue
+            if sp["t0"] > cursor + .01:
+                out.append({"t0": round(cursor, 3), "t1": round(sp["t0"], 3), "mode": "pad_blur"})
+                fitted.append((cursor, sp["t0"]))
+            cursor = max(cursor, sp["t1"])
+        if b > cursor + .01:
+            out.append({"t0": round(cursor, 3), "t1": round(b, 3), "mode": "pad_blur"})
+            fitted.append((cursor, b))
+    if not fitted:
+        return ""
+    candidate = dict(frame, focus_track=sorted(out, key=lambda r: r["t0"]))
+    try:
+        candidate = Frame.model_validate(candidate).model_dump()
+    except Exception:
+        return ""
+    edl["frame"] = candidate
+    said = []
+    for a, b, line in spans:
+        if any(a - 1e-6 <= x and y <= b + 1e-6 for x, y in fitted):
+            said.append(f"source {a:.2f}-{b:.2f}s: a line {line[0]:.2f}-{line[2]:.2f} of the width at height "
+                        f"{line[1]:.2f}-{line[3]:.2f}")
+    return ("SOURCE TEXT KEPT WHOLE: the upload's own printed text is wider than this " + str(frame["ratio"])
+            + f" crop ({min(1., rel):.2f} of the width), so the whole picture is fitted over its blurred copy while it "
+            "is on screen and the crop resumes after it (" + "; ".join(said) + "). That text is part of the SOURCE "
+            "PICTURE, not one of your text items: changing your own text does not change it.")
+
+
+def _source_text_note(ctx, row=None):
+    """A preview line naming the printed text that belongs to the SOURCE PICTURE (score.source_guard.fixed_line_spans)
+    on the program clock, and whether this frame shows it whole. p6932 (#3610): the editor read a crop-cut source
+    title as its own title and resized its own text through six versions."""
+    edl = (row or {}).get("json") if isinstance((row or {}).get("json"), dict) else ctx.latest_edl()["json"]
+    frame = edl.get("frame") or {}
+    if not frame or str(frame.get("ratio") or "source") == "source" or not getattr(ctx, "has_main_video", False):
+        return ""
+    from score import source_guard
+    index = getattr(ctx, "index", None) or {}
+    video = index.get("video") or {}
+    try:
+        rw, rh = (float(n) for n in str(frame["ratio"]).split(":"))
+        rel = (rw / rh) * (float(video["height"]) / float(video["width"]))
+        dur = float(video.get("duration") or ctx.duration)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError, AttributeError):
+        return ""
+    if rel >= 1.:
+        return ""
+    spans = source_guard.fixed_line_spans((index.get("spatial") or {}).get("samples") or [],
+                                          min(1., rel), 1., _shot_cuts(index), dur)
+    keep = edl.get("keep") or [[0.0, dur]]
+    track = frame.get("focus_track") or []
+    base = frame.get("mode") or "crop"
+    said = []
+    for a, b, line in spans:
+        acc, prog = 0.0, []
+        for s0, s1 in keep:
+            lo, hi = max(a, float(s0)), min(b, float(s1))
+            if hi > lo:
+                prog.append((acc + lo - float(s0), acc + hi - float(s0)))
+            acc += float(s1) - float(s0)
+        if not prog:
+            continue
+        mid = (a + b) / 2
+        mode = next((sp.get("mode") or base for sp in track
+                     if float(sp.get("t0", 0)) <= mid <= float(sp.get("t1", 0))), base)
+        said.append(f"program {prog[0][0]:.1f}-{prog[-1][1]:.1f}s (a line {line[0]:.2f}-{line[2]:.2f} of the source "
+                    f"width at height {line[1]:.2f}-{line[3]:.2f}): "
+                    + ("shown whole" if mode != "crop" else "CUT by this crop; auto_reframe or set_frame keeps it "
+                       "whole"))
+    if not said:
+        return ""
+    return (" SOURCE PICTURE TEXT (printed on the upload itself, not one of your text items): "
+            + "; ".join(said) + ".")
+
+
 def _focus_rounding_note(ctx, payload, frame):
     """Why a set_frame that asked for a new aim changed nothing: the focus
     is stored to 0.001 of the source frame, so 0.5305 is the 0.53 already
@@ -9952,10 +10074,15 @@ def _set_frame(ctx, ratio, mode="crop", focus_x=None, focus_y=None,
         if spans:
             edl["frame"]["follow"] = spans
             aimed += "; the crop follows the speaker inside the shot"
+    lines_note = _fit_source_lines(ctx, edl)
+    if lines_note:
+        aimed += "; the source's own printed text is fitted whole while it is on screen"
     res = ctx.write_edl(
         edl, f"output frame set to {frame.ratio} ({frame.mode}){aimed}")
     if res.startswith("NO CHANGE"):
         res += _focus_rounding_note(ctx, payload, frame)
+    if lines_note and res.startswith(("EDL v", "NO CHANGE")):
+        res += "\n" + lines_note
     if follow_note and res.startswith(("EDL v", "NO CHANGE")):
         res += "\n" + follow_note
     if (res.startswith("EDL v") and frame.mode == "crop"
@@ -11419,6 +11546,7 @@ def _reframe_with_track(ctx, ratio, global_pt, preserve_unmeasured=True,
         fspans, follow_note = _follow_frame(ctx, edl, edl["frame"])
         if fspans:
             edl["frame"]["follow"] = fspans
+    lines_note = _fit_source_lines(ctx, edl)
     res = ctx.write_edl(
         edl, f"output frame set to {ratio} (crop) — the crop FOLLOWS the "
              f"subject across {len(spans)} camera positions, re-aiming at "
@@ -11428,6 +11556,8 @@ def _reframe_with_track(ctx, ratio, global_pt, preserve_unmeasured=True,
         return None                      # validation refused — fall back
     if follow_note:
         res += "\n" + follow_note
+    if lines_note:
+        res += "\n" + lines_note
     fitted = sum(1 for sp in spans if sp.get("mode") == "pad_blur")
     res += (f"\nMeasured per shot: the subject sits in different places in "
             f"different shots (e.g. two speakers), so ONE fixed crop would "
@@ -11591,9 +11721,10 @@ def _auto_reframe(ctx, ratio="9:16", mode="auto", follow=True):
                 spans, note = (_follow_frame(ctx, edl, edl["frame"])
                                if want_follow else (None, ""))
                 edl["frame"]["follow"] = spans
-                note = "\n".join(x for x in [note] + snap_notes if x)
+                lines_note = _fit_source_lines(ctx, edl)
+                note = "\n".join(x for x in [note] + snap_notes + [lines_note] if x)
                 if (spans or None) != (current_frame.get("follow") or None) \
-                        or snap_notes:
+                        or snap_notes or lines_note:
                     res = ctx.write_edl(
                         edl, f"the {ratio} crop keeps its per-shot track and "
                              + ("follows the speaker inside each shot" if spans
@@ -26729,6 +26860,10 @@ def render_preview(ctx, complete=False, _wait_timeout_s=None, quality="draft",
                          + quality_verifier.ADVISORY_LABEL + "; they do not "
                          "block completion or export): "
                          + "; ".join(craft_notes[:4]) + ".")
+            try:
+                note += _source_text_note(ctx, row)
+            except Exception:
+                pass
             return note
         if j["state"] == "failed":
             _drain_story_prefetch(ctx)

@@ -521,3 +521,63 @@ def apply(l1, index, perception, *, views=None):
         report.append({"id": item["id"], "source": [start, end], "reason": reason,
                        "subject_boxes": len(boxes), "crop": item.get("crop")})
     return report
+
+
+FIXED_LINE_TOL = .012   # one printed line seen again: its left edge, top and bottom stay put (a title typing in grows right)
+FIXED_LINE_NEAR_S = 3.5  # ... in another index sample this close
+FIXED_LINE_SNAP_S = 1.0  # a fitted span reaches a camera cut this close, so the framing changes on the cut
+
+
+def fixed_lines(samples, width, height):
+    """[(t, line)]: the source's own printed lines a crop of `width` x `height` (fractions of the source) cannot hold:
+    wider or taller than the crop, whole inside the frame (a box the frame's top or bottom edge cuts is scenery or a
+    HUD running off it), and seen again at the same place in another sample nearby. Moving gameplay throws up wide
+    "text" boxes that jitter from sample to sample; a typed title, a subtitle line or a menu bar stays where it is
+    (p6932, #3610: "MOSTRANDO A GAMEPLAY DO CRAZY RUMBLE" at y 0.19-0.30, 0.06-0.98 wide, under a 0.25-wide crop).
+    Geometry only."""
+    rows = []
+    for r in samples or []:
+        try:
+            t = float(r["t"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        rows.append((t, [l for l in printed_lines(r) if (l[2] - l[0] > width + .005 or l[3] - l[1] > height + .005)
+                         and l[1] > .003 and l[3] < .997]))
+    rows.sort(key=lambda row: row[0])
+
+    def same(a, b):
+        return all(abs(a[i] - b[i]) <= FIXED_LINE_TOL for i in (0, 1, 3))
+    return [(t, l) for t, ls in rows for l in ls
+            if any(u != t and abs(u - t) <= FIXED_LINE_NEAR_S and any(same(l, m) for m in ms) for u, ms in rows)]
+
+
+def fixed_line_spans(samples, width, height, cuts=(), duration=None):
+    """[(t0, t1, line)] on the SOURCE clock: where fixed_lines are on screen, each sample's reach running halfway to
+    its neighbouring samples, merged, and widened onto a camera cut (or the clip's ends) within FIXED_LINE_SNAP_S."""
+    hits = fixed_lines(samples, width, height)
+    if not hits:
+        return []
+    times = sorted({float(r["t"]) for r in samples or [] if r.get("t") is not None})
+    end_of = float(duration) if duration else (times[-1] + .5 if times else 0.)
+    spans = []
+    for t, line in hits:
+        i = times.index(t)
+        lo = (times[i - 1] + t) / 2 if i > 0 else 0.
+        hi = (times[i + 1] + t) / 2 if i + 1 < len(times) else end_of
+        if spans and lo <= spans[-1][1] + .05:
+            a, b, ln = spans[-1]
+            spans[-1] = (a, max(b, hi), max(ln, line, key=lambda x: x[2] - x[0]))
+        else:
+            spans.append((lo, hi, line))
+    edges = sorted({0., end_of, *[float(c) for c in cuts or []]})
+    out = []
+    for a, b, line in spans:
+        before = [c for c in edges if a - FIXED_LINE_SNAP_S <= c <= a]
+        after = [c for c in edges if b <= c <= b + FIXED_LINE_SNAP_S]
+        a, b = round(before[0] if before else a, 3), round(after[-1] if after else b, 3)
+        if out and a <= out[-1][1] + .05:
+            pa, pb, pl = out[-1]
+            out[-1] = (pa, max(pb, b), max(pl, line, key=lambda x: x[2] - x[0]))
+        else:
+            out.append((a, b, line))
+    return out
