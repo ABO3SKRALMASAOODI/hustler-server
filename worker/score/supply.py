@@ -171,6 +171,8 @@ def look_all(tmp, cands, wishes, deadline):
         boards.save(contact_sheet(part), path, quality=82)
         return look(path, part, wishes, deadline, offset=k)
     keep, usd, errs = [], 0.0, []
+    import broll_source
+    one = broll_source.carried(one)        # metered and recorded like the turn's own calls
     with cf.ThreadPoolExecutor(max_workers=max(1, min(4, len(parts)))) as pool:
         for fut in [pool.submit(one, j) for j in parts]:
             try:
@@ -342,6 +344,8 @@ def check_fit(work, items, wishes, deadline, asks=()):
                     raise
                 r = call.stream(credit_fallback_model(), taste.LOOK_SYSTEM + EXACT_WORDS, content, **look)
             return chunk, r
+        import broll_source
+        one = broll_source.carried(one)    # metered and recorded like the turn's own calls
         with cf.ThreadPoolExecutor(max_workers=4) as pool:
             for fut in [pool.submit(one, k) for k in range(0, len(items), n_pairs)]:
                 try:
@@ -379,6 +383,19 @@ def check_fit(work, items, wishes, deadline, asks=()):
         return kept, usd, rep
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def summary(bin_doc):
+    """What the search did, for the job's own record: a film without found pictures says where they were lost.
+    Every fetch failed on every customer film for seven weeks, and only a container's log ever held the reason."""
+    if not bin_doc:
+        return None
+    usage = bin_doc.get("usage") or {}
+    rows = [r for r in bin_doc.get("wishes") or [] if isinstance(r, dict)]
+    errors = [f"{k}: {r[k]}" for r in rows for k in r if k.endswith("error") and r[k]]
+    errors += [str(e) for r in rows for e in (r.get("errors") or []) if isinstance(r.get("errors"), list)]
+    return dict(wishes=sum(1 for r in rows if "wish" in r), candidates=usage.get("candidates"), **(usage.get("counts") or {}),
+                seconds=usage.get("seconds"), errors=len(errors), why=[e[:160] for e in errors[:4]])
 
 
 def renumber(work, items):

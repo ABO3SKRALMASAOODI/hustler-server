@@ -1176,6 +1176,7 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
             raise
         except Exception as exc:  # noqa: BLE001 - DESIGN 3.5: the upload and plates
             rec["supply_error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+    rec["supply"] = supply.summary(bin_doc)
     _stage(rec, "supply", t)
 
     if bed_th is not None:
