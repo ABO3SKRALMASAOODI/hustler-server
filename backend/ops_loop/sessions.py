@@ -56,6 +56,23 @@ NEXT_KINDS = ("export_clicked", "download_triggered", "mcp_export_delivered",
               "subscription_cards_dismissed", "player_error", "upload_failed",
               "upload_rejected")
 SOURCE_KINDS = ("original", "proxy", "video_clip", "image_ref", "music")
+SOURCES_KEPT = 40
+
+
+def newest_with_main(sources, most=SOURCES_KEPT):
+    """The newest `most` sources, and always the film's own upload.
+
+    The upload is the first file of a project, so keeping only the newest
+    dropped it from every project with many added clips: p6939 (38 clips and
+    their song) was compared with the clips alone, and an unchanged film read
+    as a real edit (#3648).
+    """
+    main = [x for x in sources if x["kind"] in ("original", "proxy")]
+    rest = [x for x in sources if x["kind"] not in ("original", "proxy")]
+    kept = {id(x) for x in main + rest[-max(0, most - len(main)):]} \
+        if len(main) < most else {id(x) for x in main[-most:]}
+    return [x for x in sources if id(x) in kept]
+
 ADMIN_URL = "https://valmera.io/admin"
 TIMELINE_CAP = 600
 
@@ -636,7 +653,7 @@ def context(s, cur=None, presign=None):
                             "storage_key": a["storage_key"],
                             "purged": bool(a.get("purged_at")),
                             "created_at": _iso(a["created_at"]), "url": None})
-    sources = sources[-40:]
+    sources = newest_with_main(sources)
     nxt = [{"at": _iso(e["created_at"]), "kind": e["kind"],
             "project_id": e["project_id"], "detail": e["detail"]}
            for e in getattr(s, "next_events", [])]
