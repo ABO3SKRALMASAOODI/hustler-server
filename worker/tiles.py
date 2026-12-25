@@ -81,17 +81,40 @@ def plan_times(duration, step_s=None, max_tiles=None):
     return times, round(step, 3)
 
 
+# One decode of the file beats a seek per still while stills are this close.
+# Measured on the box, 40 stills of a 15-20 s clip: 2 CPU-seconds for 16-27
+# at 976x416, 28 for 52 at 4K. The pass is one thread and the seeks are four,
+# so on a long film, minutes between stills, the seeks finish first.
+ONE_PASS_S_PER_STILL = 5.0
+
+
 def extract_frames(src_path, times, out_dir, seek_ceiling=None,
                    parallelism=4, width=FRAME_W):
-    """{time index: jpeg path} — concurrent independent ffmpeg seeks.
-    A missing frame is skipped, never fatal (same contract as thumbnails)."""
+    """{time index: jpeg path}. A missing frame is skipped, never fatal
+    (same contract as thumbnails).
+
+    Stills close together are read in one decode of the file, the same
+    bytes a seek each would write. A 45 s clip's strip, shot frames and
+    storyboard were about 150 ffmpeg runs, most of the 40 to 70 s its
+    pictures held a slot while 53 more clips waited (#555, project 6939).
+    Stills far apart, and any the pass did not place, are concurrent seeks."""
     os.makedirs(out_dir, exist_ok=True)
 
-    def _one(i):
+    def _at(i):
         t = times[i]
-        if seek_ceiling is not None:
-            t = min(t, seek_ceiling)
-        fp = os.path.join(out_dir, f"tf_{i:05d}.jpg")
+        return (t if seek_ceiling is None else min(t, seek_ceiling),
+                os.path.join(out_dir, f"tf_{i:05d}.jpg"))
+
+    placed = set()
+    if len(times) >= media.FRAMES_AT_MIN and \
+            max(times) <= ONE_PASS_S_PER_STILL * len(times):
+        placed = media.frames_at(
+            src_path, [_at(i) for i in range(len(times))], width=width)
+
+    def _one(i):
+        t, fp = _at(i)
+        if fp in placed:
+            return i, fp
         try:
             media.frame_at(src_path, t, fp, width=width)
             return i, fp
