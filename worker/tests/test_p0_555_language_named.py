@@ -141,7 +141,6 @@ def test_a_second_ask_that_still_misses_the_speech_changes_nothing(tmp_path, mon
 def test_a_clip_nobody_speaks_in_never_loads_the_local_model(tmp_path, monkeypatch):
     """Project 6939: 54 clips of music and effects, up to 75 s of whisper each."""
     calls = _setup(monkeypatch, lambda language, model: ([], "en"))
-    _spoken(monkeypatch, 0)
 
     def loaded(*a, **k):
         raise AssertionError("the local model has nothing to decode")
@@ -166,7 +165,7 @@ def test_noise_and_a_tone_hold_no_voice_for_the_real_detector(tmp_path):
 def test_speech_the_hosted_engine_missed_still_reaches_the_local_model(tmp_path, monkeypatch):
     """Arabic heard as nothing (projects 295/296): there is a voice in it."""
     _setup(monkeypatch, lambda language, model: ([], "pt"))
-    _spoken(monkeypatch, 40)
+    monkeypatch.setattr(transcribe, "_no_voice", lambda p: False)
     monkeypatch.setattr(transcribe, "_detect_spoken_language", lambda p: "ar")
     monkeypatch.setattr(transcribe, "_transcribe_whisper",
                         lambda *a, **k: (_words(120), "ar"))
@@ -178,3 +177,31 @@ def test_voice_that_could_not_be_measured_is_not_called_silence(tmp_path):
     bad = tmp_path / "bad.wav"
     bad.write_bytes(b"not audio")
     assert transcribe._no_voice(str(bad)) is False
+
+
+def test_the_detector_is_asked_exactly_as_whisper_asks_it(tmp_path, monkeypatch):
+    """Four clips of project 6939 hold a voice under 250 ms, and whisper heard
+    words in them: no minimum length may stand between the two."""
+    import faster_whisper.vad as vad
+    path = tmp_path / "blip.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(np.ones(130 * 16000, dtype="<i2").tobytes())
+    asked = []
+
+    def detector(samples, sampling_rate, **settings):
+        asked.append((len(samples) / sampling_rate, settings))
+        return [{"start": 0, "end": 3200}] if len(asked) == 3 else []
+    monkeypatch.setattr(vad, "get_speech_timestamps", detector)
+    assert transcribe._no_voice(str(path)) is False
+    assert [round(n) for n, _ in asked] == [60, 61, 11]
+
+    sent = {}
+
+    class _Model:
+        def transcribe(self, wav, **kwargs):
+            sent.update(kwargs)
+            return [], None
+    monkeypatch.setattr(transcribe, "get_model", lambda: _Model())
+    transcribe._transcribe_whisper(str(path))
+    assert sent["vad_parameters"] == asked[0][1]

@@ -577,18 +577,39 @@ def _mostly_unheard(wav_path, words):
     return missed > RECOVERY_WINDOW_S and missed > covered
 
 
-def _no_voice(wav_path):
-    """True when voice detection finds nobody speaking anywhere in the file.
+# What whisper's decode passes to its voice detector (_transcribe_whisper).
+WHISPER_VAD = {"min_silence_duration_ms": 500, "speech_pad_ms": 400}
 
-    Whisper decodes only what this detector passes, so over such a file it
-    can return nothing: loading it and asking it is minutes for the answer
-    already in hand. False whenever that was not measured."""
+
+def _no_voice(wav_path):
+    """True when whisper's own voice detector passes nothing in the file.
+
+    Whisper decodes only what this detector passes, at these settings, so
+    over such a file it returns no words: loading it and asking is minutes
+    for the answer already in hand. The settings are the ones it decodes
+    with (WHISPER_VAD), not the gap finder's, which skips voices under 250 ms:
+    four of project 6939's clips hold one, and whisper heard words in them.
+    False whenever this was not measured."""
     import wave
+    import numpy as np
     try:
+        from faster_whisper.vad import get_speech_timestamps
         with wave.open(str(wav_path), "rb") as wav:
             if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
                 return False
-            return next(iter(_voiced_gaps(wav, [])), None) is None
+            # A minute at a time, each with the second before it, so a voice
+            # across a boundary is whole in one of them.
+            rate, end = 16000, wav.getnframes()
+            for core in range(0, end, 60 * rate):
+                start = max(0, core - rate)
+                wav.setpos(start)
+                samples = np.frombuffer(
+                    wav.readframes(min(end, core + 60 * rate) - start),
+                    dtype="<i2").astype("float32") / 32768
+                if samples.any() and get_speech_timestamps(
+                        samples, sampling_rate=rate, **WHISPER_VAD):
+                    return False
+            return True
     except Exception as e:
         print(f"[transcribe] voice not measured ({str(e)[:120]})", flush=True)
         return False
@@ -661,8 +682,8 @@ def _primary_transcription(wav_path, warnings, progress_cb):
             # 54 generated clips with music and effects but no speech, most
             # kept the local model on the CPU for 30 to 75 s each to find no
             # words, and the last was ready 21 minutes after Send. In 30 days
-            # that was 46% of all clip analysis; 46 of 48 such clips sampled
-            # hold no voice, which takes under a second to measure.
+            # that was 46% of all clip analysis. Most such clips hold no
+            # voice, which takes under a second to measure.
             if not words and _no_voice(wav_path):
                 print(f"[transcribe] no words and no voice in {dur:.0f}s of "
                       "audio: nobody speaks", flush=True)
@@ -763,8 +784,7 @@ def _transcribe_whisper(wav_path, progress_cb=None, *, presegmented=False,
         # Each window decoded independently — one mis-heard proper noun can't
         # snowball into the next window's context.
         condition_on_previous_text=False,
-        vad_parameters={"min_silence_duration_ms": 500,
-                        "speech_pad_ms": 400})
+        vad_parameters=dict(WHISPER_VAD))
     if language:
         kwargs["language"] = str(language).split("-")[0].lower()
     if config.WHISPER_INITIAL_PROMPT.strip():
