@@ -101,3 +101,13 @@ def test_the_job_record_says_where_the_pictures_were_lost():
     assert (got["wishes"], got["candidates"], got["offered"], got["kept"], got["errors"]) == (2, 9, 0, 0, 3)
     assert "acquire pexels:video:1: box: no" in got["why"] and json.dumps(got)
     assert supply.summary(None) is None
+
+
+def test_the_reply_counts_the_pictures_on_screen():
+    """#3602, p6718: its one picture was taken out by the placement check and the reply still counted it."""
+    bin_doc = {"items": [{"id": 0}, {"id": 1}, {"id": 2}]}
+    take = {"k": "shot", "pic": "main"}
+    assert film._applied({}, {"items": [take]}, bin_doc) == ["1 shots"]
+    once = [take, {"k": "shot", "pic": "bin:1"}, {"k": "shot", "pic": "bin:1@0.5"}]
+    assert "1 found picture" in film._applied({}, {"items": once}, bin_doc)
+    assert "2 found pictures" in film._applied({}, {"items": once + [{"k": "card", "framed": "bin:2"}]}, bin_doc)
