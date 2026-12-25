@@ -3805,6 +3805,27 @@ def _upload_canvas(ctx):
             "bg_color": "#000000"}
 
 
+def _only_footage_answer(ctx, what):
+    """What to do when an edit would take out the project's only footage and nothing else is placed to play.
+
+    A film needs a picture, so the editor cannot empty it; it can still do what the customer means. p6934 (#2179):
+    "planning to add more japan only delete this" on a one-clip project got "Should I delete that clip now?" because
+    this answer named no way forward. It now says where the customer deletes the clip and what happens when the new
+    footage arrives."""
+    name = ""
+    try:
+        name = str(((getattr(ctx, "project", None) or {}).get("title")) or "").strip()
+    except AttributeError:
+        name = ""
+    return (f"NOT POSSIBLE AS A CUT: {what} would leave the film with no picture, because this upload is the project's "
+            "only footage and nothing else is placed to play. Do what the user means and say it plainly, without "
+            "asking them to confirm what they already said: (1) when they will add other clips, tell them to upload "
+            "them here; then cut_range over this whole clip removes it and the new clips become the film; (2) to "
+            "delete this clip now, the user deletes the project with the trash (Delete project) button beside "
+            + (f'"{name}" ' if name else "it ")
+            + "in the Studio's project list, and starts a new project with the other clips.")
+
+
 def _drop_main_footage(ctx, desc, inserts=None):
     """#2606 (p6636): the inserted film carries the program and the customer
     wants the original upload gone. Removing every kept second of the main
@@ -3875,8 +3896,7 @@ def _write_keep(ctx, new_keep, desc, snap_to_words=None,
         dropped = _drop_main_footage(ctx, desc)
         if dropped is not None:
             return dropped
-        return ("REJECTED: nothing would survive that keep list, and no "
-                "inserted clip would be left to play.")
+        return _only_footage_answer(ctx, "that keep list")
     sentence_line = ""
     if words and not (repetition_repair or in_sentence) and _sentence_snap_on(ctx, snap_to_words):
         # TRIAL_QUALITY_BUILD: the Claude lanes' editor never starts or ends
@@ -4558,9 +4578,7 @@ def cut_range(ctx, start, end, snap_to_words=None):
         dropped = _drop_main_footage(ctx, f"cut source {s:g}-{e:g}s")
         if dropped is not None:
             return dropped
-        return ("REJECTED: cutting {:.2f}-{:.2f} would remove everything "
-                "that's currently kept, and no inserted clip would be left "
-                "to play.".format(s, e))
+        return _only_footage_answer(ctx, f"cutting {s:.2f}-{e:.2f}s")
     if new == [list(x) for x in cur]:
         # 163 calls on one project came back with "may not be supported".
         return (f"NO CHANGE — source {s:g}-{e:g}s is already out of the edit, "
@@ -15140,8 +15158,8 @@ def cut_output_range(ctx, start, end):
                 inserts=new_inserts)
             if dropped is not None:
                 return dropped
-            return ("REJECTED: that would remove ALL the kept footage and "
-                    "every inserted clip: nothing would be left to play.")
+            return _only_footage_answer(
+                ctx, f"cutting {round(a, 2)}-{round(b, 2)}s of the program")
         # The new edges land where the viewer's clock put them, not on the
         # sound: place them audio-safely like every other keep write.
         new_keep, audio_notes, _quiet = _audio_safe_keep(
