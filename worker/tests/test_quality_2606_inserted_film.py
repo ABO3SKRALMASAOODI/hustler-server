@@ -49,4 +49,5 @@ def test_with_no_insert_there_is_nothing_to_play():
     edl = _edl()
     edl["inserts"] = []
     ctx, fake = tool_context(edl, duration=10.83)
-    assert agent_tools.cut_range(ctx, 0, 10.83).startswith("REJECTED")
+    res = agent_tools.cut_range(ctx, 0, 10.83)
+    assert res.startswith("NOT POSSIBLE AS A CUT") and "Delete project" in res   # #2179

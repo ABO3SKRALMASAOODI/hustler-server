@@ -135,7 +135,8 @@ def test_rejects_cutting_everything():
     e["keep"] = [[113.7, 117.25]]
     ctx = _Ctx(e)
     res = agent_tools.cut_output_range(ctx, 0, 3.55)
-    assert res.startswith("REJECTED")
+    # #2179: nothing is written, and the answer says where the clip is deleted and what happens next
+    assert res.startswith("NOT POSSIBLE AS A CUT") and "Delete project" in res
 
 
 def test_result_is_always_a_valid_edl_with_scene_map():

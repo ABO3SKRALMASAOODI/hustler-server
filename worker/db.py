@@ -4158,6 +4158,18 @@ def subscribe_gate_applies(conn, user_id):
         return True
 
 
+def mark_message_context_only(conn, message_id, reading=None):
+    """A message typed during analysis that asks for no edit: kept in the chat as context, never replayed as a
+    brief (pending_user_message skips it). ``reading`` is the model's short reason, kept for the record."""
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE chat_messages
+                          SET meta = COALESCE(meta, '{}'::jsonb)
+                                     || jsonb_build_object('context_only', TRUE, 'context_reading', %s::text)
+                        WHERE id = %s AND role = 'user'""",
+                    (str(reading or "")[:200], int(message_id)))
+        return bool(cur.rowcount)
+
+
 def mark_message_subscribe_gated(conn, message_id):
     """Retire one saved upload-time prompt without pretending it ran.
 
@@ -4368,6 +4380,9 @@ def pending_user_message(conn, project_id, session_id):
               AND COALESCE(m.meta->>'subscribe_gated', 'false') <> 'true'
               -- A bare pasted link became the main video; it asks nothing.
               AND COALESCE(m.meta->>'link_only', 'false') <> 'true'
+              -- #2179: words typed during analysis that ask for no edit (file names, "I'm not done") were read
+              -- as context by a model; they are not a brief and the first cut ran.
+              AND COALESCE(m.meta->>'context_only', 'false') <> 'true'
               AND NOT EXISTS (
                   SELECT 1 FROM video_jobs j
                   WHERE j.project_id = %s AND j.type = 'agent_turn'
