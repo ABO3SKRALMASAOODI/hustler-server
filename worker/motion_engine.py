@@ -38,8 +38,6 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-import casing
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOTION_DIR = os.path.join(HERE, "motion")
 TEMPLATES_DIR = os.path.join(MOTION_DIR, "templates")
@@ -531,7 +529,11 @@ def build_document(body, *, params=None, theme=None, duration=1.0, fps=30.0,
     if yields and yields.get("w"):
         init["yields"] = yields
     init_json = _json_for_script(init)
-    lang = casing.dotted()
+    try:
+        import casing                  # the backend loads this file by path
+        lang = casing.dotted()
+    except ImportError:
+        lang = None
     return (
         f"<!doctype html><html{f' lang={lang}' if lang else ''}><head><meta charset='utf-8'>"
         f"<style>{_font_css(body + init_json)}\n:root{{--W:{int(design_w)}px;--H:{int(design_h)}px}}{BASE_CSS}</style>"
