@@ -39,7 +39,10 @@ MODEL_ANSWER_SETTLE = timedelta(seconds=120)
 CANCEL_WITHIN = timedelta(hours=24)
 BAR = 10
 LOOKBACK = timedelta(days=3)
-CHECKOUT_FAILED = ("setup_failed", "error", "load_timeout", "payment_failed")
+# left_slow_load: gave up on a form still loading after 10 s (#403, 22 Dec). The
+# page used to record nothing for it, which filed as "never loaded".
+CHECKOUT_FAILED = ("setup_failed", "error", "load_timeout", "left_slow_load",
+                   "payment_failed")
 # An export refusal that is not a failure: the paywall, a second click, and the
 # two holds whose cause has its own check (the turn, the upload). Any other
 # code, today's or tomorrow's, stopped a customer pressing Export.
@@ -469,7 +472,9 @@ def _turn_went_silent(cur, since, now, p):
     of 20 "silences" were steps the check did not read, or a 1-3 min render). The
     changed-section proof render (`preview_check`, 2-6 min on a long film) is
     shown live the same way since 17 Nov (frontend turnRender; 5 of 8
-    silences on 13-16 Nov were that render). Judged only while the turn is open, so a past window is not
+    silences on 13-16 Nov were that render). Since 23 Dec the Studio also names
+    the step a turn is inside ('live_step'): its START is the product speaking,
+    once, so a single step that runs on for minutes is still filed. Judged only while the turn is open, so a past window is not
     replayed by this one."""
     q = dict(p, silence=TURN_SILENCE, lookback=now - timedelta(days=1))
     cur.execute(f"""
@@ -479,7 +484,10 @@ def _turn_went_silent(cur, since, now, p):
                        SELECT max(m.created_at) FROM chat_messages m
                         WHERE m.session_id = pr.chat_session_id
                           AND m.role IN ('assistant', 'activity')
-                       ) AT TIME ZONE 'UTC', (
+                       ) AT TIME ZONE 'UTC', CASE
+                       WHEN j.payload->'live_step'->>'at'
+                            ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[0-9:.]+Z$'
+                       THEN (j.payload->'live_step'->>'at')::timestamptz END, (
                        SELECT max(pj.heartbeat_at) FROM video_jobs pj
                         WHERE pj.project_id = j.project_id
                           AND pj.type IN ('preview', 'preview_check')

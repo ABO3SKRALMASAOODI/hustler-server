@@ -56,6 +56,23 @@ NEXT_KINDS = ("export_clicked", "download_triggered", "mcp_export_delivered",
               "subscription_cards_dismissed", "player_error", "upload_failed",
               "upload_rejected")
 SOURCE_KINDS = ("original", "proxy", "video_clip", "image_ref", "music")
+SOURCES_KEPT = 40
+
+
+def newest_with_main(sources, most=SOURCES_KEPT):
+    """The newest `most` sources, and always the film's own upload.
+
+    The upload is the first file of a project, so keeping only the newest
+    dropped it from every project with many added clips: p6939 (38 clips and
+    their song) was compared with the clips alone, and an unchanged film read
+    as a real edit (#3648).
+    """
+    main = [x for x in sources if x["kind"] in ("original", "proxy")]
+    rest = [x for x in sources if x["kind"] not in ("original", "proxy")]
+    kept = {id(x) for x in main + rest[-max(0, most - len(main)):]} \
+        if len(main) < most else {id(x) for x in main[-most:]}
+    return [x for x in sources if id(x) in kept]
+
 ADMIN_URL = "https://valmera.io/admin"
 TIMELINE_CAP = 600
 
@@ -403,13 +420,20 @@ def _attach_next(sessions, data, now):
         s.next_session_at = nxt_user
 
 
-def fingerprint(s):
+def fingerprint(s, every_event=False):
+    """What a review was made on. What the user did next counts once per kind
+    of action (exported, paid, cancelled...): the tenth export of an active
+    customer says nothing new about a session judged days ago, yet it re-queued
+    that session every hour (#2837: 11 reviews of one unchanged session).
+    ``every_event`` is the formula of the rows written before that."""
     rows = s.rows
+    nxt = getattr(s, "next_events", [])
     parts = {
         "m": sorted((m["id"], m["role"], m.get("feedback") or "",
                      m.get("error") or "") for m in rows["messages"]),
         "j": sorted((j["id"], j["state"]) for j in rows["jobs"]),
-        "e": sorted((e["id"], e["kind"]) for e in getattr(s, "next_events", [])),
+        "e": (sorted((e["id"], e["kind"]) for e in nxt) if every_event
+              else sorted({e["kind"] for e in nxt})),
         "pay": len(getattr(s, "next_payments", [])),
         "sub": len(getattr(s, "next_subscription", [])),
     }
@@ -440,7 +464,10 @@ def pending(cur, since, now=None, **kw):
     out = []
     for s in sessions:
         prev = done.get(s["key"])
-        if prev and prev["fingerprint"] == s["fingerprint"]:
+        # A row from before #2837 holds the old formula: unchanged by it is
+        # unchanged, so the switch re-queues nothing by itself.
+        if prev and prev["fingerprint"] in (
+                s["fingerprint"], fingerprint(s, every_event=True)):
             continue
         s["previous_review"] = prev
         out.append(s)
@@ -626,7 +653,7 @@ def context(s, cur=None, presign=None):
                             "storage_key": a["storage_key"],
                             "purged": bool(a.get("purged_at")),
                             "created_at": _iso(a["created_at"]), "url": None})
-    sources = sources[-40:]
+    sources = newest_with_main(sources)
     nxt = [{"at": _iso(e["created_at"]), "kind": e["kind"],
             "project_id": e["project_id"], "detail": e["detail"]}
            for e in getattr(s, "next_events", [])]

@@ -92,7 +92,11 @@ def _check_once(work, comp, text, deadline, approved):
             asset = l1.get("assets", {}).get(item["pic"], {})
             image_path = os.path.join(work, asset.get("path") or row["path"])
             frames = [(None, image_path)]
-            if asset.get("kind") == "video" or row.get("kind") == "video":
+            # A found clip reaches this session as its still: its file stays in storage (supply, compiler.
+            # clip_by_still). The still is the picture there is to judge, once, against the words here; a seek into
+            # it returns no frame, and every found clip was cut unseen (#3608).
+            still = os.path.splitext(image_path)[1].lower() in compiler.STILL_EXT
+            if (asset.get("kind") == "video" or row.get("kind") == "video") and not still:
                 a, b = item.get("src") or [0., (item["f"][1]-item["f"][0])/float(l1["fps"])]
                 frames = []
                 for n, t in enumerate((a, (a+b)/2, max(a, b-1/float(l1["fps"])))):

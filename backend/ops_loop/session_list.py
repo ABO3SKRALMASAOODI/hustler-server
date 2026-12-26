@@ -76,13 +76,15 @@ def _load(cur, roots, lo):
             SELECT m.id, m.session_id, m.role, m.created_at,
                    CASE WHEN m.role = 'user' THEN LEFT(m.content, 400) END
                        AS content,
-                   m.meta->>'kind' AS kind, m.meta->>'error' AS error,
-                   m.meta->>'tool' AS tool, m.meta->>'source' AS source,
-                   m.meta->>'feature' AS feature,
-                   m.meta->>'surface' AS wall_surface,
-                   COALESCE(m.meta->>'subscribe_gate',
-                            m.meta->>'subscribe_required') AS subscribe_gate
+                   x.kind, x.error, x.tool, x.source, x.feature,
+                   x.surface AS wall_surface,
+                   COALESCE(x.subscribe_gate, x.subscribe_required)
+                       AS subscribe_gate
               FROM chat_messages m
+              LEFT JOIN LATERAL jsonb_to_record(m.meta) AS x(
+                   kind text, error text, tool text, source text,
+                   feature text, surface text, subscribe_gate text,
+                   subscribe_required text) ON TRUE
              WHERE m.session_id = ANY(%(chats)s) AND m.created_at >= %(lo)s
              ORDER BY m.id""", {"chats": chats, "lo": S._naive(lo)})
         by_chat = {p["chat_session_id"]: p["id"]
@@ -92,14 +94,21 @@ def _load(cur, roots, lo):
             d["project_id"] = by_chat.get(d["session_id"])
             d["created_at"] = S._aware(d["created_at"])
             out["messages"].append(d)
+    # Each JSON document is read once (jsonb_to_record). A `->>` per field
+    # unpacks the whole stored payload again for every field, which made this
+    # list take 7 s over 30 days (22 Dec 2026). Only a download_url call has
+    # a receipt (sessions.delivery reads no other), so no other result opens.
     cur.execute("""
         SELECT j.id, j.project_id, j.type, j.state, j.created_at,
-               j.updated_at, j.payload->>'tool' AS tool,
-               j.payload->>'message_id' AS message_id,
-               (j.payload->>'first_cut') IN ('true', '1') AS first_cut,
-               (j.payload ? 'url') AS has_url,
-               j.result->'download_receipt'->>'render_type' AS receipt_type
+               j.updated_at, x.tool, x.message_id,
+               x.first_cut IN ('true', '1') AS first_cut,
+               x.url IS NOT NULL AS has_url,
+               CASE WHEN x.tool = 'download_url'
+                    THEN j.result->'download_receipt'->>'render_type' END
+                   AS receipt_type
           FROM video_jobs j
+          LEFT JOIN LATERAL jsonb_to_record(j.payload) AS x(
+               tool text, message_id text, first_cut text, url jsonb) ON TRUE
          WHERE j.project_id = ANY(%(pids)s) AND j.updated_at >= %(lo)s
          ORDER BY j.id""", {"pids": pids, "lo": lo})
     out["jobs"] = [dict(r) for r in cur.fetchall()]
@@ -406,7 +415,7 @@ def media(cur, rows):
                     "width": a.get("width"), "height": a.get("height"),
                     "created_at": S._iso(a["created_at"]),
                     "storage_key": a["storage_key"], "purged": purged})
-        ctx = {"project": {"id": r["project_id"]}, "sources": sources[-40:],
+        ctx = {"project": {"id": r["project_id"]}, "sources": S.newest_with_main(sources),
                "renders": renders}
         got, all_renders = J._pick_render(ctx)
         out[r["key"]] = {"uploaded": J._pick_source(ctx), "got": got,

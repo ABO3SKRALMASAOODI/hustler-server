@@ -95,3 +95,113 @@ def test_named_language_replaces_detect_language_in_the_request(monkeypatch, tmp
     transcribe._transcribe_deepgram("x.wav", language="ja", model="nova-2")
     assert sent["language"] == "ja" and sent["model"] == "nova-2"
     assert "detect_language" not in sent
+
+
+def _spoken(monkeypatch, voiced_s):
+    """The wav's gaps hold this many voiced seconds, whatever its samples."""
+    def gaps(wav, words):
+        heard = sum(w.t1 - w.t0 for w in words)
+        left = max(0.0, voiced_s - 2 * heard)
+        if left:
+            yield np.zeros(int(left * 16000), dtype="float32"), 0.0, 0.0, 600.0
+    monkeypatch.setattr(transcribe, "_voiced_gaps", gaps)
+
+
+def test_a_wrong_guess_just_over_the_sparse_limit_is_redone_too(tmp_path, monkeypatch):
+    """Job 146685: Romanian guessed 'it', 60 words in 1004 s (limit: 50)."""
+    calls = _setup(monkeypatch, lambda language, model: (
+        (_words(280), language) if language else (_words(40), "it")))
+    _spoken(monkeypatch, 560)
+    monkeypatch.setattr(transcribe, "_detect_spoken_language", lambda p: "ro")
+    warnings = []
+    words, lang = transcribe.transcribe(_wav(tmp_path), warnings)
+    assert lang == "ro" and len(words) == 280
+    assert calls == [(None, None), ("ro", "nova-3")]
+    assert any("language named" in w for w in warnings)
+
+
+def test_a_transcript_that_heard_the_speech_is_not_asked_again(tmp_path, monkeypatch):
+    calls = _setup(monkeypatch, lambda language, model: (_words(250), "en"))
+    _spoken(monkeypatch, 560)
+    monkeypatch.setattr(transcribe, "_detect_spoken_language",
+                        lambda p: (_ for _ in ()).throw(AssertionError("not needed")))
+    words, lang = transcribe.transcribe(_wav(tmp_path), [])
+    assert lang == "en" and len(words) == 250 and calls == [(None, None)]
+
+
+def test_a_second_ask_that_still_misses_the_speech_changes_nothing(tmp_path, monkeypatch):
+    _setup(monkeypatch, lambda language, model: (
+        (_words(60), language) if language else (_words(40), "it")))
+    _spoken(monkeypatch, 560)
+    monkeypatch.setattr(transcribe, "_detect_spoken_language", lambda p: "ro")
+    words, lang = transcribe.transcribe(_wav(tmp_path), [])
+    assert lang == "it" and len(words) == 40
+
+
+def test_a_clip_nobody_speaks_in_never_loads_the_local_model(tmp_path, monkeypatch):
+    """Project 6939: 54 clips of music and effects, up to 75 s of whisper each."""
+    calls = _setup(monkeypatch, lambda language, model: ([], "en"))
+
+    def loaded(*a, **k):
+        raise AssertionError("the local model has nothing to decode")
+    for name in ("get_model", "_detect_spoken_language", "_transcribe_whisper"):
+        monkeypatch.setattr(transcribe, name, loaded)
+    warnings = []
+    assert transcribe.transcribe(_wav(tmp_path, 45), warnings) == ([], "en")
+    assert calls == [(None, None)] and not warnings
+
+
+def test_noise_and_a_tone_hold_no_voice_for_the_real_detector(tmp_path):
+    t = np.arange(45 * 16000) / 16000
+    sound = 3000 * np.sin(2 * np.pi * 220 * t) + \
+        np.random.default_rng(1).normal(0, 800, len(t))
+    path = tmp_path / "fx.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(sound.astype("<i2").tobytes())
+    assert transcribe._no_voice(str(path)) is True
+
+
+def test_speech_the_hosted_engine_missed_still_reaches_the_local_model(tmp_path, monkeypatch):
+    """Arabic heard as nothing (projects 295/296): there is a voice in it."""
+    _setup(monkeypatch, lambda language, model: ([], "pt"))
+    monkeypatch.setattr(transcribe, "_no_voice", lambda p: False)
+    monkeypatch.setattr(transcribe, "_detect_spoken_language", lambda p: "ar")
+    monkeypatch.setattr(transcribe, "_transcribe_whisper",
+                        lambda *a, **k: (_words(120), "ar"))
+    words, lang = transcribe.transcribe(_wav(tmp_path), [])
+    assert lang == "ar" and len(words) == 120
+
+
+def test_voice_that_could_not_be_measured_is_not_called_silence(tmp_path):
+    bad = tmp_path / "bad.wav"
+    bad.write_bytes(b"not audio")
+    assert transcribe._no_voice(str(bad)) is False
+
+
+def test_the_detector_is_asked_exactly_as_whisper_asks_it(tmp_path, monkeypatch):
+    """Four clips of project 6939 hold a voice under 250 ms, and whisper heard
+    words in them: no minimum length may stand between the two."""
+    import faster_whisper.vad as vad
+    path = tmp_path / "blip.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(np.ones(130 * 16000, dtype="<i2").tobytes())
+    asked = []
+
+    def detector(samples, sampling_rate, **settings):
+        asked.append((len(samples) / sampling_rate, settings))
+        return [{"start": 0, "end": 3200}] if len(asked) == 3 else []
+    monkeypatch.setattr(vad, "get_speech_timestamps", detector)
+    assert transcribe._no_voice(str(path)) is False
+    assert [round(n) for n, _ in asked] == [60, 61, 11]
+
+    sent = {}
+
+    class _Model:
+        def transcribe(self, wav, **kwargs):
+            sent.update(kwargs)
+            return [], None
+    monkeypatch.setattr(transcribe, "get_model", lambda: _Model())
+    transcribe._transcribe_whisper(str(path))
+    assert sent["vad_parameters"] == asked[0][1]

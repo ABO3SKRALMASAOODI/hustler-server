@@ -13096,7 +13096,9 @@ def _run_clean(ctx, regions, cursor=None):
                 ctx.project_id,
                 {"src_key": row["storage_key"], "out_key": key,
                  "proxy_key": pkey, "regions": regions, "cursor": cursor,
-                 "measure": regions},
+                 "measure": regions, "parent": ctx.job.get("type"),
+                 "work": {"seconds": r_dur, "fps": v.get("fps"),
+                          "mpx": r_w * r_h / 1e6}},
                 user_id=ctx.job.get("user_id"))
         except Exception as ex:
             raise ValueError(
@@ -13546,7 +13548,12 @@ def _run_patch(ctx, window, group_regions):
             ctx.project_id,
             {"mode": "patch", "src_key": src_key, "out_key": key,
              "regions": group_regions, "window": list(window),
-             "measure": True, "repaint": repaint},
+             "measure": True, "repaint": repaint,
+             "parent": ctx.job.get("type"),
+             # The proxy is 960x540 or smaller; only the original is larger.
+             "work": {"seconds": w_len, "fps": v.get("fps"),
+                      "mpx": (mpx_s / w_len if src_key == row["storage_key"]
+                              else None)}},
             user_id=ctx.job.get("user_id"))
         if isinstance(stats, dict) and "metric" not in stats:
             # An executor one release behind (a rolling deploy) ignores

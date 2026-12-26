@@ -128,3 +128,41 @@ def test_a_small_set_of_stills_is_not_prefetched(tmp_path):
     src = _video(str(tmp_path / "v.mp4"), "30", "ultrafast", seconds=2.0)
     assert sheets.prefetch(src, [0.5, 1.0], str(tmp_path / "s")) == 0
     assert not sheets._POOL
+
+
+def test_a_clips_stills_are_one_decode_with_the_bytes_of_a_seek_each(
+        tmp_path, monkeypatch):
+    """#555, project 6939: a 45 s clip's pictures were about 150 ffmpeg runs."""
+    import tiles
+    src = _video(str(tmp_path / "clip.mp4"), "24", "medium")
+    times = [round(i * 0.15, 3) for i in range(26)]
+    seeks = []
+    real = media.frame_at
+    monkeypatch.setattr(media, "frame_at",
+                        lambda *a, **k: seeks.append(a[1]) or real(*a, **k))
+    got = tiles.extract_frames(src, times, str(tmp_path / "new"),
+                               seek_ceiling=3.9, width=200)
+    assert sorted(got) == list(range(26)) and len(seeks) <= 1
+    for i, t in enumerate(times):
+        one = str(tmp_path / f"one{i}.jpg")
+        real(src, min(t, 3.9), one, width=200)
+        assert open(one, "rb").read() == open(got[i], "rb").read(), t
+
+
+def test_stills_the_pass_cannot_place_are_still_read(tmp_path, monkeypatch):
+    import tiles
+    src = _video(str(tmp_path / "clip.mp4"), "24", "medium")
+    monkeypatch.setattr(media, "frames_at", lambda *a, **k: set())
+    got = tiles.extract_frames(src, [0.0, 0.5, 1.0, 1.5, 2.0],
+                               str(tmp_path / "f"))
+    assert sorted(got) == [0, 1, 2, 3, 4]
+
+
+def test_stills_minutes_apart_are_seeks(tmp_path, monkeypatch):
+    import tiles
+    monkeypatch.setattr(media, "frames_at", lambda *a, **k: (
+        _ for _ in ()).throw(AssertionError("a whole decode for a few stills")))
+    monkeypatch.setattr(media, "frame_at", lambda *a, **k: None)
+    got = tiles.extract_frames("film.mp4", [i * 60.0 for i in range(100)],
+                               str(tmp_path / "f"))
+    assert len(got) == 100

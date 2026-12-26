@@ -1739,7 +1739,10 @@ def run_stock_acquire_job(worker_db, job):
 
         duration = (info or {}).get("duration") or item.get("duration_s")
         motion_profile = None
-        if is_video:
+        # Part of the review: 4 to 17 s of CPU a clip on the box, against
+        # 0.3 s for the download. A caller that asked for no review (the
+        # Director, against a deadline) reads none of it.
+        if is_video and payload.get("review", True):
             try:
                 motion_profile = motion_judge.analyze_video(
                     path, duration_s=duration)

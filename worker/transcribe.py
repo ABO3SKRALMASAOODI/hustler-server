@@ -12,6 +12,7 @@ snap every cut to these word boundaries.
 
 import gc
 import inspect
+import itertools
 import math
 import os
 import re
@@ -126,9 +127,8 @@ def _too_sparse(words, dur):
     HTTP success carrying no transcript for real-length audio is a failed
     transcription wearing a success code; whisper (which handles ~100
     languages, Arabic included) must get its turn. Thresholds are deliberately
-    conservative — a genuinely silent video passes through whisper's VAD in
-    seconds, so a false positive costs little, while a false negative costs a
-    user their whole edit."""
+    conservative: a file nobody speaks in is settled by _no_voice in under a
+    second, while a false negative costs a user their whole edit."""
     if not words:
         return dur >= 3.0
     if dur < 20.0:
@@ -243,8 +243,14 @@ def _transcribe_deepgram(wav_path, language=None, model=None):
     if terms:
         params["keyterm"] = terms      # requests repeats the key per term
     audio, content_type = _upload_payload(wav_path)
+    return _parse_deepgram(_ask_deepgram(params, audio, content_type))
+
+
+def _ask_deepgram(params, audio, content_type, retries=None):
+    """The service's answer to one request, waiting out a 429 or a 5xx."""
+    retries = DEEPGRAM_RETRIES if retries is None else retries
     last = None
-    for attempt in range(DEEPGRAM_RETRIES + 1):
+    for attempt in range(retries + 1):
         try:
             r = requests.post(
                 DEEPGRAM_URL, params=params, data=audio,
@@ -255,16 +261,41 @@ def _transcribe_deepgram(wav_path, language=None, model=None):
             last = e
         else:
             if r.status_code < 300:
-                return _parse_deepgram(r.json())
+                return r.json()
             # 4xx (bad key, bad audio) will fail identically forever — only a
             # 429/5xx is worth waiting on.
             if r.status_code < 500 and r.status_code != 429:
                 raise ValueError(
                     f"deepgram {r.status_code}: {r.text[:160]}")
             last = ValueError(f"deepgram {r.status_code}: {r.text[:160]}")
-        if attempt < DEEPGRAM_RETRIES:
+        if attempt < retries:
             time.sleep(1.5 * 2 ** attempt)
     raise last
+
+
+def _deepgram_gap(audio, language):
+    """[Word] the hosted engine hears in one packed window of gaps.
+
+    What a transcript leaves out is mostly speech in another language than its
+    own: English in a Spanish travel film, Shona in an English service. The
+    window is read in any language and in the transcript's, and the reading
+    with more words the engine is sure of stands. Raises when neither came."""
+    readings, failed = [], None
+    for name in ("multi", str(language).split("-")[0].lower()):
+        try:
+            payload = _ask_deepgram(
+                {"model": config.DEEPGRAM_MODEL, "smart_format": "true",
+                 "punctuate": "true", "language": name},
+                audio, "audio/wav", retries=HOSTED_GAP_RETRIES)
+            channels = (payload.get("results") or {}).get("channels") or []
+            # A channel with no alternatives is how it says it heard nothing.
+            readings.append([] if channels and not channels[0].get("alternatives")
+                            else _parse_deepgram(payload)[0])
+        except Exception as exc:  # noqa: BLE001 - the other reading may stand
+            failed = exc
+    if not readings:
+        raise failed
+    return max(readings, key=lambda words: sum(w.confidence or 0.0 for w in words))
 
 
 def _release_model():
@@ -353,8 +384,9 @@ def _packed_windows(spans, rate=16000):
         yield batch
 
 
-def _decode_window(batch, rate=16000, language=None):
-    """One whisper pass over packed spans -> [(word, offset, start, end, clip_end)]."""
+def _packed_audio(batch, rate=16000):
+    """(samples, places): one window's spans laid out a pause apart, and where
+    each lies: (from, to, offset, start, end, clip)."""
     import numpy as np
     gap = np.zeros(int(RECOVERY_PAUSE_S * rate), dtype="float32")
     parts, places, at = [], [], 0.0
@@ -366,12 +398,11 @@ def _decode_window(batch, rate=16000, language=None):
         places.append((at, at + clip, offset, start, end, clip))
         parts.append(np.asarray(audio, dtype="float32"))
         at += clip
-    source = parts[0] if len(parts) == 1 else np.concatenate(parts)
-    if language:
-        recovered, lang = _transcribe_whisper(source, presegmented=True,
-                                              language=language)
-    else:
-        recovered, lang = _transcribe_whisper(source, presegmented=True)
+    return (parts[0] if len(parts) == 1 else np.concatenate(parts)), places
+
+
+def _at_their_spans(recovered, places):
+    """Words timed in a packed window -> [(word, offset, start, end, clip_end)]."""
     half = RECOVERY_PAUSE_S / 2
     out = []
     for word in recovered:
@@ -382,39 +413,101 @@ def _decode_window(batch, rate=16000, language=None):
                     "t0": max(0.0, word.t0 - p0), "t1": min(clip, word.t1 - p0)}),
                     offset, start, end, clip))
                 break
-    return out, lang
+    return out
+
+
+def _decode_window(batch, rate=16000, language=None):
+    """One whisper pass over packed spans -> [(word, offset, start, end, clip_end)]."""
+    source, places = _packed_audio(batch, rate)
+    if language:
+        recovered, lang = _transcribe_whisper(source, presegmented=True,
+                                              language=language)
+    else:
+        recovered, lang = _transcribe_whisper(source, presegmented=True)
+    return _at_their_spans(recovered, places), lang
+
+
+# The gaps used to be decoded by the local model on the box's CPU: 88 windows
+# of a 3-hour upload took 8,332 s, 2.3 of the 2.5 hours its owner waited
+# (#555, #2036, job 146817), and wrote its Shona as broken English. Read again
+# by the hosted engine in any language, the same windows took 7 s and gave
+# 1,994 words for the local 2,021; p6907's Romanian, 1,954 for 1,321. The
+# local model decodes only a window the service did not answer, so a busy
+# service is waited out (45 s at most) first: a window costs the CPU 95 s.
+HOSTED_GAP_CALLS = 6
+HOSTED_GAP_RETRIES = 5
+HOSTED_GAP_GROUP = 16
+
+
+def _hosted_windows(batches, language, rate=16000):
+    """{window number: its placed words} for every window the hosted engine
+    answered. One it did not answer is missing, and is decoded locally."""
+    import io
+    import wave
+    from concurrent.futures import ThreadPoolExecutor
+
+    def ask(item):
+        number, batch = item
+        try:
+            source, places = _packed_audio(batch, rate)
+            pcm = (source * 32767).clip(-32768, 32767).astype("<i2")
+            body = io.BytesIO()
+            with wave.open(body, "wb") as out:
+                out.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+                out.writeframes(pcm.tobytes())
+            words = _deepgram_gap(body.getvalue(), language)
+            return number, _at_their_spans(words, places)
+        except Exception as exc:  # noqa: BLE001 - the local model decodes it
+            print(f"[transcribe] hosted gap window {number}: "
+                  f"{type(exc).__name__}: {str(exc)[:120]}", flush=True)
+            return number, None
+
+    with ThreadPoolExecutor(HOSTED_GAP_CALLS) as pool:
+        return {n: got for n, got in pool.map(ask, enumerate(batches))
+                if got is not None}
 
 
 def _recover_missing_dialogue(wav_path, words, lang, warnings):
     """Decode untranscribed voiced passages, keeping primary words and diarization intact."""
     import wave
     additions = []
-    began, spans, windows = time.monotonic(), 0, 0
+    began, spans, windows, hosted = time.monotonic(), 0, 0, 0
     try:
         with wave.open(str(wav_path), "rb") as wav:
             if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
                 return words, lang
-            for batch in _packed_windows(_voiced_gaps(wav, words)):
-                spans += len(batch)
-                windows += 1
-                # p6709 (#2392): each gap window detected its own language
-                # and game noise in an English video came back as Arabic
-                # words; gaps are decoded in the transcript's language
-                recovered, recovered_lang = (
-                    _decode_window(batch, language=lang) if words and lang
-                    else _decode_window(batch))
-                for word, offset, start, end, clip_end in recovered:
-                    t0 = round(offset + max(0.0, word.t0), 3)
-                    t1 = round(offset + min(clip_end, word.t1), 3)
-                    if t1 > t0 and start <= (t0 + t1) / 2 < end:
-                        additions.append(word.model_copy(update={"t0": t0, "t1": t1}))
-                if not words and recovered:
-                    lang = recovered_lang
+            packed = _packed_windows(_voiced_gaps(wav, words))
+            # A few windows' audio in memory at a time, however long the file.
+            while batches := list(itertools.islice(packed, HOSTED_GAP_GROUP)):
+                # A transcript with words has a language to name; without one
+                # the local model's own detection is what finds it.
+                answers = (_hosted_windows(batches, lang)
+                           if words and lang and config.TRANSCRIBER == "deepgram"
+                           else {})
+                hosted += len(answers)
+                for number, batch in enumerate(batches):
+                    spans += len(batch)
+                    windows += 1
+                    # p6709 (#2392): each gap window detected its own language
+                    # and game noise in an English video came back as Arabic
+                    # words; gaps are decoded in the transcript's language
+                    recovered, recovered_lang = (
+                        (answers[number], lang) if number in answers
+                        else _decode_window(batch, language=lang)
+                        if words and lang else _decode_window(batch))
+                    for word, offset, start, end, clip_end in recovered:
+                        t0 = round(offset + max(0.0, word.t0), 3)
+                        t1 = round(offset + min(clip_end, word.t1), 3)
+                        if t1 > t0 and start <= (t0 + t1) / 2 < end:
+                            additions.append(word.model_copy(update={"t0": t0, "t1": t1}))
+                    if not words and recovered:
+                        lang = recovered_lang
     except Exception as exc:
         print(f"[transcribe] missing-dialogue recovery: {type(exc).__name__}", flush=True)
     if spans:
         print(f"[transcribe] missing-dialogue recovery: {spans} voiced span(s) in "
-              f"{windows} window(s), {len(additions)} word(s), "
+              f"{windows} window(s) ({hosted} hosted), "
+              f"{len(additions)} word(s), "
               f"{time.monotonic() - began:.0f}s", flush=True)
     if additions:
         # p6726 (#2905): whisper over music in the gaps loops one phrase;
@@ -463,6 +556,93 @@ def _detect_spoken_language(wav_path):
         return None
 
 
+def _mostly_unheard(wav_path, words):
+    """Does the audio hold more voiced time without words than the transcript
+    covers? Measured with the recovery's own gaps, so it needs no guess at
+    how fast people talk."""
+    import wave
+    try:
+        with wave.open(str(wav_path), "rb") as wav:
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
+                return False
+            missed = sum(len(span[0]) for span in _voiced_gaps(wav, words)) / 16000
+    except Exception as e:
+        print(f"[transcribe] voiced coverage not measured ({str(e)[:120]})",
+              flush=True)
+        return False
+    covered = sum(max(0.0, w.t1 - w.t0) for w in words) + sum(
+        max(0.0, b.t0 - a.t1) for a, b in zip(words, words[1:])
+        if b.t0 - a.t1 < 2.0)
+    # Under one recovery window, the local decode is as quick as asking again.
+    return missed > RECOVERY_WINDOW_S and missed > covered
+
+
+# What whisper's decode passes to its voice detector (_transcribe_whisper).
+WHISPER_VAD = {"min_silence_duration_ms": 500, "speech_pad_ms": 400}
+
+
+def _no_voice(wav_path):
+    """True when whisper's own voice detector passes nothing in the file.
+
+    Whisper decodes only what this detector passes, at these settings, so
+    over such a file it returns no words: loading it and asking is minutes
+    for the answer already in hand. The settings are the ones it decodes
+    with (WHISPER_VAD), not the gap finder's, which skips voices under 250 ms:
+    four of project 6939's clips hold one, and whisper heard words in them.
+    False whenever this was not measured."""
+    import wave
+    import numpy as np
+    try:
+        from faster_whisper.vad import get_speech_timestamps
+        with wave.open(str(wav_path), "rb") as wav:
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000):
+                return False
+            # A minute at a time, each with the second before it, so a voice
+            # across a boundary is whole in one of them.
+            rate, end = 16000, wav.getnframes()
+            for core in range(0, end, 60 * rate):
+                start = max(0, core - rate)
+                wav.setpos(start)
+                samples = np.frombuffer(
+                    wav.readframes(min(end, core + 60 * rate) - start),
+                    dtype="<i2").astype("float32") / 32768
+                if samples.any() and get_speech_timestamps(
+                        samples, sampling_rate=rate, **WHISPER_VAD):
+                    return False
+            return True
+    except Exception as e:
+        print(f"[transcribe] voice not measured ({str(e)[:120]})", flush=True)
+        return False
+
+
+def _reheard_in_spoken_language(wav_path, words, lang, dur, warnings):
+    """(words, lang): the hosted transcript, asked again in the language that
+    is spoken when most of the speech has no words.
+
+    #555, job 146685: 16 minutes of Romanian were guessed 'it' and came back
+    as 60 words, just over the sparse limit. Recovery then decoded 37 windows
+    on the CPU, in Italian, for over half an hour. Named 'ro', the same engine
+    returned 1902 words in 9 s. It is kept only when it hears most of the speech."""
+    if not _mostly_unheard(wav_path, words):
+        return words, lang
+    heard = _detect_spoken_language(wav_path)
+    if not heard or heard == str(lang).split("-")[0].lower():
+        return words, lang
+    found = _deepgram_in_language(wav_path, heard, dur)
+    import transcript_noise
+    if found is None or transcript_noise.unusable(found[0]) or \
+            len(transcript_noise.speech_words(found[0])) <= \
+            len(transcript_noise.speech_words(words)) or \
+            _mostly_unheard(wav_path, found[0]):
+        return words, lang
+    if warnings is not None:
+        warnings.append(
+            f"speech recognition re-ran with the language named: the hosted "
+            f"engine guessed '{lang}' and heard {len(words)} words; told the "
+            f"language is '{heard}', it transcribed {len(found[0])} words")
+    return found
+
+
 def _deepgram_in_language(wav_path, lang, dur):
     """Deepgram again with the language named, on the configured model and
     then on nova-2 (which covers more languages). (words, lang) or None."""
@@ -494,6 +674,19 @@ def _primary_transcription(wav_path, warnings, progress_cb):
             words, lang = _transcribe_deepgram(wav_path)
             dur = _wav_duration_s(wav_path)
             if not _too_sparse(words, dur):
+                words, lang = _reheard_in_spoken_language(
+                    wav_path, words, lang, dur, warnings)
+                _report_progress(progress_cb, 1.0)
+                return words, lang
+            # Both engines agree when nobody speaks. #555, project 6939: of
+            # 54 generated clips with music and effects but no speech, most
+            # kept the local model on the CPU for 30 to 75 s each to find no
+            # words, and the last was ready 21 minutes after Send. In 30 days
+            # that was 46% of all clip analysis. Most such clips hold no
+            # voice, which takes under a second to measure.
+            if not words and _no_voice(wav_path):
+                print(f"[transcribe] no words and no voice in {dur:.0f}s of "
+                      "audio: nobody speaks", flush=True)
                 _report_progress(progress_cb, 1.0)
                 return words, lang
             # A 2xx with (near-)zero words on minutes of audio is not a
@@ -591,8 +784,7 @@ def _transcribe_whisper(wav_path, progress_cb=None, *, presegmented=False,
         # Each window decoded independently — one mis-heard proper noun can't
         # snowball into the next window's context.
         condition_on_previous_text=False,
-        vad_parameters={"min_silence_duration_ms": 500,
-                        "speech_pad_ms": 400})
+        vad_parameters=dict(WHISPER_VAD))
     if language:
         kwargs["language"] = str(language).split("-")[0].lower()
     if config.WHISPER_INITIAL_PROMPT.strip():
