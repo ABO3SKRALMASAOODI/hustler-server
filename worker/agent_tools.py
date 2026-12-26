@@ -15277,10 +15277,17 @@ def narrate(ctx, text, voice=None, start_output_s=0.0, gain_db=0.0,
         return ("REJECTED: text is empty: write the narration's words (the script "
                 "the voice will read).")
     name, voice_note = narration.resolve_voice(voice)
-    work = tempfile.mkdtemp(prefix="narrate-", dir=getattr(ctx, "workdir", None))
-    wav = os.path.join(work, "narration.wav")
-    m4a = os.path.join(work, "narration.m4a")
+    work = None
     try:
+        # q1218 p6868: 31 of 35 calls failed at once, before any speech. A
+        # turn's workdir that is gone made mkdtemp raise outside this handler;
+        # it is made again, and every step reports its own failure.
+        base = getattr(ctx, "workdir", None)
+        if base:
+            os.makedirs(base, exist_ok=True)
+        work = tempfile.mkdtemp(prefix="narrate-", dir=base)
+        wav = os.path.join(work, "narration.wav")
+        m4a = os.path.join(work, "narration.m4a")
         dur, timing = narration.speak(text, name, wav)
         subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", wav, "-c:a", "aac",
                         "-b:a", "160k", "-ar", "48000", "-ac", "1", "-y", m4a],
@@ -15288,7 +15295,9 @@ def narrate(ctx, text, voice=None, start_output_s=0.0, gain_db=0.0,
         key = f"music/{ctx.project_id}/{uuid.uuid4().hex[:12]}.m4a"
         storage.upload_file(m4a, key, "audio/mp4")
     except Exception as e:  # noqa: BLE001 — said plainly, nothing claimed
-        shutil.rmtree(work, ignore_errors=True)
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+        print(f"[narrate] failed: {type(e).__name__}: {str(e)[:300]}", flush=True)
         return (f"Could not speak the narration ({type(e).__name__}: {str(e)[:160]}). "
                 "Nothing was added; call narrate again.")
     shutil.rmtree(work, ignore_errors=True)
@@ -37058,6 +37067,10 @@ def _execute(ctx, name, args):
                 return outcome.render_text()
         else:
             _count_tool_outcome(ctx, "tool_failed")
+            # the reason reaches the worker log as well as the model, so a
+            # failure is readable after the run (q1218 p6868: 31 narrate
+            # failures with no trace once the replay's database was dropped)
+            print(f"[tool] {name} raised {type(e).__name__}: {str(e)[:300]}", flush=True)
             outcome = tool_retry.outcome(name, e)
             ctx.last_structured_tool_outcome = outcome.to_dict()
             ctx._executing_tool = previous_executing_tool

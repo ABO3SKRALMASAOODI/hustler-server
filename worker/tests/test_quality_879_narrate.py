@@ -54,3 +54,27 @@ def test_narrate_writes_an_asset_and_lays_it(monkeypatch, tmp_path):
     assert key in put and laid[0][1]["start_output_s"] == 1.5
     assert rows[0][1]["meta"]["voice"] == "Harper"
     assert not list(tmp_path.iterdir())          # the work folder is deleted
+
+
+def test_narrate_speaks_when_the_turns_workdir_is_gone(monkeypatch, tmp_path):
+    """q1218 p6868: 31 of 35 narrate calls failed at once. A turn's workdir that no longer exists made mkdtemp raise
+    outside narrate's own handler; the folder is made again and the narration is laid."""
+    class Tts:
+        sample_rate = 24000
+
+        def synth(self, line, voice, seed):
+            return np.zeros(2400, np.float32) + 0.01
+    monkeypatch.setitem(narration._TTS, "tts", Tts())
+    monkeypatch.setattr(agent_tools.storage, "upload_file", lambda path, key, ct: None)
+    monkeypatch.setattr(agent_tools, "add_voiceover", lambda ctx, key, **kw: "EDL v2: voiceover")
+
+    class Db:
+        def run(self, fn, *a, **kw):
+            return 1
+
+    class Ctx:
+        project_id = 9
+        workdir = str(tmp_path / "gone" / "turn")
+        db = Db()
+    res = agent_tools.narrate(Ctx(), "Open the dashboard.")
+    assert res.startswith("EDL v2"), res
