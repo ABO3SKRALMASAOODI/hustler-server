@@ -465,6 +465,7 @@ def _fit_span(rows, first, last, low=20.0, high=60.0, complete=False):
 def scout_range(ctx, worker_db, spend):
     """(start_s, end_s, title, how) for a long source."""
     import first_cut_spelling
+    import first_cut_long_look as fll
     limit = min(float(ctx.duration or 0), config.FIRST_CUT_MAX_SOURCE_S)
     rows = _sentences(ctx.index, limit)
     if not rows:
@@ -490,12 +491,28 @@ def scout_range(ctx, worker_db, spend):
         try:
             q1 = bool(getattr(ctx, "first_cut_q1", False))
             talk = _talk_source(ctx)
-            messages = [{"role": "system", "content":
-                         _with_broll(SCOUT_SYSTEM, talk) if q1
-                         else SCOUT_SYSTEM},
-                        {"role": "user", "content":
-                         first_cut_spelling.content(ctx, "Transcript (sentence id, source seconds):\n"
-                         + "\n".join(lines))}]
+            system = _with_broll(SCOUT_SYSTEM, talk) if q1 else SCOUT_SYSTEM
+            transcript = "Transcript (sentence id, source seconds):\n" + "\n".join(lines)
+            look = None
+            if limit > fll.LONG_LOOK_S:
+                # p6940 (#2567): a long source's moment was chosen by its
+                # words alone; the scout now sees and measures the whole
+                # picture and may choose by seconds
+                system = fll.with_rules(system)
+                transcript += fll.unsure_text(ctx.index, rows)
+                try:
+                    with _timed(ctx, "long_look"):
+                        look = fll.build(ctx, limit)
+                except Exception as exc:  # noqa: BLE001 — the words still choose
+                    print(f"[first_cut] long look failed: {type(exc).__name__}: {str(exc)[:160]}", flush=True)
+            user = first_cut_spelling.content(ctx, transcript)
+            if look is not None:
+                user = ([{"type": "text", "text": user}] if isinstance(user, str) else list(user))
+                user.append({"type": "text", "text": look[0]})
+                if look[1] is not None:
+                    user.append(look[1])
+            messages = [{"role": "system", "content": system},
+                        {"role": "user", "content": user}]
             # thinking is on by default on the lane's models: a small
             # max_tokens can be spent before any answer (C1: an empty pick)
             with _timed(ctx, "scout"):
@@ -511,6 +528,19 @@ def scout_range(ctx, worker_db, spend):
             match = re.search(r"\{.*\}", text or "", re.S)
             pick = json.loads(match.group(0)) if match else {}
             first_cut_spelling.apply(ctx, pick)
+            seen = fll.picked_span(pick, limit, ctx.index.get("words")) \
+                if look is not None else None
+            if seen is not None:
+                # the scout chose the stretch by its picture: the span is its
+                # seconds, never cutting a word at either edge
+                start, end = seen
+                ctx.first_cut_hook = clean_hook(pick.get("hook"), ctx.index)
+                ctx.first_cut_beats = beat_spans(ctx.index, by_id, pick.get("beats"))
+                if q1:
+                    import first_cut_visual as fcv
+                    ctx.first_cut_broll = fcv.broll_spans(ctx.index, by_id, pick.get("broll"))
+                    _start_prefetch(ctx, ctx.first_cut_broll)
+                return start, end, pick.get("title"), "scout_picture"
             first = by_id.get(str(pick.get("start_id")))
             last = by_id.get(str(pick.get("end_id")))
             if first and q1:
@@ -1427,6 +1457,11 @@ def beat_spans(index, by_id, beats):
         if not found:
             continue
         text = " ".join(str(w["w"]).strip(" ,.;:!?\"'") for w in found)
+        said = " ".join(str(beat.get("say") or "").split()).strip(" ,.;:!?\"'")
+        if said and 1 <= len(said.split()) <= 4 and len(said) <= 40:
+            # p6940: the scout resolved a half-heard word or a split name
+            # ("Mr. / Beats challenge" is "MrBeast challenge") from context
+            text = said
         out.append((_wt(found[0], "t0"), _wt(found[-1], "t1"), text))
     return out
 
@@ -1487,6 +1522,23 @@ def _card_to_slam(ctx, steps, started, card_id, start, end):
              started)
 
 
+CARD_STILL_CHANGE = 7.0     # frame change (0-100) over a beat above which its picture is action, not a face
+
+
+def _picture_moves(ctx, t0, t1):
+    """Whether the source picture under a beat moves: the frame change between its first and last source frame,
+    measured on the proxy (a talking face measures about 2-5, gameplay and action 10-30). Unmeasurable is still."""
+    try:
+        import first_cut_long_look as fll
+        from score.boards import grab
+        source = ctx.proxy_path()
+        a = grab(source, float(t0), width=160, timeout=15)
+        b = grab(source, max(float(t1), float(t0) + 0.5), width=160, timeout=15)
+        return a is not None and b is not None and fll.frame_change(a, b) > CARD_STILL_CHANGE
+    except Exception:  # noqa: BLE001 — a frame that cannot be read keeps the card
+        return False
+
+
 def beat_slams(ctx, steps, started, beats, hook_end, y, avoid=None):
     """Slam the beats on screen as they are said (word_slam, display tier:
     huge type, the spoken words, captions drop exactly those words). At
@@ -1517,7 +1569,9 @@ def beat_slams(ctx, steps, started, beats, hook_end, y, avoid=None):
             continue
         if any(start < b + 0.3 and end > a - 0.3 for a, b in avoid or []):
             continue        # a cutaway already shows this moment (Q1)
-        card = placed % 2 == 1
+        # p6940: a flat card hid the game for 1.6 s ("Beats challenge" over
+        # the action); over a picture that moves the slam sits on the picture
+        card = placed % 2 == 1 and not _picture_moves(ctx, t0, t1)
         params = {"text": _star(text), "tier": "display", "entrance": "pop",
                   "exit": "cut", "accent": BEAT_ACCENT, "width": 0.82,
                   "role": "serif" if card else "condensed"}

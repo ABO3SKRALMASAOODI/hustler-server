@@ -146,8 +146,10 @@ def test_the_scout_reads_only_the_first_thirty_minutes(monkeypatch):
     start, end, title, how = first_cut.scout_range(ctx, None, spend)
     assert how == "scout" and title == "The pivot"
     assert (start, end) == (1500.0, 1529.5)
+    user = seen["user"] if isinstance(seen["user"], str) else "\n".join(
+        p.get("text", "") for p in seen["user"] if p.get("type") == "text")
     last_id = max(int(line.split()[0][2:]) for line in
-                  seen["user"].splitlines()[1:])
+                  user.splitlines() if line.startswith("[s"))
     assert last_id * 5.0 < config.FIRST_CUT_MAX_SOURCE_S
     assert 0 < spend["usd"] < 0.002 and seen["model"] == "claude-haiku-5-5"
 
