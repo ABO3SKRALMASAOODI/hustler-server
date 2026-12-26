@@ -1058,6 +1058,14 @@ INDEX_FAIR_SHARE_PER_PROJECT = max(
     1, int(os.getenv("WORKER_INDEX_FAIR_SHARE_PER_PROJECT", "2")))
 # Staged clips analysed before Send, at once, across all accounts (#3203).
 INDEX_AHEAD_MAX_LIVE = int(os.getenv("INDEX_AHEAD_MAX_LIVE", "2"))
+# While no job of anybody's own is queued or running, this many (#555). 16 and
+# 18 Dec 2026, p6839 and p6872: nobody else had a job, two clips at a time used
+# about 65% of the box, and 17 of 32 had not started by Send. Simulated on the
+# larger burst's measured costs (with borrowed cores, box/admission.py): 20 of
+# 23 ready at Send instead of 15, the last one 4 min sooner. Two
+# of the box's five batch slots stay free for whoever arrives.
+INDEX_AHEAD_MAX_LIVE_IDLE = max(INDEX_AHEAD_MAX_LIVE, int(
+    os.getenv("INDEX_AHEAD_MAX_LIVE_IDLE", "3")))
 MEDIA_POLL_INTERVAL_S = float(os.getenv(
     "WORKER_MEDIA_POLL_INTERVAL_S", "0.5" if _REMOTE_EXEC else "2.0"))
 # Round 100: 4, up from 2, and claim_job now serializes agent work PER
@@ -2111,6 +2119,35 @@ def proof_lease_s(ranges=None):
                    base + seconds * PROOF_LEASE_S_PER_PROOF_S))
 
 
+# A repaint works frame by frame, so its time follows the frames it is asked for,
+# not the clock. Measured on the box over 34 repaints (18-22 Dec 2026): 0.026 to
+# 0.08 s per 960x540 frame. A 120 fps gameplay recording was ended at the flat
+# lease twice in a row, 22 minutes for nothing (job 146700, project 6907, #93).
+CLEAN_LEASE_S_PER_FRAME = float(os.getenv("CLEAN_LEASE_S_PER_FRAME", "0.1"))
+CLEAN_LEASE_FRAME_MPX = 960 * 540 / 1e6
+
+
+def clean_lease_s(work=None, parent=None):
+    """The lease of one repaint, following the frames in ``work`` ({seconds, fps,
+    mpx}). Never below the flat lease. An MCP tool's own lease has to outlive
+    the call it waits on, so there it stays inside the parent's."""
+    base = cloudflare_timeout_for("clean")
+    work = work if isinstance(work, dict) else {}
+    try:
+        seconds = max(0.0, float(work.get("seconds") or 0))
+        # inpaint reads at most 120 fps; with no rate known that is the bound.
+        fps = max(1.0, min(float(work.get("fps") or 120.0), 120.0))
+        size = max(1.0, float(work.get("mpx") or 0) / CLEAN_LEASE_FRAME_MPX)
+    except (TypeError, ValueError):
+        seconds, fps, size = 0.0, 1.0, 1.0
+    top = cloudflare_timeout_for("agent_turn") - 600
+    if parent == "mcp_tool":
+        top = (cloudflare_timeout_for("mcp_tool") - 60
+               - CLOUDFLARE_MCP_CHILD_MARGIN_S)
+    return int(min(max(base, top),
+                   base + seconds * fps * size * CLEAN_LEASE_S_PER_FRAME))
+
+
 # Port the executor's HTTP server binds (Cloud Run injects $PORT, default 8080).
 EXECUTOR_PORT = int(os.getenv("PORT", "8080"))
 # How many index artifacts (proxy, wav, thumbnails, contact sheets) are PUT to
@@ -2621,7 +2658,21 @@ BOUNDED_MAIN_WINDOW_READS = int(os.getenv("BOUNDED_MAIN_WINDOW_READS", "8"))
 # there instead of 1,482 s, at 5.8 GB of memory. 1 turns it off.
 PARALLEL_FINAL_SECTIONS = int(os.getenv("PARALLEL_FINAL_SECTIONS", "3"))
 PARALLEL_FINAL_MIN_S = float(os.getenv("PARALLEL_FINAL_MIN_S", "120"))
+# A smaller picture (1080p) takes the same path once the film is this long
+# (#780, 23 Dec 2026): job 146770, a 5,555 s 1080p programme of 139 plain
+# cuts, encoded in 5,508 s on one graph with half the box idle. The customer
+# waited 100 minutes and was gone when it landed.
+PARALLEL_FINAL_LONG_S = float(os.getenv("PARALLEL_FINAL_LONG_S", "300"))
 PARALLEL_FINAL_SECTION_MIB = int(os.getenv("PARALLEL_FINAL_SECTION_MIB", "3584"))
+# A long preview takes the same path, and no window holds many more pieces
+# than this (#2494, 23 Dec 2026): job 146806, a 61-minute draft of 338 pieces
+# and 234 dissolves, was one graph of 6,876 filters. ffmpeg looks through all
+# of them at every step: 36% after 49 minutes, one core busy, the box idle.
+# A draft's section is a 360p-480p picture read from the proxy.
+PARALLEL_PREVIEW_SECTIONS = int(os.getenv("PARALLEL_PREVIEW_SECTIONS", "2"))
+PARALLEL_PREVIEW_MIN_S = float(os.getenv("PARALLEL_PREVIEW_MIN_S", "600"))
+PARALLEL_DRAFT_SECTION_MIB = int(os.getenv("PARALLEL_DRAFT_SECTION_MIB", "1536"))
+PARALLEL_WINDOW_PIECES = int(os.getenv("PARALLEL_WINDOW_PIECES", "30"))
 
 SILENCE_NOISE_DB = "-35dB"
 SILENCE_MIN_S = 0.6

@@ -356,6 +356,9 @@ def _stream_index_source(worker_db, job, asset, workdir, prepare=None):
     print(f"[index {job['id']}] streaming {int(asset.get('bytes') or 0) / 1e9:.2f}"
           f" GB source from storage; scratch need {need / 1e9:.2f} GB, proxy "
           f"<= {proxy_kbps} kbps", flush=True)
+    if asset.get("id") is not None:
+        worker_db.run(dbx.update_asset_measured, asset["id"], info["duration"],
+                      info.get("width"), info.get("height"), info.get("fps"))
     # The object is complete and scratch is reserved. Start decoding its
     # first HTTP ranges now; the integrity hash can traverse the original
     # beside that work. Nothing is published under a hash until it completes.
@@ -1397,6 +1400,9 @@ def _run_clip_index(worker_db, job, asset, ahead=False):
             if not limit_s:
                 # Keep it: previews read it instead of the 4K clip (#419).
                 _keep_clip_preview_proxy(job_id, asset, proxy, timings)
+            # whisper_s below times the sound alone. It held this decode too,
+            # and 404 s of proxy read as slow transcription (#555, job 146258).
+            _t = time.monotonic()
         wav_local = None
         if info["has_audio"]:
             wav_local = os.path.join(workdir, "audio.wav")

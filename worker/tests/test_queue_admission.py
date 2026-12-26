@@ -336,8 +336,31 @@ def test_an_ahead_analysis_waits_for_everybodys_own(queue_db):
             _index(cur, aid, ahead=True)
         _asset(cur, 9, 10, project=2)
         _index(cur, 9, project=2, user=2)
-    # The other account's upload first, then two ahead and never a third.
+    # The other account's upload first, then two ahead and never a third
+    # while that upload is being analysed.
     assert [_claimed_asset(queue_db) for _ in range(4)] == [9, 1, 2, None]
+
+
+@pytest.mark.parametrize("own,ready", [
+    (None, [1, 2, 3, None]),                    # nobody else: one more
+    (("preview", "queued", "now()"), [1, 2, None]),
+    (("agent_turn", "running", "now()"), [1, 2, None]),
+    (("agent_turn", "running", "now() - interval '1 day'"), [1, 2, 3, None]),
+    (("final", "done", "now()"), [1, 2, 3, None]),
+])
+def test_one_more_ahead_analysis_runs_while_nobody_has_work(
+        queue_db, own, ready):
+    """#555, p6839 and p6872: 17 of 32 clips still waited their turn at Send
+    beside a box nobody else was using."""
+    with queue_db() as conn, conn.cursor() as cur:
+        for aid in (1, 2, 3, 4):
+            _asset(cur, aid, 10)
+            _index(cur, aid, ahead=True)
+        if own:
+            cur.execute(f"""INSERT INTO video_jobs
+                (project_id,user_id,type,state,payload,heartbeat_at)
+                VALUES (2,2,%s,%s,'{{}}',{own[2]})""", own[:2])
+    assert [_claimed_asset(queue_db) for _ in ready] == ready
 
 
 def test_ahead_claims_at_one_moment_keep_to_the_limit(queue_db):
@@ -345,13 +368,14 @@ def test_ahead_claims_at_one_moment_keep_to_the_limit(queue_db):
     claims that overlap cannot pass the limit together. (16 Dec 2026: three
     ran at once on the Mac's own stack, which has no such lanes.)"""
     with queue_db() as conn, conn.cursor() as cur:
-        for aid in (1, 2, 3):
+        for aid in (1, 2, 3, 4):
             _asset(cur, aid, 10)
         _index(cur, 1, ahead=True, state='running')
-        _index(cur, 2, ahead=True)
+        _index(cur, 2, ahead=True, state='running')
         _index(cur, 3, ahead=True)
+        _index(cur, 4, ahead=True)
     with queue_db() as one, queue_db() as two:
-        assert db.claim_job(one, ('index',), 3)['payload']['asset_id'] == 2
+        assert db.claim_job(one, ('index',), 3)['payload']['asset_id'] == 3
         assert db.claim_job(two, ('index',), 3) is None
     assert _claimed_asset(queue_db) is None
 

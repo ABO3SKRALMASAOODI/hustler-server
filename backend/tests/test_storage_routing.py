@@ -290,6 +290,17 @@ def test_delete_project_objects_wipes_every_store(two_stores):
     assert "media/10/keep.mp4" in legacy.objects
 
 
+def test_delete_project_objects_keeps_a_file_another_project_needs(two_stores):
+    legacy, nxt, set_mode = two_stores
+    for s in (legacy, nxt):
+        s._store("originals/9/a.mp4", b"1")
+        s._store("media/9/b.mp4", b"2")
+    set_mode("copy")
+    assert storage.delete_project_objects(9, keep={"originals/9/a.mp4"}) == 1
+    for s in (legacy, nxt):
+        assert [k for k in s.objects if "/9/" in k] == ["originals/9/a.mp4"]
+
+
 def test_retention_deletes_from_both_stores(two_stores, monkeypatch):
     legacy, nxt, set_mode = two_stores
     set_mode("copy")

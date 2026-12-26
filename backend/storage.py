@@ -1468,8 +1468,9 @@ DELETE_PREFIXES = ("originals", "proxies", "audio", "thumbs", "sheets",
                    "generated_sfx", "generated_video", "fetched")
 
 
-def delete_project_objects(project_id):
-    """Delete every stored object belonging to a project across all prefixes.
+def delete_project_objects(project_id, keep=()):
+    """Delete every stored object belonging to a project across all prefixes,
+    except the keys in ``keep`` (files another project still needs).
     Returns the number of objects deleted (in the primary delete store; the
     others are wiped too, best effort). Idempotent (missing keys are a no-op)
     so it is safe to re-run."""
@@ -1477,7 +1478,8 @@ def delete_project_objects(project_id):
     for i, name in enumerate(_plan().delete):
         try:
             n = _delete_project_objects_in(store_client(name),
-                                           store_bucket(name), project_id)
+                                           store_bucket(name), project_id,
+                                           keep)
         except Exception as exc:  # noqa: BLE001
             if i == 0:
                 raise
@@ -1490,8 +1492,9 @@ def delete_project_objects(project_id):
     return total
 
 
-def _delete_project_objects_in(c, b, project_id):
+def _delete_project_objects_in(c, b, project_id, keep=()):
     total = 0
+    keep = set(keep)
     for prefix in DELETE_PREFIXES:
         token = None
         while True:
@@ -1499,7 +1502,8 @@ def _delete_project_objects_in(c, b, project_id):
             if token:
                 kw["ContinuationToken"] = token
             resp = c.list_objects_v2(**kw)
-            objs = resp.get("Contents") or []
+            objs = [o for o in resp.get("Contents") or []
+                    if o["Key"] not in keep]
             if objs:
                 c.delete_objects(Bucket=b, Delete={
                     "Objects": [{"Key": o["Key"]} for o in objs]})

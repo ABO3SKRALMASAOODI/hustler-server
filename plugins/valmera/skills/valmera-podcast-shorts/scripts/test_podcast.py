@@ -183,7 +183,7 @@ def test_a_run_that_makes_nothing_delivers_nothing_and_keeps_its_work_to_continu
     assert podcast.find_run("https://youtu.be/abcdefghijk") == (work, True)      # the same link continues this run
 
 
-def test_type_on_a_bright_picture_takes_dark_ink_for_as_long_as_it_is_up():
+def test_type_on_a_bright_picture_stays_readable_for_as_long_as_it_is_up():
     voices = {"cap": {"font": "InterDisplay-Bold.ttf", "px": 58, "shadow": {"a": 0.85}}, "dsp": {"font": "InterDisplay-Black.ttf", "px": 128}}
     items = [dict(id="w1", k="word", role="cap", v="cap", f=[10, 40], t="hello", x=0.4, y=0.6, ink="#FFFFFF", op=1.0, stroke=dict(w=1.6, c="#0B0A09")),
              dict(id="w2", k="word", role="big", v="dsp", f=[25, 45], t="BIG", x=0.3, y=[0.6] * 20, ink="#F2C14E", op=[1.0] * 20, stroke=dict(w=3.0, c="#0B0A09")),
@@ -191,8 +191,9 @@ def test_type_on_a_bright_picture_takes_dark_ink_for_as_long_as_it_is_up():
              dict(id="s1", k="shot", f=[0, 60], pic="main")]
     assert wf1_film.ink_by_ground([dict(i) for i in items], dict(voices), []) == items
     out = wf1_film.ink_by_ground([dict(i) for i in items], voices, [(20, 30)])
-    cap = [(i["f"], i["v"], i["ink"]) for i in out if i.get("t") == "hello"]
-    assert cap == [([10, 20], "cap", "#FFFFFF"), ([20, 30], "capd", "#0B0A09"), ([30, 40], "cap", "#FFFFFF")]
+    # since 17 Dec a caption keeps the film's one ink and stands on a dark plate; a display word turns dark
+    cap = [(i["f"], i["v"], i["ink"], i.get("backplate")) for i in out if i.get("t") == "hello"]
+    assert cap == [([10, 20], "cap", "#FFFFFF", None), ([20, 30], "cap", "#FFFFFF", wf1_film.DARK_INK), ([30, 40], "cap", "#FFFFFF", None)]
     big = [i for i in out if i.get("t") == "BIG"]
     assert [(i["f"], i["ink"], len(i["y"])) for i in big] == [([25, 30], "#0B0A09", 5), ([30, 45], "#F2C14E", 15)]
     assert big[0]["stroke"]["c"] == "#F6F1E7" and len({i["id"] for i in out}) == len(out)

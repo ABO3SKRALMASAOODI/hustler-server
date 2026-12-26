@@ -135,3 +135,43 @@ def test_memory_bounds_the_sections(monkeypatch):
         monkeypatch.setattr(resource_usage, "snapshot", lambda limit=limit: {
             "container_memory_limit_mib": limit})
         assert renderer._parallel_sections() == want
+
+
+@pytest.mark.parametrize("long_s, sections", [(30, 3), (300, None)])
+def test_a_long_small_picture_renders_in_sections_too(
+        tmp_path, monkeypatch, long_s, sections):
+    """#780: job 146770, a 92-minute 1080p export of 139 plain cuts, ran at
+    the speed of the film on one graph because only 1440p was split."""
+    source = film(tmp_path, "30000/1001")
+    keep = [[round(n * 1.3, 2), round(n * 1.3 + 1.21, 2)] for n in range(10)]
+    keep += [[13.5, 26.0], [26.4, 39.7]]
+    edl = validate_edl({"keep": keep, "export": {"max_size_mb": 4300}},
+                       39.9).model_dump()
+    index = {"video": {"duration": 39.9}, "sentences": [], "words": []}
+    assert 320 * 180 < config.FINAL_LARGE_PIXELS
+    monkeypatch.setattr(config, "PARALLEL_FINAL_MIN_S", 10)
+    monkeypatch.setattr(config, "PARALLEL_FINAL_LONG_S", 10_000)
+    single = tmp_path / "single.mp4"
+    renderer.render_edl(edl, index, str(source), str(single), str(tmp_path),
+                        False)
+    monkeypatch.setattr(config, "PARALLEL_FINAL_LONG_S", long_s)
+    seen, real = [], render_plan.parallel_windows
+    monkeypatch.setattr(render_plan, "parallel_windows",
+                        lambda *a, **k: seen.append(real(*a, **k)) or seen[-1])
+    split = tmp_path / "split.mp4"
+    renderer.render_edl(edl, index, str(source), str(split), str(tmp_path),
+                        False)
+    if sections is None:
+        assert not seen
+        return
+    assert len(seen) == 1 and len(seen[0]) >= 2
+    a, b = frames(single), frames(split)
+    assert abs(len(a) - len(b)) <= 1
+    n = min(len(a), len(b))
+    joins = np.cumsum([e - s for s, e in keep])[:-1] * 30000 / 1001
+    moved = np.where(np.abs(a[:n] - b[:n]).mean(axis=(1, 2)) >= 6.0)[0]
+    shown = int(sum(e - s for s, e in keep) * 30000 / 1001) - 1
+    assert all(np.abs(joins - f).min() <= 1.5 for f in moved if f < shown), (
+        moved, joins, seen[0])
+    assert abs(media.probe_audio_duration(str(split))
+               - media.probe_audio_duration(str(single))) <= 0.05

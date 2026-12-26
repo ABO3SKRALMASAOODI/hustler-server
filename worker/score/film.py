@@ -625,9 +625,12 @@ def _applied(rep, l1, bin_doc):
         out.append(f"{cuts} shots")
     if c.get("captions"):
         out.append("captions")
-    found = len((bin_doc or {}).get("items") or [])
-    if found:
-        out.append(f"{found} found pictures")
+    # the pictures on screen, not the ones the search kept: a film whose one picture the last check took out
+    # still told its customer "1 found pictures" (p6718, #3602)
+    kept = {f"bin:{r['id']}" for r in (bin_doc or {}).get("items") or []}
+    shown = {str(i.get(k)).split("@")[0] for i in l1.get("items") or [] for k in ("pic", "framed")} & kept
+    if shown:
+        out.append(f"{len(shown)} found picture{'s' if len(shown) > 1 else ''}")
     if c.get("texts") or rep.get("script_type_stills"):
         out.append("titles")
     if c.get("sfx"):
@@ -1176,6 +1179,7 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
             raise
         except Exception as exc:  # noqa: BLE001 - DESIGN 3.5: the upload and plates
             rec["supply_error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+    rec["supply"] = supply.summary(bin_doc)
     _stage(rec, "supply", t)
 
     if bed_th is not None:

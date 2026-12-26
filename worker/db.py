@@ -571,8 +571,9 @@ def claim_job(conn, types, max_attempts):
     ahead_where = ""
     if "index" in types:
         # Clips analysed ahead of the customer's Send (ticket #3203;
-        # backend/analysis_ahead.py): a few at a time, behind everybody's own
-        # analyses (ORDER BY below). An analysis somebody waits for does not
+        # backend/analysis_ahead.py): a few at a time, one more while nobody
+        # has work of their own (#555), behind everybody's own analyses
+        # (ORDER BY below). An analysis somebody waits for does not
         # repeat the decode its ahead twin is in the middle of: it starts
         # when the twin ends and finds the result.
         ahead_where = f"""
@@ -583,7 +584,15 @@ def claim_job(conn, types, max_attempts):
                       AND ahead_live.state = 'running'
                       AND ahead_live.heartbeat_at >= NOW()
                           - make_interval(secs => %s)
-                      AND {AHEAD_SQL.format(a="ahead_live")}) < %s)
+                      AND {AHEAD_SQL.format(a="ahead_live")})
+                    < CASE WHEN EXISTS (
+                        SELECT 1 FROM video_jobs own
+                        WHERE NOT ({AHEAD_SQL.format(a="own")})
+                          AND (own.state = 'queued'
+                               OR (own.state = 'running'
+                                   AND own.heartbeat_at >= NOW()
+                                       - make_interval(secs => %s))))
+                      THEN %s ELSE %s END)
                   AND ({AHEAD_SQL.format(a="video_jobs")} OR NOT EXISTS (
                     SELECT 1 FROM video_jobs twin
                     JOIN assets twin_asset
@@ -599,7 +608,9 @@ def claim_job(conn, types, max_attempts):
                       AND {AHEAD_SQL.format(a="twin")}
                       AND twin.payload->>'asset_id'
                           = video_jobs.payload->>'asset_id'))"""
-        params.extend([config.STALE_AFTER_S, config.INDEX_AHEAD_MAX_LIVE,
+        params.extend([config.STALE_AFTER_S, config.STALE_AFTER_S,
+                       config.INDEX_AHEAD_MAX_LIVE,
+                       config.INDEX_AHEAD_MAX_LIVE_IDLE,
                        config.STALE_AFTER_S])
     render_group_where = """
                   AND (video_jobs.payload->>'render_group' IS NULL OR NOT EXISTS (
@@ -2473,9 +2484,76 @@ def unmark_remote_owned(job_id):
         REMOTE_LAUNCHING_JOBS.discard(job_id)
 
 
+# The step (tool call) each agent turn is inside right now: job id ->
+# [tool, monotonic start, written]. The Studio's step row is written when a
+# tool RETURNS, so during one long call (a 23-minute repaint, p6907; a
+# 9-minute silence trim, p6743) the customer was shown the step before it
+# (ticket #842). The heartbeat, which already runs every 20 s on its own
+# connection, writes the running step onto the job row, once per step: a
+# short step costs nothing.
+LIVE_STEPS = {}
+LIVE_STEP_AFTER_S = 8.0
+
+
+def live_step_start(job_id, tool):
+    if job_id is None or not tool:
+        return
+    with _ACTIVE_LOCK:
+        LIVE_STEPS[job_id] = [str(tool)[:80], time.monotonic(), False]
+
+
+def live_step_end(job_id):
+    with _ACTIVE_LOCK:
+        LIVE_STEPS.pop(job_id, None)
+
+
+def _live_steps_due(ids):
+    """[(job id, tool, seconds running, entry)] of steps not yet written."""
+    now = time.monotonic()
+    with _ACTIVE_LOCK:
+        return [(i, s[0], now - s[1], s) for i in ids
+                for s in [LIVE_STEPS.get(i)]
+                if s and not s[2] and now - s[1] >= LIVE_STEP_AFTER_S]
+
+
+def write_live_step(conn, job_id, tool, running_s):
+    """Name the running step on the job row. The start is on the database's
+    clock, like the step rows it is compared with; the claim and the start
+    keep a retried or copied payload from showing a dead run's step."""
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE video_jobs
+                       SET payload = COALESCE(payload, '{}'::jsonb)
+                           || jsonb_build_object('live_step',
+                                jsonb_build_object(
+                                  'tool', %s::text,
+                                  'claim', total_claims,
+                                  'at', to_char(
+                                    (NOW() - make_interval(secs => %s))
+                                      AT TIME ZONE 'UTC',
+                                    'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')))
+                       WHERE id = %s AND state = 'running'""",
+                    (tool, max(0.0, float(running_s)), job_id))
+        return cur.rowcount > 0
+
+
+def _write_live_steps(hdb, ids):
+    """After a good beat. Display only: a miss is retried on the next beat
+    and never counts against the heartbeat."""
+    for job_id, tool, running_s, entry in _live_steps_due(ids):
+        try:
+            hdb.run(write_live_step, job_id, tool, running_s)
+            entry[2] = True
+        except Exception as e:  # noqa: BLE001
+            print(f"[heartbeat] running step of job {job_id} not written "
+                  f"({str(e)[:120]})", flush=True)
+            hdb.reset()
+            return
+
+
 def untrack_job(job_id):
     with _ACTIVE_LOCK:
         ACTIVE_JOBS.discard(job_id)
+        LIVE_STEPS.pop(job_id, None)
         LOST_JOBS.discard(job_id)
         REMOTE_OWNED_JOBS.discard(job_id)
         REMOTE_LAUNCHING_JOBS.discard(job_id)
@@ -2668,6 +2746,7 @@ def heartbeat_forever():
                 print(f"[heartbeat] recovered after {fails} failed beat(s) — "
                       f"{len(ids)} job(s) still alive", flush=True)
             fails, last_ok = 0, time.time()
+            _write_live_steps(hdb, ids)
         except Exception as e:
             fails += 1
             hdb.reset()
@@ -3084,6 +3163,35 @@ def publish_first_film_comparison(conn, project_id, asset_id, version):
         return bool(cur.fetchone())
 
 
+def carry_preview(conn, project_id, asset_id, version, storage_key):
+    """The finished, checked preview of an identical earlier edit, on record
+    for ``version`` under its own copy of the file. Returns the new row, or
+    None when the two saved edits differ or the preview is not a complete one:
+    the caller renders then."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO assets (project_id, kind, storage_key, bytes,
+                                duration_s, width, height, fps, sha256, meta)
+            SELECT a.project_id, a.kind, %s, a.bytes, a.duration_s, a.width,
+                   a.height, a.fps, a.sha256,
+                   a.meta || jsonb_build_object('edl_version', %s::int,
+                                                'carried_from', a.id)
+              FROM assets a
+              JOIN edls was ON was.project_id = a.project_id
+                           AND was.version = (a.meta->>'edl_version')::int
+              JOIN edls now ON now.project_id = a.project_id
+                           AND now.version = %s
+             WHERE a.id = %s AND a.project_id = %s AND a.kind = 'render'
+               AND a.meta->>'variant' = 'preview'
+               AND a.meta->>'quality' = 'approval'
+               AND jsonb_typeof(a.meta->'picture_qc') = 'object'
+               AND jsonb_typeof(a.meta->'audio_qc') = 'object'
+               AND was.json = now.json
+            RETURNING *""", (storage_key, int(version), int(version),
+                             int(asset_id), project_id))
+        return cur.fetchone()
+
+
 def update_asset_bytes(conn, asset_id, nbytes):
     """The object at the asset's key was replaced (a sound-only upload given
     a picture): record its real size, which streaming and capacity read."""
@@ -3120,6 +3228,19 @@ def update_asset_probe(conn, asset_id, duration_s, width, height, fps, sha256):
                            fps = %s, sha256 = %s
                        WHERE id = %s""",
                     (duration_s, width, height, fps, sha256, asset_id))
+
+
+def update_asset_measured(conn, asset_id, duration_s, width, height, fps):
+    """What the probe measured, before the content hash is known. A large
+    upload is hashed for many minutes beside its analysis; until this row had
+    a duration, its deadline was a short clip's (#555, job 146676)."""
+    with conn.cursor() as cur:
+        cur.execute("""UPDATE assets
+                       SET duration_s = %s, width = COALESCE(%s, width),
+                           height = COALESCE(%s, height),
+                           fps = COALESCE(%s, fps)
+                       WHERE id = %s""",
+                    (duration_s, width, height, fps, asset_id))
 
 
 def index_exists(conn, sha256):

@@ -1311,7 +1311,7 @@ BLACK_KEYFRAMES_ONLY_S = 600.0    # seconds of a 1080p-sized picture
 BLACK_KEYFRAMES_MIN_S = 120.0
 
 
-def black_seconds(path, duration=None, pixels=None):
+def black_seconds(path, duration=None, pixels=None, blank=False):
     """Total seconds of (near-)black video via ffmpeg blackdetect on a cheap
     downscaled/low-fps pass (fast even on a full-res final). Best-effort: any
     failure returns 0.0 so render verification can never itself fail a good
@@ -1323,6 +1323,10 @@ def black_seconds(path, duration=None, pixels=None):
     every short video against a source that has no card. (This parameter was
     accepted and silently ignored for a long time — passing it used to be a
     no-op, so a caller that "fixed" the ratio by passing it changed nothing.)
+
+    ``blank`` counts only frames with NO picture anywhere: every pixel at video
+    black. The default counts a frame whose pixels are 98% dark, which a small
+    or dark picture on a black canvas also is (#2733).
     """
     # A long file is read at its keyframes only (B4, 16 Nov 2026): a 59-minute preview decoded
     # whole spent 55-65 s of every p5857 preview job on this check. Previews carry a keyframe
@@ -1336,8 +1340,9 @@ def black_seconds(path, duration=None, pixels=None):
     cmd = ["ffmpeg"] + (["-skip_frame", "nokey"] if sparse else []) + ["-i", path]
     if duration and duration > 0:
         cmd += ["-t", f"{float(duration):.3f}"]
-    cmd += ["-vf", ("scale=64:-2" if sparse else "fps=4,scale=64:-2")
-            + ",blackdetect=d=0.1:pix_th=0.10",
+    look = ("scale=320:-2,blackdetect=d=0.1:pic_th=1.0:pix_th=0.02" if blank
+            else "scale=64:-2,blackdetect=d=0.1:pix_th=0.10")
+    cmd += ["-vf", ("" if sparse else "fps=4,") + look,
             "-an", "-f", "null", "-"]
     try:
         p = subprocess.run(http_inputs.resilient(cmd), capture_output=True,
