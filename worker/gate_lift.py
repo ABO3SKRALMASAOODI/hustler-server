@@ -161,7 +161,9 @@ def resume_one(conn, cand):
     payload = {"message_id": message_id, "auto_resumed": True,
                "gate_lifted": True, "gate_reply_id": reply_id}
     payload.update(lane)
-    job_id = dbx.enqueue_job(conn, project_id, user_id, "agent_turn", payload)
+    # With every unanswered request sent before it (P0 #77, p6944).
+    job_id = dbx.enqueue_saved_request(conn, project_id, cand["session_id"],
+                                       user_id, payload)
     with conn.cursor() as cur:
         cur.execute("""UPDATE chat_messages
                           SET meta = COALESCE(meta, '{}'::jsonb) || %s

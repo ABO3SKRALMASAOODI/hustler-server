@@ -339,10 +339,12 @@ class _MsgConn:
                 return False
 
             def execute(self, sql, params=None):
-                pass
+                # no earlier request is waiting
+                self.row = (None if "SELECT w.id" in " ".join(sql.split())
+                            else {"id": 12})
 
             def fetchone(self):
-                return {"id": 12}
+                return self.row
         return Cur()
 
 

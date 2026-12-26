@@ -429,6 +429,8 @@ class _AutoResumeCursor:
             self.row = {"?column?": 1} if self.gated else None
         elif "SELECT m.id FROM chat_messages" in normalized:
             self.row = {"id": params[0]}
+        elif "SELECT w.id FROM chat_messages" in normalized:
+            self.row = None  # no earlier request is waiting
         elif "SELECT credits_balance FROM users" in normalized:
             self.row = {"credits_balance": 10.0}
         elif normalized.startswith("INSERT INTO video_jobs"):

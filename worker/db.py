@@ -4134,10 +4134,61 @@ def resolve_pending_auto_resume(conn, project_id, session_id, user_id,
     job_payload["message_id"] = int(message_id)
     job_payload["auto_resumed"] = True
     job_payload.update(lane)
-    job_id = enqueue_job(
-        conn, project_id, user_id, "agent_turn", job_payload)
+    job_id = enqueue_saved_request(conn, project_id, session_id, user_id,
+                                   job_payload)
     return dict({"state": "enqueued", "job_id": job_id},
                 **({"trial": True} if lane.get("trial_lane") else {}))
+
+
+def first_unanswered_before(conn, project_id, session_id, message_id):
+    """The oldest request sent since the main video arrived that no turn has
+    answered, when it is older than ``message_id`` and says something else;
+    None when ``message_id`` is the only one waiting. The filters are
+    pending_user_message's."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT w.id FROM chat_messages w
+              JOIN chat_messages newest ON newest.id = %s
+             WHERE w.session_id = %s AND w.role = 'user'
+               AND w.id < newest.id
+               AND BTRIM(COALESCE(w.content, ''))
+                     <> BTRIM(COALESCE(newest.content, ''))
+               AND COALESCE(w.meta->>'subscribe_gated', 'false') <> 'true'
+               AND COALESCE(w.meta->>'link_only', 'false') <> 'true'
+               AND w.created_at >= (
+                   SELECT MIN(a.created_at) FROM assets a
+                    WHERE a.project_id = %s AND a.kind = 'original')
+               AND NOT EXISTS (
+                   SELECT 1 FROM video_jobs j
+                    WHERE j.project_id = %s AND j.type = 'agent_turn'
+                      AND j.payload->>'message_id' ~ '^[0-9]+$'
+                      AND (j.payload->>'message_id')::bigint >= w.id)
+             ORDER BY w.id LIMIT 1""",
+                    (int(message_id), session_id, int(project_id),
+                     int(project_id)))
+        row = cur.fetchone()
+    return int(row["id"]) if row else None
+
+
+def enqueue_saved_request(conn, project_id, session_id, user_id, payload):
+    """Queue the saved request ``payload['message_id']`` together with every
+    unanswered request sent before it; returns the job that starts first.
+
+    P0 #77 (26 Dec, p6944): a customer paid, their held brief was saved while
+    the video was analysed, they typed one more short message, and only that
+    newest message got a turn. The turn now starts on the oldest waiting
+    request and the newest is queued behind it, exactly as when somebody types
+    while the editor works: the live turn adopts everything up to it
+    (adopt_queued_agent_steers), and if that turn dies the follow-up still
+    runs by itself."""
+    first = first_unanswered_before(conn, project_id, session_id,
+                                    payload["message_id"])
+    if first is None:
+        return enqueue_job(conn, project_id, user_id, "agent_turn", payload)
+    job_id = enqueue_job(conn, project_id, user_id, "agent_turn",
+                         dict(payload, message_id=first))
+    enqueue_job(conn, project_id, user_id, "agent_turn", payload)
+    return job_id
 
 
 def saved_request_admission(conn, project_id, user_id, gated=None,
