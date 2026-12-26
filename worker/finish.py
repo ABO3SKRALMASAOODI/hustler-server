@@ -165,11 +165,20 @@ def window_composite(ctx, label, spans, build, *, mask=None, opacity=1.0,
     # (measured: an LCD window played at half speed, test_w1e_render)
     trim = (f"trim=start_frame={f0}:end_frame={f1},"
             f"{window_clock(fps)}")
+    split_at = len(parts)
     parts.append(f"[{label}]split[{u}a][{u}b]")
     # ``scale`` (identity size) breaks the format group: the branch is
     # yuv420p whatever the program runs in, and the program keeps its own
     parts.append(f"[{u}b]{trim},scale,format=yuv420p[{u}i]")
     out = build(parts, f"{u}i", u)
+    unread = f"[{u}i]nullsink"
+    if unread in parts[split_at:]:
+        # A cutaway replaces the frames and reads none of them. Left in the
+        # graph, the unread branch pulls the programme ahead of the encoder
+        # up to the window: a 4K final held 12 GB of decoded frames, was
+        # killed and lost its effects (#3280, #787, job 147108).
+        parts[split_at:] = [f"[{label}]null[{u}a]",
+                            *(x for x in parts[split_at + 2:] if x != unread)]
     weights = ramp_weights(n, ramp_in, ramp_out)
     op = max(0.0, min(1.0, float(opacity if opacity is not None else 1.0)))
     if mask is None and op >= 0.9999 and not weights:

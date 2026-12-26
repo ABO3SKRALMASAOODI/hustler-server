@@ -1393,7 +1393,9 @@ class _Depth:
             def build(parts, src, uid):
                 wgt = take(mp, "gray")
                 a, b = ctx.uid("dpa"), ctx.uid("dpb")
-                parts.append(f"[{src}]format=gbrp,split[{a}][{b}]")
+                parts.append(f"[{src}]format=gbrp"
+                             + (f"[{a}]" if kind == "fog"
+                                else f",split[{a}][{b}]"))
                 col = ctx.uid("dpc")
                 parts.append(f"color=c={hexc}:s={W}x{H}:r={ctx.fps3:.3f}:"
                              f"d={(n + 2) / ctx.fps3:.6f},trim=end_frame={n},"
@@ -1401,7 +1403,6 @@ class _Depth:
                 tinted = ctx.uid("dpt")
                 if kind == "fog":
                     parts.append(f"[{col}]null[{tinted}]")
-                    parts.append(f"[{b}]nullsink")
                 else:
                     parts.append(f"[{b}][{col}]blend=all_mode=screen"
                                  f"[{tinted}]")

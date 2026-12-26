@@ -3056,8 +3056,9 @@ CARD_LAYOUT_VERSION = 3
 # What a render's graph holds in memory (renderer.lost_effects_current). A
 # film whose effects the encoder lost to memory is drawn again once this moves
 # on; every other film keeps its cache. 1 (16 Dec 2026, #2658): stills held by
-# their overlay, junctions sharing a chain only between short shots.
-GRAPH_MEMORY_VERSION = 1
+# their overlay, junctions sharing a chain only between short shots. 2 (27 Dec
+# 2026, #3280): a cutaway leaves no unread copy of the programme in the graph.
+GRAPH_MEMORY_VERSION = 2
 
 # Repaint patches on their own frames (renderer.patch_clock, Oct 2026). The
 # overlay shifted a patch clip by the REQUESTED src_start while
