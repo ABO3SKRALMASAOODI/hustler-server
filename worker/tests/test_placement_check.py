@@ -14,7 +14,8 @@ def remove_cut_items(comp):
     return compile_score
 
 
-def scene(tmp_path, kind="image"):
+def scene(tmp_path, kind="image", path=None):
+    path = path or ("clip.mp4" if kind == "video" else "picture.jpg")
     (tmp_path/"index.json").write_text(json.dumps({"words": [
         {"w": "qualified", "t0": 20.5, "t1": 21},
         {"w": "airline", "t0": 21, "t1": 21.5},
@@ -22,13 +23,13 @@ def scene(tmp_path, kind="image"):
         {"w": "aviation", "t0": 30.5, "t1": 31},
     ]}))
     (tmp_path/"bin.json").write_text(json.dumps({"items": [
-        {"id": 0, "path": "picture.jpg", "kind": kind, "wish": 0,
+        {"id": 0, "path": path, "kind": kind, "wish": 0,
          "what": "An aircraft", "word_check": {"ok": True, "said": "aviation"}}
     ], "wishes": [{"wish": 0, "how": "thing"}]}))
     Image.new("RGB", (80, 80)).save(tmp_path/"picture.jpg")
     return SimpleNamespace(l1={"fps": 30, "spine": [
         {"f": [0, 600], "src": [20, 40]}],
-        "assets": {"bin:0": {"path": "picture.jpg", "kind": kind}},
+        "assets": {"bin:0": {"path": path, "kind": kind}},
         "items": [{"k": "shot", "id": "b1.s1", "pic": "bin:0", "f": [0, 60]},
                   {"k": "shot", "id": "b2.s1", "pic": "bin:0", "f": [300, 360]}]})
 
@@ -162,3 +163,20 @@ def test_checker_unavailability_is_retained_separately_from_a_picture_mismatch(t
     after, _, report = pc.check(str(tmp_path), comp, '{"k":"film"}', 1e20)
     assert report["errors"] == ["model deadline"]
     assert after.l1["items"] == []  # no missing verdict becomes approval
+
+
+def test_a_found_clip_is_judged_by_the_still_this_session_holds(tmp_path, monkeypatch):
+    """#3608: a found clip is in the session as bin/N.jpg, its file in storage. ffmpeg seeks into a JPEG and
+    returns nothing, so 37 placements were cut with no verdict. The real grab runs here."""
+    comp = scene(tmp_path, "video", path="picture.jpg")
+    comp.l1["items"] = [dict(i, src=[4., 6.]) for i in comp.l1["items"]]
+    seen = []
+    def check_fit(work, candidates, wishes, deadline):
+        seen.extend((c["path"], w["placed_words"]) for c, w in zip(candidates, wishes))
+        return [candidates[1]], .01, [{"id": 0, "ok": False}, {"id": 1, "ok": True}]
+    monkeypatch.setattr(pc.supply, "check_fit", check_fit)
+    monkeypatch.setattr(compiler, "compile_score", remove_cut_items(comp))
+    after, _, report = pc.check(str(tmp_path), comp, '{"k":"film"}', 1e20)
+    assert seen[:2] == [("picture.jpg", "qualified airline pilot"), ("picture.jpg", "aviation")]
+    assert report["removed"] == ["b1.s1"]                     # a rejected picture still goes
+    assert [i["id"] for i in after.l1["items"]] == ["b2.s1"]  # an approved clip stays in the film

@@ -3675,10 +3675,29 @@ def stock_acquire_available():
 
 
 def run_stock_acquire_remote(project_id, payload, user_id=None):
-    """Acquire/probe/review stock bytes in the idempotent egress lane."""
+    """Acquire/probe/review stock bytes in the idempotent egress lane.
+
+    The candidate travels as JSON. A caller may hold it with things only its
+    own process can use (the Director keeps each thumbnail, decoded, on it):
+    those stay here. One such value used to refuse the whole request, so from
+    7 Nov to 26 Dec 2026 no found picture reached any customer's first film.
+    """
+    payload = dict(payload or {})
+    if isinstance(payload.get("item"), dict):
+        payload["item"] = {k: v for k, v in payload["item"].items()
+                           if _travels(v)}
     return _run_across_media_egress({
         "id": None, "type": "stock_acquire", "project_id": project_id,
         "user_id": user_id, "attempts": 0, "payload": payload})
+
+
+def _travels(value):
+    """Whether a value can cross to another container as JSON."""
+    try:
+        json.dumps(value)
+        return True
+    except (TypeError, ValueError):
+        return False
 
 
 def frames_available():

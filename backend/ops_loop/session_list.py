@@ -415,7 +415,7 @@ def media(cur, rows):
                     "width": a.get("width"), "height": a.get("height"),
                     "created_at": S._iso(a["created_at"]),
                     "storage_key": a["storage_key"], "purged": purged})
-        ctx = {"project": {"id": r["project_id"]}, "sources": sources[-40:],
+        ctx = {"project": {"id": r["project_id"]}, "sources": S.newest_with_main(sources),
                "renders": renders}
         got, all_renders = J._pick_render(ctx)
         out[r["key"]] = {"uploaded": J._pick_source(ctx), "got": got,
