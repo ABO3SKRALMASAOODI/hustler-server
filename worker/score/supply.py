@@ -1052,7 +1052,7 @@ def run(work, scout, per, acquire, deadline, foot=None):
             except Exception as e:  # noqa: BLE001 the Bin simply has one picture less
                 wr = next((r for r in report if r.get("wish") == c["_wish"]), None)
                 if wr is not None:
-                    wr.setdefault("errors", []).append(f"acquire {c.get('id')}: {str(e)[:100]}")
+                    wr.setdefault("errors", []).append(f"acquire {c.get('id')}: {str(e)[:100] or 'late (' + type(e).__name__ + ')'}")
                 continue
             if not got:
                 continue

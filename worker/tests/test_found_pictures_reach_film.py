@@ -111,3 +111,22 @@ def test_the_reply_counts_the_pictures_on_screen():
     once = [take, {"k": "shot", "pic": "bin:1"}, {"k": "shot", "pic": "bin:1@0.5"}]
     assert "1 found picture" in film._applied({}, {"items": once}, bin_doc)
     assert "2 found pictures" in film._applied({}, {"items": once + [{"k": "card", "framed": "bin:2"}]}, bin_doc)
+
+
+def test_a_late_fetch_says_so_in_the_job_record(monkeypatch, tmp_path):
+    """A timeout has no text of its own: 21 of 21 fetches of a replay were recorded with an empty reason."""
+    (tmp_path / "index.json").write_text(json.dumps({"words": []}))
+    monkeypatch.setattr(supply, "search_wish", lambda *a: ([{k: v for k, v in candidate().items() if k != "_img"}], [], 0.1))
+    monkeypatch.setattr(supply, "search_thing", lambda *a, **k: [])
+    monkeypatch.setattr(supply, "name_wishes", lambda work, wishes, about="": ([[] for _ in wishes], 0.0))
+    monkeypatch.setattr(supply, "own_moments", lambda *a, **k: ([], 0.0))
+    monkeypatch.setattr(supply, "own_views", lambda *a, **k: ([], 0.0))
+    monkeypatch.setattr(supply, "reads_for", lambda work, wishes, per: ([None] * len(wishes), 0.0))
+    monkeypatch.setattr(supply, "fetch_stills", lambda cands, tmp: [dict(c, _img=Image.new("RGB", (40, 70))) for c in cands])
+    monkeypatch.setattr(supply, "look", lambda *a, **k: ([{"c": 0, "wish": 0, "what": "a cup"}], 0.0))
+
+    def late(c):
+        raise TimeoutError()
+    doc = supply.run(str(tmp_path), {"wishes": [{"at": "1", "want": "a cup", "q": ["cup"]}]}, {"dur": 5.0, "accents": []}, late, 1e12)
+    got = supply.summary(doc)
+    assert got["candidates"] == 1 and got["offered"] == 0 and got["why"] == ["acquire pexels:video:1: late (TimeoutError)"]
