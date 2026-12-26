@@ -1210,6 +1210,16 @@ def deband(ctx, steps, started, black_only=False):
                 "purpose": "crop the source's own static bands "
                            f"(rows {top:.2f}-{bottom:.2f} are the picture)"},
                started)
+    # The bars count as cropped only when the stored zoom removes them
+    # (p6936: a zoom lowered to 0.02 left 21% letterbox under the reply
+    # "the source's bars cropped").
+    try:
+        landed = [z for z in (ctx.latest_edl()["json"].get("effects") or {}).get("zooms") or []
+                  if str(z.get("purpose") or "").startswith("crop the source's own static bands")]
+        if not landed or float(landed[-1].get("strength") or 0) < (k - 1.0) - 0.011:
+            return res, None
+    except Exception:  # noqa: BLE001 — unreadable: the crop is not claimed
+        return res, None
     return res, bands
 
 

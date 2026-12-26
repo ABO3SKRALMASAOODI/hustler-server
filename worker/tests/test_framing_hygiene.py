@@ -679,3 +679,17 @@ def test_set_frame_keeps_an_authored_aim_but_names_the_sliver(monkeypatch,
     seen.clear()
     agent_tools.set_frame(ctx, "9:16", "crop", 0.40, 0.45, _measured=True)
     assert seen == []
+
+
+def test_the_crop_of_the_sources_own_bars_is_not_capped_by_the_enlargement():
+    """p6936 (#3620, #1094): a 640x360 letterboxed cartoon on 9:16 is already 5.3x. The band crop was lowered to
+    the 0.02 floor, so 21% of every delivered frame stayed black under the reply 'the source's bars cropped'."""
+    ctx = _framed(640, 360, {"ratio": "9:16", "mode": "crop"})
+    res = agent_tools.add_zoom(ctx, 0.0, 40.0, strength=0.286, mode="punch", ramp_s=0.0, cx=0.5, cy=0.5,
+                               purpose="crop the source's own static bands (rows 0.11-0.89 are the picture)")
+    assert res.startswith("EDL v"), res
+    zoom = ctx.latest_edl()["json"]["effects"]["zooms"][-1]
+    assert zoom["strength"] == 0.29 and "capped" not in res
+    push = agent_tools.add_zoom(ctx, 2.0, 4.0, strength=0.12, mode="punch", cx=0.5, cy=0.4)
+    assert ctx.latest_edl()["json"]["effects"]["zooms"][-1]["strength"] == agent_tools.ZOOM_STRENGTH_MIN
+    assert "capped" in push                                    # a creative push is still held by the cap

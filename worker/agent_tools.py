@@ -4702,10 +4702,33 @@ def cut_silences(ctx, min_silence_s=0.5, padding_s=0.12,
                 sounded.append([cs, ce])
             else:
                 quiet_cuts.append([cs, ce])
-    live_note = ""
+    voice_note = ""
+    if cuts and basis == "speech":
+        # p6936 (#3620): the gaps between transcribed words held speech the
+        # transcriber timed short or missed ("not", "he said", "look").
+        # A gap is cut only where no voice sounds in it.
+        import voice_gaps
+        try:
+            src = ctx.cut_sound_source()
+        except Exception:  # noqa: BLE001 — no sound to read: the word timings decide
+            src = None
+        voices = voice_gaps.voiced(src, cuts)
+        if voices:
+            cuts, spared = voice_gaps.spare(cuts, voices, pad)
+            quiet_cuts, _ = voice_gaps.spare(quiet_cuts, voices, pad)
+            sounded, _ = voice_gaps.spare(sounded, voices, pad)
+            still_cut, _ = voice_gaps.spare(still_cut, voices, pad)
+            noisy = min(noisy, len(sounded))
+            if spared > 0:
+                voice_note = (f"KEPT {spared:.1f}s inside the gaps where a voice sounds that the "
+                              "transcript has no word for (measured with the voice detector); "
+                              "only the parts without a voice were cut. ")
+        elif voices is None:
+            voice_note = "The gaps' sound could not be read for voices; they were cut by the word timings. "
+    live_note = voice_note
     if still_cut:
         gone = sum(b - a for a, b in still_cut)
-        live_note = (f"CUT {len(still_cut)} wait(s) inside the footage where the "
+        live_note += (f"CUT {len(still_cut)} wait(s) inside the footage where the "
                      f"picture holds still and nothing sounds (~{gone:.1f}s); every "
                      "change of the picture is kept, in order. ")
     if live_kept:
@@ -4720,7 +4743,7 @@ def cut_silences(ctx, min_silence_s=0.5, padding_s=0.12,
             f"because they are footage, not dead air: {where}. To drop them "
             "anyway, cut_silences(allow_nonquiet=true) or cut_range.")
     if not cuts:
-        if live_kept:
+        if live_kept or voice_note:
             return ("NO CHANGE — measured picture and sound: nothing here is "
                     "dead air. " + live_note)
         return (f"Found {len(gaps)} speech gap(s), but each is too short to "
@@ -9706,6 +9729,8 @@ FRAME_STRIP_UPSCALE = 3.6
 # strengths (camera.camera_chain). Past this combined factor the footage is
 # visibly soft under sharp type, so zoom writes cap their strength to it.
 ZOOM_UPSCALE_MAX = 3.0
+# first_cut_visual.BAND_PURPOSE: a zoom that crops the source's own static bars
+BAND_CROP_PURPOSE = "crop the source's own static bands"
 
 
 def _frame_upscale(index, ratio, mode="crop", picture=None):
@@ -12136,6 +12161,12 @@ def add_zoom(ctx, start, end, strength=None, mode=None, cx=None, cy=None,
     if e - s < 0.2:
         return "REJECTED: a zoom needs at least 0.2s."
     room, base, stacked = _zoom_room(ctx, edl, s, e)
+    if str(purpose or "").startswith(BAND_CROP_PURPOSE):
+        # p6936 (#3620, #1094): the crop of the source's own static bars is
+        # not a push into the picture. The rows it removes are black, so the
+        # resolution cap (a 640x360 cartoon is already 5.3x on 9:16) lowered
+        # it to the 0.02 floor and 21% of every frame stayed letterbox.
+        room = None
     st, cap_note = _cap_zoom_strength(ctx, st, room, base, stacked)
     motif, motif_err = _motion_motif_value(ctx, motion_motif)
     if motif_err:
