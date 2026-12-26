@@ -73,7 +73,8 @@ def test_vertical_phone_video_without_speech_skips_speech_and_reframe(
         "keep": [[0.0, 40.0]], "adjustments": {},
         "subject": "continuous performance", "reason": "preserve the full phrase"})
     _, applied, picked = first_cut.video_chain(ctx, None, _clock(), {"usd": 0})
-    assert [c[0] for c in calls] == []
+    # a cut that plays its own sound is mastered (p6841: a drum cover sat at -36 LUFS against the references' -14)
+    assert [c[0] for c in calls] == ["set_master_loudness"]
     assert picked["how"] == "continuous"  # render even when preservation is the right edit
     assert "original sound preserved" in applied[0]
 
