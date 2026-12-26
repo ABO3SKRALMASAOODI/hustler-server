@@ -2164,7 +2164,10 @@ def prints_line(ctx, t0, t1):
 
 
 def moment_used(ctx, t0, t1):
-    return any(min(t1, b) - max(t0, a) > .5 * (t1 - t0) for a, b in getattr(ctx, "_moments", []))
+    """Whether most of source t0-t1 was already shown as a moment of its own. Kept in `ctx._moments_shown`, apart from
+    taste's `ctx._moments` (the seconds where something happens): sharing one attribute made whichever ran second
+    read the other's values (p6889: the Director fell to the chain on a float minus a tuple)."""
+    return any(min(t1, b) - max(t0, a) > .5 * (t1 - t0) for a, b in getattr(ctx, "_moments_shown", []))
 
 
 def on_the_take_clock(ctx, ref, a, z):
@@ -2192,7 +2195,7 @@ def on_the_take_clock(ctx, ref, a, z):
     printed = talking and narration_printed(ctx) and (prints_line(ctx, t0, t0 + need)
                                                          or moment_used(ctx, t0, t0 + need))
     if not speaker and not printed and (not inside or abs(now - t0) > TAKE_STUTTER_S):
-        ctx._moments = getattr(ctx, "_moments", []) + [(t0, t0 + need)]
+        ctx._moments_shown = getattr(ctx, "_moments_shown", []) + [(t0, t0 + need)]
         return ref                                  # another moment: outside this stretch, or far enough to read as one
     # Over narration the upload prints, a moment that prints its own line shows a line the voice is not saying, and a
     # moment shown before repeats (p6329: six inserts printed another line, three were used twice): it plays the
