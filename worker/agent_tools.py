@@ -30689,7 +30689,7 @@ def _insert_can_grow(ctx, item, new_dur):
     return new_dur <= (src_len - off) / rate - 0.02
 
 
-def _beat_align_to_music(ctx, edl, beats, label, tol):
+def _beat_align_to_music(ctx, edl, beats, label, tol, shot_cuts=None):
     """Slide each visible cut so it LANDS on a beat of the music.
 
     Program-time, not source-time: what the viewer hears at a cut is decided
@@ -30716,12 +30716,22 @@ def _beat_align_to_music(ctx, edl, beats, label, tol):
                 "first (plan_to_music cuts a montage on the beat). Do NOT "
                 "tell the user the cuts were beat-aligned.")
     words = ctx.index.get("words") or []
-    moved = skipped_tol = skipped_word = already = ins_moved = 0
+    shots = {round(float(t), 3) for t in shot_cuts or []}
+    period = _beat_period(beats)
+    moved = skipped_tol = skipped_word = already = ins_moved = shot_moved = 0
     for idx in range(len(pieces) - 1):
         pieces, tl = _program_pieces(keep, inserts, speeds)
-        kind, i, _st, en = pieces[idx]
+        kind, i, st, en = pieces[idx]
         near = sorted((b for b in beats if abs(b - en) <= tol),
                       key=lambda b: abs(b - en))
+        shot = kind == "seg" and round(keep[i][1], 3) in shots
+        if shot:
+            # p6939: a shot change inside the upload is moved by trimming the
+            # shot before it (it cannot grow into the next shot), back to the
+            # nearest earlier beat: up to one period and 40% of that shot
+            reach = min(max(tol, period), 0.4 * (en - st))
+            near = sorted((b for b in beats if en - reach - 1e-6 <= b <= en + 0.02),
+                          key=lambda b: abs(b - en))
         if near and abs(near[0] - en) < 0.02:
             already += 1
             continue
@@ -30738,7 +30748,7 @@ def _beat_align_to_music(ctx, edl, beats, label, tol):
                     continue
                 # Never invert the span, and never let it swallow the cut gap
                 # after it — closing a gap silently restores removed footage.
-                hi = (keep[i + 1][0] - 0.1) if i + 1 < len(keep) \
+                hi = (keep[i + 1][0] - (0.02 if shot else 0.1)) if i + 1 < len(keep) \
                     else float(ctx.duration or keep[i][1])
                 if not (keep[i][0] + 0.1 <= cand <= hi):
                     continue
@@ -30758,6 +30768,7 @@ def _beat_align_to_music(ctx, edl, beats, label, tol):
                 ins_moved += 1
             landed = True
             moved += 1
+            shot_moved += 1 if shot else 0
             break
         if not landed:
             if word_hit:
@@ -30796,6 +30807,9 @@ def _beat_align_to_music(ctx, edl, beats, label, tol):
                 f"(no reachable beat within {tol}s); {already} already landed "
                 f"on it. Grid: {label}. Longest shot now "
                 f"{longest[3] - longest[2]:.1f}s at {longest[2]:.1f}s.")
+        if shot_moved:
+            res += (f" {shot_moved} of the moved cuts are the upload's own shot changes, re-timed by "
+                    "trimming the end of the shot before each.")
     return res
 
 
@@ -30824,6 +30838,58 @@ def _tempo_grid(p):
         return []
 
 
+SHOT_EDGE_S = 0.3          # a shot change this close to a kept span's edge is that edge
+
+
+def _uploaded_song(ctx):
+    """The song the customer uploaded to this project (the newest, at least 3 s), or None."""
+    try:
+        rows = ctx.db.run(dbx.assets_by_kinds, ctx.project_id, ["music"]) or []
+    except Exception:  # noqa: BLE001 — no list: no uploaded song to offer
+        return None
+    rows = [r for r in rows if r.get("storage_key")
+            and float(r.get("duration_s") or 0.0) >= 3.0]
+    if not rows:
+        return None
+    return max(rows, key=lambda r: (str(r.get("created_at") or ""), int(r.get("id") or 0)))
+
+
+def _split_at_shots(ctx, keep):
+    """(keep, split source seconds): each kept span split at the upload's own measured shot changes inside it.
+
+    p6939 (#2553, #3647): a finished 20 s animation is ONE kept span, so the beat tools answered NO CHANGE
+    although the picture changes shot many times; the shot changes inside an upload are the film's cuts. The
+    split spans touch, so nothing changes on screen until a cut is moved."""
+    shots = sorted(float(q.get("start") or 0.0) for q in (ctx.index or {}).get("shots") or []
+                   if isinstance(q, dict))
+    out, split = [], []
+    for a, b in keep:
+        a, b = float(a), float(b)
+        inner = [t for t in shots if a + SHOT_EDGE_S < t < b - SHOT_EDGE_S]
+        edges = [a] + inner + [b]
+        out += [[round(x, 3), round(y, 3)] for x, y in zip(edges, edges[1:])]
+        split += [round(t, 3) for t in inner]
+    return out, split
+
+
+def _beat_period(beats):
+    """The grid's median beat interval in seconds (0.5 when it cannot be read)."""
+    gaps = sorted(b - a for a, b in zip(beats, beats[1:]) if b - a > 0.05)
+    return gaps[len(gaps) // 2] if gaps else 0.5
+
+
+def _footage_program_beats(ctx, edl):
+    """(beats in PROGRAM seconds, bpm, confidence) of the upload's own sound, carried through the cut."""
+    try:
+        p = _get_perception(ctx)
+    except Exception:  # noqa: BLE001
+        return [], None, 0.0
+    src = p.get("beats") or _tempo_grid(p)
+    tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [], edl.get("speed") or [])
+    out = sorted({round(o, 3) for o in (tl.src_to_out(t) for t in src) if o is not None})
+    return out, p.get("bpm"), float(p.get("bpm_conf") or 0.0)
+
+
 def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
                     every_s=None):
     """Move each INTERNAL keep boundary to the nearest beat within tolerance
@@ -30842,13 +30908,49 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
                 "the movement in the picture).")
     placed = [m for m in (edl.get("music") or [])
               if float(m.get("end") or 0) > float(m.get("start") or 0)]
+    song_note = ""
+    if want in (None, "music") and not placed and not (bpm or every_s):
+        # p6939 (#2553): "cut it to the beat" with the customer's own song
+        # uploaded and not yet placed: that song is the beat they mean. It is
+        # placed under the film and its grid is the default.
+        song = _uploaded_song(ctx)
+        if song is not None:
+            res = add_music(ctx, song["storage_key"], start=0.0,
+                            purpose="the customer's uploaded song, the beat they asked to cut to")
+            if isinstance(res, str) and res.startswith("EDL v"):
+                edl = ctx.latest_edl()["json"]
+                placed = [m for m in (edl.get("music") or [])
+                          if float(m.get("end") or 0) > float(m.get("start") or 0)]
+                song_note = (f"Placed the uploaded song '{song.get('filename') or song['storage_key']}' "
+                             "under the film. ")
     # Auto: if a song is playing, THAT is the beat the user means.
     if want != "motion" and (bpm or every_s or (
             want in (None, "music") and placed)):
         beats, label, err = _music_program_beats(ctx, edl, bpm, every_s)
+        if err and not (bpm or every_s):
+            # the song's pulse cannot be read: the strongest grid there is
+            fb, fbpm, fconf = _footage_program_beats(ctx, edl)
+            if not fb:
+                return song_note + err
+            beats, label, err = fb, (f"{float(fbpm or 0):g} BPM of the upload's own sound (confidence "
+                                     f"{fconf:.2f}; the song's own pulse could not be read)"), None
         if err:
-            return err
-        return _beat_align_to_music(ctx, edl, beats, label, tol)
+            return song_note + err
+        if not (bpm or every_s):
+            song_conf = max((float((ctx._asset_perception.get(m.get("storage_key")) or {}).get("bpm_conf") or 0.0)
+                             for m in placed), default=0.0)
+            if song_conf < 0.5:
+                fb, fbpm, fconf = _footage_program_beats(ctx, edl)
+                if fb and fconf > song_conf + 0.1:
+                    beats, label = fb, (f"{float(fbpm or 0):g} BPM of the upload's own sound (confidence "
+                                        f"{fconf:.2f}), the stronger pulse: the song's measured "
+                                        f"{song_conf:.2f}")
+        split_keep, split = _split_at_shots(ctx, edl.get("keep") or [])
+        if split:
+            edl = dict(edl, keep=split_keep)
+        res = _beat_align_to_music(ctx, edl, beats, label, tol, shot_cuts=split)
+        return song_note + res if song_note and not res.startswith("EDL v") else (
+            res + ("\n" + song_note.strip() if song_note else ""))
     # p6879 (19 Dec): "cut on the beat of my own song" with no track placed —
     # the song the viewer hears IS the upload's own audio, so its measured
     # beats are the beat (this used to answer "there is no music in this
@@ -30890,7 +30992,8 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
                 "MUSIC), or — if the user has told you the tempo ('there's a "
                 "beat every second') — pass every_s/bpm and it will use "
                 "theirs. Never invent one yourself.")
-    cur = ctx.latest_edl()["json"]["keep"]
+    cur, split = _split_at_shots(ctx, ctx.latest_edl()["json"]["keep"])
+    split_set = set(split)
     if len(cur) < 2:
         return ("NO CHANGE: a single kept span has no internal cut "
                 "boundaries to align (its start and end never move). Make "
@@ -30904,12 +31007,24 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
             if (i == 0 and j == 0) or (i == len(new_keep) - 1 and j == 1):
                 continue          # the program's first start / last end
             b = new_keep[i][j]
+            if j == 0 and round(b, 3) in split_set:
+                continue          # a shot change moves by trimming the shot before it
             cand = min(beats, key=lambda t: abs(t - b))
             delta = abs(cand - b)
             if delta < 0.02:
                 already += 1
                 continue
-            if delta > tol:
+            if j == 1 and round(b, 3) in split_set:
+                # p6939: a shot change inside the upload is re-timed by
+                # trimming the end of the shot before it back to a beat, up to
+                # one beat period and 40% of that shot
+                reach = min(max(tol, _beat_period(beats)), 0.4 * (b - new_keep[i][0]))
+                earlier = [t for t in beats if b - reach - 1e-6 <= t <= b - 0.02]
+                if not earlier:
+                    skipped_tol += 1
+                    continue
+                cand, delta = max(earlier), b - max(earlier)
+            if delta > tol and not (j == 1 and round(b, 3) in split_set):
                 skipped_tol += 1
                 continue
             if audit.word_at_boundary(words, cand):
@@ -30925,7 +31040,8 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
                 hi = new_keep[i][1] - 0.1
             else:
                 lo = new_keep[i][0] + 0.1
-                hi = ((new_keep[i + 1][0] - 0.1)
+                # a split shot change has no cut gap to protect: only its own frames go
+                hi = ((new_keep[i + 1][0] - (0.02 if round(b, 3) in split_set else 0.1))
                       if i < len(new_keep) - 1 else ctx.duration)
             if not (lo - 1e-6 <= cand <= hi + 1e-6):
                 skipped_tol += 1
