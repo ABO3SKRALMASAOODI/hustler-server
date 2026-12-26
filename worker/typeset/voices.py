@@ -20,6 +20,8 @@ deliberate callback. Each voice sets:
   exemplars internal reference moments only (never shown to users)
 """
 
+import casing
+
 VOICES = {
     "magazine": {
         "hero_share": 0.75,
@@ -357,7 +359,7 @@ def ladder_ratio(v, role):
 
 def cased(text, case):
     if case == "upper":
-        return text.upper()
+        return casing.upper(text)
     if case == "lower":
-        return text.lower()
+        return casing.lower(text)
     return text

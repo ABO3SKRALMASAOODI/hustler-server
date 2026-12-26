@@ -10,6 +10,7 @@ import math
 
 import numpy as np
 
+import casing
 from . import kit as K
 from ..alien import sense as asense
 
@@ -140,7 +141,7 @@ def track(l1, work, ask, sense=None):
             g = grow[q]
             rr.append([round(cxm - (cxm - r[0]) * g, 5), round(cym - (cym - r[1]) * g, 5), round(cxm + (r[2] - cxm) * g, 5), round(cym + (r[3] - cym) * g, 5)])
         items.append(K.rect(f"{ask['id']}.ln{j}", (a, z), rr, col, a=0.95, z=4))
-    label = str(o.get("label") or o.get("t") or "").upper().strip()
+    label = casing.upper(str(o.get("label") or o.get("t") or "")).strip()
     voices = {}
     stand = K.others_t(l1, a, z) + K.caption_boxes(l1, a, z)
     cap = K.caption_top(l1, a, z)
@@ -161,7 +162,7 @@ def track(l1, work, ask, sense=None):
             items.append(K.word(f"{ask['id']}.lab{q:02d}", (g0, g1), label[:m], vn, xs[g0 - a:g1 - a], ys[g0 - a:g1 - a], col, z=8, role="graphic", on=a,
                                 op=0.95))
         taken += [(K.drawn(vl, label, xs[i], ys[i], W, H), a + i, a + i + 1) for i in range(f0 - a, f1 - a, 4)]
-    note = str(o.get("note") or "").upper().strip()
+    note = casing.upper(str(o.get("note") or "")).strip()
     if note:
         vnn = f"pal.{ask['id']}.note"
         voices[vnn] = K.mono(30.0)
@@ -253,7 +254,7 @@ def fineprint(l1, work, ask, sense=None):
     """Fine print in a corner, typed on like a stage note: a date and place, a source, a timecode."""
     o, W, H, fps, dur, S, pal = _base(l1, work, ask, sense)
     raw = o.get("lines") or str(o.get("t") or "").split("|")
-    lines = [str(x).upper().strip() for x in raw if str(x).strip()]
+    lines = [casing.upper(str(x)).strip() for x in raw if str(x).strip()]
     if not lines:
         return {"skip": "fineprint needs words"}
     a, z, hit = K.span(l1, ask, need=int(o.get("hold", 60)))
@@ -374,7 +375,7 @@ def donut(l1, work, ask, sense=None):
     if not got.get("skip"):
         items += got["items"]
         voices.update(got.get("voices") or {})
-    label = str(o.get("label") or "").upper().strip()
+    label = casing.upper(str(o.get("label") or "")).strip()
     if label:
         vl = K.mono(32.0)
         lx, ly = K.place(vl, label, cx, cy + rpx / H + 0.045, W, H)
@@ -413,7 +414,7 @@ def bar(l1, work, ask, sense=None):
         items.append(K.rect(f"{ask['id']}.t{i}", (f0, z), [round(x0, 5), round(y, 5), round(x0 + width, 5), round(y + 0.011, 5)], "#FFFFFF", a=0.16, z=3))
         items.append(K.rect(f"{ask['id']}.b{i}", (f0, z), [[round(x0, 5), round(y, 5), round(x0 + width * q, 5), round(y + 0.011, 5)] for q in g],
                             b.get("c") or acc, a=1.0, z=4))
-        lab = str(b.get("label") or "").upper()
+        lab = casing.upper(str(b.get("label") or ""))
         if lab:
             items.append(K.word(f"{ask['id']}.l{i}", (f0, z), lab, vn, round(x0, 6), round(y - 0.008, 6), "#FFFFFF", z=8, role="graphic", on=f0, op=0.9))
         shown = b.get("text") or (f"{round(vals[i] * 100)}%" if rel else f"{vals[i]:g}")

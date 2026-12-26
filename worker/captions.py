@@ -29,6 +29,7 @@ import os
 import math
 import re
 
+import casing
 from schemas import MAX_WORDS_PER_CAPTION
 
 FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
@@ -1454,7 +1455,7 @@ def _display_word(w, upper):
     sentence punctuation (the reference style shows none)."""
     t = (w or "").strip().strip("\"'“”‘’").rstrip(".,!?;:…")
     if upper:
-        t = t.upper()
+        t = casing.upper(t)
     return t or (w or "").strip()
 
 
@@ -1482,7 +1483,7 @@ def _display_word_v2(w, upper, punctuation="expressive"):
             expressive = m.group(1)
         t = raw.rstrip(".,!?;:…") + expressive
     if upper:
-        t = t.upper()
+        t = casing.upper(t)
     return t or raw or (w or "").strip()
 
 
@@ -2912,7 +2913,7 @@ def _plain_fit_tag(s, play_res, lines):
     tracking = float(s.get("tracking") or 0.0) * f
     fam = s.get("font") or "DejaVu Sans"
     upper = bool(s.get("uppercase"))
-    widest = max((_type_width(l.upper() if upper else l, fam, px,
+    widest = max((_type_width(casing.upper(l) if upper else l, fam, px,
                               PLAIN_BOLD_CHAR_W, tracking)
                   for l in lines), default=0.0)
     if widest <= 0:
@@ -2953,7 +2954,7 @@ def events_from_items(items, tl, play_res=BASE_PLAY_RES):
             # treatments are invented on text the agent wrote out.
             upper = ns["uppercase"] if ns["uppercase"] is not None \
                 else p["uppercase"]
-            full = get("text").upper() if upper else get("text")
+            full = casing.upper(get("text")) if upper else get("text")
             px = _premium_font_px(p, ns, play_res)
             anim = _premium_anim_prefix(ns.get("animation")
                                         or p.get("animation"), px)
@@ -3394,6 +3395,7 @@ def compiled_events(edl, index, tl, play_res=BASE_PLAY_RES):
     windows the renderer will burn instead of approximating word groups.
     Returns ``(events, global_style)``; no captions is ``([], None)``.
     """
+    casing.speak(index)
     captions = edl.get("captions")
     if not captions:
         return [], None

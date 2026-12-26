@@ -9,6 +9,7 @@ stands at, the seat off the faces, the captions and the watermark, and the ink t
 """
 import math
 
+import casing
 from . import kit as K
 
 # --------------------------------------------------------------------------- shared
@@ -37,7 +38,7 @@ def text_of(o):
 
 def cased(t, o, default=None):
     c = o.get("case", default)
-    return t.upper() if c == "upper" else t.lower() if c == "lower" else t
+    return casing.upper(t) if c == "upper" else casing.lower(t) if c == "lower" else t
 
 
 def vname(ask, k):

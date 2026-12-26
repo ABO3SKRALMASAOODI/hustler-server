@@ -3,6 +3,7 @@ import io
 import os
 import subprocess
 
+import casing
 from PIL import Image, ImageDraw, ImageFont
 
 FFMPEG = os.environ.get("FFMPEG_BIN", "ffmpeg")
@@ -169,7 +170,7 @@ def designed(spec, W=1080, H=1920):
 
     gap = int(44 * s)
     if title:
-        blocks.append(text_block(title.upper(), "InterDisplay-Bold.ttf", 50, 30, acc, 2))
+        blocks.append(text_block(casing.upper(title), "InterDisplay-Bold.ttf", 50, 30, acc, 2))
     if kind in ("number", "term"):
         p = parts[0]
         big = p["value"] or p["label"]

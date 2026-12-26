@@ -31,6 +31,7 @@ import audio_qc
 import engine_branch
 import audit
 import camera
+import casing
 import captions as caplib
 import chroma_key
 import config
@@ -9329,6 +9330,7 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
     the one clock they all share, and one colour format when it is
     "unlike" (_window_format).
     """
+    casing.speak(index)
     if program_edges is None:
         program_edges = (not render_fragment, not render_fragment)
     edl_dict = render_plan.join_contiguous_keeps(

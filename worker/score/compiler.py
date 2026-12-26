@@ -28,6 +28,8 @@ import sys
 import time
 import unicodedata
 
+import casing
+
 from scene.spine import source_at, start_s
 from . import transcript_confidence
 
@@ -2531,9 +2533,9 @@ def word_text(ctx, w):
         t = " ".join(t.split())
     case = capcfg.get("case")
     if case == "upper":
-        t = t.upper()
+        t = casing.upper(t)
     elif case == "lower":
-        t = t.lower()
+        t = casing.lower(t)
     return t
 
 
@@ -3515,7 +3517,7 @@ def display_lines(ctx, text, opt):
         track = -3 if track is None else track
         t = str(r["t"])
         if opt.get("case") == "upper":
-            t = t.upper()
+            t = casing.upper(t)
         if joined_script(t):
             font, track = script_font(font, t), 0
         px = int(round(float(size) * H)) if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0 else int(round(0.2 * H))
@@ -7015,6 +7017,7 @@ def compile_score(text, index=None, work_dir=None, bin_items=None, tray=None, fa
     t0_ = time.perf_counter()
     if index is None:
         index = json.load(open(os.path.join(work_dir, "index.json")))
+    casing.speak(index)
     if bin_items is None:
         bin_items = load_bin(work_dir)
     perc = perception if perception is not None else load_perception(work_dir)

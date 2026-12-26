@@ -32,6 +32,7 @@ import re
 # time formatting, escaping, word wrapping and the fonts directory all keep a
 # single implementation. FONTS_DIR is re-exported so the renderer can pass
 # the same fontsdir to this file's burn without reaching into captions.
+import casing
 from captions import (BASE_PLAY_RES, DARK_TEXT, DEFAULT_HIGHLIGHT,  # noqa: F401
                       FONTS_DIR, _ass_time, _esc, _inline_hl, _wrap,
                       ass_color)
@@ -486,13 +487,13 @@ def _compile_item(tx, out_dur, play_res, y_shift=0.0, enforce_min=True,
     text = (tx.get("text") or "").strip()
     main_text, sec_text = _split_decks(text, tpl)
     if upper:
-        main_text = main_text.upper()
+        main_text = casing.upper(main_text)
     d2 = tpl.get("deck2")
     px2 = sp2 = 0
     sec_lines = []
     if sec_text is not None and d2:
         if d2["uppercase"]:
-            sec_text = sec_text.upper()
+            sec_text = casing.upper(sec_text)
         px2 = max(8, round(px * d2["scale"]))
         # A readable floor for the second deck (ticket #38, 30 Oct): an
         # explicit font_size of 0.041 put a lower_third's role line at 18 px

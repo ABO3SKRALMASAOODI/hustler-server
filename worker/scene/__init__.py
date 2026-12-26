@@ -38,6 +38,7 @@ import sys
 import tempfile
 import time
 
+import casing
 from .faults import SceneFault
 from .plan import eligible, scene_of
 
@@ -112,6 +113,7 @@ def render(doc, work, out, tier="final", audio=True, strict=False, budget_s=None
             cmd.append("--frames-log")
         e = dict(os.environ if env is None else env)
         e["PYTHONPATH"] = WORKER + os.pathsep + e.get("PYTHONPATH", "")
+        e[casing.ENV] = casing.dotted() or ""
         errf = open(os.path.join(tmp, "stderr.txt"), "w+")
         child = subprocess.Popen(cmd, cwd=WORKER, env=e, stdout=subprocess.DEVNULL, stderr=errf)
         last, moved, t0 = None, time.monotonic(), time.monotonic()

@@ -38,6 +38,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+import casing
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOTION_DIR = os.path.join(HERE, "motion")
 TEMPLATES_DIR = os.path.join(MOTION_DIR, "templates")
@@ -529,11 +531,13 @@ def build_document(body, *, params=None, theme=None, duration=1.0, fps=30.0,
     if yields and yields.get("w"):
         init["yields"] = yields
     init_json = _json_for_script(init)
+    lang = casing.dotted()
     return (
-        "<!doctype html><html><head><meta charset='utf-8'>"
+        f"<!doctype html><html{f' lang={lang}' if lang else ''}><head><meta charset='utf-8'>"
         f"<style>{_font_css(body + init_json)}\n:root{{--W:{int(design_w)}px;--H:{int(design_h)}px}}{BASE_CSS}</style>"
         f"<script>{_runtime_js(libs_used(body, params))}</script>"
         f"<script>Object.assign(window.MG,{init_json});</script>"
+        f"{casing.page_script(lang) if lang else ''}"
         "</head><body>"
         f"{body}"
         "</body></html>")

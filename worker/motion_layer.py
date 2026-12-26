@@ -31,6 +31,7 @@ import math
 import os
 from contextvars import ContextVar
 
+import casing
 import motion_engine
 import motion_templates
 import plate as plate_mod
@@ -760,6 +761,7 @@ def fill_footprints(edl, W, H, fps=30.0, index=None, tl=None):
     (motion_look.attach_series)."""
     import caption_carry
     import motion_look
+    casing.speak(index)
     # a parallel run's members share one size (word_slam series); a member
     # whose series changed since its box was stored (a sibling removed or
     # moved by another tool) is measured again

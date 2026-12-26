@@ -52,6 +52,8 @@ import json
 import math
 import re
 
+import casing
+
 VERSION = 1
 MAX_CANDIDATES = 8
 INTENSITIES = ("calm", "designed", "charged")
@@ -1346,7 +1348,7 @@ def _type_text(moment, plan):
                 break
     text = " ".join(str(w["w"] or "").strip(_STRIP) for w in pick).strip()
     text = re.sub(r"\s+([%])", r"\1", text)
-    return text.upper() or None
+    return casing.upper(text) or None
 
 
 def build_op(card, moment, plan, *, item_id, fps, edl):
