@@ -25,7 +25,7 @@ Answer with one JSON object and nothing else:
  "lang":"ISO code of the language this customer speaks: the upload's speech when the typing is a mix, en when there is nothing to go on",
  "about":"one plain sentence: who this is and what the upload is for, only what the words and frames show",
  "asks":[{{"id":"a1","said":"the clause as typed","probe":"one probe","min":number or null,"note":"a fact a checker needs, or null"}}],
- "hook_title":"Two to six words naming the visible stake or promised action of this film, in the upload's language.",
+ "hook_title":"Two to six words naming the visible stake or promised action of this film, in the upload's language, or null",
  "screen_label":"For a screen recording, a short factual title for the action demonstrated, in its language. Otherwise null.",
  "windows":[{{"t0":0,"t1":30,"why":"the story window"}}],
  "wishes":[{{"w":"16-20","at":null,"how":"thing|like","want":"what this moment shows","own":false,"mine":false,"q":["search 1","search 2"],"kind":"video|photo"}}],
@@ -34,6 +34,8 @@ Answer with one JSON object and nothing else:
 scope: film is one film up to about 120 s, and it is the default even when the ask is small talk about captions or effects. surgical is one precise change that stands alone, such as a recolour of one object. set is several films from one source. long is one film over about 120 s.
 
 asks: one per clause the customer really asked for, none invented. Nothing typed means asks is empty. Probes: {PROBES}. Captions take caption_coverage with min 0.9. "Some effects" and the like take design_items with min 3. A logo takes logo_shown.
+
+hook_title: a title is printed over the film's opening, so it names only what the words say or what the frames show beyond doubt. When the words give no stake and the frames are unclear to you (sideways, upside down, too dark, too small, or a subject you cannot name for certain), hook_title is null: no title is better than a wrong one. Never title a guess about what a shape might be.
 
 windows: where the story sits. A short upload is one window, the whole thing.
 
