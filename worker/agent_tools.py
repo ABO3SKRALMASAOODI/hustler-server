@@ -12901,12 +12901,15 @@ def set_transitions(ctx, style, duration_s=0.3, scope="scene",
 REGION_MODES = ("blur", "pixelate", "black")
 
 
-def blur_region(ctx, x, y, w, h, mode="blur", start=None, end=None):
+def blur_region(ctx, x=None, y=None, w=None, h=None, mode="blur", start=None,
+                end=None, text=None):
     p = (mode or "blur").strip().lower()
     if p not in REGION_MODES:
         return (f"REJECTED: mode must be one of {', '.join(REGION_MODES)}. "
                 "blur = soft blur (default), pixelate = mosaic, black = "
                 "solid bar.")
+    if str(text or "").strip():
+        return _cover_named_text(ctx, str(text).strip()[:120], p, start, end)
     try:
         rx, ry = float(x), float(y)
         rw, rh = float(w), float(h)
@@ -12956,6 +12959,35 @@ def blur_region(ctx, x, y, w, h, mode="blur", start=None, end=None):
                    "CHECK the sheet: if the text still shows anywhere, "
                    "remove_blur this region and place a bigger one.")
     return result
+
+
+def _cover_named_text(ctx, text, mode, start, end):
+    """#3507 (p6907): one call covers a named text wherever it appears, while
+    it moves, only while it shows (text_cover.py: found by the model on
+    native-resolution frames, followed by template matching, checked with the
+    cover drawn and repaired)."""
+    import text_cover
+    from tools_ext import _write
+    try:
+        s = None if start is None else float(start)
+        e = None if end is None else float(end)
+    except (TypeError, ValueError):
+        return "REJECTED: start/end must be numbers of seconds."
+    try:
+        items, report = text_cover.cover(ctx, text, mode, s, e)
+    except Exception as exc:  # noqa: BLE001 - say what failed; the edit is unchanged
+        return (f"Covering \"{text}\" could not run ({type(exc).__name__}: "
+                f"{str(exc)[:160]}). Nothing changed; blur_region with x, y, "
+                "w, h still covers a fixed place.")
+    if not items:
+        return "Nothing changed: " + "; ".join(report) + "."
+    res = _write.commit(ctx, [_write.upsert_fx(i) for i in items],
+                        f"covered \"{text}\" ({mode}) in {len(items)} "
+                        f"appearance(s) [{', '.join(i['id'] for i in items[:8])}]")
+    return (res + "\n" + "; ".join(report) + ". Each cover follows the text "
+            "and is there only while it shows; remove one with "
+            "remove_region_effect(ids). render_preview and look before "
+            "telling the customer.")
 
 
 # ── Round 39: measuring burned-in text, and repainting it out ───────────────
@@ -34676,8 +34708,12 @@ TOOLS = {
                     "whole video. mode: 'blur' (soft, default), 'pixelate' "
                     "(mosaic), 'black' (solid bar). The rectangle does NOT "
                     "track motion — text that moves with the camera may "
-                    "leave it; verify and tell the user honestly.",
-                    {"x": {"type": "number"}, "y": {"type": "number"},
+                    "leave it; verify and tell the user honestly. "
+                    "text: name a text (a name, a handle) INSTEAD of x/y/w/h: "
+                    "it is found on every frame, followed while it moves and "
+                    "covered only while it shows, in one call.",
+                    {"text": {"type": "string"},
+                     "x": {"type": "number"}, "y": {"type": "number"},
                      "w": {"type": "number"}, "h": {"type": "number"},
                      "mode": {"type": "string",
                               "enum": ["blur", "pixelate", "black"]},
@@ -36078,7 +36114,7 @@ REQUIRED_ARGS = {
     "add_zoom": ["start", "end"],
     "remove_zoom": ["id"],
     "set_transitions": ["style"],
-    "blur_region": ["x", "y", "w", "h"],
+    "blur_region": [],
     "erase_region": [],
     "add_voiceover": ["asset_key"],
     "remove_voiceover": ["id"],
