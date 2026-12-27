@@ -2229,6 +2229,11 @@ class OverlayItem(BaseModel):
     # Preserve a region of uploaded footage above a cutaway (for example
     # burned-in subtitles or a logo), without transcribing/recreating pixels.
     source_crop: Optional[List[float]] = None
+    # #1021 (card_fit.py): where the picture's own text sits on the output
+    # frame (fractions; [] = measured, none) at the frame aspect text_box_ar.
+    # The caption placement pass keeps captions off it.
+    text_box: Optional[List[float]] = None
+    text_box_ar: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
     z_index: Optional[int] = Field(default=None, ge=-1000, le=1000)
     entrance: Optional[Literal["fade", "slide_left", "slide_right",
                                "slide_up"]] = None

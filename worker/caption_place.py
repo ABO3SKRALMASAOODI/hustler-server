@@ -646,6 +646,29 @@ def scene_boxes(edl, index, tl, W, H, a, b, pad=SCENE_PAD, lines=True):
                                           "scene" if lines else "scene_only")]
 
 
+def overlay_text_zones(edl, W, H, a, b):
+    """The own text of full-frame pictures live over program [a, b] (card_fit.py stamps it on
+    each overlay at its frame aspect), padded (hard): captions never print over a card's text
+    (#3673, p6944)."""
+    ar = W / float(H) if W and H else None
+    out = []
+    for o in edl.get("overlays") or []:
+        if not isinstance(o, dict):
+            continue
+        box = o.get("text_box")
+        if not box or len(box) != 4 or ar is None or o.get("text_box_ar") is None:
+            continue
+        if abs(float(o["text_box_ar"]) - ar) > 0.01:
+            continue
+        s = float(o.get("start") or 0.0)
+        e = s + float(o.get("duration_s") or 0.0)
+        if e <= a or s >= b:
+            continue
+        x0, y0, x1, y1 = (float(v) for v in box)
+        out.append((x0 - PROP_PAD, y0 - PROP_PAD, x1 + PROP_PAD, y1 + PROP_PAD))
+    return out
+
+
 def prop_zones(edl, index, tl, W, H, a, b):
     """Props the index knows (spatial samples' ``props``: a microphone, a
     laptop) on the canvas over program [a, b], padded (hard)."""

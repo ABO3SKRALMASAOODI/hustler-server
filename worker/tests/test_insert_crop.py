@@ -57,14 +57,22 @@ def _edl(ins):
     return validate_edl(e, SRC).model_dump()
 
 
-def test_cropped_insert_cuts_the_region_and_letterboxes():
-    ins = _ins(crop=STRIP)
+def test_cropped_insert_asked_whole_cuts_the_region_and_letterboxes():
+    ins = dict(_ins(crop=STRIP), fit="pad")
     g = _graph(_edl(ins), [(1, ins, True)])
     assert ("crop=trunc(iw*0.7200/2)*2:trunc(ih*0.4900/2)*2"
             ":trunc(iw*0.2700/2)*2:trunc(ih*0.5100/2)*2[insvc0]") in g
-    # normalize runs in PAD mode on the cropped strip: letterbox, never a
-    # cover-crop that would undo the region choice
+    # fit='pad' runs normalize in PAD mode on the cropped strip: letterbox
     assert "[insvc0]" in g and "force_original_aspect_ratio=decrease" in g
+
+
+def test_cropped_insert_fills_the_frame_around_the_whole_region():
+    # #3422 (p6875): a crop with no fit came out on black bars. The region
+    # grows to the frame's shape inside the clip and then fills the frame.
+    ins = _ins(crop=STRIP)
+    g = _graph(_edl(ins), [(1, ins, True)])
+    assert "crop=w='trunc(min(iw,max(iw*0.7200,ih*0.4900*1.77778))/2)*2'" in g
+    assert "[insvc0]" in g
 
 
 def test_uncropped_insert_emits_the_exact_legacy_strings():

@@ -1805,6 +1805,19 @@ def pad_blur_radius(W, H):
     return max(1, min(20, min(int(W), int(H)) // 4 - 1))
 
 
+def crop_fill_filter(region, aspect):
+    """ffmpeg crop of ``region`` (fractions of the clip) grown to ``aspect`` (w/h) around its
+    centre and kept inside the clip; even dimensions for yuv420p."""
+    cx0, cy0, cx1, cy1 = region
+    cw, ch = cx1 - cx0, cy1 - cy0
+    mx, my = (cx0 + cx1) / 2.0, (cy0 + cy1) / 2.0
+    w = f"trunc(min(iw,max(iw*{cw:.4f},ih*{ch:.4f}*{aspect:.5f}))/2)*2"
+    h = f"trunc(min(ih,max(ih*{ch:.4f},iw*{cw:.4f}/{aspect:.5f}))/2)*2"
+    x = f"trunc(min(max(iw*{mx:.4f}-ow/2,0),iw-ow)/2)*2"
+    y = f"trunc(min(max(ih*{my:.4f}-oh/2,0),ih-oh)/2)*2"
+    return f"crop=w='{w}':h='{h}':x='{x}':y='{y}'"
+
+
 def _normalize_video(parts, in_label, out_label, W, H, fps, mode, uid,
                      focus=None, seg_dur=None, picture=None, grade=None,
                      src_size=None, frames=None, fill=None):
@@ -5709,12 +5722,22 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             ins_in = f"insvr{j}"
         if crop:
             cx0, cy0, cx1, cy1 = (float(c) for c in crop)
-            parts.append(
-                f"[{ins_in}]crop=trunc(iw*{cx1 - cx0:.4f}/2)*2"
-                f":trunc(ih*{cy1 - cy0:.4f}/2)*2"
-                f":trunc(iw*{cx0:.4f}/2)*2"
-                f":trunc(ih*{cy0:.4f}/2)*2[insvc{j}]")
-            ins_in, imode = f"insvc{j}", "pad"
+            if item.get("fit") in ("pad", "pad_blur"):
+                # the region asked whole, letterboxed (round 77)
+                parts.append(
+                    f"[{ins_in}]crop=trunc(iw*{cx1 - cx0:.4f}/2)*2"
+                    f":trunc(ih*{cy1 - cy0:.4f}/2)*2"
+                    f":trunc(iw*{cx0:.4f}/2)*2"
+                    f":trunc(ih*{cy0:.4f}/2)*2[insvc{j}]")
+                ins_in, imode = f"insvc{j}", item["fit"]
+            else:
+                # #3422 (p6875, 22+26 Dec): a cropped insert came out padded
+                # with black instead of filling the 9:16 frame. The region
+                # grows to the frame's shape around its own centre, inside
+                # the clip, so all of it stays in view, then fills the frame.
+                parts.append(f"[{ins_in}]" + crop_fill_filter(
+                    (cx0, cy0, cx1, cy1), W / float(H)) + f"[insvc{j}]")
+                ins_in, imode = f"insvc{j}", "crop"
         # Local camera motion on any insert (a push or pan that keeps a
         # still alive). It is NOT applied here per block any more: all
         # inserts' moves ride ONE sub-pixel camera chain right after the

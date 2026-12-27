@@ -765,6 +765,12 @@ class ToolContext:
         # repairs what it can and says so; it never refuses).
         normalized, edge_note = _repair_cut_edges(self, prev["json"], normalized)
         notes = [edge_note] if edge_note else []
+        # A picture that carries text is shown whole at this output frame,
+        # and its text box keeps the captions off it (#1021, card_fit.py).
+        import card_fit
+        normalized, card_note = card_fit.repair(self, prev["json"], normalized)
+        if card_note:
+            notes.append(card_note)
         # Measurements the write carries as information; the editor's write saves (owner, 16 Nov
         # 2026: a splice over narration, a repaint or layer over a face, are the editor's decisions).
         import required_broll

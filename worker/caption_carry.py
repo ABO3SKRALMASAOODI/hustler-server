@@ -1398,7 +1398,8 @@ def plan(edl, index, tl, words, canvas=None):
         rects = caption_place.card_rects(lcards)
         edges = caption_place.edge_zones(rects, col)
         wm = caption_place.watermark_box(W, H, edl)
-        props = caption_place.prop_zones(edl, index, tl, W, H, a, b)
+        props = (caption_place.prop_zones(edl, index, tl, W, H, a, b)
+                 + caption_place.overlay_text_zones(edl, W, H, a, b))
         soft = caption_place.text_boxes(edl, index, tl, W, H, a, b)
         screens = caption_place.content_zones(lcards, index, tl, a, b)
         hard = gzones + edges + ([wm] if wm else []) + props + screens
