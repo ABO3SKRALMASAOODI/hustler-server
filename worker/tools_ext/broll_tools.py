@@ -548,7 +548,18 @@ def _source_broll(ctx, moments, limit, providers, place):
                          "one concrete visual per moment (what the words "
                          "PROVE, not their topic)")
     if len(moments) > MAX_MOMENTS:
-        return _rejected(f"at most {MAX_MOMENTS} moments per call")
+        # #77 (p6945, 26 Dec): a 13-moment call was refused and the editor
+        # split it by hand. A long list runs here in groups of MAX_MOMENTS,
+        # each group on the version the one before it wrote.
+        named = [dict(m, id=str(m.get("id") or f"m{i}")) if isinstance(m, dict)
+                 else m for i, m in enumerate(moments, 1)]
+        parts = []
+        for g in range(0, len(named), MAX_MOMENTS):
+            group = named[g:g + MAX_MOMENTS]
+            got = _source_broll(ctx, group, limit, providers, place)
+            parts.append(f"GROUP {g // MAX_MOMENTS + 1} (moments {g + 1}-"
+                         f"{g + len(group)} of {len(named)}):\n{got}")
+        return "\n\n".join(parts)
     cap = len(moments)
     if limit is not None:
         try:

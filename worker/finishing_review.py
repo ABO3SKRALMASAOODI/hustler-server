@@ -62,6 +62,39 @@ def _advisory_block(lines):
             + "\n- ".join(s[:400] for s in lines[:ADVISORY_LIMIT]))
 
 
+OPEN_LIMIT = 10
+
+
+def open_request_lines(ctx):
+    """The request's asks not yet seen done on a render, from the ask ledger and its last check
+    (score/asks.py), and each named picture with what its search found. [] when the ledger has
+    nothing open or there is no ledger. Information for the editor, never a gate."""
+    ledger = getattr(ctx, "ask_ledger", None) or {}
+    rows = [a for a in ledger.get("asks") or [] if isinstance(a, dict) and a.get("id")]
+    if not rows:
+        return []
+    verdict = getattr(ctx, "ask_verdict", None) or {}
+    states = {r.get("id"): r for r in verdict.get("asks") or [] if isinstance(r, dict)}
+    pictures = {p.get("id"): p for p in ledger.get("required_pictures") or [] if isinstance(p, dict)}
+    order = {"not_done": 0, "partly": 1, "cannot_tell": 2}
+    lines = []
+    for a in rows:
+        got = states.get(a["id"])
+        state = (got or {}).get("state") or "not checked yet: make it if it is not on the film"
+        if state == "done":
+            continue
+        line = f"{a['id']} ({state}): {str(a.get('want') or a.get('said') or '')[:200]}"
+        p = pictures.get(a["id"])
+        if p and p.get("supply"):
+            line += f" [search: {str(p['supply'])[:260]}]"
+        lines.append((order.get(state, 3), line))
+    lines.sort(key=lambda item: item[0])
+    out = [line for _, line in lines[:OPEN_LIMIT]]
+    if len(lines) > OPEN_LIMIT:
+        out.append(f"and {len(lines) - OPEN_LIMIT} more open ask(s) in the ledger")
+    return out
+
+
 def directive(ctx):
     if not getattr(ctx, "versions_written", None):
         return None
@@ -96,6 +129,16 @@ def directive(ctx):
                 + _advisory_block(advisories))
     if (current.get("status") in {"passed", "justified"}
             and current.get("complete_preview_passed") is True):
+        still = open_request_lines(ctx)
+        if still:
+            # #77 (p6942, p6945, 26 Dec): "finish now" came right after a passed render with the
+            # brief's main ask (news footage) not attempted, and the editor replied at once. The
+            # render's pass is about its pixels, not about the request.
+            return (header + "The complete preview and its verification passed: that is the picture "
+                    "and sound of this version, not the customer's request. Still open in the request:\n- "
+                    + "\n- ".join(still)
+                    + "\nMake each of these with the tool that makes it, then render once. One that no "
+                      "tool can make goes in the reply with what was tried and what was found.")
         return (header + "The complete preview and its verification passed. If the customer's requested "
                 "work is fulfilled, finish now with the saved result. Do not invent extra polish or "
                 "reopen passed work merely to use more tools. An actual remaining user requirement "

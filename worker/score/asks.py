@@ -383,37 +383,180 @@ def _call(ctx, name, schema, system, content, max_tokens=4000, model=None):
             client = llm.client()
         else:
             client, model = own
-    try:
-        response = llm.create_with_dialect(
-            client, model, messages, max_tokens=max_tokens,
-            tools=[tool], tool_choice={"type": "function", "function": {"name": name}})
-    except openai_credit.CreditOut:
-        if not getattr(own[0], "is_claude_lane", False) or (client, model) == own:
-            raise
-        client, model = own
-        response = llm.create_with_dialect(
-            client, model, messages, max_tokens=max_tokens,
-            tools=[tool], tool_choice={"type": "function", "function": {"name": name}})
-    message = response.choices[0].message
-    calls = list(message.tool_calls or [])
+    keys = schema_keys(schema)
     usd = 0.0
-    try:
-        usd = float(llm.provider_cost_usd(response.usage, model) or 0.0)
-    except Exception:  # noqa: BLE001 - a price we can't read is still recorded below
-        pass
-    llm.record(name, {"model": model},
-               {"finish_reason": getattr(response.choices[0], "finish_reason", None),
-                "tool_calls": [{"name": c.function.name, "arguments": c.function.arguments} for c in calls]},
-               response.usage)
+    # #77 (p6942-p6945, 26 Dec): one call's fault cost the whole request its ledger, so its named
+    # pictures were never searched and its asks never checked. 147093's first answer stopped at its
+    # token limit with no asks; its second carried the asks as a JSON string broken by a quote tail;
+    # the p6944 replay's ledger was lost to one "Connection error". Each is repaired here and the
+    # call carries on: a transient fault is sent again, an answer cut at its limit is asked again
+    # with twice the room, a broken JSON string is closed, and an answer missing a required field
+    # is asked once more for it.
+    attempt, faults, budget, missing_asked = 0, 0, int(max_tokens), False
+    while True:
+        attempt += 1
+        try:
+            try:
+                response = llm.create_with_dialect(
+                    client, model, messages, max_tokens=budget,
+                    tools=[tool], tool_choice={"type": "function", "function": {"name": name}})
+            except openai_credit.CreditOut:
+                if not getattr(own[0], "is_claude_lane", False) or (client, model) == own:
+                    raise
+                client, model = own
+                response = llm.create_with_dialect(
+                    client, model, messages, max_tokens=budget,
+                    tools=[tool], tool_choice={"type": "function", "function": {"name": name}})
+        except Exception as exc:  # noqa: BLE001 - only a transient fault is sent again
+            if faults < TRANSIENT_RETRIES and _transient(exc):
+                faults += 1
+                print(f"[asks] {name}: {type(exc).__name__}; sending again ({faults})", flush=True)
+                time.sleep(min(8.0, 1.5 * faults))
+                continue
+            raise
+        message = response.choices[0].message
+        calls = list(message.tool_calls or [])
+        finish = getattr(response.choices[0], "finish_reason", None)
+        try:
+            usd += float(llm.provider_cost_usd(response.usage, model) or 0.0)
+        except Exception:  # noqa: BLE001 - a price we can't read is still recorded below
+            pass
+        llm.record(name, {"model": model},
+                   {"finish_reason": finish,
+                    "tool_calls": [{"name": c.function.name, "arguments": c.function.arguments} for c in calls]},
+                   response.usage)
+        value = None
+        if len(calls) == 1 and calls[0].function.name == name:
+            value = loads_lenient(calls[0].function.arguments, keys)
+        if isinstance(value, dict):
+            value = coerce_to_schema(value, schema, keys)
+        if finish == "length" and budget < MAX_CALL_TOKENS and attempt <= 3:
+            budget = min(MAX_CALL_TOKENS, budget * 2)
+            print(f"[asks] {name}: answer cut at its token limit; asking again with {budget}", flush=True)
+            continue
+        missing = [k for k in schema.get("required") or [] if not isinstance(value, dict) or k not in value]
+        if missing and not missing_asked and attempt <= 3:
+            missing_asked = True
+            messages = messages + [{"role": "user", "content": (
+                "Your previous answer could not be read in full (missing: " + ", ".join(missing)
+                + "). Answer again with every required field, each in its JSON type (an array as an "
+                  "array, never a string of JSON).")}]
+            continue
+        break
     if len(calls) != 1 or calls[0].function.name != name:
         raise ValueError(f"{name}: no structured answer")
-    value = json.loads(calls[0].function.arguments)
     if not isinstance(value, dict):
         raise ValueError(f"{name}: not an object")
-    value, cut = repair_strings(value, schema_keys(schema))
+    value, cut = repair_strings(value, keys)
     if cut:
         print(f"[asks] {name}: cut {cut} serialisation tail(s) the model left in its text", flush=True)
     return value, {"usd": round(usd, 6), "s": round(time.monotonic() - t0, 2), "model": model}
+
+
+TRANSIENT_RETRIES = 3
+MAX_CALL_TOKENS = 32000
+_TRANSIENT_NAMES = {"APIConnectionError", "APITimeoutError", "InternalServerError", "OverloadedError",
+                    "RateLimitError", "ServiceUnavailableError", "ConnectionError", "ReadTimeout",
+                    "ConnectTimeout", "RemoteDisconnected", "TimeoutError"}
+
+
+def _transient(exc):
+    """A fault that waiting fixes: a dropped connection, a timeout, an overloaded or 5xx answer.
+    Never a wallet or credit refusal (llm.sdk_would_retry leaves those out)."""
+    import llm
+    try:
+        if llm.sdk_would_retry(exc):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import openai_credit
+        if openai_credit.is_credit_refusal(exc) or llm.is_quota_error(exc):
+            return False
+    except Exception:  # noqa: BLE001
+        pass
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status in (408, 409, 429, 529) or status >= 500
+    return any(k.__name__ in _TRANSIENT_NAMES for k in type(exc).__mro__)
+
+
+def close_json(text, keys=()):
+    """A JSON text the model left unfinished or broke inside its last string (147093: '...is
+    unavailable.\',\'devices\':[]}]'): the string's serialisation tail cut, the string and every
+    open bracket closed. None when it still cannot be read. A format repair, never a reading of
+    what the customer asked."""
+    stack, in_str, esc, start = [], False, False, -1
+    for i, ch in enumerate(text):
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str, start = True, i
+        elif ch in "[{":
+            stack.append(ch)
+        elif ch in "]}":
+            if stack:
+                stack.pop()
+    out = text
+    if in_str:
+        body = text[start + 1:]
+        m = _tail_re(set(keys)).search(body)
+        if m and m.start() > 0:
+            body = body[:m.start()]
+        body = _strip_closers(body).rstrip("\\")
+        out = text[:start + 1] + body + '"'
+    out = out.rstrip().rstrip(",")
+    if out.endswith(":"):
+        out += "null"
+    out += "".join("}" if c == "{" else "]" for c in reversed(stack))
+    try:
+        return json.loads(out)
+    except ValueError:
+        return None
+
+
+def loads_lenient(text, keys=()):
+    """json.loads, else close_json. None when neither reads it."""
+    if not isinstance(text, str):
+        return text
+    try:
+        return json.loads(text)
+    except ValueError:
+        return close_json(text, keys)
+
+
+def _types(node):
+    t = (node or {}).get("type") if isinstance(node, dict) else None
+    return set(t) if isinstance(t, list) else {t}
+
+
+def coerce_to_schema(value, schema, keys=()):
+    """Each value in the JSON type its schema names: an array or object the model sent as a string
+    of JSON is parsed (closed first when broken), one object where an array belongs becomes a
+    one-item array. Anything else is left as it came."""
+    def walk(v, node):
+        if not isinstance(node, dict):
+            return v
+        want = _types(node)
+        if isinstance(v, str) and want & {"array", "object"} and "string" not in want:
+            parsed = loads_lenient(v.strip(), keys)
+            if parsed is not None:
+                v = parsed
+        if "array" in want and isinstance(v, dict) and "object" not in want:
+            v = [v]
+        if isinstance(v, dict):
+            props = node.get("properties") or {}
+            return {k: walk(x, props.get(k)) for k, x in v.items()}
+        if isinstance(v, list):
+            return [walk(x, node.get("items")) for x in v]
+        return v
+    return walk(value, schema)
 
 
 # #1881 (p6375, p6582, p6587): the model sometimes ends a string value with the next key of its own
