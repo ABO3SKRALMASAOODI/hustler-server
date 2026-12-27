@@ -666,7 +666,12 @@ def _event_failure(r):
         head = reason.split(":", 1)[0].strip().lower()[:40] if ":" in reason[:48] else signature(reason)
         return dict(base, source="director", severity="P1",
                     cause_key=cause_key("director", stage, head),
-                    title=_short(f"The Director's First cut fell to the chain at {stage}: {reason}"),
+                    title=_short(
+                        # today's renderer had delivered; the engine's own
+                        # trial drawing of the same film failed afterwards
+                        f"The engine's shadow drawing failed: {reason}"
+                        if d.get("engine_mode") == "shadow" else
+                        f"The Director's First cut fell to the chain at {stage}: {reason}"),
                     detail=_short(json.dumps(d, default=str), 600))
     if kind == "director_taste":
         # The last look set the Director's film beside its upload and the

@@ -205,3 +205,61 @@ def test_the_detector_is_asked_exactly_as_whisper_asks_it(tmp_path, monkeypatch)
     monkeypatch.setattr(transcribe, "get_model", lambda: _Model())
     transcribe._transcribe_whisper(str(path))
     assert sent["vad_parameters"] == asked[0][1]
+
+
+def _guess(name, sure):
+    lang = transcribe.HostedLanguage(name)
+    lang.confidence = sure
+    return lang
+
+
+def _relative(monkeypatch, tmp_path, sure, heard, named=966):
+    """p6948: ten minutes of Catalan came back as 935 half-Spanish words."""
+    asked = []
+    calls = _setup(monkeypatch, lambda language, model: (
+        (_words(935), _guess("es", sure)) if language is None
+        else (_words(named), language)))
+    monkeypatch.setattr(transcribe, "_mostly_unheard", lambda *a: False)
+    monkeypatch.setattr(transcribe, "_detect_spoken_language",
+                        lambda p: asked.append(1) or heard)
+    words, lang = transcribe.transcribe(_wav(tmp_path), [])
+    return len(words), str(lang), calls, asked
+
+
+def test_a_close_relative_the_engine_was_unsure_of_is_named(tmp_path, monkeypatch):
+    n, lang, calls, _ = _relative(monkeypatch, tmp_path, 0.9418, "ca")
+    assert (n, lang) == (966, "ca") and calls[1] == ("ca", "nova-3")
+
+
+def test_a_sure_guess_costs_no_second_look(tmp_path, monkeypatch):
+    n, lang, calls, asked = _relative(monkeypatch, tmp_path, 0.9999, "ca")
+    assert (n, lang) == (935, "es") and len(calls) == 1 and not asked
+
+
+def test_an_unsure_guess_that_was_right_stands(tmp_path, monkeypatch):
+    n, lang, calls, _ = _relative(monkeypatch, tmp_path, 0.79, "es")
+    assert (n, lang) == (935, "es") and len(calls) == 1
+
+
+def test_a_named_reading_that_loses_speech_is_not_kept(tmp_path, monkeypatch):
+    n, lang, _calls, _ = _relative(monkeypatch, tmp_path, 0.9, "ca", named=500)
+    assert (n, lang) == (935, "es")
+
+
+def test_the_hosted_answer_carries_how_sure_it_was():
+    _words_, lang = transcribe._parse_deepgram({"results": {"channels": [{
+        "detected_language": "es", "language_confidence": 0.94,
+        "alternatives": [{"words": []}]}]}})
+    assert lang == "es" and lang.confidence == 0.94
+
+
+def test_a_portuguese_um_is_a_word_and_an_english_one_a_hesitation(tmp_path, monkeypatch):
+    """#3185: "quando um deles" lost its "um" in the captions."""
+    def said(lang):
+        words = [Word(w=w, t0=i * 2.0, t1=i * 2.0 + 1, filler=w in ("um,", "uh"))
+                 for i, w in enumerate(["quando", "um,", "uh", "deles"] * 40)]
+        _setup(monkeypatch, lambda language, model: (words, lang))
+        got, _ = transcribe.transcribe(_wav(tmp_path, 60), [])
+        return [w.w for w in got[:4] if w.filler]
+    assert said("pt-BR") == ["uh"] and said("de") == ["uh"]
+    assert said("en") == ["um,", "uh"]

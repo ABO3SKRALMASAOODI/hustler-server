@@ -272,3 +272,32 @@ def test_shadow_runs_on_its_own_folder_and_never_blocks(tmp_path, monkeypatch, _
     assert not [p for p in os.listdir(tmp_path) if p.startswith("scene_shadow_")]     # it cleans up after itself
     assert eb.shadow(eb.Prepared("on", "b", 7, 5, 12), Db(), src_local=src, variant="preview",
                      finish_factory=finish_factory, verify_factory=None) is None       # only in shadow mode
+
+
+def test_a_shadow_makes_way_for_the_next_job_and_files_nothing(tmp_path, monkeypatch, _clean):
+    """#2015: all three "stalls" were a shadow starved by the customer's next preview in the same slot."""
+    import sys
+    import types
+    store = Store()
+    _kept(tmp_path, store)
+    monkeypatch.setattr(eb, "target_size", lambda l1, v: (720, 1280))
+    real = eb.materialize
+    monkeypatch.setattr(eb, "materialize", lambda prep, src, sdir: real(prep, src, sdir, storage=store))
+    asked = []
+
+    def render(*a, give_way=None, **k):
+        asked.append(give_way())                 # nothing but its own job runs here
+        dbx.track_job(12)                        # the customer's next preview starts
+        asked.append(give_way())
+        raise Fault("gave_way")
+    fake = types.ModuleType("scene")
+    fake.render, fake.SceneFault = render, Fault
+    monkeypatch.setitem(sys.modules, "scene", fake)
+    monkeypatch.setenv("VALMERA_SCENE_SHADOW_DIR", str(tmp_path))
+    prep = eb.Prepared("shadow", eb.plan_base(7, EDL), 7, 5, 11)
+    monkeypatch.setattr(dbx, "ACTIVE_JOBS", {11})
+    t = eb.shadow(prep, Db(), src_local=_src(tmp_path), variant="preview", finish_factory=lambda d: None,
+                  verify_factory=lambda s: None, storage=store)
+    t.join(10)
+    assert asked == [False, True]
+    assert _clean == [] and not eb._faults

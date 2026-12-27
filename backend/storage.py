@@ -564,15 +564,23 @@ def _read_first(fn):
     return None
 
 
+SMALL_WRITE_BYTES = 8 * 1024 * 1024
+
+
 def put_bytes(key, data, content_type="application/octet-stream",
               content_encoding=None, metadata=None):
-    """A small object into every write store (the first one must succeed)."""
+    """A small object into every write store (the first one must succeed).
+
+    A write that storage leaves unanswered goes to a fresh connection after
+    15 s: under the 60 s read a stalled 300 KB picture held its request
+    thread for minutes (#3681). Sending it again writes the same object."""
+    fast = len(data) <= SMALL_WRITE_BYTES
     extra = {"ContentEncoding": content_encoding} if content_encoding else {}
     if metadata:
         extra["Metadata"] = dict(metadata)
     for i, name in enumerate(_plan().write):
         try:
-            store_client(name).put_object(
+            store_client(name, fast=fast).put_object(
                 Bucket=store_bucket(name), Key=key, Body=data,
                 ContentType=content_type, **extra)
         except Exception as exc:  # noqa: BLE001

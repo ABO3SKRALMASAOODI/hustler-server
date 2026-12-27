@@ -1701,3 +1701,23 @@ def test_asked_past_its_end_a_source_answers_at_once(src):
         assert d.next() is None
     d.close()
     assert _t.monotonic() - t < 0.2
+
+
+def test_a_drawing_ends_at_once_when_asked_to_give_way(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import time
+    import scene
+    monkeypatch.setattr(scene, "eligible", lambda doc: (True, []))
+    monkeypatch.setattr(scene, "scene_of", lambda doc: {})
+    started, popen = [], subprocess.Popen
+
+    def sleeper(cmd, **kw):
+        started.append(popen([sys.executable, "-c", "import time; time.sleep(60)"]))
+        return started[-1]
+    monkeypatch.setattr(scene.subprocess, "Popen", sleeper)
+    t0 = time.monotonic()
+    with pytest.raises(scene.SceneFault) as fault:
+        scene.render({}, str(tmp_path), str(tmp_path / "o.mp4"), give_way=lambda: True)
+    assert fault.value.code == "gave_way" and time.monotonic() - t0 < 10
+    assert started[0].poll() is not None

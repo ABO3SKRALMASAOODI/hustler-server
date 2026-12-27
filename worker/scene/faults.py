@@ -11,6 +11,7 @@ CODES = ("ineligible",    # the plan holds something this engine does not draw: 
          "encode",        # ffmpeg refused the frames
          "segment",       # a rendered segment failed its check: frames, length, black
          "stall",         # the watchdog: no frame and no reader progress
+         "gave_way",      # the caller asked it to stop: other work needs the machine (render's give_way)
          "crash",         # the render process died
          "audio")
 

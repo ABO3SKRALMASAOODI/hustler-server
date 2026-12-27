@@ -331,3 +331,20 @@ def test_healthz_reports_storage_without_secrets(monkeypatch):
     assert st["mode"] == "copy" and st["next"] is True
     assert "next-secret" not in json.dumps(st)
     assert os.environ["S3_NEXT_BUCKET"] == "valmera-media-usw"
+
+
+@pytest.mark.parametrize("size, fast", [(300_000, True), (9 << 20, False)])
+def test_a_small_write_never_waits_a_minute_for_an_answer(monkeypatch, size, fast):
+    """#3681: a stalled 300 KB picture held its request thread for minutes."""
+    asked = []
+
+    class Client:
+        def put_object(self, **kw):
+            pass
+    monkeypatch.setattr(storage, "_plan", lambda: type("P", (), {"write": ("next",)}))
+    monkeypatch.setattr(storage, "store_bucket", lambda name: "b")
+    monkeypatch.setattr(storage, "store_client", lambda name, **kw: asked.append(kw) or Client())
+    storage.put_bytes("k", b"x" * size)
+    assert asked == [{"fast": fast}]
+    connect_s, read_s, retries = storage._client_limits(fast=True)
+    assert (connect_s + read_s) * (retries + 1) <= 60

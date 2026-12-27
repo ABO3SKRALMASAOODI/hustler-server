@@ -73,12 +73,14 @@ def stills(doc, work, frames, **kw):
 
 
 def render(doc, work, out, tier="final", audio=True, strict=False, budget_s=None, cost_tier=None, stall_s=20.0,
-           timeout_s=None, cache=None, use_cache=True, python=None, env=None, frames_log=False, size=None):
+           timeout_s=None, cache=None, use_cache=True, python=None, env=None, frames_log=False, size=None,
+           give_way=None):
     """Compile, then draw in a child process. Returns the render log. Raises SceneFault.
 
     audio: True mixes the plan's own spine and sounds, a path muxes that file, False leaves it silent.
     strict: refuse to draw around a missing picture, font or glyph (what a customer film wants).
     budget_s: degrade the plan until its estimated draw time fits; never a failure.
+    give_way: asked while drawing; when it answers True the child is ended and SceneFault("gave_way") raised.
     size: (W, H) to draw the same scene at another size of the same shape; everything in the plan
           that is in pixels follows, so a caller never rescales a plan by hand.
     """
@@ -119,6 +121,10 @@ def render(doc, work, out, tier="final", audio=True, strict=False, budget_s=None
         last, moved, t0 = None, time.monotonic(), time.monotonic()
         while child.poll() is None:
             time.sleep(0.25)
+            if give_way is not None and give_way():
+                child.kill()
+                child.wait()
+                raise SceneFault("gave_way", "other work needs this machine")
             try:
                 now = open(prog).read()
             except OSError:

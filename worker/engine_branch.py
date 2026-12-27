@@ -15,7 +15,8 @@ At render time (``renderer._run_render_job``), ``app_kv.director.engine`` decide
   the same job renders the same EDL on today's renderer. The customer never sees the fault.
 * ``shadow``: today's renderer delivers. After the asset is visible, a niced side thread draws and
   finishes the same plan into a scratch folder, verifies it, uploads the film beside the plan
-  (never as an asset), and records timings; a fault files the same ticket.
+  (never as an asset), and records timings; a fault files the same ticket. It ends, with no ticket,
+  as soon as the process takes another job.
 
 A breaker in each process stops trying the engine for 30 minutes after 3 faults from 2 projects in
 10 minutes. Nothing here reads a customer's words.
@@ -194,7 +195,8 @@ def target_size(l1, variant):
     return W0, H0
 
 
-def draw(prep, worker_db, *, src_local, out_local, variant, finish, verify, sdir, timeout_s=None, scene=None):
+def draw(prep, worker_db, *, src_local, out_local, variant, finish, verify, sdir, timeout_s=None, scene=None,
+         give_way=None):
     """Draw the plan, finish it through today's ffmpeg brand step, verify. Returns the output duration,
     or None after filing the fault (the caller then renders the same EDL on today's renderer)."""
     t0 = time.monotonic()
@@ -211,10 +213,13 @@ def draw(prep, worker_db, *, src_local, out_local, variant, finish, verify, sdir
         # The shared segment cache (VALMERA_SCENE_CACHE): scene writes a segment inside the cache and renames
         # it there, so another mount is fine (lane C round 2) and an unchanged film draws nothing again.
         log = scene.render(l1, sdir, engine_out, tier=ENGINE_TIER, audio=True, strict=True, stall_s=STALL_S,
-                           timeout_s=timeout_s if timeout_s is not None else 90.0 + 3.0 * film_s)
+                           timeout_s=timeout_s if timeout_s is not None else 90.0 + 3.0 * film_s,
+                           **({"give_way": give_way} if give_way else {}))
         t2 = time.monotonic()
         prep.info.update(fetch_s=round(t1 - t0, 2), draw_s=round(t2 - t1, 2), film_s=round(film_s, 2), size=[w, h],
                          frames=log.get("frames"), stage_ms=log.get("stage_ms"), gl=log.get("gl"))
+        if give_way and give_way():
+            raise scene.SceneFault("gave_way", "other work needs this machine")
         dur = finish(engine_out, out_local)
         prep.info["finish_s"] = round(time.monotonic() - t2, 2)
         verify(out_local, dur)
@@ -224,7 +229,10 @@ def draw(prep, worker_db, *, src_local, out_local, variant, finish, verify, sdir
         return dur
     except Exception as exc:  # noqa: BLE001 - every fault falls back; none reaches the customer
         prep.info["fault"] = f"{getattr(exc, 'code', type(exc).__name__)}"
-        file_fault(worker_db, prep, exc)
+        if prep.info["fault"] == "gave_way":
+            print(f"[engine] job {prep.job_id}: shadow ended, a job started here", flush=True)
+        else:
+            file_fault(worker_db, prep, exc)
         try:
             os.unlink(out_local)
         except OSError:
@@ -240,9 +248,18 @@ def pass_through(engine_out):
 
 # ------------------------------------------------------------------ shadow
 
+def _another_job(own):
+    """Is this process running a job other than ``own``?"""
+    import db as dbx
+    with dbx._ACTIVE_LOCK:
+        return bool(dbx.ACTIVE_JOBS - {own})
+
+
 def shadow(prep, worker_db, *, src_local, variant, finish_factory, verify_factory, storage=None):
     """After today's film is visible: draw the same plan on the side, niced, in a daemon thread that owns
-    its folder. Never blocks the job, never raises, one at a time per process."""
+    its folder. Never blocks the job, never raises, one at a time per process. It ends when the slot
+    takes its next job: all three stalls on record (#2015) were a shadow starved by the customer's next
+    preview, which it slowed in turn."""
     if prep is None or prep.mode != "shadow" or not src_local or not os.path.isfile(src_local):
         return None
     if not _shadow_busy.acquire(blocking=False):
@@ -270,7 +287,8 @@ def shadow(prep, worker_db, *, src_local, variant, finish_factory, verify_factor
                 pass
             out = os.path.join(sdir, "shadow.mp4")
             dur = draw(prep, worker_db, src_local=src, out_local=out, variant=variant, finish=finish_factory(sdir),
-                       verify=verify_factory(src), sdir=os.path.join(sdir, "w"), timeout_s=SHADOW_MAX_S)
+                       verify=verify_factory(src), sdir=os.path.join(sdir, "w"), timeout_s=SHADOW_MAX_S,
+                       give_way=lambda: _another_job(prep.job_id))
             if dur is not None:
                 try:
                     st = storage

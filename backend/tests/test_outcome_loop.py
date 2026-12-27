@@ -277,6 +277,27 @@ def test_repeats_of_the_same_later_action_do_not_move_the_fingerprint():
     assert other["fingerprint"] != one["fingerprint"]
 
 
+def test_one_project_asked_alone_has_the_fingerprint_pending_computes(monkeypatch):
+    """#3683: the customer's next session was in another project and they paid
+    during it. Asked about the first project alone, that session was unseen,
+    the payment counted, and the stored verdict never matched again."""
+    data = _data()
+    data["payments"] = [{"user_id": 7, "at": T0 + timedelta(minutes=50)}]
+    monkeypatch.setattr(sessions, "load", lambda cur, roots, since, now: data)
+    monkeypatch.setattr(sessions, "candidate_roots",
+                        lambda cur, since, project_ids=None:
+                        sorted(project_ids or data["projects"]))
+    key = sessions.session_key(10, T0)
+    for now in (NOW, T0 + timedelta(minutes=75)):    # the later one unsettled too
+        whole, _ = sessions.discover(None, T0, now, include_unsettled=True)
+        alone, stats = sessions.discover(
+            Cur([[{"root": r} for r in data["projects"]]]), T0, now,
+            project_ids=[10], include_unsettled=True)
+        assert {s["project_id"] for s in alone} == {10} and stats["roots"] == 1
+        assert {s["key"]: s["fingerprint"] for s in whole}[key] == \
+            {s["key"]: s["fingerprint"] for s in alone}[key]
+
+
 def test_a_review_from_before_the_new_formula_is_not_queued_again(monkeypatch):
     s = _with_events(("export_clicked", 90), ("export_clicked", 91))
     old = sessions.fingerprint(s, every_event=True)

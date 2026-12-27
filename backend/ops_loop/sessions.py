@@ -141,6 +141,15 @@ def candidate_roots(cur, since, project_ids=None):
     return sorted({r["root"] for r in cur.fetchall()})
 
 
+def _users_roots(cur, roots):
+    """Every root project of the users who own these."""
+    cur.execute("""SELECT DISTINCT COALESCE(parent_project_id, id) AS root
+                     FROM projects WHERE user_id IN (
+                          SELECT user_id FROM projects WHERE id = ANY(%s))""",
+                (list(roots),))
+    return sorted({r["root"] for r in cur.fetchall()} | set(roots))
+
+
 def load(cur, roots, since, now):
     """Everything the windows and the context need, for these roots."""
     lo = _aware(since) - PAD
@@ -348,11 +357,17 @@ def discover(cur, since, now=None, settle=SETTLE, gap=GAP, project_ids=None,
     after `since` (settled ones only, unless include_unsettled)."""
     now = _aware(now) or datetime.now(timezone.utc)
     since = _aware(since)
-    roots = candidate_roots(cur, since, project_ids)
+    asked = candidate_roots(cur, since, project_ids)
+    # What the user did next ends at their next session, in whichever project
+    # it is. Asked about one project, read them all: a verdict stored a
+    # fingerprint `pending` could never compute again, and the same session
+    # was rated every hour (#3683).
+    roots = _users_roots(cur, asked) if project_ids else asked
     data = load(cur, roots, since, now)
-    sessions, stats = [], {"roots": len(roots), "paywalled_only": 0,
-                           "unsettled": 0, "reviewable": 0}
+    everything, stats = [], {"roots": len(asked), "paywalled_only": 0,
+                             "unsettled": 0, "reviewable": 0}
     for root in roots:
+        wanted = root in asked
         proj = data["projects"].get(root)
         if not proj:
             continue
@@ -364,23 +379,22 @@ def discover(cur, since, now=None, settle=SETTLE, gap=GAP, project_ids=None,
                 continue
             c = classify(msgs, jobs, proj["kind"])
             if not c["reviewable"]:
-                if c["paywalled"]:
+                if c["paywalled"] and wanted:
                     stats["paywalled_only"] += 1
                 continue
-            stats["reviewable"] += 1
+            stats["reviewable"] += wanted
             settled = root not in data["live"] and end <= now - settle
-            if not settled:
-                stats["unsettled"] += 1
-                if not include_unsettled:
-                    continue
+            stats["unsettled"] += wanted and not settled
             s = Session(key=session_key(root, start), surface=c["surface"],
                         project_id=root, user_id=proj["user_id"],
                         started_at=start, ended_at=end, settled=settled,
                         classification=c)
             s.rows = {"messages": msgs, "jobs": jobs}
             s.data = data
-            sessions.append(s)
-    _attach_next(sessions, data, now)
+            everything.append(s)
+    _attach_next(everything, data, now)
+    sessions = [s for s in everything if s["project_id"] in asked
+                and (s["settled"] or include_unsettled)]
     for s in sessions:
         s["fingerprint"] = fingerprint(s)
     return sessions, stats

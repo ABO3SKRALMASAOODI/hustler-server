@@ -139,6 +139,11 @@ def _too_sparse(words, dur):
     return len(words) < max(3.0, dur * 0.05)
 
 
+class HostedLanguage(str):
+    """The hosted engine's language name, carrying how sure it was of it."""
+    confidence = None
+
+
 def _parse_deepgram(payload):
     """Deepgram response -> ([Word], language). Raises on a shape we don't
     recognise rather than silently returning an empty transcript — an empty
@@ -174,8 +179,10 @@ def _parse_deepgram(payload):
         words.append(Word(w=token, t0=round(t0, 3), t1=round(t1, 3),
                           speaker=spk, confidence=w.get("confidence"),
                           filler=is_filler_token(token)))
-    lang = ch.get("detected_language") or alts[0].get("language") or "en"
-    return words, str(lang)
+    lang = HostedLanguage(ch.get("detected_language")
+                          or alts[0].get("language") or "en")
+    lang.confidence = ch.get("language_confidence")
+    return words, lang
 
 
 def _upload_payload(wav_path):
@@ -526,15 +533,38 @@ def _recover_missing_dialogue(wav_path, words, lang, warnings):
     return words, lang
 
 
+# Where the spelling of an English hesitation is an everyday word: "um" is "a"
+# or "one" in Portuguese, "around" or "in order to" in German.
+WORDS_NOT_HESITATIONS = {"pt": {"um"}, "de": {"um"}}
+
+
+def _keep_real_words(words, lang):
+    """Untag the hesitations that are words in the spoken language. Captions
+    leave a tagged word out, and 17 of 25 Portuguese uploads had "um" tagged
+    (#3185). Decided once, here: only now is the language settled."""
+    real = WORDS_NOT_HESITATIONS.get(str(lang or "").split("-")[0].lower())
+    if not real:
+        return words
+    return [w.model_copy(update={"filler": False})
+            if w.filler and "".join(c for c in w.w.lower() if c.isalpha()) in real
+            else w for w in words]
+
+
 def transcribe(wav_path, warnings=None, progress_cb=None):
     """Returns (words: [Word], language: str)."""
     _report_progress(progress_cb, 0.0)
     try:
         words, lang = _primary_transcription(wav_path, warnings, progress_cb)
-        return _recover_missing_dialogue(wav_path, words, lang, warnings)
+        words, lang = _recover_missing_dialogue(wav_path, words, lang, warnings)
+        return _keep_real_words(words, lang), lang
     finally:
         if config.TRANSCRIBER == "deepgram" and _model is not None:
             _release_model()
+
+
+# How sure the hosted engine is of a language it names right: 0.9998 and up on
+# clear Turkish and Hindi. It read ten minutes of Catalan as Spanish at 0.94.
+SURE_LANGUAGE = 0.99
 
 
 def _detect_spoken_language(wav_path):
@@ -622,17 +652,27 @@ def _reheard_in_spoken_language(wav_path, words, lang, dur, warnings):
     #555, job 146685: 16 minutes of Romanian were guessed 'it' and came back
     as 60 words, just over the sparse limit. Recovery then decoded 37 windows
     on the CPU, in Italian, for over half an hour. Named 'ro', the same engine
-    returned 1902 words in 9 s. It is kept only when it hears most of the speech."""
-    if not _mostly_unheard(wav_path, words):
+    returned 1902 words in 9 s. It is kept only when it hears most of the speech.
+
+    A close relative's words cover the speech and are still the wrong ones:
+    p6948's Catalan came back as 935 half-Spanish words (#3689). So a guess
+    the engine itself was unsure of is checked too, and the named reading
+    then stands when it hears about as much."""
+    sure = getattr(lang, "confidence", None)
+    unsure = sure is not None and float(sure) < SURE_LANGUAGE
+    unheard = _mostly_unheard(wav_path, words)
+    if not unheard and not unsure:
         return words, lang
     heard = _detect_spoken_language(wav_path)
     if not heard or heard == str(lang).split("-")[0].lower():
         return words, lang
     found = _deepgram_in_language(wav_path, heard, dur)
     import transcript_noise
-    if found is None or transcript_noise.unusable(found[0]) or \
-            len(transcript_noise.speech_words(found[0])) <= \
-            len(transcript_noise.speech_words(words)) or \
+    if found is None or transcript_noise.unusable(found[0]):
+        return words, lang
+    before = len(transcript_noise.speech_words(words))
+    after = len(transcript_noise.speech_words(found[0]))
+    if (after <= before if unheard else after < 0.9 * before) or \
             _mostly_unheard(wav_path, found[0]):
         return words, lang
     if warnings is not None:
