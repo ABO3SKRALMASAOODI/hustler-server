@@ -170,8 +170,12 @@ def test_a_grandfathered_first_cut_keeps_its_trim_exactly(monkeypatch):
 # ── the hook title ───────────────────────────────────────────────────────
 
 def test_the_title_is_a_whole_clause_or_the_scouts_self_contained_hook():
+    # #2985: the scout's hook (the model's reading of the whole pick) comes
+    # first; the words heard first are only the last resort
     assert talk_craft.title_choice(("Deep learning was working", 2.1), True,
-                                   "Deep *learning*") == ("Deep learning was working", 2.1)
+                                   "Deep *learning*") == ("Deep *learning*", 3.0)
+    assert talk_craft.title_choice(("Deep learning was working", 2.1), True,
+                                   None) == ("Deep learning was working", 2.1)
     # the first words of a longer question are a fragment: the scout's hook
     assert talk_craft.title_choice(("what is an economy", 2.4), False,
                                    "A *million* times more electricity") == \

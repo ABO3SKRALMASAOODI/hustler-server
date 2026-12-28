@@ -79,6 +79,9 @@ def _ok(result):
 
 
 _CORNER = re.compile(r"GRAPHIC ON THE CORNER MARK: '([^']+)'")
+# render_qc.measured_findings' line for a graphic whose MEASURED ink sits on
+# the speaker's face (the renderer's own words, not the user's)
+_FACE_HIT = re.compile(r"GRAPHIC ON THE FACE (\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)s: '([^']+)'")
 
 
 class _timed:
@@ -210,9 +213,117 @@ def _render_draft_first(ctx, steps):
         if parallel:
             queue_approval()
         render = draft()
+    for _try in range(2):
+        if not (_clear_title_faces(ctx, steps, render)
+                and _renders_done(steps) < config.FIRST_CUT_MAX_RENDERS):
+            break
+        if parallel:
+            queue_approval()
+        render = draft()
     if not parallel and not _failed(render):
         queue_approval()
     return render
+
+
+TITLE_FACE_GAP = 0.035      # the title's ink starts this far from the face
+TITLE_MIN_SIZE = 0.55       # a moved title is never set smaller than this share
+
+
+def _head_and_chin(ctx, edl, a, b):
+    """(top of the head, chin) as output y fractions over program [a, b],
+    measured on exact source frames through the crop and camera (10th and
+    90th percentiles: a nod is seen, one bad detection is not); None when
+    no face is seen."""
+    import keepout
+    import motion_tools
+    try:
+        W, H = motion_tools._canvas_size(ctx, edl)
+        track = keepout.face_track(edl, ctx.index or {}, W, H, a, b,
+                                   measure=motion_tools._face_measure(ctx))
+    except Exception:  # noqa: BLE001
+        return None
+    tops = sorted(min(float(f[1]) for f in faces) for _t, faces in track if faces)
+    chins = sorted(max(float(f[3]) for f in faces) for _t, faces in track if faces)
+    if not chins:
+        return None
+    return (tops[int(0.1 * (len(tops) - 1))],
+            chins[min(len(chins) - 1, int(0.9 * len(chins)))])
+
+
+def title_clear_of_face(ctx, edl, item, a, b):
+    """#3186 (p6865, 17 Dec 2026): the params that set a hook title's ink
+    clear of the face the render measured under it over [a, b]: under the
+    chin, else over the head, at the largest size (a share of its own, down
+    to TITLE_MIN_SIZE) whose laid-out ink fits that band. base_size goes
+    with the size, so the template lays the moved title out at the new size
+    (no re-break around an old anchor). None when nothing is measured."""
+    import keepout
+    import motion_templates
+    import motion_tools
+    hc = _head_and_chin(ctx, edl, a, b)
+    if not hc:
+        return None
+    head, chin = hc
+    W, H = motion_tools._canvas_size(ctx, edl)
+    lo, hi = (0.08, 0.86) if H > W else (0.06, 0.92)
+    spec = motion_templates.spec("hook_title")
+    params = dict(item.get("params") or {})
+    size = float(params.get("size") or 1.0)
+    bands = [(chin + TITLE_FACE_GAP, hi), (lo, head - TITLE_FACE_GAP)]
+    for k in [1.0 - 0.05 * i for i in range(int((1.0 - TITLE_MIN_SIZE) / 0.05) + 1)]:
+        for top, bottom in bands:
+            if bottom - top < 0.05:
+                continue
+            trial = dict(params, size=round(size * k, 3), base_size=round(size * k, 3),
+                         band_top=0.0, band_bottom=0.0, y=0.5)
+            box = keepout.nominal_ink("hook_title", spec, trial, frame=(W, H))
+            if not box:
+                return None
+            h = box[3] - box[1]
+            if h > bottom - top:
+                continue
+            # the block is centred on y: its ink top sits (0.5 - box top) above y
+            y = top + (0.5 - box[1]) if top > lo else bottom - (box[3] - 0.5)
+            # laid out again where it lands: the template fits the block to
+            # the safe room around y, which is smaller off the middle
+            box = keepout.nominal_ink("hook_title", spec, dict(trial, y=y), frame=(W, H))
+            if not box or box[1] < top - 0.005 or box[3] > bottom + 0.005:
+                continue
+            return {"y": round(y, 3), "size": trial["size"], "base_size": trial["base_size"],
+                    "band_top": 0.0, "band_bottom": 0.0}
+    return None
+
+
+def _clear_title_faces(ctx, steps, render):
+    """#3186: the render's PICTURE QC measured a First-cut title's ink on the
+    speaker's face (job 146136 reported 100% of his mouth at 0.6-1.5 s and
+    the film was delivered unchanged). Move each such title clear of the
+    measured face (title_clear_of_face) and report it; True when a title
+    moved and the cut needs one more render."""
+    hits = _FACE_HIT.findall(str(render or ""))
+    if not hits:
+        return False
+    try:
+        edl = ctx.latest_edl()["json"]
+    except Exception:  # noqa: BLE001
+        return False
+    moved = False
+    for a, b, gid in hits:
+        item = next((m for m in edl.get("motion") or []
+                     if isinstance(m, dict) and m.get("id") == gid), None)
+        if not item or item.get("template") != "hook_title" \
+                or item.get("allow_face_overlap"):
+            continue
+        patch = title_clear_of_face(ctx, edl, item, float(a), float(b))
+        if not patch:
+            continue
+        res = _run(ctx, steps, "set_motion_graphic", {"id": gid, "params": patch},
+                   time.monotonic())
+        if _ok(res):
+            print(f"[first_cut] title {gid} on the face {a}-{b}s (measured): "
+                  f"moved to {patch}", flush=True)
+            moved = True
+    return moved
 
 
 def _clear_corner_mark(ctx, steps, render):
@@ -328,9 +439,14 @@ _HOOK_RULE = (
     "the first 2-3 seconds: 2 to 5 words, faithful to what is said (no "
     "invented claims, numbers or names, never a negation the speaker did not "
     "say, numbers written as words exactly as spoken), with exactly ONE "
-    "word wrapped in *stars* for the accent. Quote a short contiguous phrase "
-    "from the selected speech, in the speaker's own language. Never translate "
-    "the title or invent a more dramatic claim. ")
+    "word wrapped in *stars* for the accent. Read the WHOLE selected span "
+    "and quote the 2-5 consecutive words from anywhere inside it that carry "
+    "its point (its strongest claim, number or turn), copied exactly as "
+    "written in one sentence, in the speaker's own language: never the "
+    "span's opening words, a filler, a greeting or the speaker introducing "
+    "themselves, and never a name or place you cannot be sure the "
+    "transcript heard right (it often mishears names as places). Never "
+    "translate the title or invent a more dramatic claim. ")
 # C2 (29 Oct): the references change the picture every 2-3 s; on a single
 # take the cheapest faithful event is the spoken key phrase slammed in big
 # type (R09, R10, R14). The scout names them in the same call.
@@ -552,6 +668,10 @@ def scout_range(ctx, worker_db, spend):
                 if 12.0 <= end - start <= 75.0:
                     ctx.first_cut_hook = clean_hook(pick.get("hook"),
                                                     ctx.index)
+                    # #2985: a hook the check could not keep is repaired by
+                    # the model (span_hook), never replaced by first words
+                    ctx.first_cut_hook_tried = None if ctx.first_cut_hook \
+                        else pick.get("hook")
                     ctx.first_cut_beats = beat_spans(ctx.index, by_id,
                                                      pick.get("beats"))
                     if q1:
@@ -707,6 +827,65 @@ def _opening_hook(rows):
     return clean_hook(" ".join(words))
 
 
+HOOK_SYSTEM = (
+    "You write the opening title of a vertical short cut from the speech "
+    "below. " + _HOOK_RULE + "Answer with JSON only: {\"hook\": \"<2-5 words>\"}.")
+
+
+def span_hook(ctx, rows, spend):
+    """#2985 #3323 (p6865, 17 Dec 2026): the hook title of the picked span,
+    written by the model from the whole span in the speaker's language.
+
+    The scout's hook "16 *ans* d'entraînement" was not said word for word, so
+    clean_hook dropped it and the first five words became the title ("DU
+    COUP MOI C'EST À NICE": a filler, a self-introduction, and very likely
+    his name Anis heard as the city). The model is asked again, told what
+    was not said, and its quote is checked the same way; the first words
+    stand in only when no model can be reached."""
+    tried = getattr(ctx, "first_cut_hook_tried", None)
+    model = getattr(ctx, "first_cut_model", None)
+    if rows and model and first_cut_models.available(model):
+        for _attempt in range(2):
+            raw = _write_hook(ctx, model, rows, spend, tried)
+            hook = clean_hook(raw, ctx.index)
+            if hook:
+                return hook
+            tried = raw or tried
+        return None
+    return _opening_hook(rows)
+
+
+def _write_hook(ctx, model, rows, spend, tried=None):
+    import claude_lane
+    lines = [f"[{r.get('id', k)}] {r.get('text', '')}" for k, r in enumerate(rows)]
+    ask = "The selected span, in spoken order:\n" + "\n".join(lines)
+    lang = (ctx.index or {}).get("language")
+    if lang:
+        ask += f"\n\nThe speaker's language (transcript): {lang}. The title is in it."
+    if tried:
+        ask += (f"\n\nThe title {tried!r} was not said word for word in this "
+                "span: quote 2-5 consecutive words exactly as they are written "
+                "in one of its sentences.")
+    try:
+        with _timed(ctx, "hook"):
+            resp = claude_lane.create(
+                model, [{"role": "system", "content": HOOK_SYSTEM},
+                        {"role": "user", "content": ask}],
+                max_tokens=2000, effort="low")
+        text = resp.choices[0].message.content or ""
+        spend["usd"] += float(getattr(resp.usage, "provider_cost_usd", 0) or 0)
+        llm.record("first_cut_hook", {"model": model, "sentences": len(lines)},
+                   {"content": text}, resp.usage)
+        match = re.search(r"\{.*\}", text, re.S)
+        raw = (json.loads(match.group(0)) if match else {}).get("hook")
+        print(f"[first_cut] span hook: {raw!r} (tried {tried!r})", flush=True)
+        return raw
+    except Exception as exc:  # noqa: BLE001 — the caller asks once more
+        print(f"[first_cut] span hook failed: {type(exc).__name__}: "
+              f"{str(exc)[:160]}", flush=True)
+        return None
+
+
 def _trim_pick(rows, duration):
     """Deterministic trim for a short source: skip opening sentences that a
     viewer should never start on (a mic check, a greeting, a fragment that
@@ -798,6 +977,7 @@ def trim_range(ctx, worker_db, spend):
                     a = true_sentence_start(rows, a)
                 first, last, how = a, b, "scout"
             hook = clean_hook(pick.get("hook"), ctx.index)
+            ctx.first_cut_hook_tried = None if hook else pick.get("hook")
             ctx.first_cut_beats = beat_spans(ctx.index, by_id,
                                              pick.get("beats"))
             if q1:
@@ -831,8 +1011,9 @@ def trim_range(ctx, worker_db, spend):
                              float(model_last["t1"]), least_s=least)
         last = next((r for r in rows if abs(float(r["t1"]) - end_s) < 1e-3),
                     last)
-    ctx.first_cut_hook = hook or _opening_hook(
-        [r for r in rows if float(r["t0"]) >= float(first["t0"]) - 1e-3])
+    ctx.first_cut_hook = hook or span_hook(
+        ctx, [r for r in rows if float(first["t0"]) - 1e-3 <= float(r["t0"])
+              <= float(last["t1"])], spend)
     return float(first["t0"]), float(last["t1"]), how
 
 
@@ -2458,9 +2639,9 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
         picked = {"start_s": round(start, 2), "end_s": round(end, 2),
                   "title": title, "how": how}
         if not getattr(ctx, "first_cut_hook", None):
-            ctx.first_cut_hook = _opening_hook(
-                [r for r in _sentences(ctx.index, end)
-                 if float(r["t0"]) >= start - 1e-3])
+            ctx.first_cut_hook = span_hook(
+                ctx, [r for r in _sentences(ctx.index, end)
+                      if float(r["t0"]) >= start - 1e-3], spend)
         result = _run(ctx, steps, "keep_segments",
                       {"segments": [[start, end]], "snap_to_words": True},
                       started)
@@ -2661,6 +2842,10 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
             opening = talk_craft.title_choice(
                 opening, getattr(ctx, "first_cut_opening_clause", False),
                 getattr(ctx, "first_cut_hook", None))
+        elif getattr(ctx, "first_cut_hook", None):
+            # #2985: the model's title of the whole pick, never the words
+            # heard first
+            opening = (ctx.first_cut_hook, 3.0)
         hook, hook_end = opening if opening else (None, HOOK_S)
         # the references hold the opening title 2.5-3.5 s (C2: it left at
         # 1.6 s on a fast speaker); it owns its zone, the captions wait
@@ -4192,6 +4377,16 @@ def _render_cut(ctx, steps, picked):
                           "note": str(render or "")[:160]})
             if _clear_corner_mark(ctx, steps, render) and \
                     _renders_done(steps) < config.FIRST_CUT_MAX_RENDERS:
+                with _timed(ctx, "render"):
+                    render = agent_tools.execute(
+                        ctx, "render_preview", {"quality": "approval"})
+                steps.append({"tool": "render_preview",
+                              "ok": not _failed(render),
+                              "note": str(render or "")[:160]})
+            for _try in range(2):
+                if not (_clear_title_faces(ctx, steps, render) and
+                        _renders_done(steps) < config.FIRST_CUT_MAX_RENDERS):
+                    break
                 with _timed(ctx, "render"):
                     render = agent_tools.execute(
                         ctx, "render_preview", {"quality": "approval"})
