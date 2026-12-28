@@ -316,6 +316,45 @@ def lower_spine(l1, bake, rep):
     return keep, inserts
 
 
+OWN_SONG_GAIN_DB = 0.0      # the upload's own song plays at its own level; the social master levels the film
+
+
+def own_song_under(edl, work, bake, prog_s, rep, source=None):
+    """p6952 (#3709): when the upload carries its own track (score.bed's own_track: a song, a game's sound, steady
+    under most of it, nobody talking over it), that track plays under the whole film from its own start, unbroken,
+    and the picture is cut over it: the upload's sound under the kept spans is silenced and a spliced piece of the
+    upload (an opening moved to the front) brings only its picture. The first cut of an 84 s song edit moved
+    source 4.0-5.6 s to the front with its sound, so the song played 4.0-5.6 s and then started again from 0.
+    Returns True when the song was laid."""
+    from . import bed
+    if not (work and bed._read(work).get("own_track")) or not edl.get("keep"):
+        return False
+    if not any(it.get("asset_key") == "main" and it.get("kind") == "video" for it in edl.get("inserts") or []):
+        return False        # every piece plays in source order: picture and sound stay together as cut
+    import subprocess
+    src = source or bake.locals.get("main") or os.path.join(work, "source.mp4")
+    if not os.path.exists(src):
+        return False
+    s0 = float(edl["keep"][0][0])
+    key, p = bake.path("own_song", round(s0, 3), round(prog_s, 3))
+    key, p = key[:-4] + ".wav", p[:-4] + ".wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-y", "-ss", f"{s0:.3f}", "-t", f"{prog_s:.3f}", "-i", src,
+                    "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", p], check=True, timeout=120)
+    bake.done(key, p)
+    edl["music"] = [{"id": "song.own", "storage_key": key, "start": 0.0, "end": r2(prog_s), "gain_db": OWN_SONG_GAIN_DB,
+                     "duck": False, "loop": False, "provenance": "user_upload",
+                     "purpose": "the upload's own song, unbroken under the whole film"}]
+    lo, hi = min(a for a, _b in edl["keep"]), max(b for _a, b in edl["keep"])
+    edl["volume"] = [{"start": round(lo, 3), "end": round(hi, 3), "gain_db": -60.0}]
+    muted = 0
+    for it in edl.get("inserts") or []:
+        if it.get("asset_key") == "main" and it.get("kind") == "video":
+            it["mute"] = True
+            muted += 1
+    rep["own_song"] = {"from_s": round(s0, 3), "s": r2(prog_s), "moved_pieces_silent": muted}
+    return True
+
+
 def on_spine(l1, it, fps):
     """Does this shot of main show what the spine is playing at that moment?"""
     a = it["f"][0]
@@ -1352,6 +1391,11 @@ def lower(l1, work):
             rep["bed"] = {"cid": music[0]["storage_key"].split(":", 1)[-1], "gain_db": music[0]["gain_db"], "drop": bool(bed_fx)}
     except Exception as e:  # noqa: BLE001 - a film is never lost to its music
         rep["bed_error"] = f"{type(e).__name__}: {str(e)[:160]}"
+    if not edl.get("music"):
+        try:
+            own_song_under(edl, work, bake, lim, rep)
+        except Exception as e:  # noqa: BLE001 - the film keeps the upload's sound as cut
+            rep["own_song_error"] = f"{type(e).__name__}: {str(e)[:160]}"
     if look:
         # the keyed tone grades the take's own stream; a cutaway takes plain windows only (renderer.cutaway_look_chain).
         # The take shown full-frame as a picture (the collage spine's photo fills, #1830) takes the keyed windows too

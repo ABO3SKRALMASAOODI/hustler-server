@@ -160,11 +160,93 @@ def structure_map(rmap, item=None, program_s=None, max_lines=14):
     return "\n- ".join([""] + lines[:max_lines]).strip("\n")
 
 
+# A main video whose sound carries more words than this per second is
+# speech; its pulse is not a song's (a measured density, never words read).
+SPEECH_WORDS_PER_S = 1.0
+
+
+def main_song_map(ctx):
+    """(rmap, sound_asset) of the MAIN video's own sound, or (None, None).
+
+    p6952 (#3647, 27 Dec): the customer uploaded an 84 s song edit and asked
+    for the shot changes on the verse changes. analyze_music read only a
+    placed or uploaded track and answered "There is no music in this edit",
+    so nothing measured the song the customer meant. The song inside the
+    upload is read like any track (the proxy's sound, cached by its bytes)."""
+    if not getattr(ctx, "has_main_video", False):
+        return None, None
+    cached = (getattr(ctx, "_w2_rhythm", None) or {}).get("__main__")
+    if cached:
+        return cached
+    import agent_tools
+    try:
+        asset = ctx.db.run(agent_tools.dbx.latest_asset, ctx.project_id,
+                           "proxy")
+        path = ctx.proxy_path()
+    except Exception:  # noqa: BLE001 - no proxy: nothing to read
+        return None, None
+    if not asset or not path:
+        return None, None
+    import rhythm
+    sha = asset.get("sha256") or ("proxy:" + str(asset.get("storage_key")))
+    rmap = rhythm.map_for(path, sha, getattr(ctx, "duration", None),
+                          ref={"storage_key": asset.get("storage_key"),
+                               "sha256": asset.get("sha256"),
+                               "music_id": "__main__"})
+    ctx._w2_rhythm = getattr(ctx, "_w2_rhythm", {})
+    ctx._w2_rhythm["__main__"] = (rmap, asset)
+    return rmap, asset
+
+
+def _speech_density(ctx):
+    words = (getattr(ctx, "index", None) or {}).get("words") or []
+    dur = float(getattr(ctx, "duration", 0) or 0)
+    return len(words) / dur if dur > 0 else 0.0
+
+
+def section_changes(rmap):
+    """Source seconds where one section of the song gives way to the next."""
+    return [round(float(s["t0"]), 3) for s in (rmap.get("sections") or [])[1:]]
+
+
+def _main_song_text(ctx, edl, rmap):
+    tl = _tl(edl)
+    lines = []
+    for s in (rmap.get("sections") or [])[:16]:
+        p = tl.src_to_out(float(s["t0"]))
+        at = f" (program {p:.2f}s)" if p is not None else " (cut out)"
+        lines.append(f"{s['label']} from {float(s['t0']):.2f}s{at}")
+    changes = section_changes(rmap)
+    bpm = rmap.get("bpm")
+    head = ("The song is the main video's OWN sound (no separate track is "
+            "placed). Its structure, in upload seconds:\n- tempo " +
+            (f"{bpm:.1f} BPM, confidence {rmap.get('confidence', 0):.2f}"
+             if bpm else "not measured") + "\n- sections: " +
+            ("; ".join(lines) if lines else "one section only"))
+    if not changes:
+        return head + ("\nNo section change was measured in the song; the "
+                       "energy lines below are the strongest moments.")
+    return (head + "\n- SECTION CHANGES (upload seconds): " +
+            ", ".join(f"{t:.2f}s" for t in changes) +
+            "\nbeat_align_cuts(source='sections') lands the upload's own "
+            "shot changes on these section changes in ONE call, the song "
+            "playing on unbroken; at_s=[...] names the section changes to "
+            "use (upload seconds from this list) when only some are wanted.")
+
+
 def analyze_music(ctx, music_id=None):
     """READ: the structure of the user's track."""
     edl = _latest(ctx)
     items, note = find_music(ctx, edl, music_id)
     if not items:
+        if _speech_density(ctx) < SPEECH_WORDS_PER_S:
+            try:
+                rmap, _a = main_song_map(ctx)
+            except Exception as e:  # noqa: BLE001
+                return (f"The upload's own sound could not be read for its "
+                        f"song ({str(e)[:160]}). " + _no_track())
+            if rmap and (rmap.get("beats") or rmap.get("sections")):
+                return _main_song_text(ctx, edl, rmap)
         return _no_track()
     item = items[0]
     try:
@@ -511,8 +593,11 @@ TOOL_SPECS = {
         analyze_music,
         "READ: the structure of the edit's track — tempo, beats, bars, "
         "sections, drops, gaps, kicks/snares/hats, 808s, filter openings — "
-        "with program positions. With no track yet it says so (place one "
-        "that fits; the speech prosody grid is the clock meanwhile).",
+        "with program positions. With no track placed, a main video whose own "
+        "sound is a song (a song edit, a music video) is read itself, with "
+        "its SECTION CHANGES (verse/chorus/drop lines) in upload seconds; "
+        "otherwise it says there is no music (the speech prosody grid is "
+        "the clock meanwhile).",
         {"music_id": {"type": "string"}}),
     "get_syllables": (
         get_syllables,
@@ -552,3 +637,246 @@ COMPACT = {
                     "clicks.",
     "align_lyrics": "READ: user lyrics aligned to the vocal timing.",
 }
+
+
+# ── Shot changes onto the song's section changes (p6952, #3647, #3373) ──
+#
+# The song is the upload's own sound, so a cut that trims footage also cuts
+# the song (it jumps). The song is therefore lifted onto its own track (the
+# upload's sound, playing unbroken from the first kept second), the upload's
+# sound under the picture is silenced, and the PICTURE between two chosen
+# shot changes plays a little faster or slower, so each chosen shot change
+# lands exactly on its section change. No footage is dropped or repeated.
+
+LAND_MIN_SLOT_S = 0.6       # a section change closer than this to the next is merged
+PARTIAL_FACTOR = 0.02       # smallest visible-free speed step a span takes
+
+
+def _kept_len(keep, a, b):
+    return sum(max(0.0, min(e, b) - max(s, a)) for s, e in keep)
+
+
+def _match_shots(targets, shots, keep, s0, s_end):
+    """Shot change (source s) for each target (source s), strictly
+    increasing, minimising the squared log speed of every slot weighted by
+    its length (dynamic programming over the measured shot changes)."""
+    import math
+    n, m = len(targets), len(shots)
+    if not n or not m:
+        return []
+    INF = float("inf")
+
+    def cost(c0, c1, t0, t1):
+        foot = _kept_len(keep, c0, c1)
+        if foot <= 0.05 or t1 - t0 <= 0.05:
+            return INF
+        r = foot / (t1 - t0)
+        return (t1 - t0) * math.log(r) ** 2
+
+    # best[k][j]: cost of assigning targets[0..k] with targets[k] -> shots[j]
+    best = [[INF] * m for _ in range(n)]
+    back = [[-1] * m for _ in range(n)]
+    for j in range(m):
+        best[0][j] = cost(s0, shots[j], s0, targets[0])
+    for k in range(1, n):
+        for j in range(k, m):
+            for i in range(k - 1, j):
+                if best[k - 1][i] == INF:
+                    continue
+                c = best[k - 1][i] + cost(shots[i], shots[j],
+                                          targets[k - 1], targets[k])
+                if c < best[k][j]:
+                    best[k][j], back[k][j] = c, i
+    k = min(n, m) - 1
+    # with fewer shot changes than targets, the latest targets go unmatched
+    targets = targets[:k + 1]
+    tail = [best[k][j] + cost(shots[j], s_end, targets[k], s_end)
+            if best[k][j] < INF else INF for j in range(m)]
+    j = min(range(m), key=lambda x: tail[x])
+    if tail[j] == INF:
+        return []
+    out = []
+    for kk in range(k, -1, -1):
+        out.append((targets[kk], shots[j]))
+        j = back[kk][j]
+    return out[::-1]
+
+
+def _slot_spans(keep, c0, c1, t0, t1, sid):
+    """Speed spans over source [c0, c1] so its kept footage plays in exactly
+    t1 - t0 program seconds."""
+    foot = _kept_len(keep, c0, c1)
+    want = t1 - t0
+    if abs(foot - want) < 0.004:
+        return []
+    r = foot / want
+    if abs(r - 1.0) >= PARTIAL_FACTOR:
+        return [{"id": sid, "start": round(c0, 3), "end": round(c1, 3),
+                 "factor": round(r, 3)}]
+    # a change too small for a whole-slot factor: part of the slot takes the
+    # smallest step, the rest plays at its own speed
+    f = 1.0 + PARTIAL_FACTOR if r > 1 else 1.0 - PARTIAL_FACTOR
+    x = (foot - want) / (1.0 - 1.0 / f)
+    if x < 0.2 or x > c1 - c0:
+        return [{"id": sid, "start": round(c0, 3), "end": round(c1, 3),
+                 "factor": round(r, 3)}] if abs(r - 1) >= 0.01 else []
+    return [{"id": sid, "start": round(c0, 3), "end": round(c0 + x, 3),
+             "factor": f}]
+
+
+def land_shots_on_sections(ctx, at_s=None):
+    """Land the upload's own shot changes on the song's section changes, the
+    song playing unbroken (see the block comment above)."""
+    import agent_tools
+    from timeline import Timeline
+    edl = _latest(ctx)
+    keep = [[float(a), float(b)] for a, b in (edl.get("keep") or [])]
+    if not keep:
+        return ("NO CHANGE: this program has no footage of an upload to "
+                "re-time. Do NOT tell the user the shots were moved.")
+    s0, s_end = keep[0][0], keep[-1][1]
+    if at_s:
+        try:
+            targets = sorted({round(float(t), 3) for t in at_s})
+        except (TypeError, ValueError):
+            return ("REJECTED: at_s is a list of upload seconds, the section "
+                    "changes analyze_music lists.")
+        src = "the section changes you named"
+    else:
+        placed = _user_music(edl)
+        rmap = None
+        if placed:
+            try:
+                asset, path = _music_asset(ctx, placed[0])
+                import rhythm
+                rmap = rhythm.map_for(path, asset.get("sha256"),
+                                      asset.get("duration_s"))
+            except Exception:  # noqa: BLE001
+                rmap = None
+            if rmap is not None:
+                off = float(placed[0].get("offset_s") or 0.0)
+                st = float(placed[0].get("start") or 0.0)
+                # a placed track: its section changes on the program clock,
+                # in upload seconds through the current cut
+                tl0 = _tl(edl)
+                targets = [tl0.out_to_src(st + t - off)
+                           for t in section_changes(rmap)]
+                targets = [t for t in targets if t is not None]
+        if rmap is None:
+            rmap, _a = main_song_map(ctx)
+            targets = section_changes(rmap or {})
+        src = "the song's measured section changes"
+    targets = [t for t in targets if s0 + LAND_MIN_SLOT_S < t
+               < s_end - LAND_MIN_SLOT_S]
+    merged = []
+    for t in targets:
+        if not merged or t - merged[-1] >= LAND_MIN_SLOT_S:
+            merged.append(t)
+    targets = merged
+    if not targets:
+        return ("NO CHANGE: no section change was measured inside the kept "
+                "footage (analyze_music shows the song's sections). Tell the "
+                "user which sections were found; pass at_s=[...] with the "
+                "upload seconds of the changes they mean.")
+    shots = sorted({round(float(q.get("start") or 0.0), 3)
+                    for q in (ctx.index or {}).get("shots") or []
+                    if isinstance(q, dict)})
+    shots = [c for c in shots if s0 + 0.2 < c < s_end - 0.2]
+    pairs = _match_shots(targets, shots, keep, s0, s_end)
+    if not pairs:
+        return ("NO CHANGE: the upload has no measured shot change inside "
+                "the kept footage, so there is no shot change to move. Tell "
+                "the user plainly.")
+    # 1. the song on its own track: the upload's sound, unbroken from s0
+    song_note = ""
+    have = [m for m in (edl.get("music") or [])
+            if (m.get("purpose") or "").startswith("the upload's own song")]
+    placed_other = [m for m in _user_music(edl) if m not in have]
+    music = list(edl.get("music") or [])
+    prog_len = s_end - s0
+    if not placed_other:
+        try:
+            proxy = ctx.db.run(agent_tools.dbx.latest_asset, ctx.project_id,
+                               "proxy")
+            got, _note, err = agent_tools._audio_from_clip(ctx, proxy)
+        except Exception as e:  # noqa: BLE001
+            got, err = None, f"could not read the upload's sound ({e})"
+        if err or not got:
+            return (f"The upload's song could not be lifted onto its own "
+                    f"track ({str(err)[:160]}), so the shots were not "
+                    "moved. Do NOT tell the user they were.")
+        music = [m for m in music if m not in have]
+        item = {"id": agent_tools._next_item_id(music, "mus"),
+                "storage_key": got["storage_key"], "start": 0.0,
+                "end": round(prog_len, 3), "gain_db": 0.0, "duck": False,
+                "offset_s": round(s0, 3), "loop": False,
+                "purpose": "the upload's own song, playing unbroken under "
+                           "the re-timed shots",
+                "provenance": "user_upload"}
+        import music_gate
+        music_gate.grant(ctx, got["storage_key"], "user_upload")
+        music.append(item)
+        song_note = ("The song plays from its own track, unbroken from "
+                     f"{s0:.2f}s of the upload; the upload's sound under the "
+                     "picture is silenced so it never doubles. ")
+        vol = [dict(v) for v in (edl.get("volume") or [])
+               if float(v.get("end", 0)) <= s0
+               or float(v.get("start", 0)) >= s_end]
+        vol.append({"start": round(s0, 3), "end": round(s_end, 3),
+                    "gain_db": agent_tools.GAIN_MIN_DB})
+        edl["volume"] = sorted(vol, key=lambda v: float(v["start"]))
+    edl["music"] = music
+    # 2. the upload's own footage spliced in by a first cut is re-laid here
+    main_keys = set()
+    for kind in ("original", "proxy"):
+        try:
+            a = ctx.db.run(agent_tools.dbx.latest_asset, ctx.project_id, kind)
+            if a and a.get("storage_key"):
+                main_keys.add(a["storage_key"])
+        except Exception:  # noqa: BLE001
+            pass
+    ins = edl.get("inserts") or []
+    own = [i for i in ins if i.get("asset_key") in main_keys]
+    edl["inserts"] = [i for i in ins if i not in own]
+    # 3. the picture between chosen shot changes takes the slot's length
+    speeds = [dict(sp) for sp in (edl.get("speed") or [])
+              if float(sp["end"]) <= s0 or float(sp["start"]) >= s_end]
+    replaced = len(edl.get("speed") or []) - len(speeds)
+    cs = [s0] + [c for _t, c in pairs] + [s_end]
+    ts = [s0] + [t for t, _c in pairs] + [s_end]
+    for k in range(len(cs) - 1):
+        speeds += _slot_spans(keep, cs[k], cs[k + 1], ts[k] - s0,
+                              ts[k + 1] - s0, f"sec{k}")
+    edl["speed"] = sorted(speeds, key=lambda sp: float(sp["start"]))
+    old_tl = _tl(_latest(ctx))
+    new_tl = Timeline(keep, edl["inserts"], edl["speed"])
+    notes = agent_tools._remap_program_items(edl, old_tl, new_tl)
+    desc = (f"shot changes landed on {len(pairs)} section change"
+            f"{'' if len(pairs) == 1 else 's'} ({src})")
+    res = ctx.write_edl(edl, desc)
+    if not (isinstance(res, str) and res.startswith("EDL v")):
+        return res
+    rows, worst = [], 1.0
+    for t, c in pairs:
+        p = new_tl.src_to_out(c)
+        rows.append(f"shot change at {c:.2f}s -> {p:.2f}s (section change "
+                    f"{t - s0:.2f}s)")
+    for sp in edl["speed"]:
+        if s0 <= float(sp["start"]) < s_end:
+            worst = max(worst, sp["factor"], 1.0 / sp["factor"])
+    out = (res + "\n" + song_note +
+           f"Landed {len(pairs)} of the upload's shot changes on {src} "
+           "(program seconds = song seconds): " + "; ".join(rows) +
+           f". The picture between them plays at most {abs(worst - 1) * 100:.0f}% "
+           "faster or slower; no footage was dropped or repeated.")
+    if len(pairs) < len(targets):
+        out += (f" {len(targets) - len(pairs)} section change(s) had no shot "
+                "change left to land on.")
+    if own:
+        out += (f" {len(own)} spliced piece(s) of the upload's own footage "
+                "were folded back into the re-timed picture.")
+    if notes:
+        out += "\n" + "\n".join(str(n) for n in notes)
+    if replaced:
+        out += f" {replaced} earlier speed setting(s) in this stretch were replaced."
+    return (out + " Name these times in the reply.")

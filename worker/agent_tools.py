@@ -3296,6 +3296,32 @@ def _merge_touching(spans):
     return merged
 
 
+def _merge_keep_seams(spans):
+    """Sorted keep spans with overlaps merged, but a boundary the editor
+    listed where two spans TOUCH kept as a seam (snapped shut).
+
+    p6952 (#3373, 27 Dec): the editor sent 11 touching spans, one per shot
+    of a song edit, so each shot change could be moved; they were merged into
+    one span and no boundary was left to move. A touching seam plays as one
+    continuous take (the renderer joins source-contiguous spans frame for
+    frame), so keeping it changes nothing on screen and keeps the editor's
+    boundaries for the tools that move them."""
+    spans = sorted([list(x) for x in spans], key=lambda x: x[0])
+    out = [spans[0]]
+    for s, e in spans[1:]:
+        if s < out[-1][1] - 0.01:          # overlaps: one span
+            out[-1][1] = max(out[-1][1], e)
+        elif s <= out[-1][1] + 0.01:       # touches: a seam, snapped shut
+            if e - out[-1][1] < _schemas_mod.MIN_SPAN_S \
+                    or out[-1][1] - out[-1][0] < _schemas_mod.MIN_SPAN_S:
+                out[-1][1] = max(out[-1][1], e)
+            else:
+                out.append([out[-1][1], e])
+        else:
+            out.append([s, e])
+    return out
+
+
 # The shared re-anchoring pass lives in timeline.py (round 35.1) so the
 # backend UI ops apply the IDENTICAL anchor policy — one implementation,
 # every surface. Then the device re-solvers run on the re-anchored EDL
@@ -4060,7 +4086,7 @@ def _plan_keep_repeats(segments):
         return any(x[0] < p[1] - 0.01 and x[1] > p[0] + 0.01 for p in pieces)
 
     if not any(overlaps(x, segs[:i]) for i, x in enumerate(segs)):
-        return _merge_touching(segs), []
+        return _merge_keep_seams(segs), []
     cold = _cold_open_split(segs)
     if cold:
         head, run = cold
@@ -9560,9 +9586,49 @@ def set_audio_gain(ctx, kind, id, gain_db):
     hit["gain_db"] = g
     edl[kind] = items
     key = hit.get("storage_key") or hit.get("asset_key") or "?"
-    res = ctx.write_edl(
-        edl, f"{kind} {id} ('{_track_name(ctx, key)}') gain "
-             f"{old:+.1f}dB -> {g:+.1f}dB")
+    desc = (f"{kind} {id} ('{_track_name(ctx, key)}') gain "
+            f"{old:+.1f}dB -> {g:+.1f}dB")
+    # p6886 (#3387): with no voice in the mix the social master normalises
+    # the music itself back to -14 LUFS, so a 6 dB cut shipped at -14.1 LUFS
+    # twice. The master's target follows the asked change instead.
+    master_note = ""
+    video = (getattr(ctx, "index", None) or {}).get("video") or {}
+    if kind == "music" and abs(g - float(old or 0.0)) >= 0.5 \
+            and master_loudness(edl, video.get("width"),
+                                video.get("height")) == "social":
+        m = dict(edl.get("master") or {})
+        before = float(m.get("level_db") or 0.0)
+        if not _mix_has_voice(ctx, edl):
+            loudest = max((float(x.get("gain_db") or 0.0) for x in items),
+                          default=g)
+            was = max((float(x.get("gain_db") or 0.0) if x is not hit
+                       else float(old or 0.0) for x in items), default=old)
+            lvl = round(min(0.0, max(_schemas_mod.MASTER_LEVEL_MIN_DB,
+                                     before + (loudest - was))), 1)
+            if abs(lvl - before) >= 0.1:
+                m["level_db"] = lvl
+                edl["master"] = m
+                desc += (f"; master level {before:+.1f} -> {lvl:+.1f} dB "
+                         f"(music-only mix mastered to "
+                         f"{_schemas_mod.MASTER_TARGET_LUFS + lvl:g} LUFS)")
+                master_note = (
+                    f"\nMASTERING: the mix has no voice, so the music IS the "
+                    f"film's loudness; the social master now aims at "
+                    f"{_schemas_mod.MASTER_TARGET_LUFS + lvl:g} LUFS instead of "
+                    f"{_schemas_mod.MASTER_TARGET_LUFS + before:g}, and the "
+                    f"film plays {abs(lvl - before):.1f} dB "
+                    f"{'quieter' if lvl < before else 'louder'}.")
+        else:
+            master_note = (
+                "\nMASTERING: the voice is leveled and the whole mix is "
+                f"mastered to {_schemas_mod.MASTER_TARGET_LUFS + before:g} "
+                "LUFS, so this moves the music against the voice, not the "
+                "film's overall loudness. If the user asked for the whole "
+                "sound quieter, set_master_loudness(enabled=true, "
+                "level_db=<negative dB>) lowers the master itself.")
+    res = ctx.write_edl(edl, desc)
+    if master_note and isinstance(res, str) and res.startswith("EDL v"):
+        res += master_note
     lib_id = (sound_library.id_for_key(hit.get("storage_key"))
               if kind == "sfx" else None)
     if lib_id and res.startswith("EDL v"):
@@ -22473,8 +22539,32 @@ def _master_state(ctx, edl):
             "set_by": "edl" if explicit else "format default"}
 
 
-def set_master_loudness(ctx, enabled):
-    """Social mastering on, or the explicit natural opt-out (edl['master'])."""
+def _mix_has_voice(ctx, edl):
+    """Does the program carry a voice: a voice-over item, or transcribed
+    speech inside the kept footage of the upload?"""
+    if any(v for v in (edl.get("voiceover") or [])):
+        return True
+    words = (getattr(ctx, "index", None) or {}).get("words") or []
+    keep = edl.get("keep") or []
+    if not words or not keep:
+        return False
+    spoken = 0
+    for w in words:
+        try:
+            t = (float(w["t0"]) + float(w.get("t1", w["t0"]))) / 2.0
+        except (KeyError, TypeError, ValueError):
+            continue
+        if any(float(a) <= t <= float(b) for a, b in keep):
+            spoken += 1
+            if spoken >= 3:
+                return True
+    return False
+
+
+def set_master_loudness(ctx, enabled, level_db=None):
+    """Social mastering on, or the explicit natural opt-out (edl['master']).
+    level_db (<= 0) moves the social master's target below -14 LUFS: the
+    whole film plays that much quieter ("make the whole thing quieter")."""
     on = bool(enabled)
     edl = dict(ctx.latest_edl()["json"])
     # Off is an explicit 'natural', never None: unset now resolves by format,
@@ -22484,11 +22574,21 @@ def set_master_loudness(ctx, enabled):
         return ctx.write_edl(
             edl, "master loudness: natural (the mix ships at its own level, "
                  "unleveled)")
-    res = ctx.write_edl(edl, "master loudness: social (-14 LUFS)")
+    lvl = None
+    if level_db is not None:
+        try:
+            lvl = round(min(0.0, max(_schemas_mod.MASTER_LEVEL_MIN_DB,
+                                     float(level_db))), 1)
+        except (TypeError, ValueError):
+            lvl = None
+    if lvl:
+        edl["master"]["level_db"] = lvl
+    target = _schemas_mod.MASTER_TARGET_LUFS + (lvl or 0.0)
+    res = ctx.write_edl(edl, f"master loudness: social ({target:g} LUFS)")
     if res.startswith("EDL v"):
         res += ("\nThe dialogue is leveled to a steady -20 LUFS before "
                 "music/voiceover/sfx are mixed, then the final mix is "
-                "normalized to -14 LUFS with a codec-safe -2.0 dBTP ceiling "
+                f"normalized to {target:g} LUFS with a codec-safe -2.0 dBTP ceiling "
                 "on PREVIEW and EXPORT — what the user approves is what "
                 "ships. Speakers on different mics meet in the middle; "
                 "music/sfx/voiceover gains sit relative to that leveled "
@@ -30580,64 +30680,162 @@ def _speed_factor_at(tl, seg_i, t):
     return 1.0
 
 
-def _beat_align_to_music(ctx, edl, beats, label, tol):
-    """Slide each internal cut so it LANDS on a beat of the music.
+def _program_pieces(keep, inserts, speeds):
+    """[(kind, index, program_start, program_end)] in the order the viewer
+    sees them: kept spans of the upload ("seg", index into keep) and spliced
+    clips ("ins", index into the EDL's inserts list). An insert at a boundary
+    plays BEFORE the span that starts there."""
+    tl = Timeline(keep, inserts, speeds)
+    order = sorted(range(len(inserts)),
+                   key=lambda k: timeline_mod._ins_sort_key(inserts[k]))
+    out = [("seg", i, tl.offsets[i], tl.offsets[i] + tl.seg_out_len[i])
+           for i in range(len(keep))]
+    out += [("ins", order[j], st, st + d)
+            for j, (st, d) in enumerate(tl.insert_positions())]
+    out.sort(key=lambda x: (round(x[2], 4), 0 if x[0] == "ins" else 1))
+    return out, tl
+
+
+def _insert_can_grow(ctx, item, new_dur):
+    """Can this spliced block play for new_dur seconds? A still always can;
+    a clip only while its file has footage left after its window start."""
+    if item.get("kind") != "video":
+        return not timeline_mod.is_hold_insert(item)
+    try:
+        asset, _err = _resolve_media_asset(ctx, item["asset_key"],
+                                           ("video_clip",))
+        src_len = float(_asset_media_duration(ctx, asset) or 0.0) if asset \
+            else 0.0
+    except Exception:  # noqa: BLE001 — unknown length: never overrun it
+        src_len = 0.0
+    if src_len <= 0:
+        return False
+    off = float(item.get("source_start_s") or 0.0)
+    rate = float(item.get("rate") or 1.0) or 1.0
+    return new_dur <= (src_len - off) / rate - 0.02
+
+
+def _beat_align_to_music(ctx, edl, beats, label, tol, shot_cuts=None):
+    """Slide each visible cut so it LANDS on a beat of the music.
 
     Program-time, not source-time: what the viewer hears at a cut is decided
-    by how much footage precedes it, so the thing to adjust is the END of the
-    span before the junction. Junctions are processed left to right and the
+    by how much picture precedes it, so the thing to adjust is the END of the
+    piece before the junction. Junctions are processed left to right and the
     timeline is recomputed each time, because moving one shifts every later
     one — the reason a single pass over source times cannot do this.
+
+    p6882 (21 Dec, #3380): a montage of six clips is one kept span of the
+    upload plus five spliced clips, and this used to slide only the junctions
+    BETWEEN kept spans, so it answered NO CHANGE three times while every cut
+    was off the beat. A piece is a kept span or a spliced clip alike: a kept
+    span ends earlier or later in the source, a clip's block gets shorter or
+    (while its file has footage left) longer. When the nearest beat cannot be
+    reached the next nearest within the tolerance is tried.
     """
-    cur = [list(x) for x in (edl.get("keep") or [])]
-    if len(cur) < 2:
-        return ("NO CHANGE: a single kept span has no internal cut boundaries "
-                "to align (its start and end never move). Make cuts first. Do "
-                "NOT tell the user the cuts were beat-aligned.")
-    inserts, speeds = edl.get("inserts") or [], edl.get("speed") or []
+    keep = [list(x) for x in (edl.get("keep") or [])]
+    inserts = [dict(i) for i in (edl.get("inserts") or [])]
+    speeds = edl.get("speed") or []
+    pieces, _tl = _program_pieces(keep, inserts, speeds)
+    if len(pieces) < 2:
+        return ("NO CHANGE: the film is one unbroken piece, so it has no "
+                "cut to align (its start and end never move). Make cuts "
+                "first (plan_to_music cuts a montage on the beat). Do NOT "
+                "tell the user the cuts were beat-aligned.")
     words = ctx.index.get("words") or []
-    moved = skipped_tol = skipped_word = already = 0
-    for i in range(len(cur) - 1):
-        tl = Timeline(cur, inserts, speeds)
-        p_at = tl.src_to_out(cur[i][1])
-        if p_at is None:
-            continue
-        b = min(beats, key=lambda t: abs(t - p_at))
-        d = b - p_at
-        if abs(d) < 0.02:
+    shots = {round(float(t), 3) for t in shot_cuts or []}
+    period = _beat_period(beats)
+    moved = skipped_tol = skipped_word = already = ins_moved = shot_moved = 0
+    for idx in range(len(pieces) - 1):
+        pieces, tl = _program_pieces(keep, inserts, speeds)
+        kind, i, st, en = pieces[idx]
+        near = sorted((b for b in beats if abs(b - en) <= tol),
+                      key=lambda b: abs(b - en))
+        shot = kind == "seg" and round(keep[i][1], 3) in shots
+        if shot:
+            # p6939: a shot change inside the upload is moved by trimming the
+            # shot before it (it cannot grow into the next shot), back to the
+            # nearest earlier beat: up to one period and 40% of that shot
+            reach = min(max(tol, period), 0.4 * (en - st))
+            near = sorted((b for b in beats if en - reach - 1e-6 <= b <= en + 0.02),
+                          key=lambda b: abs(b - en))
+        if near and abs(near[0] - en) < 0.02:
             already += 1
             continue
-        if abs(d) > tol:
+        if not near:
             skipped_tol += 1
             continue
-        cand = round(cur[i][1] + d * _speed_factor_at(tl, i, cur[i][1]), 2)
-        if audit.word_at_boundary(words, cand):
-            skipped_word += 1
-            continue
-        # Never invert the span, and never let it swallow the cut gap after
-        # it — closing a gap silently restores footage the user removed.
-        if not (cur[i][0] + 0.1 <= cand <= cur[i + 1][0] - 0.1):
-            skipped_tol += 1
-            continue
-        cur[i][1] = cand
-        moved += 1
+        landed = word_hit = False
+        for b in near:
+            d = b - en
+            if kind == "seg":
+                cand = round(keep[i][1] + d * _speed_factor_at(tl, i, keep[i][1]), 2)
+                if words and audit.word_at_boundary(words, cand):
+                    word_hit = True
+                    continue
+                # Never invert the span, and never let it swallow the cut gap
+                # after it — closing a gap silently restores removed footage.
+                hi = (keep[i + 1][0] - (0.02 if shot else 0.1)) if i + 1 < len(keep) \
+                    else float(ctx.duration or keep[i][1])
+                if not (keep[i][0] + 0.1 <= cand <= hi):
+                    continue
+                new_keep = [list(x) for x in keep]
+                new_keep[i][1] = cand
+                if inserts:
+                    inserts, _n = timeline_mod.resnap_inserts(
+                        inserts, keep, new_keep, speeds, speeds)
+                    inserts = [dict(x) for x in inserts]
+                keep = new_keep
+            else:
+                it = inserts[i]
+                nd = round(float(it["duration_s"]) + d, 3)
+                if nd < 0.25 or (d > 0 and not _insert_can_grow(ctx, it, nd)):
+                    continue
+                inserts[i] = dict(it, duration_s=nd)
+                ins_moved += 1
+            landed = True
+            moved += 1
+            shot_moved += 1 if shot else 0
+            break
+        if not landed:
+            if word_hit:
+                skipped_word += 1
+            else:
+                skipped_tol += 1
     if not moved:
         return (f"NO CHANGE: no cut moved — {already} already on the beat, "
-                f"{skipped_tol} had no beat within {tol}s (or the move would "
-                f"collide with the next span), {skipped_word} would land "
-                f"inside a word. Do NOT tell the user the cuts were "
-                f"beat-aligned.")
-    res = _write_keep(
-        ctx, cur,
-        f"beat-aligned {moved} cut{'' if moved == 1 else 's'} to {label} "
-        f"(tolerance {tol}s)",
+                f"{skipped_tol} had no reachable beat within {tol}s (the "
+                f"move would collide with the next span or run past a clip's "
+                f"footage), {skipped_word} would land inside a word. Do NOT "
+                f"tell the user the cuts were beat-aligned.")
+    desc = (f"beat-aligned {moved} cut{'' if moved == 1 else 's'} to {label} "
+            f"(tolerance {tol}s)")
+    if not ins_moved:
         # the beat IS the placement (already kept out of words)
-        snap_to_words=False)
+        res = _write_keep(ctx, keep, desc, snap_to_words=False)
+    else:
+        prev = ctx.latest_edl()["json"]
+        new = dict(prev)
+        new["keep"] = keep
+        new["inserts"] = inserts
+        old_tl = Timeline(prev.get("keep") or [], prev.get("inserts") or [],
+                          speeds)
+        new_tl = Timeline(keep, inserts, speeds)
+        notes = _remap_program_items(new, old_tl, new_tl)
+        res = ctx.write_edl(new, desc)
+        if res.startswith("EDL v") and notes:
+            res += "\n" + "\n".join(str(n) for n in notes)
     if res.startswith("EDL v"):
+        after, _t = _program_pieces(keep, inserts, speeds)
+        longest = max(after, key=lambda x: x[3] - x[2])
         res += (f"\nMoved {moved} cut{'' if moved == 1 else 's'} onto the "
-                f"beat; skipped {skipped_word} (would land inside a word) and "
-                f"{skipped_tol} (no beat within {tol}s / would collide); "
-                f"{already} already landed on it. Grid: {label}.")
+                f"beat ({ins_moved} at a spliced clip's edge); skipped "
+                f"{skipped_word} (would land inside a word) and {skipped_tol} "
+                f"(no reachable beat within {tol}s); {already} already landed "
+                f"on it. Grid: {label}. Longest shot now "
+                f"{longest[3] - longest[2]:.1f}s at {longest[2]:.1f}s.")
+        if shot_moved:
+            res += (f" {shot_moved} of the moved cuts are the upload's own shot changes, re-timed by "
+                    "trimming the end of the shot before each.")
     return res
 
 
@@ -30666,13 +30864,67 @@ def _tempo_grid(p):
         return []
 
 
+SHOT_EDGE_S = 0.3          # a shot change this close to a kept span's edge is that edge
+
+
+def _uploaded_song(ctx):
+    """The song the customer uploaded to this project (the newest, at least 3 s), or None."""
+    try:
+        rows = ctx.db.run(dbx.assets_by_kinds, ctx.project_id, ["music"]) or []
+    except Exception:  # noqa: BLE001 — no list: no uploaded song to offer
+        return None
+    rows = [r for r in rows if r.get("storage_key")
+            and float(r.get("duration_s") or 0.0) >= 3.0]
+    if not rows:
+        return None
+    return max(rows, key=lambda r: (str(r.get("created_at") or ""), int(r.get("id") or 0)))
+
+
+def _split_at_shots(ctx, keep):
+    """(keep, split source seconds): each kept span split at the upload's own measured shot changes inside it.
+
+    p6939 (#2553, #3647): a finished 20 s animation is ONE kept span, so the beat tools answered NO CHANGE
+    although the picture changes shot many times; the shot changes inside an upload are the film's cuts. The
+    split spans touch, so nothing changes on screen until a cut is moved."""
+    shots = sorted(float(q.get("start") or 0.0) for q in (ctx.index or {}).get("shots") or []
+                   if isinstance(q, dict))
+    out, split = [], []
+    for a, b in keep:
+        a, b = float(a), float(b)
+        inner = [t for t in shots if a + SHOT_EDGE_S < t < b - SHOT_EDGE_S]
+        edges = [a] + inner + [b]
+        out += [[round(x, 3), round(y, 3)] for x, y in zip(edges, edges[1:])]
+        split += [round(t, 3) for t in inner]
+    return out, split
+
+
+def _beat_period(beats):
+    """The grid's median beat interval in seconds (0.5 when it cannot be read)."""
+    gaps = sorted(b - a for a, b in zip(beats, beats[1:]) if b - a > 0.05)
+    return gaps[len(gaps) // 2] if gaps else 0.5
+
+
+def _footage_program_beats(ctx, edl):
+    """(beats in PROGRAM seconds, bpm, confidence) of the upload's own sound, carried through the cut."""
+    try:
+        p = _get_perception(ctx)
+    except Exception:  # noqa: BLE001
+        return [], None, 0.0
+    src = p.get("beats") or _tempo_grid(p)
+    tl = Timeline(edl.get("keep") or [], edl.get("inserts") or [], edl.get("speed") or [])
+    out = sorted({round(o, 3) for o in (tl.src_to_out(t) for t in src) if o is not None})
+    return out, p.get("bpm"), float(p.get("bpm_conf") or 0.0)
+
+
 def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
-                    every_s=None):
+                    every_s=None, at_s=None):
     """Move each INTERNAL keep boundary to the nearest beat within tolerance
-    — never the program's first start or last end, never into a word."""
-    if not ctx.has_main_video:
-        return ("REJECTED: needs a main video with cut boundaries — an "
-                "image/clip-only program has none.")
+    — never the program's first start or last end, never into a word.
+    source='sections' (or at_s=[upload seconds]) lands the upload's own shot
+    changes on the song's section changes instead (p6952)."""
+    if at_s or str(source or "").strip().lower() == "sections":
+        from tools_ext import rhythm_tools as _rt
+        return _rt.land_shots_on_sections(ctx, at_s=at_s)
     try:
         tol = max(float(tolerance_s), 0.01)
     except (TypeError, ValueError):
@@ -30685,13 +30937,60 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
         return ("REJECTED: source must be 'music' (the song the viewer hears), "
                 "'video' (the footage's own audio) or 'motion' (the peaks of "
                 "the movement in the picture).")
+    placed = [m for m in (edl.get("music") or [])
+              if float(m.get("end") or 0) > float(m.get("start") or 0)]
+    song_note = ""
+    if want in (None, "music") and not placed and not (bpm or every_s):
+        # p6939 (#2553): "cut it to the beat" with the customer's own song
+        # uploaded and not yet placed: that song is the beat they mean. It is
+        # placed under the film and its grid is the default.
+        song = _uploaded_song(ctx)
+        if song is not None:
+            res = add_music(ctx, song["storage_key"], start=0.0,
+                            purpose="the customer's uploaded song, the beat they asked to cut to")
+            if isinstance(res, str) and res.startswith("EDL v"):
+                edl = ctx.latest_edl()["json"]
+                placed = [m for m in (edl.get("music") or [])
+                          if float(m.get("end") or 0) > float(m.get("start") or 0)]
+                song_note = (f"Placed the uploaded song '{song.get('filename') or song['storage_key']}' "
+                             "under the film. ")
     # Auto: if a song is playing, THAT is the beat the user means.
-    if want != "motion" and (want == "music" or bpm or every_s or (
-            want is None and (edl.get("music") or []))):
+    if want != "motion" and (bpm or every_s or (
+            want in (None, "music") and placed)):
         beats, label, err = _music_program_beats(ctx, edl, bpm, every_s)
+        if err and not (bpm or every_s):
+            # the song's pulse cannot be read: the strongest grid there is
+            fb, fbpm, fconf = _footage_program_beats(ctx, edl)
+            if not fb:
+                return song_note + err
+            beats, label, err = fb, (f"{float(fbpm or 0):g} BPM of the upload's own sound (confidence "
+                                     f"{fconf:.2f}; the song's own pulse could not be read)"), None
         if err:
-            return err
-        return _beat_align_to_music(ctx, edl, beats, label, tol)
+            return song_note + err
+        if not (bpm or every_s):
+            song_conf = max((float((ctx._asset_perception.get(m.get("storage_key")) or {}).get("bpm_conf") or 0.0)
+                             for m in placed), default=0.0)
+            if song_conf < 0.5:
+                fb, fbpm, fconf = _footage_program_beats(ctx, edl)
+                if fb and fconf > song_conf + 0.1:
+                    beats, label = fb, (f"{float(fbpm or 0):g} BPM of the upload's own sound (confidence "
+                                        f"{fconf:.2f}), the stronger pulse: the song's measured "
+                                        f"{song_conf:.2f}")
+        split_keep, split = _split_at_shots(ctx, edl.get("keep") or [])
+        if split:
+            edl = dict(edl, keep=split_keep)
+        res = _beat_align_to_music(ctx, edl, beats, label, tol, shot_cuts=split)
+        return song_note + res if song_note and not res.startswith("EDL v") else (
+            res + ("\n" + song_note.strip() if song_note else ""))
+    # p6879 (19 Dec): "cut on the beat of my own song" with no track placed —
+    # the song the viewer hears IS the upload's own audio, so its measured
+    # beats are the beat (this used to answer "there is no music in this
+    # edit" although get_audio_analysis had 389 beats at 173.5 BPM).
+    if not ctx.has_main_video:
+        return ("NO CHANGE: this film has no placed music and no upload "
+                "audio to take a beat from. Place a song (add_music or "
+                "add_library_music) and call this again, or pass bpm/every_s "
+                "if the user told you the tempo.")
     motion = want == "motion"
     if motion:
         # p6766 (#2978): "cut spot on to the movement" — the cuts land on the
@@ -30724,7 +31023,8 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
                 "MUSIC), or — if the user has told you the tempo ('there's a "
                 "beat every second') — pass every_s/bpm and it will use "
                 "theirs. Never invent one yourself.")
-    cur = ctx.latest_edl()["json"]["keep"]
+    cur, split = _split_at_shots(ctx, ctx.latest_edl()["json"]["keep"])
+    split_set = set(split)
     if len(cur) < 2:
         return ("NO CHANGE: a single kept span has no internal cut "
                 "boundaries to align (its start and end never move). Make "
@@ -30738,12 +31038,24 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
             if (i == 0 and j == 0) or (i == len(new_keep) - 1 and j == 1):
                 continue          # the program's first start / last end
             b = new_keep[i][j]
+            if j == 0 and round(b, 3) in split_set:
+                continue          # a shot change moves by trimming the shot before it
             cand = min(beats, key=lambda t: abs(t - b))
             delta = abs(cand - b)
             if delta < 0.02:
                 already += 1
                 continue
-            if delta > tol:
+            if j == 1 and round(b, 3) in split_set:
+                # p6939: a shot change inside the upload is re-timed by
+                # trimming the end of the shot before it back to a beat, up to
+                # one beat period and 40% of that shot
+                reach = min(max(tol, _beat_period(beats)), 0.4 * (b - new_keep[i][0]))
+                earlier = [t for t in beats if b - reach - 1e-6 <= t <= b - 0.02]
+                if not earlier:
+                    skipped_tol += 1
+                    continue
+                cand, delta = max(earlier), b - max(earlier)
+            if delta > tol and not (j == 1 and round(b, 3) in split_set):
                 skipped_tol += 1
                 continue
             if audit.word_at_boundary(words, cand):
@@ -30759,7 +31071,8 @@ def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
                 hi = new_keep[i][1] - 0.1
             else:
                 lo = new_keep[i][0] + 0.1
-                hi = ((new_keep[i + 1][0] - 0.1)
+                # a split shot change has no cut gap to protect: only its own frames go
+                hi = ((new_keep[i + 1][0] - (0.02 if round(b, 3) in split_set else 0.1))
                       if i < len(new_keep) - 1 else ctx.duration)
             if not (lo - 1e-6 <= cand <= hi + 1e-6):
                 skipped_tol += 1
@@ -35512,8 +35825,10 @@ TOOLS = {
                             "quiet on YouTube). enabled=false is the explicit "
                             "opt-out: the mix ships at its natural, unleveled "
                             "level — only when the user asks for the "
-                            "original/raw sound.",
-                            {"enabled": {"type": "boolean"}}),
+                            "original/raw sound. level_db (0 to -30): the "
+                            "whole film that much quieter.",
+                            {"enabled": {"type": "boolean"},
+                             "level_db": {"type": "number"}}),
     "get_audio_analysis": (get_audio_analysis, "READ: measured musical/"
                            "energy analysis of the source audio (cached "
                            "after the first call): tempo (BPM + confidence "
@@ -35594,13 +35909,15 @@ TOOLS = {
                               "strength": {"type": "number"}}),
     "beat_align_cuts": (beat_align_cuts, "THE tool for 'cut to the beat'. "
                         "Slides each INTERNAL cut (never the program's first "
-                        "start / last end) onto the nearest beat within "
+                        "start / last end), spliced clips' edges included, "
+                        "onto the nearest beat within "
                         "tolerance_s (default 0.35s), skipping any move that "
                         "would land inside a word. WHICH beat: when the edit "
                         "has music it uses the SONG the viewer hears, in "
                         "program time — that is what 'the beat' means; "
                         "source='video' forces the footage's own audio "
-                        "instead. source='motion' lands the cuts on the "
+                        "instead (with no track placed, the upload's own "
+                        "song). source='motion' lands the cuts on the "
                         "measured peaks of the picture's own movement (a "
                         "step, a kick, a turn): use it for 'cut on the "
                         "movement / on the moves / to the action', whatever "
@@ -35615,12 +35932,22 @@ TOOLS = {
                         "cut ON every beat, build the spans with "
                         "keep_segments from the beat times get_audio_analysis "
                         "reports, then call this to tighten them). One EDL "
-                        "version; reports moved/skipped counts.",
+                        "version; reports moved/skipped counts. "
+                        "source='sections' is the call for 'shot changes on "
+                        "the verse / chorus / section changes': it lands the "
+                        "upload's OWN shot changes exactly on the song's "
+                        "measured section changes (analyze_music lists them; "
+                        "at_s=[upload seconds] picks some), the song playing "
+                        "unbroken on its own track while the picture between "
+                        "them plays slightly faster or slower.",
                         {"tolerance_s": {"type": "number"},
                          "source": {"type": "string",
-                                    "enum": ["music", "video", "motion"]},
+                                    "enum": ["music", "video", "motion",
+                                             "sections"]},
                          "bpm": {"type": "number"},
-                         "every_s": {"type": "number"}}),
+                         "every_s": {"type": "number"},
+                         "at_s": {"type": "array",
+                                  "items": {"type": "number"}}}),
     "suggest_emphasis": (suggest_emphasis, "READ: candidate emphasis words "
                          "from the REAL transcript — the most vocally "
                          "stressed words (measured), words with digits, "

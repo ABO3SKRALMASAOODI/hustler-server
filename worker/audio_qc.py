@@ -138,7 +138,8 @@ def _parse(stderr_text):
     return loud, silences
 
 
-def measure(path, duration_s=None, master=None, silent_by_design=False, analysis=None):
+def measure(path, duration_s=None, master=None, silent_by_design=False, analysis=None,
+            target_i=None):
     """The QC record for one rendered file, or None when analysis failed.
 
     {"i": integrated LUFS, "tp": true peak dBTP, "lra": loudness range,
@@ -197,12 +198,15 @@ def measure(path, duration_s=None, master=None, silent_by_design=False, analysis
                         f"{i:.1f} LUFS) — every audio layer is muted or "
                         "missing")
     elif i is not None:
-        off = (i < TARGET_I - LOUDNESS_SLACK_LU
-               or i > TARGET_I + LOUDNESS_SLACK_LU)
+        # The master's own target (schemas.master_target_lufs): a mix the
+        # user asked quieter is mastered below -14 on purpose (p6886).
+        aim = TARGET_I if target_i is None or master != "social" else float(target_i)
+        off = (i < aim - LOUDNESS_SLACK_LU
+               or i > aim + LOUDNESS_SLACK_LU)
         if off and master == "social":
             findings.append(
                 f"the mix measures {i:.1f} LUFS even though it is mastered "
-                f"to {TARGET_I:.0f} — most of the program is silence or a "
+                f"to {aim:.0f} — most of the program is silence or a "
                 "layer is muted; check the volume automation and the bed")
         elif off and master == "natural":
             findings.append(

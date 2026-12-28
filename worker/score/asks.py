@@ -527,7 +527,7 @@ LEDGER_SCHEMA = {
                 "where": {"type": "string", "description": "Where to check: the whole film, a stretch such as 0-5 s, or digest ids."},
                 "pass": {"type": "string", "description": "What a checker must see on the rendered film, or read in the reply, to call it done."},
                 "otherwise": {"type": "string",
-                              "description": "What the customer said to do instead when this ask can't be done (explain why and stop, keep the presenter on screen), in their words. Empty when they gave no alternative."},
+                              "description": "What the customer said to do instead when this ask can't be done (explain why and stop, keep the presenter on screen), QUOTED EXACTLY from their message, character for character. Empty when they gave no alternative: never write one for them."},
             }}},
     },
 }
@@ -741,8 +741,31 @@ def build(ctx, request, history=None, edl=None):
             raise ValueError("the ledger came back empty twice")
     value, usage = _complete(ctx, request, content, value, usage)
     ledger = settle(value, edl, usage)
+    ground_otherwise(ledger, [request] + [r.get("content") for r in (history or [])
+                                          if r.get("role") == "user"])
     if track_titles:
         ledger["soundtrack_options"] = track_titles
+    return ledger
+
+
+def _squash(text):
+    return " ".join(str(text or "").casefold().split()).strip(" .,:;!?\"'")
+
+
+def ground_otherwise(ledger, customer_texts):
+    """Keep an ask's alternative only when the customer wrote it.
+
+    p6952 (27 Dec): "make them line up with verse changes" had no alternative, yet the ledger wrote one
+    ("Explain why the cuts cannot match verse changes and stop, keeping the current film on screen"); the
+    check then read the reply's excuse as that alternative taken and recorded the ask DONE, the turn closed
+    as fulfilled, and the reply never said the verses were not done. The alternative is the customer's,
+    quoted: a quote that is not in what they wrote is the model's own and is dropped (a measured match of
+    the quoted characters, not a reading of what they mean)."""
+    said = " \n ".join(_squash(t) for t in customer_texts if t)
+    for a in ledger.get("asks") or []:
+        q = _squash(a.get("otherwise"))
+        if q and q not in said:
+            a["otherwise"] = ""
     return ledger
 
 

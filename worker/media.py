@@ -1362,6 +1362,51 @@ DARK_TAIL_BLACK_Y = 24.0     # ... and a black one (a night scene is not)
 DARK_TAIL_MIN_S = 0.5
 
 
+BLANK_MIN_S = 2.0          # a blank stretch shorter than this is a flash, not a stretch
+BLANK_FPS = 4.0
+
+
+def blank_runs(flat, fps, least_s=BLANK_MIN_S, bridge=1):
+    """[[start, end]] seconds where ``flat`` (one bool per sampled frame) holds, a gap of up to ``bridge``
+    frames bridged, kept when at least ``least_s`` long."""
+    out, k, n = [], 0, len(flat)
+    while k < n:
+        if not flat[k]:
+            k += 1
+            continue
+        j = k
+        while j < n and (flat[j] or any(flat[j + 1:j + 1 + bridge])):
+            j += 1
+        if (j - k) / fps >= least_s:
+            out.append([round(k / fps, 2), round(min(j, n) / fps, 2)])
+        k = j + 1
+    return out
+
+
+def blank_stretches(path, duration=None, least_s=BLANK_MIN_S):
+    """p6952 (#3710): [[start, end]] seconds where the picture is blank, frame after frame one flat colour (black,
+    white, or black and white alternating), for at least ``least_s``. The 84 s song edit was 12 s of film clips
+    and then about 70 s of alternating black and white frames; nothing measured it, so the editor restored all of
+    it and said nothing. Measured on 48 px grey frames at 4 fps; [] on any failure."""
+    import subprocess
+    import numpy as np
+    try:
+        width = 48
+        raw = subprocess.run(
+            ["ffmpeg", "-v", "error", "-nostdin", "-i", path, "-an", "-vf",
+             f"fps={BLANK_FPS},scale={width}:{width},format=gray", "-f", "rawvideo",
+             "-pix_fmt", "gray", "-"], capture_output=True, timeout=180).stdout
+    except Exception:  # noqa: BLE001
+        return []
+    n = len(raw) // (width * width)
+    if n < 4:
+        return []
+    frames = np.frombuffer(raw[:n * width * width], np.uint8).reshape(n, -1).astype(np.float32)
+    std, mean = frames.std(axis=1), frames.mean(axis=1)
+    flat = (std < 6.0) | ((std < 12.0) & ((mean > 235) | (mean < 22)))
+    return blank_runs(list(flat), BLANK_FPS, least_s)
+
+
 def dark_tail_start(path, duration):
     """p6737 (#2908): the second where the video's own dark ending starts
     (every frame from there to the end dark, at least DARK_TAIL_MIN_S of it

@@ -557,6 +557,11 @@ def _publish(ctx, worker_db, edl, locals_, bin_doc, original_key):
         if k.startswith("sound:") and k not in keys:
             keys[k] = motion_tools.ensure_library_asset(ctx, k[6:])
             music_gate.grant_sfx(ctx, keys[k])
+    for m in edl.get("music") or []:
+        if m.get("provenance") == "user_upload" and m.get("storage_key") in keys:
+            # lower.own_song_under: the upload's own song, baked from the upload, is the customer's own music
+            m["storage_key"] = keys[m["storage_key"]]
+            music_gate.grant(ctx, m["storage_key"], "user_upload")
     _publish_bed(ctx, worker_db, edl)
     missing = set()
     for lane in ("overlays", "inserts"):
@@ -583,7 +588,7 @@ def _publish_bed(ctx, worker_db, edl):
     """The bed's local key becomes the project's own music asset (the library copy, with its licence and credit). A
     track that is not in storage in time, or any fault, takes the bed and its drop out of this film: it is written
     dry, exactly as before round five, and never waits on music."""
-    music = edl.get("music") or []
+    music = [m for m in edl.get("music") or [] if m.get("provenance") != "user_upload"]
     if not music:
         return
     from . import bed
@@ -609,7 +614,7 @@ def _publish_bed(ctx, worker_db, edl):
             m["storage_key"] = key
         return
     print(f"[director] the film goes out without its bed: {str(err)[:200]}", flush=True)
-    edl["music"] = []
+    edl["music"] = [m for m in edl.get("music") or [] if m.get("provenance") == "user_upload"]
     edl["fx"] = [f for f in edl.get("fx") or [] if f.get("stage") != "music_bus"]
     if work:
         bed.unset(work, err)
