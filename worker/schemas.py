@@ -2735,6 +2735,45 @@ class Master(BaseModel):
     ships. 'natural' is the explicit opt-out: the mix ships at its own level.
     None (unset) resolves by format — see master_loudness."""
     loudness: Optional[Literal["social", "natural"]] = None
+    # q1221 (p6886, #3387): the social master re-normalised a music-only mix
+    # to -14 LUFS, so "make the sound not too loud" (music -4 -> -10 dB)
+    # shipped at -14.1 LUFS twice. level_db moves the master's target with
+    # the change the user asked for: -14 + level_db LUFS (0 = the default).
+    level_db: Optional[float] = None
+
+    @field_validator("level_db")
+    @classmethod
+    def _level_bounded(cls, v):
+        if v is None:
+            return v
+        return round(min(0.0, max(MASTER_LEVEL_MIN_DB, float(v))), 1)
+
+    @model_serializer(mode="wrap")
+    def _dump_without_unset_level(self, handler):
+        # Every master stored before q1221 must dump byte-identically (render
+        # cache stamps compare dumps), so an unset or 0 level is absent.
+        data = handler(self)
+        if isinstance(data, dict) and not data.get("level_db"):
+            data.pop("level_db", None)
+        return data
+
+
+MASTER_TARGET_LUFS = -14.0
+MASTER_LEVEL_MIN_DB = -30.0
+
+
+def master_target_lufs(edl):
+    """The integrated loudness the social master aims for on this EDL:
+    -14 LUFS moved by master.level_db (never above -14, never below -44)."""
+    if hasattr(edl, "model_dump"):
+        edl = edl.model_dump()
+    m = (edl or {}).get("master") or {}
+    lvl = m.get("level_db") if isinstance(m, dict) else getattr(m, "level_db", None)
+    try:
+        lvl = min(0.0, max(MASTER_LEVEL_MIN_DB, float(lvl or 0.0)))
+    except (TypeError, ValueError):
+        lvl = 0.0
+    return MASTER_TARGET_LUFS + lvl
 
 
 # Export file targets (16 Nov 2026, p5857): "make the download less than

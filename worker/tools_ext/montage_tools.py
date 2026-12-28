@@ -456,10 +456,10 @@ def plan(ctx, edl, start, end, *, music_id=None, shots=None, modes=None,
                         "seed": int(seed), "every": int(every or 1),
                         "modes": modes or {},
                         "pool": pack_pool(pool)})})
-    if len(ops) > montage.MAX_OPS:
-        return None, (f"REJECTED: that montage is {len(ops)} edits (the "
-                      f"batch limit is {montage.MAX_OPS}); plan a shorter "
-                      "window, or cut every 2nd beat (every=2).")
+    # p6882 (21 Dec, #3380): a plan on every beat of a 50 s song was refused
+    # for 143 edits over a 60-edit limit and the film stayed six whole clips.
+    # The plan is one tool's own write: _write.commit applies it in chunks of
+    # 64 onto one EDL and writes once, so its size is never a reason to refuse.
     rep = {"slots": sl, "roles": rl, "assign": asg, "on": on,
            "clock": label, "fps": fps, "notes": notes, "prefix": prefix,
            "cuts": n_cut, "pool": len(pool),
@@ -533,9 +533,6 @@ def plan_to_music(ctx, start=None, end=None, shots=None, modes=None,
         again = {(o["layer"], o["id"]) for o in ops}
         ops = [o for o in _replace_ops(edl, replan)
                if (o["layer"], o["id"]) not in again] + ops
-        if len(ops) > 64:
-            return ("REJECTED: the re-plan is more than one batch (64 "
-                    "edits); remove the montage and plan it again.")
     head = _plan_text(rep)
     if dry_run:
         return "DRY RUN (nothing written):\n" + head
