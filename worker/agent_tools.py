@@ -3296,6 +3296,32 @@ def _merge_touching(spans):
     return merged
 
 
+def _merge_keep_seams(spans):
+    """Sorted keep spans with overlaps merged, but a boundary the editor
+    listed where two spans TOUCH kept as a seam (snapped shut).
+
+    p6952 (#3373, 27 Dec): the editor sent 11 touching spans, one per shot
+    of a song edit, so each shot change could be moved; they were merged into
+    one span and no boundary was left to move. A touching seam plays as one
+    continuous take (the renderer joins source-contiguous spans frame for
+    frame), so keeping it changes nothing on screen and keeps the editor's
+    boundaries for the tools that move them."""
+    spans = sorted([list(x) for x in spans], key=lambda x: x[0])
+    out = [spans[0]]
+    for s, e in spans[1:]:
+        if s < out[-1][1] - 0.01:          # overlaps: one span
+            out[-1][1] = max(out[-1][1], e)
+        elif s <= out[-1][1] + 0.01:       # touches: a seam, snapped shut
+            if e - out[-1][1] < _schemas_mod.MIN_SPAN_S \
+                    or out[-1][1] - out[-1][0] < _schemas_mod.MIN_SPAN_S:
+                out[-1][1] = max(out[-1][1], e)
+            else:
+                out.append([out[-1][1], e])
+        else:
+            out.append([s, e])
+    return out
+
+
 # The shared re-anchoring pass lives in timeline.py (round 35.1) so the
 # backend UI ops apply the IDENTICAL anchor policy — one implementation,
 # every surface. Then the device re-solvers run on the re-anchored EDL
@@ -4060,7 +4086,7 @@ def _plan_keep_repeats(segments):
         return any(x[0] < p[1] - 0.01 and x[1] > p[0] + 0.01 for p in pieces)
 
     if not any(overlaps(x, segs[:i]) for i, x in enumerate(segs)):
-        return _merge_touching(segs), []
+        return _merge_keep_seams(segs), []
     cold = _cold_open_split(segs)
     if cold:
         head, run = cold
@@ -30891,9 +30917,14 @@ def _footage_program_beats(ctx, edl):
 
 
 def beat_align_cuts(ctx, tolerance_s=0.35, source=None, bpm=None,
-                    every_s=None):
+                    every_s=None, at_s=None):
     """Move each INTERNAL keep boundary to the nearest beat within tolerance
-    — never the program's first start or last end, never into a word."""
+    — never the program's first start or last end, never into a word.
+    source='sections' (or at_s=[upload seconds]) lands the upload's own shot
+    changes on the song's section changes instead (p6952)."""
+    if at_s or str(source or "").strip().lower() == "sections":
+        from tools_ext import rhythm_tools as _rt
+        return _rt.land_shots_on_sections(ctx, at_s=at_s)
     try:
         tol = max(float(tolerance_s), 0.01)
     except (TypeError, ValueError):
@@ -35901,12 +35932,22 @@ TOOLS = {
                         "cut ON every beat, build the spans with "
                         "keep_segments from the beat times get_audio_analysis "
                         "reports, then call this to tighten them). One EDL "
-                        "version; reports moved/skipped counts.",
+                        "version; reports moved/skipped counts. "
+                        "source='sections' is the call for 'shot changes on "
+                        "the verse / chorus / section changes': it lands the "
+                        "upload's OWN shot changes exactly on the song's "
+                        "measured section changes (analyze_music lists them; "
+                        "at_s=[upload seconds] picks some), the song playing "
+                        "unbroken on its own track while the picture between "
+                        "them plays slightly faster or slower.",
                         {"tolerance_s": {"type": "number"},
                          "source": {"type": "string",
-                                    "enum": ["music", "video", "motion"]},
+                                    "enum": ["music", "video", "motion",
+                                             "sections"]},
                          "bpm": {"type": "number"},
-                         "every_s": {"type": "number"}}),
+                         "every_s": {"type": "number"},
+                         "at_s": {"type": "array",
+                                  "items": {"type": "number"}}}),
     "suggest_emphasis": (suggest_emphasis, "READ: candidate emphasis words "
                          "from the REAL transcript — the most vocally "
                          "stressed words (measured), words with digits, "

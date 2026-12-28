@@ -50,7 +50,8 @@ def test_a_range_listed_five_times_stays_five_times():
 
 def test_a_list_without_repeats_keeps_the_old_sorted_merge():
     base, replays = agent_tools._plan_keep_repeats([[5, 6], [1, 2], [2, 3]])
-    assert base == [[1, 3], [5, 6]] and replays == []
+    # q1228 (p6952): a touching boundary the editor listed stays a seam (it plays as one take)
+    assert base == [[1, 2], [2, 3], [5, 6]] and replays == []
 
 
 def test_once_a_list_repeats_the_listed_order_is_the_played_order():
