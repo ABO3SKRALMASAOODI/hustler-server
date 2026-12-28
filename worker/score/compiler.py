@@ -2635,6 +2635,11 @@ def seen_rows(ctx, pic, t):
         def on_head(b):
             area = max((b[2] - b[0]) * (b[3] - b[1]), 1e-9)
             return any(max(0.0, min(b[2], h[2]) - max(b[0], h[0])) * max(0.0, min(b[3], h[3]) - max(b[1], h[1])) >= 0.5 * area for h in heads)
+        # A subject a vision model boxed where the detectors were blind (subject_look: a game menu, a printed
+        # panel) is print the type must leave clear, measured once, so it needs no second sample.
+        for r in samples:
+            if r.get("seen_by") == "vision" and abs(float(r.get("t", -9)) - t) <= 2.0:
+                boxes += [list(b) for b in r.get("text") or [] if len(b) == 4]
         return [b for b in boxes if not on_head(b)], []
     if str(pic).startswith("bin:"):
         rows = (ctx.bin.get(str(pic)[4:]) or {}).get("seen") or []
@@ -3371,25 +3376,27 @@ def place_word(ctx, iid, t, v, x, y, a, end, ink, role, chunk=None, region=None,
     whole = None
     if blk and not is_hex(ink):
         rect = blk                        # the lines of one display block take one ink, read off the whole block
-        if ctx.governed and role == "big":
-            # and one ink for as long as it stands: over a cut from a dark shirt to pale shorts a title went from white
-            # to black in the middle of being read (p5572, 13 Nov). It is dark only where the ground under it is bright
-            # in every shot it crosses; anywhere else it is the film's light ink, with the edge where that needs it.
-            base = norm_hex(ctx.dna.get("ink")) if is_hex(ctx.dna.get("ink")) else "#FFFFFF"
-            light = base if luma(base) > 0.5 else "#FFFFFF"
-            dark, lit, seen_any = [], [], False
-            for g in sorted(set(list(range(a, end, 6)) + [max(a, end - 1)])):
-                s_ = shot_at(ctx, g)
-                if s_ is None or plate_under(ctx, s_):
-                    continue
-                q_ = under_rect(ctx, s_, g, rect)
-                if q_ is None:
-                    continue
-                seen_any = True
-                lit.append(1.0 - q_[1])
-                dark.append(q_[0] - 0.07)
-            if seen_any:
-                whole = DARK_INK if (min(dark) >= EDGE_BELOW and min(lit) < EDGE_BELOW) else light
+    if ctx.governed and role != "cap" and not is_hex(ink):
+        # p6950 (#3703): a label, not only a title, keeps one ink: "04 bucket" was black at 14.7 s and white at
+        # 15.0 s in one continuous Minecraft scene, where the shot detector had read the camera's turn as a cut.
+        # One ink for as long as it stands: over a cut from a dark shirt to pale shorts a title went from white
+        # to black in the middle of being read (p5572, 13 Nov). It is dark only where the ground under it is bright
+        # in every shot it crosses; anywhere else it is the film's light ink, with the edge where that needs it.
+        base = norm_hex(ctx.dna.get("ink")) if is_hex(ctx.dna.get("ink")) else "#FFFFFF"
+        light = base if luma(base) > 0.5 else "#FFFFFF"
+        dark, lit, seen_any = [], [], False
+        for g in sorted(set(list(range(a, end, 6)) + [max(a, end - 1)])):
+            s_ = shot_at(ctx, g)
+            if s_ is None or plate_under(ctx, s_):
+                continue
+            q_ = under_rect(ctx, s_, g, rect)
+            if q_ is None:
+                continue
+            seen_any = True
+            lit.append(1.0 - q_[1])
+            dark.append(q_[0] - 0.07)
+        if seen_any:
+            whole = DARK_INK if (min(dark) >= EDGE_BELOW and min(lit) < EDGE_BELOW) else light
     while f < end:
         s = shot_at(ctx, f)
         q = min(end, s["f"][1]) if s else end

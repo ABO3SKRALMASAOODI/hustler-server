@@ -719,6 +719,12 @@ def _face_measure(ctx, cache_attr="_keepout_faces", cap=KEEPOUT_FRAME_CAP):
             faces = keepout.detect_faces(fp)
         except Exception:  # noqa: BLE001 — that moment falls back to the index
             faces = None
+        if not faces:
+            # q1228: a drawn face or a game menu the detectors cannot see, boxed by subject_look's vision look
+            import subject_look
+            seen = subject_look.boxes_near(getattr(ctx, "index", None), key)
+            if seen:
+                faces = seen
         cache[key] = faces
         return faces
     return measure

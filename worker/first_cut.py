@@ -2717,6 +2717,14 @@ def video_chain(ctx, worker_db, started, spend, whole=False):
                            "most of it)")
     if drop_app_cards(ctx, steps, started, duration):
         applied.append("the app's end card left out")
+    # q1228 (#1239, #1898, #3703): where the detectors see nobody over the kept footage (a drawn character, a
+    # game's menus), one vision look boxes what the titles, captions and crop must keep clear
+    if time.monotonic() - started > config.FIRST_CUT_MAX_S - _RENDER_RESERVE_S:
+        steps.append({"tool": "subject_look", "skipped": "time"})
+    else:
+        import subject_look
+        steps.append({"tool": "subject_look", "ok": True,
+                      "note": subject_look.see(ctx, _keep(ctx) or [])})
     faces = _faces(ctx.index)
     talking = bool(speech and faces and faces["share"] >= 0.5)
     if q1 and cut_speech and not talking:
@@ -4407,10 +4415,19 @@ def _on_screen(ctx):
     return bool(latest and preview and preview.get("edl_version") == latest.get("version"))
 
 
+DIRECTOR_LOOK_MAX_S = 180.0    # eight frames still speak for every few seconds of an upload this long
+
+
 def _director_film(ctx, worker_db, job, started, spend, trial_scope, subscribed):
     """(steps, applied, picked) from the Director, or None for the chain. Never raises."""
     try:
         _await_first_cut_storyboard(ctx, worker_db)
+        dur = float(getattr(ctx, "duration", 0) or 0)
+        if 0 < dur <= DIRECTOR_LOOK_MAX_S:
+            # q1228 (#3703): the Director places its type over the whole upload; a short one with no face the
+            # detectors can see (gameplay, animation) is looked at once, so its menus and drawn faces stay clear
+            import subject_look
+            subject_look.see(ctx, [[0.0, dur]])
         from score import film
         return film.attempt(ctx, worker_db, job, started, spend, trial_scope,
                             subscribed)
