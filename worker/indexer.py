@@ -1115,7 +1115,9 @@ def run_index_job(worker_db, job):
                             has_audio=info["has_audio"],
                             vfr_normalized=info["vfr"],
                             dark_tail_s=media.dark_tail_start(
-                                proxy_local, info["duration"])),
+                                proxy_local, info["duration"]),
+                            blank_spans=media.blank_stretches(
+                                proxy_local, info["duration"]) or None),
             shots=shots,
             words=words,
             sentences=sentences,

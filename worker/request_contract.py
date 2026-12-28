@@ -180,8 +180,9 @@ def edit_origin(rows, before_id, later_first_cut=None):
     a 27 s vertical cut the product made of a customer's 4:26 upload, and the
     editor was refused the way back to their video (#386, p5329)."""
     rows = [row for row in rows if row["id"] < before_id]
-    cuts = [row["id"] for row in rows if row["role"] == "assistant"
-            and (row.get("meta") or {}).get("kind") == "first_cut"]
+    cut_rows = [row for row in rows if row["role"] == "assistant"
+                and (row.get("meta") or {}).get("kind") == "first_cut"]
+    cuts = [row["id"] for row in cut_rows]
     if not cuts:
         if later_first_cut:
             # #861: the request was sent while the upload was indexing; the
@@ -191,9 +192,16 @@ def edit_origin(rows, before_id, later_first_cut=None):
                     "customer_requests_since": 0,
                     "request_written_before_first_cut": True}
         return None
-    return {"made_by": "automatic_first_cut",
-            "customer_requests_since": sum(
-                1 for row in rows if row["role"] == "user" and row["id"] > cuts[-1])}
+    out = {"made_by": "automatic_first_cut",
+           "customer_requests_since": sum(
+               1 for row in rows if row["role"] == "user" and row["id"] > cuts[-1])}
+    try:
+        # p6952: which EDL version the first cut delivered, so a request that changed nothing after it
+        # (a question, a turn that only asked back) is not read as the customer building on it
+        out["first_cut_version"] = int((cut_rows[-1].get("meta") or {})["edl_version"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    return out
 
 
 def _customer_sources(request, conversation):

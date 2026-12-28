@@ -214,6 +214,22 @@ def _filler_line(index):
             "a single call. They are never burned into captions.")
 
 
+def blank_line(index):
+    """p6952 (#3710): the upload's measured blank stretches, said where the editor plans. 70 s of an 84 s song
+    edit were alternating black and white frames; the editor restored all of it and the reply said nothing."""
+    video = index.get("video") or {}
+    spans = [s for s in video.get("blank_spans") or [] if len(s) == 2]
+    if not spans:
+        return None
+    dur = float(video.get("duration") or 0) or None
+    total = sum(float(b) - float(a) for a, b in spans)
+    where = ", ".join(f"{float(a):.1f}-{float(b):.1f}s" for a, b in spans[:8])
+    share = f" ({100 * total / dur:.0f}% of the upload)" if dur else ""
+    return (f"BLANK PICTURE (measured): {total:.1f} s of the upload is blank, one flat colour frame after frame"
+            f"{share}, at {where}. A viewer sees nothing there. Whatever the request, say this in the reply in "
+            "plain words with those times, and do not count those seconds as footage restored or shots kept.")
+
+
 def _shot_boundaries_line(index):
     """Scene changes as one compact line — where transitions may land. The
     PICTURE itself is in the filmstrip; this is just the cut geometry."""
@@ -312,6 +328,9 @@ def _index_summary(index):
     if fl:
         lines.append(fl)
     lines.append(_shot_boundaries_line(index))
+    bl = blank_line(index)
+    if bl:
+        lines.append(bl)
     motion = motion_judge.describe(
         index.get("motion"), (index.get("video") or {}).get("duration"))
     if motion:
@@ -3080,10 +3099,16 @@ def _typed_start_from_upload(ctx, ledger, job):
     origin = getattr(ctx, "request_edit_origin", None) or {}
     if ledger.get("start") != "upload" or origin.get("made_by") != "automatic_first_cut":
         return ""
-    if int(origin.get("customer_requests_since") or 0) > 0 or not getattr(ctx, "has_main_video", False):
+    if not getattr(ctx, "has_main_video", False):
         return ""
     try:
         row = ctx.latest_edl()
+        if int(origin.get("customer_requests_since") or 0) > 0 \
+                and row["version"] != origin.get("first_cut_version"):
+            # p6952 (#3709): "get the old clips back" after a first turn that changed nothing (v6 was still
+            # the first cut) kept the first cut's moved opening and nine overlays over the restored footage.
+            # Built on means an edit was made after the first cut, not that something was typed.
+            return ""
         before, current = row["version"], row["json"] or {}
         duration = float(getattr(ctx, "duration", 0) or 0)
         added = _first_cut_additions(current, duration)

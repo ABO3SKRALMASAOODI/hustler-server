@@ -103,16 +103,17 @@ def prechoose(work, scout, per, index, deadline=None, model=None, fetch=None, us
     film. An ask the Scout bound to the music probe (a model read it) leaves music to the customer's own request.
     fetch(track) starts the track's audio on its way into storage. Never raises."""
     try:
+        dur = float((per or {}).get("dur") or 0.0)
+        if own_track(((per or {}).get("audio") or {}).get("rms_db"), len((index or {}).get("words") or []), dur):
+            # lower.own_song_under reads own_track: the upload's song plays unbroken under the cut picture
+            _write(work, {"on": False, "own_track": True, "why": "the upload carries its own track: it is the film's music"})
+            return None
         if not available():
             return None
         if any(str(a.get("probe")) == "music" for a in (scout or {}).get("asks") or () if isinstance(a, dict)):
             _write(work, {"on": False, "why": "the customer asked about music: their request decides it"})
             return None
         import music_choose
-        dur = float((per or {}).get("dur") or 0.0)
-        if own_track(((per or {}).get("audio") or {}).get("rms_db"), len((index or {}).get("words") or []), dur):
-            _write(work, {"on": False, "why": "the upload carries its own track: it is the film's music"})
-            return None
         share = _spoken_share(index, dur)
         est = max(6.0, min(dur, 40.0))
         wishes = len((scout or {}).get("wishes") or [])

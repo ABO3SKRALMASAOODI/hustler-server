@@ -5145,6 +5145,9 @@ class VideoInfo(BaseModel):
     # black, a platform's logo outro), measured; None when it ends on
     # picture. The first EDL ends there so no film carries it.
     dark_tail_s: Optional[float] = None
+    # p6952 (#3710): [[start, end]] source seconds where the picture is blank (one flat colour frame after frame,
+    # black and white alternating included) for at least 2 s, measured at index time.
+    blank_spans: Optional[List[List[float]]] = None
 
 
 def first_edl(index, duration):
