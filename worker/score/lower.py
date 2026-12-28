@@ -23,6 +23,7 @@ import score.compiler as score
 import score.shape as shape
 from scene.spine import source_at
 
+SILENT_DB = -60.0                  # schemas.GAIN_MIN_DB: nothing is heard
 OV_MIN_S, TX_MIN_S = 0.2, 0.3      # today's minimums: schemas.validate_edl
 RUN_FIT = 0.86                     # a running line keeps the whole words that fit this share of the frame
 KF_MAX = 20                        # keyframes on one curve, under schemas.ANIM_MAX_KEYFRAMES
@@ -316,6 +317,38 @@ def lower_spine(l1, bake, rep):
     return keep, inserts
 
 
+def silent_take(l1, rep):
+    """A film whose every beat is silent plays nothing of the upload underneath, and an edit with no stretch of the
+    upload cannot be written: the whole film was refused and the customer got the plain cut (p6744, #2127). Its
+    longest shot of the upload then lies on the timeline itself, muted, as the film was written; a film of
+    pictures alone gets a muted stretch under its longest picture. Returns the l1 to lower and the mute."""
+    if l1.get("spine"):
+        return l1, []
+    fps = float(l1["fps"])
+    dur = float(((l1.get("assets") or {}).get("main") or {}).get("dur") or 0)
+    shots = [i for i in l1.get("items") or [] if i.get("k") == "shot" and i["f"][1] > i["f"][0]]
+
+    def plays(i):
+        n = (i["f"][1] - i["f"][0]) / fps
+        return i.get("pic") == "main" and i.get("src") and abs(float(i["src"][1]) - float(i["src"][0]) - n) <= 1.5 / fps
+    length = lambda i: i["f"][1] - i["f"][0]  # noqa: E731
+    takes = [i for i in shots if plays(i)]
+    if takes:
+        it = max(takes, key=length)
+        t0, t1 = float(it["src"][0]), float(it["src"][1])
+    elif shots and dur > 0:
+        it = max(shots, key=length)
+        t0, t1 = 0.0, min(length(it) / fps, dur)
+    else:
+        return l1, []
+    a = it["f"][0]
+    b = min(it["f"][1], a + max(1, int(round((t1 - t0) * fps))))
+    rep["silent_take"] = it["id"]
+    # the whole source, not the stretch: a mute that starts at the cut lets the audio frame across it through (21 ms
+    # at full level in a real render)
+    return dict(l1, spine=[{"f": [a, b], "src": [t0, t1]}]), [{"start": 0.0, "end": max(dur, t1), "gain_db": SILENT_DB}]
+
+
 def on_spine(l1, it, fps):
     """Does this shot of main show what the spine is playing at that moment?"""
     a = it["f"][0]
@@ -441,13 +474,28 @@ def still_crop(it):
     return None if full(c) else [round(float(x), 4) for x in c]
 
 
-def lower_pictures(l1, work, bake, rep):
+def whole_tail(l1, runs, end_s, fps):
+    """The words' exact clock can end the programme a frame before the picture clock does. A closing shot of the
+    take that is then under today's 0.2 s minimum joins the shot before it, as any short shot does: written on its
+    own, its camera was refused and the whole film with it (p6439, #2127)."""
+    if end_s is None or len(runs) < 2:
+        return runs
+    it, a, b, n = runs[-1]
+    if it.get("pic") != "main" or "src" not in it or not on_spine(l1, it, fps):
+        return runs
+    if round((min(r2(b / fps), end_s) - r2(a / fps)) * 100) >= round(OV_MIN_S * 100):
+        return runs
+    last, a0, _b0, n0 = runs[-2]
+    return runs[:-2] + [(last, a0, b, n0 + n)]
+
+
+def lower_pictures(l1, work, bake, rep, end_s=None):
     fps, W, H = float(l1["fps"]), l1["frame"][0], l1["frame"][1]
     assets = l1.get("assets") or {}
     overlays, zooms, fx, clips = [], [], [], []
     shots = sorted((i for i in l1["items"] if i.get("k") == "shot"), key=lambda i: i["f"][0])
     n_min = int(math.ceil(OV_MIN_S * fps - 1e-6))
-    runs = shot_runs(shots, n_min)
+    runs = whole_tail(l1, shot_runs(shots, n_min), end_s, fps)
     rep["shots"], rep["picture_runs"] = len(shots), len(runs)
     win, rep["frame"] = base_window(l1)
     for it, a, b, merged in runs:
@@ -1238,8 +1286,15 @@ def lower(l1, work):
     rep = {"project": "shot", "sid": l1.get("sid")}
     bake = Bake(work)
     fps = float(l1["fps"])
+    l1, mute = silent_take(l1, rep)
     keep, inserts = lower_spine(l1, bake, rep)
-    overlays, zooms, tr_fx, runs = lower_pictures(l1, work, bake, rep)
+    # Source time never passes the source: the air after a last word can reach past its end, and
+    # validate_edl refuses the whole film for a caption 0.02 s over it.
+    src_dur = float(((l1.get("assets") or {}).get("main") or {}).get("dur") or 0)
+    if src_dur:
+        keep = [[a, round(min(b, src_dur), 6)] for a, b in keep if min(b, src_dur) - a > 0.04]
+    prog = sum(k[1] - k[0] for k in keep) + sum(float(i.get("duration_s") or 0) for i in inserts)
+    overlays, zooms, tr_fx, runs = lower_pictures(l1, work, bake, rep, math.floor(prog * 100 + 1e-6) / 100)
     # #1830: a window over a collage slideshow fills the frame with one of its photos, never the page between
     # them: the main upload's overlays, then the spine's own shots seen through the base window
     from . import panels
@@ -1307,12 +1362,6 @@ def lower(l1, work):
         if s.get("dur_s"):                    # lane J: a recording with a measured audible tail stops there, 0.12 s fade (the renderer's own)
             item["dur_s"] = r2(s["dur_s"])
         sfx.append(item)
-    # Source time never passes the source: the air after a last word can reach past its end, and
-    # validate_edl refuses the whole film for a caption 0.02 s over it.
-    src_dur = float(((l1.get("assets") or {}).get("main") or {}).get("dur") or 0)
-    if src_dur:
-        keep = [[a, round(min(b, src_dur), 6)] for a, b in keep if min(b, src_dur) - a > 0.04]
-    prog = sum(k[1] - k[0] for k in keep) + sum(float(i.get("duration_s") or 0) for i in inserts)
     # Every overlay lane, joined-script type included: a Persian word on the last frame, held to today's
     # 0.2 s minimum, outran the programme by 0.01 s and validate_edl refused the whole film (p5374).
     script_type = lower_script_type(l1, bake, rep)
@@ -1334,6 +1383,8 @@ def lower(l1, work):
     edl = {"keep": keep, "frame": dict(rep["frame"]),
            "inserts": inserts, "captions": lower_captions(l1, rep, src_dur), "sfx": sfx, "overlays": overlays + pool_ov + cards + script_type,
            "texts": lower_texts(l1, rep, runs), "vectors": vectors, "fx": tr_fx + flash_fx, "effects": effects, "master": {"loudness": "social"}}
+    if mute:
+        edl["volume"] = mute
     edl["texts"] += rep.pop("_cap_texts", [])
     try:
         import type_space

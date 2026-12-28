@@ -227,7 +227,7 @@ def upgrade(ctx, worker_db, job, started):
         for r in rows:
             if r.get("named") and r["named"] not in named:
                 named.append(r["named"])
-        out = {"clips": len(rows), "named": named[:4], "edl_version": ctx.director_version, "applied": _applied(rep, comp2.l1, bin_doc), "was": row.get("json"),
+        out = {"clips": len(rows), "named": named[:4], "edl_version": ctx.director_version, "applied": _applied(rep, comp2.l1, bin_doc, comp2.meter), "was": row.get("json"),
                "sources": sorted({str(r.get("page")) for r in rows})[:8]}
         rec.update({k: out[k] for k in ("clips", "named", "edl_version", "sources")}, engine_s=box.get("seconds"), usd=box.get("usd"))
         _event(worker_db, job, "director_footage", {"job_id": job.get("id"), "clips": len(rows), "edl_version": ctx.director_version,
@@ -370,7 +370,7 @@ def last_look(ctx, worker_db, job, started, spend, trial_scope, proof=None):
         _event(worker_db, job, "director_taste", {
             "job_id": job.get("id"), "decision": what, "pairs": v["pairs"], "for_upload": v["upload"], "removed": v["remove"][:24],
             "why": v["why"][:6], "cls": (t.get("supply") or {}).get("cls"), "edl_version": ctx.director_version})
-        out = _applied(rep, comp2.l1, st["bin_doc"])
+        out = _applied(rep, comp2.l1, st["bin_doc"], comp2.meter)
         return out
     except Exception as exc:  # noqa: BLE001 - the film on screen stands
         rec["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -616,13 +616,13 @@ def _publish_bed(ctx, worker_db, edl):
     ctx.director_bed_fell = str(err)[:200]
 
 
-def _applied(rep, l1, bin_doc):
+def _applied(rep, l1, bin_doc, meter=None):
     """What the reply names, from the film's own counts."""
     c = rep.get("counts") or {}
     out = []
-    cuts = sum(1 for i in l1.get("items") or [] if i.get("k") == "shot")
-    if cuts:
-        out.append(f"{cuts} shots")
+    shots = int((meter or {}).get("shots_seen") or 0)       # what a viewer counts, not the timeline's pieces (#3717)
+    if shots > 1:
+        out.append(f"{shots} shots")
     if c.get("captions"):
         out.append("captions")
     # the pictures on screen, not the ones the search kept: a film whose one picture the last check took out
@@ -1259,6 +1259,6 @@ def _make_prepared(ctx, worker_db, job, cfg, deadline, work, rec, pool):
                           "footage": foot, "acquire": _acquirer(ctx, worker_db, job, work) if foot else None}
     if flags.engine_mode(cfg, job.get("user_id")) != "off":
         _keep_scene_plan(ctx, comp.l1, work, rec)
-    applied = _applied(rep, comp.l1, bin_doc)
+    applied = _applied(rep, comp.l1, bin_doc, comp.meter)
     steps = [{"tool": "director", "ok": True, "s": round(sum(rec["stages"].values()), 1), "note": str(result)[:160]}]
     return steps, applied, {"how": "director", "edl_version": ctx.director_version}

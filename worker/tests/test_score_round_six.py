@@ -362,7 +362,7 @@ def test_the_upgrade_writes_the_footage_as_the_next_version(tmp_path, monkeypatc
     monkeypatch.setattr(film, "bare", lambda c: False)
     monkeypatch.setattr(lower, "lower", lambda l1, work: ({"keep": []}, {}, {"counts": {}}))
     monkeypatch.setattr(film, "_publish", lambda ctx_, db, edl, locals_, bin_doc, key: edl)
-    monkeypatch.setattr(film, "_applied", lambda rep, l1, bin_doc: ["real footage"])
+    monkeypatch.setattr(film, "_applied", lambda rep, l1, bin_doc, meter: ["real footage"])
     monkeypatch.setattr(film, "_event", lambda *a, **k: None)
     ctx.versions_written.append(5)
     got = film.upgrade(ctx, types.SimpleNamespace(run=lambda fn, *a, **k: None), {"id": 3}, time.monotonic())

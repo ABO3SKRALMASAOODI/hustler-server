@@ -6622,7 +6622,7 @@ def meter(ctx, l1):
         ctx.find(f"pace: only {len(picture_cuts) * 10 / dur:.1f} planned picture changes/10s. Talking films need at least 10 perceptibly distinct cuts/10s: use the Bin on its words, genuinely different source shots and checked pictures. Crops, counters and flat pages do not qualify; do not insert an unrelated picture.")
     facts = compile_facts(ctx, l1, cuts, per_frame)
     busy = quiet_meter(ctx, l1, cuts)
-    m = {"measurement_source": "score_plan", "dur_s": round(dur, 2), "beats": len(ctx.beats), "shots": len(shots), "cuts": len(cuts), "cuts10": round(len(cuts) / max(dur, 1e-3) * 10, 1),
+    m = {"measurement_source": "score_plan", "dur_s": round(dur, 2), "beats": len(ctx.beats), "shots": len(shots), "shots_seen": taste.shots_seen(ctx), "cuts": len(cuts), "cuts10": round(len(cuts) / max(dur, 1e-3) * 10, 1),
          "new_pictures10": round(new_pictures(ctx, shots) / max(dur, 1e-3) * 10, 1), "median_shot": round(statistics.median(lens), 2) if lens else 0, "fast4f": round(sum(1 for x in lens if x <= 4 / fps + 1e-6) / max(1, len(lens)), 2),
          "longest": round(lens[-1], 2) if lens else 0, "cuts_first3s": first3, "type_events10": round(events / max(dur, 1e-3) * 10, 1),
          "words_on_screen": round(sum(per_frame) / max(1, with_text), 2), "text_frames": round(with_text / max(1, ctx.dur_f), 2),

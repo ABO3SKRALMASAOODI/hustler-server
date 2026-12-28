@@ -158,6 +158,28 @@ def picture_changes(ctx):
     return sorted(set(f for f in out if 0 < f < ctx.dur_f))
 
 
+def shots_seen(ctx):
+    """How many shots a viewer counts: a new one starts at another picture, at a jump in the upload, and at the
+    upload's own cut. Neighbouring pieces of one continuous take are one shot, however the camera moves in it: the
+    reply told a customer "10 shots" of a film that shows 3 (p6954, #3717)."""
+    starts, prev = set(), None
+    fps, joins = ctx.fps, [k0 for k0, _k1 in ctx.kshots.values()]
+    for s in sorted(ctx.shots, key=lambda i: i["f"][0]):
+        key = (str(s.get("pic")), str(s.get("view")), str(s.get("framed")), str(s.get("plate")))
+        src = s.get("src")
+        if prev is None or key != prev[0] or (src and prev[1] and abs(src[0] - prev[1][1]) > 2.0 / fps):
+            starts.add(s["f"][0])
+        elif src and any(abs(k0 - src[0]) <= 0.5 / fps for k0 in joins):
+            starts.add(s["f"][0])
+        if src and str(s.get("pic")) == "main":
+            a, z = src
+            for k0 in joins:
+                if a + 0.05 < k0 < z - 0.05:
+                    starts.add(s["f"][0] + int(round((k0 - a) / max(z - a, 1e-6) * (s["f"][1] - s["f"][0]))))
+        prev = (key, src)
+    return len(starts)
+
+
 def has_bed(ctx):
     """A sound track that runs under most of the film and is not a voice: a song, an ambience. A talking
     take has none here, and the film gets no music unless the customer supplied it."""
