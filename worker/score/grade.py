@@ -27,7 +27,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FF = os.environ.get("FFMPEG_BIN", "ffmpeg")
-VERSION = 5                # moves when a design or the solver changes: a kept look is solved again
+VERSION = 6                # moves when a design or the solver changes: a kept look is solved again
 N_FRAMES, FRAME_W = 12, 96
 SOLVE_PX = 6000            # pixels the solver reads: percentiles and means settle long before this
 
@@ -40,6 +40,12 @@ PULL_L = 0.35              # and the median: a card's is its pages and plates to
 EV_MAX = 0.25              # stops of exposure, at most
 SKIN_DE_EV = 4.5           # what exposure alone may do to skin
 SAT = (0.7, 1.15)          # the chroma a look may leave or add: skin loses what the frame loses, so never under 0.7
+# The take's own neutrals (29 Dec, p6954 #3168, p6957 #3725): what is grey, white or pale in the upload (chroma
+# under NEUTRAL_C, neither black nor blown nor skin) moves at most NEUTRAL_SHIFT in a*b* on average. Every hue dose
+# is searched under it, so a white deck stays white and a daylight road stays grey; the look stands off its upload
+# in tone and in what already has colour. Uncapped, the designs moved those neutrals 8 to 19 (measured).
+NEUTRAL_C = 10.0
+NEUTRAL_SHIFT = 4.0
 
 # The designs. `sh` is the hue the shadows take, `sat` a bias on the chroma the card asks for, `ev` and `con`
 # biases on its tone, `de` how far off the upload the film stands. The solver doses the hue between AMOUNT's ends.
@@ -269,6 +275,14 @@ def solve(arr, raw, card=None):
     clip0 = clipped(px)
 
     carry = (lab0[:, 0] > 8) & (lab0[:, 0] < 97)          # what can take colour: not the bars, the blacks or blown white
+    neutral = carry & (np.hypot(lab0[:, 1], lab0[:, 2]) < NEUTRAL_C) & (apply(px, {})[1] < 0.5)
+    # by light, so a large grey road never averages away a white wall: the shadows, the mids and the whites each hold
+    bands = [m for m in (neutral & (lab0[:, 0] < 40), neutral & (lab0[:, 0] >= 40) & (lab0[:, 0] < 70),
+                         neutral & (lab0[:, 0] >= 70)) if m.sum() >= 30]
+
+    def drift(lab):
+        """How far the take's neutrals moved in a*b*: the mean of the band of light that moved most (0 with none)."""
+        return max((float(np.hypot(lab[m, 1] - lab0[m, 1], lab[m, 2] - lab0[m, 2]).mean()) for m in bands), default=0.0)
 
     def measure(base, bal=None):
         out, skin = apply(px, {"base": base, "balance": bal})
@@ -305,19 +319,24 @@ def solve(arr, raw, card=None):
     base = {"ev": ev, "contrast": con, "saturation": sat}
     # the shadow hue: the dose it takes to stand `de` off the upload, never more than skin can take
     lo, hi = AMOUNT[0], min(AMOUNT[1], float(rec.get("most") or AMOUNT[1]))
-    if measure(base, _balance(rec, hi))[2] < rec["de"] and measure(base, _balance(rec, hi))[3] <= SKIN_DE_MAX:
+
+    def holds(k):
+        _, lab_, de_, sde_ = measure(base, _balance(rec, k))
+        return de_ < rec["de"] and sde_ <= SKIN_DE_MAX and drift(lab_) <= NEUTRAL_SHIFT
+    if not holds(lo):
+        lo = 0.0           # even the least dose moves the take's neutrals or skin too far: search from none
+    if holds(hi):
         lo = hi            # the whole dose still stands short of `de`: the design gets all it carries
     for _ in range(10):
         mid = (lo + hi) / 2
-        _, _, de, sde = measure(base, _balance(rec, mid))
-        if de < rec["de"] and sde <= SKIN_DE_MAX:
+        if holds(mid):
             lo = mid
         else:
             hi = mid
-    k = round(lo, 2)
+    k = float(np.floor(lo * 100) / 100)              # down, so the dose the search held is the dose drawn
     bal = _balance(rec, k)
     out, lab, de, sde = measure(base, bal)
-    look = {"name": name, "card": card if want else None, "amount": k, "base": {key: v for key, v in base.items() if abs(v - (0.0 if key == "ev" else 1.0)) > 1e-6},
+    look = {"name": name, "card": card if want else None, "amount": k, "neutral_shift": round(drift(lab), 1), "base": {key: v for key, v in base.items() if abs(v - (0.0 if key == "ev" else 1.0)) > 1e-6},
             "balance": bal, "de": round(de, 1), "skin_de": round(sde, 1), "skin": round(float(apply(px, {})[1].mean()), 3),
             "was": was, "now": numbers(out, lab), "aim": {k_: want[k_] for k_ in ("L5", "L50", "L95", "C")} if want else None}
     if rec.get("hi") and de < rec["de"]:
@@ -333,16 +352,21 @@ def solve(arr, raw, card=None):
             d = lutlib.delta_e2000(lab0, lb)
             w = (1.0 - skin) * carry
             return o, lb, float((d * w).sum() / max(w.sum(), 1e-6)), float((d * skin).sum() / max(skin.sum(), 1e-6)) if skin.sum() > 20 else 0.0
-        lo, hi = 0.2, 1.4
+        def key_holds(q):
+            _, lb_, d_, sd_ = measure_key(q)
+            return d_ < rec["de"] and sd_ <= SKIN_DE_MAX and drift(lb_) <= NEUTRAL_SHIFT
+        lo, hi = (0.2 if key_holds(0.2) else 0.0), 1.4
         for _ in range(10):
             mid = (lo + hi) / 2
-            _, _, d, sd = measure_key(mid)
-            if d < rec["de"] and sd <= SKIN_DE_MAX:
+            if key_holds(mid):
                 lo = mid
             else:
                 hi = mid
-        o, lb, d, sd = measure_key(lo)
-        look.update(key=keyed(round(lo, 2)), key_de=round(d, 1), key_skin_de=round(sd, 1), key_now=numbers(o, lb))
+        if lo >= 0.05:     # a tone too faint to see is no tone: the film keeps the plain look
+            lo = float(np.floor(lo * 100) / 100)
+            o, lb, d, sd = measure_key(lo)
+            look.update(key=keyed(lo), key_de=round(d, 1), key_skin_de=round(sd, 1), key_now=numbers(o, lb),
+                        key_neutral_shift=round(drift(lb), 1))
     return look
 
 

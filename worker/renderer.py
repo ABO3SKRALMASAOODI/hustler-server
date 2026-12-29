@@ -96,6 +96,9 @@ _RENDER_JOB_TYPE = ContextVar("render_job_type", default=None)
 # True while a render reads the two-pass steadied copy of its source (#2469):
 # the stabilize stylize is then already in the picture.
 _STEADY_SOURCE = ContextVar("steady_source", default=False)
+# The storage keys of the upload this render reads (its original, its proxy, a cleaned copy): the published EDL
+# names a piece of the take by its storage key, never "main", so takes_tone knows the take by these too (p6957 #3725).
+_TAKE_KEYS = ContextVar("take_keys", default=frozenset())
 CANVAS_MAX_DIRECT_INPUTS = 8
 
 
@@ -391,7 +394,10 @@ def takes_tone(item):
     upload, fit cover or picture, opacity not animated): the render grades
     it with the take's own keyed grade windows (take_tone_windows), so a
     film that cuts its take in as a picture keeps one colour."""
-    return (item or {}).get("asset_key") == "main" \
+    key = (item or {}).get("asset_key")
+    # 29 Dec (p6957 #3725): the first cut publishes its pieces of the take under the upload's storage key, so a
+    # take known only as "main" lost its keyed tone and the film flipped between yellow and neutral.
+    return bool(key) and (key == "main" or key in _TAKE_KEYS.get()) \
         and item.get("fit") in ("cover", "picture") \
         and item.get("kind") in ("video", "image") \
         and not isinstance(item.get("opacity"), list)
@@ -12590,6 +12596,9 @@ def _run_render_job(worker_db, job):
     artifact_uploads = ArtifactUploads()
     detail = {}
     detail_token = _RENDER_DETAIL.set(detail)
+    take_token = _TAKE_KEYS.set(frozenset(
+        k for k in ((original or {}).get("storage_key"),
+                    (src_asset or {}).get("storage_key")) if k))
     # Motion items that degrade to absent (motion_layer.warn) must reach
     # the editor, not only the log: the render still succeeds without them.
     motion_warnings = []
@@ -13639,6 +13648,7 @@ def _run_render_job(worker_db, job):
         artifact_uploads.close()
         timings.update(detail)
         _RENDER_DETAIL.reset(detail_token)
+        _TAKE_KEYS.reset(take_token)
         _STEADY_SOURCE.set(False)
         motion_layer.stop_collecting(motion_token)
         fxgraph.stop_collecting(fx_token)

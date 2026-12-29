@@ -62,7 +62,10 @@ def test_a_look_is_solved_on_the_frames_stands_off_the_upload_and_moves_skin_lea
     look = grade.solve(arr, "cream_teal", "S9")
     assert look == grade.solve(arr, "cream_teal", "S9")                    # the same frames give the same look
     assert look["name"] == "cream_teal" and look["card"] == "S9" and look["aim"]["L50"] == grade.CARDS["S9"]["L50"]
-    assert look["de"] >= 3.0 and look["skin_de"] <= grade.SKIN_DE_MAX and look["skin_de"] < look["de"]
+    # 29 Dec (#3168): the hue is dosed under the take's own neutrals, so on a grey room the look stands off its
+    # upload less than it used to (3.0) and the wall, floor and window stay neutral
+    assert look["de"] >= 2.0 and look["skin_de"] <= grade.SKIN_DE_MAX and look["skin_de"] < look["de"]
+    assert look["neutral_shift"] <= grade.NEUTRAL_SHIFT
     t, m = look["balance"]["temperature"], look["balance"]["tint"]
     rs, gs, bs = grade.balance_rgb(t, m)
     assert -1 <= t <= 1 and -1 <= m <= 1 and rs < 0 < bs and gs > 0         # teal: red out of the shadows, green and blue in
