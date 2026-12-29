@@ -255,11 +255,11 @@ def test_a_track_that_does_not_reach_the_project_in_time_leaves_the_film_dry(tmp
 
 # ------------------------------------------------------------------ one render
 
-def test_one_named_device_on_one_frame_does_not_buy_a_second_render():
-    assert taste.verdict_of({"pairs": 6, "upload": 1, "remove": ["b04.chip"], "why": ["x"]}) == "film"
-    assert taste.verdict_of({"pairs": 6, "upload": 0, "remove": ["b04.chip"], "why": []}) == "film"
-    assert taste.verdict_of({"pairs": 6, "upload": 2, "remove": ["b04.chip"], "why": ["x", "y"]}) == "cut"
-    assert taste.verdict_of({"pairs": 6, "upload": 4, "remove": [], "why": ["x"] * 4}) == "floor"
+def test_a_named_fault_is_repaired_and_none_named_leaves_the_film():
+    # 29 Dec (#3727): no vote. p6957's look named a blurry film and a misplaced label on 2 of 6 pairs and the film
+    # shipped unchanged; any named fault now goes to the repair
+    assert taste.verdict_of({"pairs": 6, "upload": 1, "remove": ["b04.chip"], "why": ["x"], "fix": [{"id": "b04.chip"}]}) == "repair"
+    assert taste.verdict_of({"pairs": 6, "upload": 4, "remove": [], "why": ["x"] * 4, "fix": []}) == "film"
     assert taste.verdict_of(None) == "film"
 
 

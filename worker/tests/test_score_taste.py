@@ -477,10 +477,13 @@ def test_the_verdict_is_counted_from_the_pairs():
     known = {"b01.big", "b02.chip"}
     six = lambda ups, rm=(): json.dumps({"pairs": [{"n": i + 1, "post": "upload" if i < ups else "film", "why": "type on the face", "remove": list(rm) if i < ups else []} for i in range(6)]})   # noqa: E731
     v = taste.read_look("Here you go:\n" + six(2, ["b01.big", "made.up", "cap"]) + "\nthanks", 6, known)
-    assert v == {"pairs": 6, "upload": 2, "remove": ["b01.big", "cap"], "why": ["type on the face"] * 2}
-    assert taste.verdict_of(v) == "cut"
-    assert taste.verdict_of(taste.read_look(six(4, ["b01.big"]), 6, known)) == "floor"
-    assert taste.verdict_of(taste.read_look(six(3, []), 6, known)) == "cut"
+    assert {k: v[k] for k in ("pairs", "upload", "remove", "why")} == \
+        {"pairs": 6, "upload": 2, "remove": ["b01.big", "cap"], "why": ["type on the face"] * 2}
+    assert [(f["id"], f["pair"]) for f in v["fix"]] == [("b01.big", 0), ("cap", 0), ("b01.big", 1), ("cap", 1)]
+    # 29 Dec (#3716, #3727): a named fault is repaired, whatever the count of pairs; none named, the film stands
+    assert taste.verdict_of(v) == "repair"
+    assert taste.verdict_of(taste.read_look(six(4, ["b01.big"]), 6, known)) == "repair"
+    assert taste.verdict_of(taste.read_look(six(3, []), 6, known)) == "film"
     assert taste.verdict_of(taste.read_look(six(0), 6, known)) == "film"
     assert taste.read_look("not json", 6, known) is None and taste.verdict_of(None) == "film"
     same = json.dumps({"pairs": [{"n": i + 1, "post": "same", "why": "nothing added", "remove": []} for i in range(6)]})
@@ -505,7 +508,7 @@ def test_the_look_sets_the_upload_above_the_film_and_asks_once(tmp_path, monkeyp
         return call.Result(json.dumps({"pairs": [{"n": i + 1, "post": "upload", "why": "covers him", "remove": ["b01.big"]} for i in range(6)]}), None, "end_turn", 0.5, 2.0, 0.031)
     monkeypatch.setattr(call, "stream", stream)
     v, usd = taste.look(str(tmp_path), c, str(tmp_path / "film.mp4"), 1e12, "claude-opus-5-5")
-    assert usd == 0.031 and taste.verdict_of(v) == "floor" and v["remove"] == ["b01.big"]
+    assert usd == 0.031 and taste.verdict_of(v) == "repair" and v["remove"] == ["b01.big"]
     assert seen["kw"]["purpose"] == "director_last_look" and seen["content"][0]["type"] == "image"
     assert "b01.big: display type, reading CLAIM" in seen["content"][1]["text"] and "cap: the caption" in seen["content"][1]["text"]
     with Image.open(tmp_path / "look.jpg") as im:
@@ -602,29 +605,82 @@ def test_a_film_that_wins_every_pair_stands_as_rendered(tmp_path, monkeypatch):
     assert ctx.director_state is None and not os.path.exists(work)                 # the folder goes
 
 
-def test_what_the_look_names_is_removed_and_the_film_is_written_again(tmp_path, monkeypatch):
+def _fix_verdict(ids, upload=2):
+    v = _verdict(upload, ids)
+    v.update(fix=[{"id": i, "pair": 0, "fault": "covers his face", "repair": "move it above his head"} for i in ids],
+             times=[1.0, 4.0, 7.0, 10.0, 13.0, 16.0])
+    return v
+
+
+def _repair_answers(monkeypatch, answer):
+    from score import call
+    asked = []
+
+    def stream(model, system, content, **kw):
+        asked.append((model, system, content, kw))
+        if isinstance(answer, Exception):
+            raise answer
+        return call.Result(json.dumps(answer(content)), None, "end_turn", 0.5, 2.0, 0.012)
+    monkeypatch.setattr(call, "stream", stream)
+    return asked
+
+
+def _moved(content):
+    line = json.loads([ln for ln in content[-1]["text"].splitlines() if ln.startswith('{"k":"b"')][0])
+    line["do"] = [dict(g, seat=[0.5, 0.2]) for g in line["do"]]
+    return {"lines": [line], "said": ["the opening title moved above his head"]}
+
+
+def test_what_the_look_names_is_repaired_and_the_film_keeps_its_design(tmp_path, monkeypatch):
+    # 29 Dec (p6954 #3716): the look took the film's one title and swish off and put nothing in their place
     import time
-    film_, ctx, db, scope, written, seen, work = _film_state(tmp_path, monkeypatch, _verdict(2, ["b01.big"]))
+    film_, ctx, db, scope, written, seen, work = _film_state(tmp_path, monkeypatch, _fix_verdict(["b01.big"]))
+    asked = _repair_answers(monkeypatch, _moved)
     applied = film_.last_look(ctx, db, {"id": 2, "user_id": 3, "project_id": 1}, time.monotonic(), {"usd": 0.0}, scope)
     assert applied and "captions" in applied
+    model, system, content, kw = asked[0]
+    assert model == "claude-opus-5-5" and kw["purpose"] == "director_last_look_repair" and system == taste.REPAIR_SYSTEM
+    assert "b01.big" in content[-1]["text"] and "move it above his head" in content[-1]["text"]
     edl, desc = written[0]
-    assert "after the last look" in desc and not edl["sfx"]                        # its sound went with it
-    assert all("LINE 0" not in t["text"] for t in edl["texts"]) and any("LINE 1" in t["text"] for t in edl["texts"])
+    assert "after the last look" in desc and edl["sfx"]                              # its sound stays
+    assert any("LINE 0" in t["text"] for t in edl["texts"]) and any("LINE 1" in t["text"] for t in edl["texts"])
     kind, detail = db.events[0]
-    assert kind == "director_taste" and detail["decision"] == "cut" and detail["removed"] == ["b01.big"] and detail["for_upload"] == 2
+    assert kind == "director_taste" and detail["decision"] == "repair" and detail["removed"] == ["b01.big"]
+    assert ctx.director_look_said == {"version": 3, "said": ["the opening title moved above his head"]}
     assert ctx.director_version == 3 and ctx.director_first == {"edl": {"keep": [[0, 20]], "first": True}, "version": 2}
     assert film_.restore_first(ctx) and written[-1][0] == {"keep": [[0, 20]], "first": True} and ctx.director_first is None
 
 
-def test_four_of_six_for_the_upload_delivers_the_plain_floor_film_and_files_it(tmp_path, monkeypatch):
+def test_a_gesture_the_repair_lets_fall_is_put_back(tmp_path, monkeypatch):
+    import time
+    film_, ctx, db, scope, written, seen, work = _film_state(tmp_path, monkeypatch, _fix_verdict(["b01.big"]))
+
+    def dropped(content):
+        line = json.loads([ln for ln in content[-1]["text"].splitlines() if ln.startswith('{"k":"b"')][0])
+        line.update(do=[], snd=[], w="0-1")
+        return {"lines": [line], "said": ["took the title off"]}
+    _repair_answers(monkeypatch, dropped)
+    film_.last_look(ctx, db, {"id": 2, "user_id": 3, "project_id": 1}, time.monotonic(), {"usd": 0.0}, scope)
+    look = ctx.first_cut_phases["director"]["look"]
+    assert look["repair"]["put_back"] == ["b01.big", "b01.snd"]
+    for edl, _ in written:                   # whatever was written keeps the title and its sound
+        assert any("LINE 0" in t["text"] for t in edl["texts"]) and edl["sfx"]
+
+
+def test_a_repair_that_fails_leaves_the_film_and_says_the_fault(tmp_path, monkeypatch):
+    import time
+    film_, ctx, db, scope, written, seen, work = _film_state(tmp_path, monkeypatch, _fix_verdict(["b01.big"], upload=4))
+    _repair_answers(monkeypatch, RuntimeError("provider down"))
+    assert film_.last_look(ctx, db, {"id": 2, "user_id": 3, "project_id": 1}, time.monotonic(), {"usd": 0.0}, scope) is None
+    assert not written and ctx.first_cut_phases["director"]["look"]["decision"] == "film"
+    assert ctx.director_look_said == {"version": 2, "said": ["not yet fixed: covers his face"]}
+
+
+def test_four_of_six_for_the_upload_with_nothing_named_leaves_the_film(tmp_path, monkeypatch):
     import time
     film_, ctx, db, scope, written, seen, work = _film_state(tmp_path, monkeypatch, _verdict(4, []))
-    applied = film_.last_look(ctx, db, {"id": 2, "user_id": 3, "project_id": 1}, time.monotonic(), {"usd": 0.0}, scope)
-    edl, _ = written[0]
-    assert applied and not edl["texts"] and not edl["sfx"] and not edl["fx"] and edl["captions"]
-    assert edl["effects"]["grade_custom"]["contrast"] == 1.1                       # the trims, the captions and the grade stay
-    assert db.events[0][0] == "director_taste" and db.events[0][1]["decision"] == "floor"
-    assert ctx.first_cut_phases["director"]["look"]["decision"] == "floor"
+    assert film_.last_look(ctx, db, {"id": 2, "user_id": 3, "project_id": 1}, time.monotonic(), {"usd": 0.0}, scope) is None
+    assert not written and ctx.first_cut_phases["director"]["look"]["decision"] == "film"
 
 
 @pytest.mark.parametrize("fault", ["late", "raises", "unreadable", "no_preview", "off"])

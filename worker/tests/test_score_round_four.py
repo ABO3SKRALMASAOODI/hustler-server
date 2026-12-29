@@ -285,15 +285,39 @@ def _looked(monkeypatch, tmp_path, verdict, text):
 TITLED = lambda idx: film(beats_over(idx, 3, lambda k, a, z: {"pic": "main", "do": [{"g": "big", "t": "THE CLAIM", "for": "turn", "at": "b01.in", "d": 40}]} if k == 0 else {"pic": "main"}))
 
 
-def test_a_film_most_of_whose_frames_lose_to_the_upload_is_taken_back_for_the_chain(monkeypatch, tmp_path):
-    ctx, db, wrote, out = _looked(monkeypatch, tmp_path, {"pairs": 6, "upload": 5, "remove": ["b01.big"], "why": ["type on the face"]}, TITLED(selfie(20.0)))
-    assert out is None and wrote == [({"keep": [[0.0, 20.0]]}, "the First cut starts again from the upload")]
-    assert ctx.director_version is None and ctx.director_fell_why == "the last look: 5 of 6 frames for the upload, nothing left but the upload"
-    assert ctx.first_cut_phases["director"]["look"]["decision"] == "chain"
-    assert [k for k, _ in db.events] == ["director_taste"] and db.events[0][1]["decision"] == "chain"
-    # first_cut then finds the film is not on screen and calls fell, which files it as the look's doing
-    F.fell(ctx, db, {"id": 9, "user_id": 1, "project_id": 2}, "render", "no preview", start_edl={"keep": [[0.0, 20.0]]})
-    assert db.events[-1][0] == "director_fell_back" and db.events[-1][1]["stage"] == "look" and len(wrote) == 1
+def _fixing(monkeypatch, change):
+    """The repair's model, answering with each beat line it is given changed by `change`."""
+    from score import call
+    asked = []
+
+    def stream(model, system, content, **kw):
+        asked.append(kw.get("purpose"))
+        lines = [json.loads(ln) for ln in content[-1]["text"].splitlines() if ln.startswith('{"k":"b"')]
+        return _R(json.dumps({"lines": [change(dict(o)) for o in lines], "said": ["repaired"]}))
+    monkeypatch.setattr(call, "stream", stream)
+    return asked
+
+
+def _fix(ids, upload, why):
+    return {"pairs": 6, "upload": upload, "remove": list(ids), "why": [why] * upload, "times": [1.0, 4.0, 7.0, 10.0, 13.0, 16.0],
+            "fix": [{"id": i, "pair": 0, "fault": why, "repair": "move it off his face"} for i in ids]}
+
+
+def test_a_film_most_of_whose_frames_lose_to_the_upload_is_repaired_never_taken_back(monkeypatch, tmp_path):
+    # 29 Dec (#3716, #3727): the look repairs; it never sends the film back to the upload or takes its design off
+    asked = _fixing(monkeypatch, lambda o: dict(o, do=[dict(g, t="THE CLAIM, SAID") for g in o.get("do") or []]))
+    ctx, db, wrote, out = _looked(monkeypatch, tmp_path, _fix(["b01.big"], 5, "type on the face"), TITLED(selfie(20.0)))
+    assert asked == ["director_last_look_repair"]
+    assert out is not None and [d for _, d in wrote] == ["the Director's First cut, after the last look"]
+    assert any("THE CLAIM" in t["text"] for t in wrote[0][0]["texts"])
+    assert not getattr(ctx, "director_fell_why", None) and ctx.first_cut_phases["director"]["look"]["decision"] == "repair"
+
+
+def test_a_repair_that_changes_nothing_on_screen_says_the_fault_plainly(monkeypatch, tmp_path):
+    _fixing(monkeypatch, lambda o: o)
+    ctx, db, wrote, out = _looked(monkeypatch, tmp_path, _fix(["b01.big"], 2, "type on the face"), TITLED(selfie(20.0)))
+    assert out is None and not wrote
+    assert ctx.director_look_said == {"version": 2, "said": ["not yet fixed: type on the face"]}
 
 
 def test_a_fallback_from_an_exception_names_its_type_and_where_it_was_raised(capsys):
@@ -318,14 +342,14 @@ def test_a_fallback_from_an_exception_names_its_type_and_where_it_was_raised(cap
     assert db.events[-1][1] == {**db.events[-1][1], "reason": "no preview", "traceback": []}
 
 
-def test_a_film_the_look_only_trims_is_written_again_as_before(monkeypatch, tmp_path):
+def test_a_cutaway_the_look_names_takes_another_picture(monkeypatch, tmp_path):
     idx = selfie(20.0)
     text = film(beats_over(idx, 4, lambda k, a, z: {"cut": [40, 45, 999], "pic": ["main", f"bin:{k}", "main"]} if k in (1, 2) else {"pic": "main"}))
-    # round five, one render: a film is cut and rendered again when a third of its frames lose to the upload
-    ctx, db, wrote, out = _looked(monkeypatch, tmp_path, {"pairs": 6, "upload": 2, "remove": ["b02.s1"], "why": ["a library scene", "a library scene"]}, text)
+    _fixing(monkeypatch, lambda o: dict(o, pic=["main", "bin:3", "main"]) if o["id"] == "b02" else o)
+    ctx, db, wrote, out = _looked(monkeypatch, tmp_path, _fix(["b02.s1"], 1, "a library scene"), text)
     assert out is not None, ctx.first_cut_phases
     assert len(wrote) == 1 and wrote[0][1] == "the Director's First cut, after the last look"
-    assert ctx.first_cut_phases["director"]["look"]["decision"] == "cut" and ctx.director_version == 2
+    assert ctx.first_cut_phases["director"]["look"]["repair"]["rewritten"] == ["b02"]
 
 
 def test_the_critic_reads_which_of_two_films_is_better_and_says_nothing_when_it_cannot(monkeypatch, tmp_path):
@@ -353,10 +377,9 @@ def test_a_sound_with_a_measured_tail_lowers_with_its_length(tmp_path):
     assert by["x.impact"]["dur_s"] == 1.4 and "dur_s" not in by["x.pop"]
 
 
-def test_at_the_floor_what_the_look_named_goes_and_a_film_that_still_stands_is_delivered(monkeypatch, tmp_path):
+
+def test_four_of_six_for_the_upload_with_nothing_named_leaves_the_film(monkeypatch, tmp_path):
     idx = selfie(20.0)
     text = film(beats_over(idx, 4, lambda k, a, z: {"cut": [40, 45, 999], "pic": ["main", f"bin:{k}", "main"]} if k in (1, 2) else {"pic": "main"}))
-    ctx, db, wrote, out = _looked(monkeypatch, tmp_path, {"pairs": 6, "upload": 4, "remove": ["b02.s1"], "why": ["loosely like the words"] * 4}, text)
-    assert out is not None and wrote[0][1] == "the Director's First cut, after the last look"          # the other picture still stands
-    ctx, db, wrote, out = _looked(monkeypatch, tmp_path / "b", {"pairs": 6, "upload": 4, "remove": [], "why": ["the frame is cropped"] * 4}, text)
-    assert out is None and ctx.director_fell_why.endswith("nothing it could name") and wrote[0][1] == "the First cut starts again from the upload"
+    ctx, db, wrote, out = _looked(monkeypatch, tmp_path, {"pairs": 6, "upload": 4, "remove": [], "why": ["the frame is cropped"] * 4, "fix": []}, text)
+    assert out is None and not wrote and not getattr(ctx, "director_fell_why", None)

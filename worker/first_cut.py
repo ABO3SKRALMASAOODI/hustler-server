@@ -3998,7 +3998,7 @@ def run(worker_db, job, project, index_row):
             pass                    # the look already read this film
         elif picked and picked.get("how") == "director" and _on_screen(ctx):
             # The last look (score/taste.py): six frames of the film under
-            # the same six of the upload. What it names is removed and the
+            # the same six of the upload. What it names is repaired and the
             # film renders once more; a look that fails changes nothing.
             again = _director_look(ctx, worker_db, job, started, spend,
                                    trial_scope)
@@ -4078,6 +4078,13 @@ def run(worker_db, job, project, index_row):
             # word was hidden (noise words, mutes); it names what the
             # delivered version shows.
             applied = [a for a in applied if a != "captions"]
+        looked = getattr(ctx, "director_look_said", None) or {}
+        if looked.get("said") and latest and picked \
+                and picked.get("how") == "director" \
+                and looked.get("version") == latest.get("version"):
+            # 29 Dec (#3727): what the last look repaired, and plainly what
+            # it could not, on the film this reply delivers
+            applied = list(applied) + [str(x).rstrip(".") for x in looked["said"]]
         summary = _summary(applied, duration, url)
         admission = project_admission_safe(worker_db, project["id"])
         trial = bool(admission and admission.get("kind") == "trial")

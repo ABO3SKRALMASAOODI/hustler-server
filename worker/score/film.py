@@ -295,15 +295,14 @@ def last_look(ctx, worker_db, job, started, spend, trial_scope, proof=None):
             return None
         what = taste.verdict_of(v)
         rec.update(verdict=v, decision=what, usd=round(usd, 5), look_s=round(time.monotonic() - t0, 1))
-        v = v or {"pairs": 0, "upload": 0, "remove": [], "why": []}        # no verdict: the film stands, and footage may still join it
+        v = v or {"pairs": 0, "upload": 0, "remove": [], "why": [], "fix": []}    # no verdict: the film stands, and footage may still join it
         # The full film: real footage that arrived while the quick film was written and rendered takes the place of
         # the stills of the same subjects, in the same render the look may ask for. Never waited for.
         full = None
-        if what != "floor":
-            try:
-                full = footage_into(work, st["text"], st.get("footage"), st.get("acquire"))
-            except Exception as exc:  # noqa: BLE001 - the quick film stands
-                rec["footage_error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        try:
+            full = footage_into(work, st["text"], st.get("footage"), st.get("acquire"))
+        except Exception as exc:  # noqa: BLE001 - the quick film stands
+            rec["footage_error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
         if full is not None:
             st["text"], rows = full
             st["footage_joined"] = True
@@ -316,40 +315,36 @@ def last_look(ctx, worker_db, job, started, spend, trial_scope, proof=None):
                               "report": [r for r in fb.get("report") or [] if isinstance(r, dict) and any(k.startswith("footage") for k in r)][:3]}
         if what == "film" and full is None:
             return None
-        # What the look named goes, at the floor too: every frame it judged is then the upload's own or better, and
-        # what stood on the others stays. Only when nothing it can name explains a floor, or what is left is the
-        # upload again, is the film taken back: the start state is written, first_cut finds the film is not on
-        # screen and runs today's chain in the same job. The plain floor film is no longer anyone's first film
-        # (rated under the cut it replaced, 13 Nov).
-        comp2 = None
-        if v["remove"] and what != "film":
-            text = taste.cut_text(st["text"], v["remove"])
+        # 29 Dec (p6954 #3716, p6957 #3727): what the look names is repaired, never removed and never voted on.
+        # The Director's model rewrites the beats at fault (taste.repair); a gesture or sound the rewrite lets fall
+        # is put back, so the film leaves with at least the design it had. A fault the repair could not reach is
+        # said plainly in the reply (ctx.director_look_said).
+        comp2, text, said, standing = None, st["text"], [], []
+        if what == "repair":
+            text, fixed, usd2 = taste.repair(work, comp, st["text"], v["fix"], time.monotonic() + taste.REPAIR_S,
+                                             cfg["models"]["direct"], times=v.get("times"))
+            rec["repair"] = dict(fixed, usd=round(usd2, 5))
+            said, standing = fixed.get("said") or [], fixed.get("standing") or []
+            if text != st["text"]:
+                try:
+                    comp2 = compiler.compile_score(text, work_dir=work)
+                except Exception as exc:  # noqa: BLE001 - the film as it was, its faults said
+                    rec["repair_compile"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+                    text, comp2, said = st["text"], None, []
+                    standing = [f["fault"] for f in v["fix"]]
+        if comp2 is None and full is not None:
             comp2 = compiler.compile_score(text, work_dir=work)
-            if comp2.json() == comp.json():            # it named only what the customer asked for, or the caption
-                comp2 = None
-        elif full is not None:
-            comp2 = compiler.compile_score(st["text"], work_dir=work)
-            if comp2.json() == comp.json():
-                comp2 = None
-        if comp2 is None and what != "floor":
+        if comp2 is not None and comp2.json() == comp.json():
+            comp2 = None
+        if comp2 is None:
             rec["decision"] = "film"
+            if what == "repair":            # the repair changed nothing on screen: every fault it named stands, said plainly
+                ctx.director_look_said = {"version": getattr(ctx, "director_version", None),
+                                          "said": [f"not yet fixed: {f['fault']}" for f in v["fix"]][:3]}
             return None
-        if full is not None and comp2 is not None:
+        if full is not None:
             rec["decision"] = what = "full" if what == "film" else what
-        if comp2 is None or bare(comp2):
-            start = st.get("start_edl")
-            back = ctx.apply_score(start, "the First cut starts again from the upload") if start is not None else ""
-            if str(back).startswith("EDL v"):
-                ctx.director_version = None
-                ctx.director_fell_why = f"the last look: {v['upload']} of {v['pairs']} frames for the upload, " + ("nothing it could name" if comp2 is None else "nothing left but the upload")
-                rec["decision"] = "chain"
-                _event(worker_db, job, "director_taste", {"job_id": job.get("id"), "decision": "chain", "pairs": v["pairs"], "for_upload": v["upload"],
-                                                         "removed": v["remove"][:24], "why": v["why"][:6]})
-                return None
-            text = taste.floor_text(st["text"])       # the start state could not be written: the plain film, as before
-            comp2 = compiler.compile_score(text, work_dir=work)
         from . import placement_check, supply
-        text = text if v["remove"] and what != "film" else st["text"]
         comp2, text, rec["placement_check"] = placement_check.check(
             work, comp2, text, time.monotonic()+supply.CHECK_S)
         st["text"], st["comp"] = text, comp2
@@ -363,8 +358,8 @@ def last_look(ctx, worker_db, job, started, spend, trial_scope, proof=None):
             return None
         ctx.director_first = {"edl": st["edl"], "version": getattr(ctx, "director_version", None)}
         ctx.director_version = (ctx.versions_written or [None])[-1]
-        if v["remove"] and what != "film":          # what `upgrade` builds on is the film as the look left it
-            st["text"], st["comp"] = text, comp2
+        ctx.director_look_said = {"version": ctx.director_version,
+                                  "said": (said + [f"not yet fixed: {x}" for x in standing])[:4]}
         t = comp2.meter.get("taste") or {}
         rec.update(edl_version=ctx.director_version, counts=rep.get("counts"), removed=v["remove"][:24])
         _event(worker_db, job, "director_taste", {
