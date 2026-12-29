@@ -130,6 +130,19 @@ def stored_parts(storage, claims):
     return [have[i] for i in range(1, n_parts + 1)], n_parts
 
 
+def missing_parts(storage, claims):
+    """The part numbers storage does not hold at their exact size.
+
+    P0 #1355 (29 Dec 2026, project 6957): the upload worker woken after the
+    Studio closed sends exactly these from the browser's private copy."""
+    n, size = int(claims["n"]), int(claims["s"])
+    have = {int(p["part_number"]) for p in
+            storage.list_parts(claims["k"], claims["x"])
+            if int(p.get("size") or 0) == storage.expected_part_bytes(
+                n, size, int(p["part_number"]))}
+    return [i for i in range(1, (n + size - 1) // size + 1) if i not in have]
+
+
 def stored_bytes(storage, claims):
     """Bytes of this upload storage holds, or None when it cannot say.
 

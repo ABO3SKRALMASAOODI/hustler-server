@@ -162,6 +162,8 @@ def test_handoff_complete_waits_for_every_part(routes, s3):
                        "payload": {"filename": "a.mp4", "storage_key": "x"}})
     status, out = call(video.handoff_complete, f"?ht={tok}", data=body)
     assert status == 409 and out["parts_in_storage"] == 12
+    # The worker a sync woke sends exactly these (#1355, 29 Dec 2026).
+    assert out["missing"] == [13]
     assert completes == []
 
 

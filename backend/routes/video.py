@@ -2850,6 +2850,8 @@ def relay_upload_part_route(project_id):
                 upload_handoff.BEAT_EVERY_PARTS == 0:
             # Its sign of life for the intake, as a page's beat is.
             beat = {"bytes": claims["n"], "kind": claims["t"], "via": "handoff"}
+            if request.args.get("by") == "sync":
+                beat["by"] = "sync"     # sent by the worker a sync woke (#1355)
             held = upload_handoff.stored_bytes(storage, claims)
             if held is not None:
                 beat["sent_bytes"] = held
@@ -2996,7 +2998,12 @@ def handoff_complete(project_id):
             return jsonify({"error": "storage unavailable"}), 502
         parts, have = [], 0     # consumed: the page or an earlier call finished it
     if parts is None:
-        return jsonify({"error": "parts missing", "parts_in_storage": have}), 409
+        out = {"error": "parts missing", "parts_in_storage": have}
+        try:
+            out["missing"] = upload_handoff.missing_parts(storage, claims)
+        except Exception:  # noqa: BLE001 (the worker asks again)
+            pass
+        return jsonify(out), 409
     payload["upload_id"] = claims["x"] if parts else None
     payload["parts"] = parts
     record_client_event(user_id, project_id, "upload_handoff_landed", detail={
