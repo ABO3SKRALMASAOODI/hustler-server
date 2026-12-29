@@ -219,17 +219,100 @@ def test_a_bad_token_finishes_nothing(routes, s3):
     assert status == 401 and not completes
 
 
-def test_a_handed_off_transfer_beats_for_the_intake(routes, s3):
-    call, events, *_ = routes
+class _Heard:
+    """client_events, as far as _handoff_heard_lately reads and writes it."""
+    def __init__(self, monkeypatch):
+        import contextlib
+        self.rows, self.now, me = [], 0, self
+
+        class Cur(_Cur):
+            def execute(self, sql, params=None):
+                self.heard = None
+                if "AS heard" in sql:
+                    project, kind, nbytes, seconds = params
+                    self.heard = any(
+                        r[0] == kind and str(r[1]["bytes"]) == nbytes
+                        and r[1].get("via") == "handoff"
+                        and me.now - r[2] < seconds for r in me.rows) or None
+                    return
+                super().execute(sql, params)
+
+            def fetchone(self):
+                return {"heard": 1} if self.heard else None
+
+        @contextlib.contextmanager
+        def fake_vdb():
+            yield type("C", (), {"cursor": lambda self: Cur()})()
+        monkeypatch.setattr(video, "vdb", fake_vdb)
+        monkeypatch.setattr(
+            video, "record_client_event",
+            lambda *a, detail=None, **k: me.rows.append((a[2], detail, me.now)))
+
+    def of(self, kind):
+        return [r[1] for r in self.rows if r[0] == kind]
+
+
+def test_a_handed_off_transfer_beats_from_its_first_part(routes, s3, monkeypatch):
+    """P0 #401 (29 Dec 2026, p6965): a phone landed parts 2 and 3 after its
+    page fell silent, no row said so, and it was filed as "nothing heard"."""
+    call, *_ = routes
+    heard = _Heard(monkeypatch)
+    nbytes, ps = 130001061, 8 * MIB
+    s3(_S3(nbytes, ps, stored=[]))
+    tok = _token(nbytes, ps)
+
+    def part(n):
+        q = f"?key={KEY}&kind=original&upload_id=u1&part_number={n}&ht={tok}"
+        assert call(video.relay_upload_part_route, q, data=b"x")[0] == 200
+    part(2)
+    assert len(heard.of("upload_progress")) == 1
+    assert heard.of("upload_progress")[0]["via"] == "handoff"
+    heard.now = 21
+    part(3)
+    part(4)
+    assert len(heard.of("upload_progress")) == 1        # one a minute at most
+    heard.now = 61
+    part(5)
+    assert len(heard.of("upload_progress")) == 2
+    from ops_loop import intake
+    assert "upload_handed_off" in intake.UPLOAD_ALIVE_KINDS
+
+
+def test_a_worker_awake_with_parts_missing_leaves_one_row_a_wake(
+        routes, s3, monkeypatch):
+    call, *_ = routes
+    heard = _Heard(monkeypatch)
+    nbytes, ps = 100 * MIB, 8 * MIB
+    s3(_S3(nbytes, ps, stored=range(1, 13)))
+    tok = _token(nbytes, ps)
+    for now in (0, 5, 200, 300):
+        heard.now = now
+        status, out = call(video.handoff_complete, f"?ht={tok}", data=b"{}")
+        assert status == 409 and out["missing"] == [13]
+    rows = heard.of("upload_handoff_asked")
+    assert len(rows) == 2 and rows[0]["parts_missing"] == 1
+    assert "upload_handoff_asked" in video.CLIENT_EVENT_KINDS
+    # Awake is not sending: it must not keep a stopped upload out of the intake.
+    from ops_loop import intake
+    assert "upload_handoff_asked" not in intake.UPLOAD_ALIVE_KINDS
+
+
+def test_a_part_is_kept_when_the_beat_check_fails(routes, s3, monkeypatch):
+    call, *_ = routes
     nbytes, ps = 100 * MIB, 8 * MIB
     s3(_S3(nbytes, ps, stored=[]))
     tok = _token(nbytes, ps)
-    for n in (3, 4):
-        q = f"?key={KEY}&kind=original&upload_id=u1&part_number={n}&ht={tok}"
-        assert call(video.relay_upload_part_route, q, data=b"x")[0] == 200
-    assert events.count("upload_progress") == 1
-    from ops_loop import intake
-    assert "upload_handed_off" in intake.UPLOAD_ALIVE_KINDS
+    real, calls = video.vdb, []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("database away")
+        return real()
+    monkeypatch.setattr(video, "vdb", flaky)
+    q = f"?key={KEY}&kind=original&upload_id=u1&part_number=2&ht={tok}"
+    assert call(video.relay_upload_part_route, q, data=b"x")[0] == 200
+    assert len(calls) > 1
 
 
 def test_a_local_stack_keeps_its_own_scheme_and_the_env_wins(monkeypatch):

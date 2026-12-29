@@ -2846,9 +2846,14 @@ def relay_upload_part_route(project_id):
         resp = out[0] if isinstance(out, tuple) else out
         already = status == 200 and bool((resp.get_json(silent=True) or {})
                                          .get("already_stored"))
-        if status == 200 and not already and part.isdigit() and int(part) % \
-                upload_handoff.BEAT_EVERY_PARTS == 0:
-            # Its sign of life for the intake, as a page's beat is.
+        if status == 200 and not already and not _handoff_heard_lately(
+                project_id, "upload_progress", claims,
+                upload_handoff.BEAT_EVERY_S):
+            # Its sign of life for the intake, as a page's beat is: the first
+            # part that lands, then at most one a minute. P0 #401 (29 Dec 2026,
+            # project 6965): only parts 4, 8, 12... said so, a phone landed
+            # parts 2 and 3 two minutes after its page fell silent, and the
+            # upload was filed as "nothing heard".
             beat = {"bytes": claims["n"], "kind": claims["t"], "via": "handoff"}
             if request.args.get("by") == "sync":
                 beat["by"] = "sync"     # sent by the worker a sync woke (#1355)
@@ -2861,6 +2866,27 @@ def relay_upload_part_route(project_id):
                                 detail=beat, origin="server")
         return out
     return _relay_upload_part_signed_in(project_id=project_id)
+
+
+def _handoff_heard_lately(project_id, kind, claims, seconds):
+    """Whether this handed-off upload left a `kind` row in the last `seconds`.
+    When the database cannot say, it did: a missing row costs nothing, and the
+    part itself is already in storage."""
+    try:
+        with vdb() as conn:
+            cur = conn.cursor()
+            cur.execute("""SELECT 1 AS heard FROM client_events
+                           WHERE project_id = %s AND kind = %s
+                             AND detail->>'via' = 'handoff'
+                             AND detail->>'bytes' = %s
+                             AND created_at > now() - make_interval(secs => %s)
+                           LIMIT 1""",
+                        (project_id, kind, str(claims["n"]), seconds))
+            return cur.fetchone() is not None
+    except Exception as e:  # noqa: BLE001 (a measurement, never the part)
+        print(f"[uploads] project {project_id}: hand-off beat check failed: {e}",
+              flush=True)
+        return True
 
 
 def _note_original_progress(project_id, key, frac):
@@ -3003,6 +3029,18 @@ def handoff_complete(project_id):
             out["missing"] = upload_handoff.missing_parts(storage, claims)
         except Exception:  # noqa: BLE001 (the worker asks again)
             pass
+        # A worker that is awake asks here every few seconds. Its row tells a
+        # phone that woke and could not send from one that never woke (#401).
+        # Not a sign of life: the intake counts only bytes that move.
+        if not _handoff_heard_lately(project_id, "upload_handoff_asked", claims,
+                                     upload_handoff.ASKED_EVERY_S):
+            record_client_event(user_id, project_id, "upload_handoff_asked",
+                                detail={"via": "handoff", "bytes": claims["n"],
+                                        "kind": claims.get("t"),
+                                        "parts_in_storage": have,
+                                        "parts_missing":
+                                            len(out.get("missing") or [])},
+                                origin="server")
         return jsonify(out), 409
     payload["upload_id"] = claims["x"] if parts else None
     payload["parts"] = parts
@@ -8381,7 +8419,7 @@ def _adopt_landed_original(user_id, project_id, original):
     return status == 200
 
 
-# A page beats every 30-60 s while it sends; a hand-off every 16 parts.
+# A page beats every 30-60 s while it sends; a hand-off at most once a minute.
 ORIGINAL_SENDING_WINDOW_MIN = 10
 
 
@@ -8873,6 +8911,9 @@ CLIENT_EVENT_KINDS = {"export_waiting_resumed", "player_error", "player_error_pr
                       # held (reload, sleep, dropped network) instead of
                       # starting from zero (/uploads/resume).
                       "upload_resumed", "upload_handed_off", "upload_handoff_landed",
+                      # The upload worker was awake after its page went away
+                      # and parts were still missing (#401, #1355).
+                      "upload_handoff_asked",
                       # A running transfer's heartbeat and the page going away
                       # under one. Without them an upload that stops looks the
                       # same as one still going: 18 of the 23 accounts that
