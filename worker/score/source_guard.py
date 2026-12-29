@@ -7,6 +7,9 @@ def _overlaps(start, end, lo, hi):
     return lo <= start < hi if start == end else lo < end and hi > start
 
 
+FOCUS_MEDIAN_S = 1.5     # seconds either side whose saliency samples a crop's focus is the median of
+
+
 def _boxes(sample):
     boxes = list(sample.get("faces") or [])
     for key in ("face", "person", "body"):
@@ -177,7 +180,14 @@ def apply(l1, index, perception, *, views=None):
                     point = [(box[0]+box[2])/2, (box[1]+box[3])/2]
                     reason = "local_subject_crop"
                 elif nearby and nearby[0].get("focus"):
-                    point = nearby[0]["focus"]
+                    # 29 Dec (p6957 #3728): the nearest sample's saliency alone let two samples of six on a
+                    # neighbouring house jump the window a whole width for a second of one continuous shot.
+                    # The focus is the median of the shot's own samples within FOCUS_MEDIAN_S, so a passing
+                    # outlier never moves the window and a real move still carries it.
+                    span = [s["focus"] for s in samples if shot and shot["start"] <= s["t"] < shot["end"]
+                            and abs(s["t"] - t) <= FOCUS_MEDIAN_S and s.get("focus") and len(s["focus"]) == 2]
+                    point = ([sorted(p[0] for p in span)[len(span) // 2], sorted(p[1] for p in span)[len(span) // 2]]
+                             if len(span) >= 3 else nearby[0]["focus"])
                     reason = "local_saliency_crop"
                 else:
                     known = [s for s in samples if _boxes(s) and s["t"] <= t]

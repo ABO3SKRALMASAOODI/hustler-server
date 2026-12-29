@@ -394,13 +394,38 @@ def takes_tone(item):
     upload, fit cover or picture, opacity not animated): the render grades
     it with the take's own keyed grade windows (take_tone_windows), so a
     film that cuts its take in as a picture keeps one colour."""
-    key = (item or {}).get("asset_key")
     # 29 Dec (p6957 #3725): the first cut publishes its pieces of the take under the upload's storage key, so a
     # take known only as "main" lost its keyed tone and the film flipped between yellow and neutral.
-    return bool(key) and (key == "main" or key in _TAKE_KEYS.get()) \
+    return _is_take_item(item) \
         and item.get("fit") in ("cover", "picture") \
         and item.get("kind") in ("video", "image") \
         and not isinstance(item.get("opacity"), list)
+
+
+def _is_take_item(item):
+    """An overlay that shows the take itself: named "main", or by the storage
+    key of the upload this render reads (_TAKE_KEYS)."""
+    key = (item or {}).get("asset_key")
+    return bool(key) and (key == "main" or key in _TAKE_KEYS.get())
+
+
+def source_pan_xy(item):
+    """(x, y) crop expressions for an overlay whose source_crop moves
+    (OverlayItem.source_pan): the window's centre on follow.path's monotone
+    cubic through the keys, on the overlay's own clock, held inside the
+    source. None for a still crop. 29 Dec (p6957 #3726): a camera move on a
+    fitted take, drawn from the source's own pixels."""
+    keys = (item or {}).get("source_pan") or []
+    if len(keys) < 2:
+        return None
+    import camera
+    import follow
+    ts = [float(k[0]) for k in keys]
+    T = camera.X("t")
+    iw, ih, ow, oh = (camera.X(v) for v in ("iw", "ih", "ow", "oh"))
+    x = camera.clip(follow.path(ts, [float(k[1]) for k in keys], T) * iw - ow / 2, 0.0, iw - ow)
+    y = camera.clip(follow.path(ts, [float(k[2]) for k in keys], T) * ih - oh / 2, 0.0, ih - oh)
+    return str(x), str(y)
 
 
 def take_tone_windows(edl, o_start, o_dur):
@@ -7040,10 +7065,12 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                 chain.append("setpts=PTS-STARTPTS")
         if item.get("source_crop"):
             left, top, right, bottom = item["source_crop"]
+            pan = source_pan_xy(item)
             chain.append(
                 f"crop=w='trunc(iw*{right-left:.6f}/2)*2':"
                 f"h='trunc(ih*{bottom-top:.6f}/2)*2':"
-                f"x='trunc(iw*{left:.6f}/2)*2':y='trunc(ih*{top:.6f}/2)*2'")
+                + (f"x='{pan[0]}':y='{pan[1]}'" if pan else
+                   f"x='trunc(iw*{left:.6f}/2)*2':y='trunc(ih*{top:.6f}/2)*2'"))
         # The animated opacity is a per-pixel geq, which costs per source
         # pixel: run on a 4K still before its scale it took 76 s of CPU for
         # 5 s of overlay against 9 s after it, and twelve such stills made
@@ -7080,8 +7107,22 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             # and keep the original dialogue playing underneath.
             rect = picture_pixels(W or 1280, H or 720,
                 (edl.get("frame") or {}).get("picture") if picture_cover else None)
-            chain.append(f"scale={rect[2]}:{rect[3]}:"
-                         f"force_original_aspect_ratio=increase,"
+            # A window of the take cut from its source (a take piece, #3726)
+            # is enlarged the way the take's own crop is (frame_fit_filter):
+            # lanczos, and the light luma unsharp past the factor, so it is as
+            # sharp as the pieces of the same take beside it.
+            up_flags, up_sharp = "", ""
+            sc = item.get("source_crop")
+            if sc and src_w and src_h and _is_take_item(item):
+                up = max(rect[2] / max(1.0, (sc[2] - sc[0]) * float(src_w)),
+                         rect[3] / max(1.0, (sc[3] - sc[1]) * float(src_h)))
+                if up > 1.0 + 1e-6:
+                    up_flags = (f":flags={UPSCALE_SCALER}"
+                                if UPSCALE_SCALER != "bicubic" else "")
+                    if UPSCALE_SHARPEN > 0 and up >= UPSCALE_SHARPEN_MIN_FACTOR:
+                        up_sharp = f"unsharp=3:3:{UPSCALE_SHARPEN:.2f}:3:3:0,"
+            chain.append(f"{up_sharp}scale={rect[2]}:{rect[3]}:"
+                         f"force_original_aspect_ratio=increase{up_flags},"
                          f"crop={rect[2]}:{rect[3]}")
         else:
             if scale_animated:

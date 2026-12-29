@@ -2229,6 +2229,11 @@ class OverlayItem(BaseModel):
     # Preserve a region of uploaded footage above a cutaway (for example
     # burned-in subtitles or a logo), without transcribing/recreating pixels.
     source_crop: Optional[List[float]] = None
+    # 29 Dec (p6957 #3726): the crop's centre moving over the overlay's own
+    # seconds, [[u, cx, cy], ...] in SOURCE fractions, the crop keeping
+    # source_crop's size: a camera move on the take drawn from its own
+    # pixels. None on every overlay written before it.
+    source_pan: Optional[List[List[float]]] = None
     z_index: Optional[int] = Field(default=None, ge=-1000, le=1000)
     entrance: Optional[Literal["fade", "slide_left", "slide_right",
                                "slide_up"]] = None
@@ -2256,6 +2261,21 @@ class OverlayItem(BaseModel):
     @classmethod
     def _crop_source(cls, value):
         return _source_rectangle(value)
+
+    @field_validator("source_pan")
+    @classmethod
+    def _pan_source(cls, value):
+        if value is None:
+            return None
+        out = []
+        for key in value:
+            if (len(key) != 3 or not all(math.isfinite(v) for v in key)
+                    or key[0] < 0 or not 0 <= key[1] <= 1 or not 0 <= key[2] <= 1
+                    or (out and key[0] <= out[-1][0])):
+                raise ValueError("source_pan is [[seconds, x, y], ...] with "
+                                 "rising seconds and a centre within 0..1")
+            out.append([round(float(v), 4) for v in key])
+        return out or None
 
     @model_validator(mode="after")
     def _crop_is_not_screen_locked(self):

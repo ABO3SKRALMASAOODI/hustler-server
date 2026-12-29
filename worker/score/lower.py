@@ -462,6 +462,38 @@ def zoom_of(it, a, b, fps, zid, win=(0.0, 0.0, 1.0, 1.0)):
     return {"id": zid, "start": r2(a / fps), "end": r2(b / fps), "strength": max(p["s"] for p in pts) or 0.0001, "mode": "path", "path": pts, "ease": "linear"}
 
 
+SIZE_TOL = 0.02        # a crop track whose window keeps its size within this share is a pan, drawn from the source
+
+
+def take_piece(it, a, b, fps, pid):
+    """A spine shot of the take on a frame that fits the take whole on its blurred copy (pad_blur), as an overlay
+    of the take cropped from its own pixels and scaled once: `source_crop`, and `source_pan` when the window moves.
+    29 Dec (p6957 #3726): as a camera zoom the renderer enlarged the small fitted copy 2.16x (about 3x past the
+    source's own pixels) and the film opened softer than its upload; the overlay pieces beside it were sharp.
+    None when the window leaves the source or changes size (a push in or out): those stay the camera."""
+    crops = it["crop"] if isinstance(it["crop"][0], (list, tuple)) else [it["crop"]]
+    crops = [[float(v) for v in c] for c in crops]
+    if any(c[0] < -0.004 or c[1] < -0.004 or c[2] > 1.004 or c[3] > 1.004 for c in crops):
+        return None
+    ws, hs = [c[2] - c[0] for c in crops], [c[3] - c[1] for c in crops]
+    if max(ws) - min(ws) > SIZE_TOL * max(ws) or max(hs) - min(hs) > SIZE_TOL * max(hs):
+        return None
+    w, h = min(sorted(ws)[len(ws) // 2], 1.0), min(sorted(hs)[len(hs) // 2], 1.0)
+    mids = [[min(max((c[0] + c[2]) / 2, w / 2), 1 - w / 2), min(max((c[1] + c[3]) / 2, h / 2), 1 - h / 2)] for c in crops]
+    x0, y0 = mids[0]
+    dur = r2((b - a) / fps)
+    t0, t1 = (it.get("src") or [0, 0])[:2]
+    ov = {"id": f"tk.{pid}"[:60], "asset_key": "main", "kind": "video", "start": r2(a / fps), "duration_s": dur, "fit": "cover",
+          "source_start_s": r2(t0), "source_crop": [round(x0 - w / 2, 4), round(y0 - h / 2, 4), round(x0 + w / 2, 4), round(y0 + h / 2, 4)]}
+    if dur > 0 and t1 > t0 and abs((t1 - t0) - dur) > .005:
+        ov["rate"] = (t1 - t0) / dur
+    if len({(round(m[0], 4), round(m[1], 4)) for m in mids}) > 1:
+        n = len(mids)
+        ix = key_frames([[m[0], m[1]] for m in mids])
+        ov["source_pan"] = [[round(dur * i / max(n - 1, 1), 4), round(mids[i][0], 4), round(mids[i][1], 4)] for i in ix]
+    return ov
+
+
 def full(crop):
     c = rect_mid(crop)
     return c is None or (c[0] < 0.004 and c[1] < 0.004 and c[2] > 0.996 and c[3] > 0.996)
@@ -507,7 +539,12 @@ def lower_pictures(l1, work, bake, rep, end_s=None):
         if pic == "main" and "src" in it and on_spine(l1, it, fps):
             c = it["crop"]
             if not full(in_window(rect_mid(c), win)) or animated([tuple(x) for x in c] if isinstance(c[0], (list, tuple)) else []):
-                zooms.append(zoom_of(it, a, b, fps, f"z.{pid}", win))
+                piece = take_piece(it, a, b, fps, pid) if rep["frame"].get("mode") == "pad_blur" else None
+                if piece:
+                    overlays.append(piece)
+                    rep["take_pieces"] = rep.get("take_pieces", 0) + 1
+                else:
+                    zooms.append(zoom_of(it, a, b, fps, f"z.{pid}", win))
             continue
         ov = {"id": f"ov.{pid}", "start": start, "duration_s": dur, "fit": "cover"}
         asset = assets.get(pic)
