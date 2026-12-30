@@ -145,13 +145,81 @@ def sidecar_params(edl=None):
 
 # ── geometry helpers ────────────────────────────────────────────────────
 
-def program_to_source(tl, t0, t1):
+MAIN_KEY_PREFIXES = ("originals/", "proxies/")
+
+
+def main_insert_source(item):
+    """(source start, rate) when this insert plays the main upload itself (a
+    first cut's spine block names the original's own key, p6966: spine0
+    from 2.91 s), else None. A repainted insert (main_inserts) carries the
+    key and second it was cut from."""
+    it = item or {}
+    if it.get("kind") != "video" or it.get("hold"):
+        return None
+    key = str(it.get("main_src_key") or it.get("asset_key") or "")
+    if not key.startswith(MAIN_KEY_PREFIXES):
+        return None
+    start = it.get("main_src_start_s", it.get("source_start_s"))
+    return max(0.0, float(start or 0.0)), float(it.get("rate") or 1.0)
+
+
+def main_insert_windows(tl):
+    """[(program start, program end, source start, rate, item)] of the
+    inserts that play the main upload, in program order."""
+    out = []
+    items = getattr(tl, "items", None) or []
+    if not items:
+        return out
+    try:
+        from timeline import insert_windows
+        wins = insert_windows(items, tl)
+    except Exception:  # noqa: BLE001 - no insert map: none
+        return out
+    for it in items:
+        src = main_insert_source(it)
+        w = wins.get(it.get("id")) if isinstance(it, dict) else None
+        if src and w:
+            out.append((float(w[0]), float(w[1]), src[0], src[1], it))
+    return sorted(out, key=lambda r: r[0])
+
+
+def other_insert_windows(tl):
+    """[(program start, program end)] of the inserts that do NOT play the main
+    upload (another clip, a still): no person matte exists there."""
+    out = []
+    items = getattr(tl, "items", None) or []
+    if not items:
+        return out
+    try:
+        from timeline import insert_windows
+        wins = insert_windows(items, tl)
+    except Exception:  # noqa: BLE001
+        return out
+    for it in items:
+        if not isinstance(it, dict) or main_insert_source(it):
+            continue
+        w = wins.get(it.get("id"))
+        if w:
+            out.append((float(w[0]), float(w[1])))
+    return sorted(out)
+
+
+def program_to_source(tl, t0, t1, main_inserts=False):
     """SOURCE spans [(a, b)] that play inside program window [t0, t1]
-    (speed pieces mapped, inserts skipped, in program order)."""
+    (speed pieces mapped, inserts skipped, in program order).
+
+    ``main_inserts``: also the source seconds of inserts that play the main
+    upload (#3766, p6966: the opening shot was such an insert, the matte was
+    never measured there and the background swap covered the man)."""
     out = []
     if tl is None:
         return out
     t0, t1 = float(t0), float(t1)
+    if main_inserts:
+        for a, b, ss, rate, _it in main_insert_windows(tl):
+            lo, hi = max(t0, a), min(t1, b)
+            if hi - lo > 1e-4:
+                out.append((round(ss + (lo - a) * rate, 4), round(ss + (hi - a) * rate, 4)))
     for (s, e), pcs, off, L in zip(tl.segs, tl.pieces, tl.offsets,
                                    tl.seg_out_len):
         lo, hi = max(t0, off), min(t1, off + L)
@@ -458,7 +526,7 @@ class ProgramMatte:
         spans = []
         for t0, t1, _i, lab, _sp in self.wants:
             if lab == label:
-                spans += program_to_source(self.tl, t0, t1)
+                spans += program_to_source(self.tl, t0, t1, main_inserts=True)
         return merge(spans)
 
     # -- sidecar status ----------------------------------------------------
@@ -524,7 +592,7 @@ class ProgramMatte:
         """Is every chunk under program [t0, t1] ready?"""
         if label == "face":
             return bool(self.face_files)
-        rng = program_to_source(self.tl, t0, t1)
+        rng = program_to_source(self.tl, t0, t1, main_inserts=True)
         rows = self.chunk_rows(rng)
         return bool(rows) and all(r["status"] == "ready" for _k, r in rows)
 

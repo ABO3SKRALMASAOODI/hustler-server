@@ -322,7 +322,7 @@ def _ensure_matte(ctx, edl, tl, windows, wait_s=0):
         # times in 28 s, each a paid step (p6966, 29 Dec 2026).
         from matte_track import program_to_source
         ranges = [(sa, round(sb + 0.04, 4)) for a, b in windows
-                  for sa, sb in program_to_source(tl, a, b)]
+                  for sa, sb in program_to_source(tl, a, b, main_inserts=True)]
         if not ranges:
             return ""
         h = sidecars.ensure("matte.person", src, ranges,
