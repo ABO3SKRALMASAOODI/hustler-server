@@ -153,6 +153,29 @@ def _footage_composite(edl):
     return False
 
 
+def _main_insert_spans(edl, tl, src_start, src_end):
+    """Program spans of the inserts that play the main upload (an original's
+    or a proxy's key: the first cut's spine blocks) inside a patch's source
+    window. p6933: the repaint reaches those inserts too (main_inserts), so
+    their seconds changed with the patch."""
+    out = []
+    try:
+        from timeline import insert_windows
+        wins = insert_windows(edl.get("inserts") or [], tl)
+    except Exception:  # noqa: BLE001 - no insert map: nothing added
+        return out
+    for it in edl.get("inserts") or []:
+        if it.get("kind") != "video" or not str(it.get("asset_key") or "").startswith(
+                ("originals/", "proxies/")):
+            continue
+        a = float(it.get("source_start_s") or 0.0)
+        b = a + float(it.get("duration_s") or 0.0) * float(it.get("rate") or 1.0)
+        w = wins.get(it.get("id"))
+        if w and a < float(src_end) and b > float(src_start):
+            out.append((float(w[0]), float(w[1])))
+    return out
+
+
 def _item_windows(edl, tl, duration, junction_pad_s=None):
     """[(a, b, kind)] output spans of every changeable item in this EDL."""
     out = []
@@ -179,7 +202,8 @@ def _item_windows(edl, tl, duration, junction_pad_s=None):
         s = float(o.get("start") or 0.0)
         out.append((s, s + float(o.get("duration_s") or 0.0), "overlay"))
     for p in (edl.get("patches") or []):
-        pieces = tl.span_to_out(float(p["src_start"]), float(p["src_end"]))
+        pieces = list(tl.span_to_out(float(p["src_start"]), float(p["src_end"])))
+        pieces += _main_insert_spans(edl, tl, p["src_start"], p["src_end"])
         for a, b in pieces:
             out.append((a, b, "patch"))
     for c in (fx.get("custom") or []):
@@ -1370,7 +1394,10 @@ def carve_runs(runs, spans):
     return [(a, b, d) for a, b, d in out if b - a > 1e-3]
 
 
-def _out_spans_of_item(layer, it, tl, out_duration):
+def _out_spans_of_item(layer, it, tl, out_duration, edl=None):
+    if layer == "patches" and edl is not None:
+        return (list(tl.span_to_out(float(it["src_start"]), float(it["src_end"])))
+                + _main_insert_spans(edl, tl, it["src_start"], it["src_end"]))
     if layer == "fx":
         a, b = _fx_window(it)
         return [(a, min(b, out_duration))]
@@ -1473,7 +1500,7 @@ def plan_timeline(prev_edl, new_edl, tl_prev, tl_new, out_duration,
                 if blob is None:
                     continue
                 it = json.loads(blob)
-                for a, b in _out_spans_of_item(layer, it, tl, out_duration):
+                for a, b in _out_spans_of_item(layer, it, tl, out_duration, edl):
                     if tl is tl_prev:
                         for ra, rb, rd in runs:
                             lo = max(ra, a - rd)
