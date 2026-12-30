@@ -45,6 +45,7 @@ import fxgraph
 import fxprims
 import gradelut
 import graphics
+import glyph_faces
 import matte_track
 import media
 import media_cache
@@ -3305,7 +3306,8 @@ def caption_tool_defects(edl, index, workdir, out_info, out_dur=None,
                                 os.path.join(qdir, "captions.ass"),
                                 play_res=(W, H))
         defects = caption_qc.check(path, W, H, qdir,
-                                   fontsdir=caplib.FONTS_DIR,
+                                   fontsdir=glyph_faces.fonts_dir_for(
+                                       caplib.FONTS_DIR, path),
                                    duration=out_dur)
     except Exception as exc:  # noqa: BLE001
         print(f"[render {job_id}] caption QC skipped: {str(exc)[:200]}",
@@ -6724,7 +6726,8 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                      f"end_frame={seg[1]}[pcw{j}]")
         comp = motion_layer.composite_behind(
             parts, f"pcw{j}", mask, j, fps=fps, motion=item.get("motion"),
-            ass_path=item.get("ass"), fonts_dir=caplib.FONTS_DIR,
+            ass_path=item.get("ass"), fonts_dir=glyph_faces.fonts_dir_for(
+                caplib.FONTS_DIR, item.get("ass")),
             plan=fx_plan)
         parts.append(f"[pcf{j}][{comp}]overlay=0:0:eof_action=pass[pco{j}]")
         return f"pco{j}"
@@ -6750,7 +6753,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
               "its person matte is unavailable on this render — burning it "
               "as a plain title", flush=True)
         parts.append(f"[{vlabel}]subtitles=filename='{item['ass']}'"
-                     f":fontsdir='{caplib.FONTS_DIR}'[bht{j}]")
+                     f":fontsdir='{glyph_faces.fonts_dir_for(caplib.FONTS_DIR, item['ass'])}'[bht{j}]")
         return f"bht{j}"
 
     screen_behind = []
@@ -6803,7 +6806,8 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
         # the filters this loop emitted inline before Wave 1).
         vlabel = motion_layer.composite_behind(
             parts, vlabel, f"bhm{j}", j, fps=fps, motion=item.get("motion"),
-            ass_path=item.get("ass"), fonts_dir=caplib.FONTS_DIR,
+            ass_path=item.get("ass"), fonts_dir=glyph_faces.fonts_dir_for(
+                caplib.FONTS_DIR, item.get("ass")),
             plan=fx_plan)
 
     # A takeover always aims (at the screen), so it forces the targeted branch
@@ -7265,18 +7269,18 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             parts.append(
                 f"[{vlabel}]setpts=PTS+{cap_burn_offset:.4f}/TB,"
                 f"subtitles=filename='{ass_path}'"
-                f":fontsdir='{caplib.FONTS_DIR}',"
+                f":fontsdir='{glyph_faces.fonts_dir_for(caplib.FONTS_DIR, ass_path)}',"
                 f"setpts=PTS-STARTPTS[vsub]")
         else:
             parts.append(f"[{vlabel}]subtitles=filename='{ass_path}'"
-                         f":fontsdir='{caplib.FONTS_DIR}'[vsub]")
+                         f":fontsdir='{glyph_faces.fonts_dir_for(caplib.FONTS_DIR, ass_path)}'[vsub]")
         vlabel = "vsub"
     if gfx_ass_path:
         # The motion-graphics layer burns on its own pass ABOVE captions —
         # a title always wins over a caption crossing it (see graphics.py
         # for why it is a separate file, not extra caption events).
         parts.append(f"[{vlabel}]subtitles=filename='{gfx_ass_path}'"
-                     f":fontsdir='{caplib.FONTS_DIR}'[vgfx]")
+                     f":fontsdir='{glyph_faces.fonts_dir_for(caplib.FONTS_DIR, gfx_ass_path)}'[vgfx]")
         vlabel = "vgfx"
     # ...and designed moments above every text layer (still under the
     # frame-shift bars, floating plate, watermark and end card).
