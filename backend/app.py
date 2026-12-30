@@ -3,6 +3,11 @@
 # deadlocked storage for a whole worker). storage_routing imports no boto3.
 import storage_routing as _storage_routing
 _storage_routing.warm_boto3()
+# The same for OpenSSL, and no worker is forked in the middle of a handshake
+# (30 Dec 2026: one worker in three could not open an HTTPS connection).
+import tls_fork as _tls_fork
+_tls_fork.warm()
+_tls_fork.install()
 
 import hashlib
 import os
@@ -262,6 +267,7 @@ def create_app():
             import storage as _storage
             _storage.start_store_probe()
             payload["storage"] = _storage.routing_status()
+            _tls_fork.heal(payload["storage"])
         except Exception:
             pass
         # Where this process's model keys come from: names only, never a key.
