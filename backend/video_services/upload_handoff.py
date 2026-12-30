@@ -24,7 +24,8 @@ from flask import current_app
 
 AUDIENCE = "valmera-upload-handoff"
 TTL_S = 7 * 24 * 3600
-BEAT_EVERY_PARTS = 4
+BEAT_EVERY_S = 60
+ASKED_EVERY_S = 4 * 60      # one row per wake: a worker's event lives 5 minutes
 DEFAULT_MAX_BYTES = 16 * 1024 ** 3
 
 
