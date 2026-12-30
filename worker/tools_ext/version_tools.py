@@ -103,18 +103,93 @@ def restore_version(ctx, version=None, requests_back=1):
     if not res.startswith("EDL v"):
         return res
     return (res + f"\nThe film is v{target_v} again, every layer as it was"
-            f"{how}. Later versions stay in history (restore_version brings "
-            "any of them back). Render it and tell the customer which "
-            "version they are looking at.")
+            f"{how}. Nothing was lost: v{current['version']}, the film before this, stays in "
+            f"history and restore_version(version={current['version']}) puts it back. Render it, "
+            "tell the customer which version they are looking at, and that you can put "
+            f"v{current['version']} back whenever they want.")
 
+
+
+def _ids(v):
+    if isinstance(v, list):
+        return {str(x.get("id")): x for x in v if isinstance(x, dict) and x.get("id")}
+    return {}
+
+
+def _region_words(p):
+    out = []
+    for r in (p.get("regions") or []):
+        try:
+            box = (f"{'moving ' if r.get('track') else ''}"
+                   f"{'object' if r.get('fill') == 'box' else 'text'} box x {float(r['x']):.2f} "
+                   f"y {float(r['y']):.2f} {float(r['w']):.2f}x{float(r['h']):.2f}")
+        except (KeyError, TypeError, ValueError):
+            box = "a box"
+        if r.get("start") is not None and r.get("end") is not None:
+            box += f" {float(r['start']):g}-{float(r['end']):g} s"
+        out.append(box)
+    return "; ".join(out)
+
+
+def version_changes(prev, cur):
+    """What one version changed against the one before it, in a few words
+    (#3763, p6967: "keep the version with the gray streak so i can see it".
+    The editor's history said only "v4 (agent)", so it could not tell which
+    version held the erase that smeared the grey band, and asked instead of
+    restoring). A measurement of the two documents, never of the request."""
+    if not isinstance(cur, dict):
+        return ""
+    if not isinstance(prev, dict):
+        return "the first edit"
+    bits = []
+    for key in sorted(set(prev) | set(cur)):
+        if key.startswith("_") or prev.get(key) == cur.get(key):
+            continue
+        a, b = _ids(prev.get(key)), _ids(cur.get(key))
+        one = key[:-2] if key.endswith("ches") else key[:-1] if key.endswith("s") else key
+        if a or b:
+            for i in b:
+                if i not in a:
+                    what = _region_words(b[i]) if key == "patches" else ""
+                    bits.append(f"+{one} {i}"
+                                + (f" ({what})" if what else ""))
+            for i in a:
+                if i not in b:
+                    what = _region_words(a[i]) if key == "patches" else ""
+                    bits.append(f"-{one} {i}"
+                                + (f" ({what})" if what else ""))
+            if all(i in a for i in b) and all(i in b for i in a):
+                bits.append(f"changed {key}")
+        else:
+            bits.append(f"{'set' if key not in prev else 'removed' if key not in cur else 'changed'} {key}")
+    return ", ".join(bits[:6]) + (" ..." if len(bits) > 6 else "")
+
+
+def history_lines(rows):
+    """'vN (by): what changed' for rows newest first (edl_history_json)."""
+    rows = list(rows or [])
+    out = []
+    for k, h in enumerate(rows):
+        get = h.get if isinstance(h, dict) else (lambda key, _h=h: {
+            "version": _h[0], "created_by": _h[1], "json": _h[3]}[key])
+        prev = rows[k + 1] if k + 1 < len(rows) else None
+        pj = (prev.get("json") if isinstance(prev, dict) else prev[3]) if prev is not None else None
+        what = version_changes(pj, get("json")) if prev is not None else ""
+        out.append(f"v{get('version')} ({get('created_by')})" + (f": {what}" if what else ""))
+    return out
 
 
 TOOL_SPECS = {
     "restore_version": (restore_version, "Put an earlier version of the film "
                         "back EXACTLY, every layer as it was, as a new version. "
-                        "Use it when the customer asks to go back, undo, or "
-                        "return to the previous/earlier one: never rebuild a "
-                        "look you think matches. requests_back=1 (default) is "
+                        "Use it when the customer asks to go back, undo, "
+                        "return to the previous/earlier one, or to see or keep an "
+                        "earlier version: call it in that same turn, never ask "
+                        "first. It loses nothing: the current film stays in history "
+                        "and restore_version(version=N) brings it back. Never "
+                        "rebuild a look you think matches. The EDL history in the "
+                        "project state says what each version changed, so pick the "
+                        "one they describe. requests_back=1 (default) is "
                         "the film before their last request; version=N "
                         "restores vN.", {
                             "version": {"type": "integer"},

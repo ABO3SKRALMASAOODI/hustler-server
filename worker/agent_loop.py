@@ -892,8 +892,16 @@ def state_block(ctx, worker_db, denied_tools=(), include_blueprint=True):
     keep_line = _keep_line(keep)
     caps = edl["json"].get("captions")
     captions_line = json.dumps(caps) if caps else "none"
-    history = worker_db.run(dbx.edl_history, ctx.project_id)
-    history_lines = [f"v{h['version']} ({h['created_by']})" for h in history]
+    # #3763: each version says what it changed, so "the version with the
+    # grey streak" can be found and restored in the same turn.
+    try:
+        from tools_ext import version_tools as _vt
+        history_lines = _vt.history_lines(
+            worker_db.run(dbx.edl_history_json, ctx.project_id, 9))[:8]
+    except Exception as exc:  # noqa: BLE001 - the plain list still reads
+        print(f"[state] version summaries failed: {str(exc)[:120]}", flush=True)
+        history = worker_db.run(dbx.edl_history, ctx.project_id)
+        history_lines = [f"v{h['version']} ({h['created_by']})" for h in history]
     provenance = _provenance_lines(ctx, worker_db)
     music = worker_db.run(agent_tools._music_assets, ctx.project_id)
     music_lines = []
@@ -1044,7 +1052,7 @@ def state_block(ctx, worker_db, denied_tools=(), include_blueprint=True):
         print(f"[state] media inventory failed: {e}", flush=True)
 
     block = project_state_block(video_line, index_summary, edl_line,
-                                history_lines[:3], music_lines,
+                                history_lines[:8], music_lines,
                                 keep_line=keep_line,
                                 captions_line=captions_line,
                                 program_lines=program_lines,

@@ -3552,6 +3552,15 @@ def lineage_boundaries(jobs, low, window_from):
     return {v for v in wanted if v < window_from}
 
 
+def edl_history_json(conn, project_id, limit=9):
+    """edl_history with each version's document, for the change summaries."""
+    with conn.cursor() as cur:
+        cur.execute("""SELECT version, created_by, created_at, json FROM edls
+                       WHERE project_id = %s ORDER BY version DESC LIMIT %s""",
+                    (project_id, limit))
+        return cur.fetchall()
+
+
 def edl_history(conn, project_id, limit=8):
     with conn.cursor() as cur:
         cur.execute("""SELECT version, created_by, created_at FROM edls

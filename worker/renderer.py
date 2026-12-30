@@ -9532,6 +9532,20 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
         patch_inputs.append((next_idx, dict(item, crop=at) if at else item))
         next_idx += 1
 
+    # p6933: an insert that plays the main upload itself (the first cut's
+    # spine blocks) is a separate input the patches above never touch; it
+    # gets the repaint over its own window (main_inserts).
+    if patch_inputs and inserts and not audio_only:
+        import inpaint as _inp_mi
+        import main_inserts
+        inserts, _mi_locals = main_inserts.patch_main_inserts(
+            inserts, [it for _i, it in patch_inputs], patch_locals,
+            float(info.get("duration") or 0.0),
+            lambda k, n: _fetch(k, "insert", n), _render_probe, workdir,
+            crop_of=_inp_mi.patch_crop)
+        if _mi_locals:
+            asset_locals = dict(asset_locals or {}, **_mi_locals)
+
     # Chroma key (green / blue screen): its background picture is one more
     # input, keyed on the source clock right after the patches. A fetch that
     # fails is tried again; a picture that still cannot be read keys onto the
