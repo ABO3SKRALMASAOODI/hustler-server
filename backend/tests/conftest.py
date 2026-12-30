@@ -20,3 +20,16 @@ def _openai_credit_gate_open(monkeypatch):
     openai_credit._real_alert = real_alert
     yield
     openai_credit.reopen()
+
+
+@pytest.fixture(autouse=True)
+def _subscriptions_open(request, monkeypatch):
+    """The code's own state is CLOSED (new_subscriptions.py, owner 31 Dec 2026) and it reads the
+    database. The suite describes how selling works, so it runs with sales open and no read;
+    tests/test_new_subscriptions.py covers the closed state and the switch itself."""
+    if request.module.__name__.endswith("test_new_subscriptions"):
+        yield
+        return
+    import new_subscriptions
+    monkeypatch.setattr(new_subscriptions, "accepting", lambda: True)
+    yield

@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
+import new_subscriptions
 import offers
 from database_config import preferred_database_url
 from plan_catalog import (
@@ -119,6 +120,10 @@ def checkout_config():
     if not user_id:
         return jsonify({"error": "Missing token"}), 401
 
+    closed = new_subscriptions.closed_response()
+    if closed:
+        return closed
+
     data = request.json or {}
     plan = data.get('plan', 'pro_2026')
     billing = 'yearly' if data.get('billing') == 'yearly' else 'monthly'
@@ -183,6 +188,10 @@ def create_checkout_session():
         return jsonify({"error": "Invalid token"}), 401
     if not user_id:
         return jsonify({"error": "Missing token"}), 401
+
+    closed = new_subscriptions.closed_response()
+    if closed:
+        return closed
 
     data = request.json or {}
     plan = data.get('plan', 'pro_2026')
@@ -295,7 +304,7 @@ def billing_offer():
         user_id, _ = decode_token(request.headers.get('Authorization'))
     except Exception:
         return jsonify({"active": False}), 200
-    if not user_id:
+    if not user_id or not new_subscriptions.accepting():
         return jsonify({"active": False}), 200
 
     conn = None
@@ -328,7 +337,8 @@ def billing_plan_includes():
         print(f"⚠️ plan-includes lookup failed: {e}")
         body = {}
     ids = body.get("studio_ai_plan_ids") or []
-    out = {"plus_studio": "plus_2026" in ids}
+    out = {"plus_studio": "plus_2026" in ids,
+           **new_subscriptions.closed_flag()}
     if ids:
         out["studio_ai_plan_ids"] = ids
         out["plan_notes"] = body.get("plan_notes") or {}
@@ -623,6 +633,11 @@ def change_plan():
     except Exception:
         return jsonify({"error": "Invalid token"}), 401
 
+    closed = new_subscriptions.closed_response(
+        new_subscriptions.RENEWAL_MESSAGE)
+    if closed:
+        return closed
+
     data = request.json or {}
     new_plan = data.get('plan')
     billing = 'yearly' if data.get('billing') == 'yearly' else 'monthly'
@@ -800,6 +815,7 @@ def subscription_state():
         "billing_period": row.get("billing_period"),
         "status": None, "scheduled_cancel_at": None,
         "ends_at": None, "trialing": False, "source": "db",
+        **new_subscriptions.closed_flag(),
         "monthly_credit_limit": float(
             row.get("credits_monthly_limit") or 0),
     }
@@ -866,6 +882,11 @@ def resume_subscription():
     except Exception:
         return jsonify({"error": "Invalid token"}), 401
 
+    closed = new_subscriptions.closed_response(
+        new_subscriptions.RENEWAL_MESSAGE)
+    if closed:
+        return closed
+
     from models import get_user_subscription_id
     subscription_id = get_user_subscription_id(user_id)
     if not subscription_id:
@@ -920,6 +941,9 @@ def cancel_offer():
            "plan": state.get("plan"),
            "ends_at": state.get("scheduled_cancel_at") or state.get("ends_at"),
            "already_discounted": False}
+    if not new_subscriptions.accepting():
+        # No discount to stay while subscriptions do not renew.
+        return jsonify(out), 200
 
     conn = None
     try:
@@ -957,6 +981,11 @@ def accept_offer():
         user_id, _ = decode_token(request.headers.get('Authorization'))
     except Exception:
         return jsonify({"error": "Invalid token"}), 401
+
+    closed = new_subscriptions.closed_response(
+        new_subscriptions.RENEWAL_MESSAGE)
+    if closed:
+        return closed
 
     from models import get_user_subscription_id
     subscription_id = get_user_subscription_id(user_id)

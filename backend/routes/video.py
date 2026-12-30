@@ -1423,6 +1423,13 @@ _UPLOAD_SUBSCRIPTION_MESSAGE = (
 )
 
 
+def _no_plan_message(text):
+    """``text`` invites an upgrade; while Valmera sells none, say that."""
+    import new_subscriptions
+    return text if new_subscriptions.accepting() \
+        else new_subscriptions.STUDIO_MESSAGE
+
+
 def _record_upload_subscription_lock(cur, session_id, asset_id):
     """Persist one deterministic chat wall for one uploaded main video.
 
@@ -1442,7 +1449,7 @@ def _record_upload_subscription_lock(cur, session_id, asset_id):
         return existing["id"]
     cur.execute("""INSERT INTO chat_messages (session_id, role, content, meta)
                    VALUES (%s, 'assistant', %s, %s) RETURNING id""",
-                (session_id, _UPLOAD_SUBSCRIPTION_MESSAGE,
+                (session_id, _no_plan_message(_UPLOAD_SUBSCRIPTION_MESSAGE),
                  Json({"kind": "subscription_required",
                        "subscribe_required": True,
                        "subscribe_gate": True,
@@ -1673,12 +1680,13 @@ def _record_plans_message(cur, session_id, surface, request_message_id=None,
         meta["blocked_prompt"] = blocked_prompt
     if request_message_id is not None:
         meta["request_message_id"] = request_message_id
+    content = content or _no_plan_message(_PLANS_MESSAGE)
     cur.execute("""INSERT INTO chat_messages (session_id, role, content, meta)
                    VALUES (%s, 'assistant', %s, %s)
                    RETURNING id, role, content, meta, created_at""",
-                (session_id, content or _PLANS_MESSAGE, Json(meta)))
+                (session_id, content, Json(meta)))
     row = cur.fetchone() or {}
-    return _message_out({"content": content or _PLANS_MESSAGE, "meta": meta,
+    return _message_out({"content": content, "meta": meta,
                          **row})
 
 
@@ -1689,7 +1697,8 @@ def _upload_subscription_payload(asset_id, message_id):
     return {
         "subscribe_gated": True,
         "subscription_message_id": message_id,
-        "subscription_message": _UPLOAD_SUBSCRIPTION_MESSAGE,
+        "subscription_message": _no_plan_message(
+            _UPLOAD_SUBSCRIPTION_MESSAGE),
         "offer": offer,
         "asset_id": asset_id,
         "index_job_id": None,
@@ -2507,7 +2516,7 @@ def create_upload(user_id, project_id):
         if cur.fetchone() and _more_uploads_walled(cur, user_id,
                                                    project_id):
             body = dict(_subscribe_offer_body())
-            body["error"] = _UPLOAD_SUBSCRIPTION_MESSAGE
+            body["error"] = _no_plan_message(_UPLOAD_SUBSCRIPTION_MESSAGE)
             body["subscribe_gated"] = True
             return jsonify(body), 402
 
@@ -2700,7 +2709,7 @@ def resume_upload(user_id, project_id):
             return jsonify({"error": "Project not found"}), 404
         if _gate_refuses_more_uploads(cur, project_id, user_id, key):
             body = dict(_subscribe_offer_body())
-            body["error"] = _UPLOAD_SUBSCRIPTION_MESSAGE
+            body["error"] = _no_plan_message(_UPLOAD_SUBSCRIPTION_MESSAGE)
             body["subscribe_gated"] = True
             return jsonify(body), 402
         pending = None

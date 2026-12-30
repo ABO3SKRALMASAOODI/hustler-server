@@ -202,6 +202,12 @@ def subscribe_offer_body(conn=None):
         body["studio_ai_plan_ids"] = ["plus_2026", "pro_2026", "max_2026"]
         body["plan_notes"] = {
             "plus_2026": "Valmera AI edits in Studio. Includes MCP."}
+    import new_subscriptions
+    if not new_subscriptions.accepting():
+        # Owner, 31 Dec 2026: no new subscriptions. The cards read the flag;
+        # older pages and other clients get the sentence.
+        body["error"] = new_subscriptions.STUDIO_MESSAGE
+        body.update(new_subscriptions.closed_flag())
     return body
 
 # ── Core conversion (model-aware) ─────────────────────────────────────────────
