@@ -33,7 +33,8 @@ def client(monkeypatch):
     for verb in ("get", "post", "patch"):
         monkeypatch.setattr(paddle.requests, verb, _no_provider)
     monkeypatch.setattr(paddle, "decode_token",
-                        lambda header: (7, "buyer@example.com"))
+                        lambda header: (7, "buyer@example.com") if header
+                        else (None, None))
     return app.test_client()
 
 
@@ -54,6 +55,14 @@ def test_no_route_starts_or_renews_a_subscription(client, path):
     assert body["code"] == "subscriptions_closed"
     assert body["retryable"] is False
     assert "right now" in body["error"]
+
+
+@pytest.mark.parametrize("path", [
+    "/paddle/checkout-config", "/paddle/create-checkout-session"])
+def test_a_signed_out_checkout_link_hears_the_same(client, path):
+    answer = client.post(path, json={"plan": "pro_2026"})
+    assert answer.status_code == 409
+    assert answer.get_json()["code"] == "subscriptions_closed"
 
 
 def test_the_public_page_is_told(client, monkeypatch):

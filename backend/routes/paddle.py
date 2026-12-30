@@ -113,16 +113,16 @@ def checkout_config():
     the bundle so the client can never pick a price we did not authorise, and
     the email is the JWT's, not whatever the page felt like sending.
     """
+    closed = new_subscriptions.closed_response()
+    if closed:
+        return closed
+
     try:
         user_id, user_email = decode_token(request.headers.get('Authorization'))
     except Exception:
         return jsonify({"error": "Invalid token"}), 401
     if not user_id:
         return jsonify({"error": "Missing token"}), 401
-
-    closed = new_subscriptions.closed_response()
-    if closed:
-        return closed
 
     data = request.json or {}
     plan = data.get('plan', 'pro_2026')
@@ -182,16 +182,16 @@ def checkout_config():
 
 @paddle_bp.route('/paddle/create-checkout-session', methods=['POST'])
 def create_checkout_session():
+    closed = new_subscriptions.closed_response()
+    if closed:
+        return closed
+
     try:
         user_id, user_email = decode_token(request.headers.get('Authorization'))
     except Exception:
         return jsonify({"error": "Invalid token"}), 401
     if not user_id:
         return jsonify({"error": "Missing token"}), 401
-
-    closed = new_subscriptions.closed_response()
-    if closed:
-        return closed
 
     data = request.json or {}
     plan = data.get('plan', 'pro_2026')
