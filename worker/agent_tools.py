@@ -18443,7 +18443,7 @@ def _measure_subject_matte_v2(ctx, edl, s, e, box, w, src=None):
     ``program`` ({status, estimate_s, coverage}) for the reply."""
     tl = Timeline(edl["keep"], edl.get("inserts") or [],
                   edl.get("speed") or [])
-    spans = matte_track.program_to_source(tl, s, e)
+    spans = matte_track.program_to_source(tl, s, e, main_inserts=True)
     if not spans:
         return None, None, (
             f"REJECTED: {s}-{e}s of the program is inside a spliced-in "
@@ -32701,8 +32701,8 @@ def _matte_device_notes(ctx, before, after):
                 continue
             tl = Timeline(after.get("keep") or [], after.get("inserts") or [],
                           after.get("speed") or [])
-            spans = [(x, y) for x, y in matte_track.program_to_source(tl, a, b)
-                     if y > x]
+            spans = [(x, y) for x, y in matte_track.program_to_source(
+                tl, a, b, main_inserts=True) if y > x]
             what = f"'{it.get('id')}' ({it.get('device')})"
             if not spans:
                 notes.append(

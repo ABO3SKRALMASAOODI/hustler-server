@@ -386,8 +386,9 @@ def static_report(edl_dict, index=None, source=None):
             reason = d.get("reason") or d["rung"]
             unmeasured = [k for k, v in status.items() if v != "ready"]
             if not ranges:
-                reason = (f"{reason}: its window plays no main footage (an "
-                          "insert or still), so no person matte can exist there")
+                reason = (f"{reason}: its window plays another clip or a still, "
+                          "so no person matte can exist there (a background "
+                          "keeps that picture)")
             elif unmeasured and d["rung"] != "full":
                 reason = f"{', '.join(unmeasured)} {NOT_MEASURED_NOTE}"
             row = dict(r, rung=d["rung"], reason=reason)
@@ -682,8 +683,8 @@ def _source_ranges(item, plan):
         return []
     try:
         import matte_track
-        return [(a, b) for a, b in matte_track.program_to_source(tl, t0, t1)
-                if b > a]
+        return [(a, b) for a, b in matte_track.program_to_source(
+            tl, t0, t1, main_inserts=True) if b > a]
     except Exception:  # noqa: BLE001 — the Wave 0 reading
         a, b = tl.out_to_src(t0), tl.out_to_src(t1)
         return [(a, b)] if a is not None and b is not None and b > a else []

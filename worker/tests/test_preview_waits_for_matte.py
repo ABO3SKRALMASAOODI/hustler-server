@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import render_dependencies
 import sidecars
+from timeline import Timeline
 from tools_ext import subject_tools
 
 
@@ -59,7 +60,7 @@ def test_the_wait_reaches_the_sidecar_and_never_refuses(monkeypatch):
     monkeypatch.setattr(fxgraph, "peer_fn",
                         lambda name: (lambda *a: "source"))
     monkeypatch.setattr(fxgraph, "peer", lambda name, *args, default=None: None)
-    tl = SimpleNamespace(out_to_src=lambda t: t)
+    tl = Timeline([[0.0, 24.8]])
     ctx = SimpleNamespace(
         project_id=1, index={},
         db=SimpleNamespace(run=lambda fn, *a: {"sha256": "x",
@@ -87,7 +88,7 @@ def test_background_warms_the_exact_configured_matte_the_renderer_reads(monkeypa
     monkeypatch.setattr(sidecars, 'status', lambda h: 'ready')
     ctx = SimpleNamespace(project_id=1, index={},
         db=SimpleNamespace(run=lambda *a: {'sha256': 'source', 'storage_key': 'proxy'}))
-    subject_tools._ensure_matte(ctx, edl, SimpleNamespace(out_to_src=lambda t: t), [(0, 24.8)])
+    subject_tools._ensure_matte(ctx, edl, Timeline(edl['keep']), [(0, 24.8)])
     assert seen['params'] == matte_track.sidecar_params(edl)
     assert seen['params']['downsample_ratio'] == .375
 
@@ -102,3 +103,44 @@ def test_pending_background_cannot_render_a_substitute_as_the_requested_swap(mon
     monkeypatch.setattr(render_dependencies, '_wait_for_matte',
         lambda *a: {'status': 'ready', 'windows': [{'status': 'ready'}]})
     assert render_dependencies.before_preview(ctx, row) is None
+
+
+def _asked_ranges(monkeypatch, tl, windows):
+    """The source ranges _ensure_matte measures, and the seconds it waits."""
+    import fxgraph
+    asked, waited = [], []
+    monkeypatch.setattr(fxgraph, "peer_fn", lambda name: (lambda *a: "source"))
+    monkeypatch.setattr(fxgraph, "peer", lambda name, *a, default=None: None)
+    monkeypatch.setattr(sidecars, "ensure",
+                        lambda kind, src, ranges, **k: asked.extend(ranges))
+    monkeypatch.setattr(sidecars, "wait", lambda h, s: waited.append(s))
+    monkeypatch.setattr(sidecars, "status", lambda h: "ready")
+    ctx = SimpleNamespace(
+        project_id=1, index={},
+        db=SimpleNamespace(run=lambda fn, *a: {"sha256": "x",
+                                               "storage_key": "k"}))
+    subject_tools._ensure_matte(ctx, {}, tl, windows, wait_s=90)
+    return asked, waited
+
+
+def test_a_window_that_opens_on_an_insert_is_measured_and_waited_for(monkeypatch):
+    """p6966 (ticket #1760): the first cut opens on a 1.25 s insert and the
+    background runs over the whole film."""
+    tl = Timeline([[1.31, 2.71], [4.16, 5.44]], [
+        {"id": "spine0", "kind": "video", "asset_key": "o.mov",
+         "duration_s": 1.25, "at_output_s": 0.0, "source_start_s": 2.91}])
+    assert tl.out_to_src(0.0) is None
+    asked, waited = _asked_ranges(monkeypatch, tl, [(0.0, 3.93)])
+    assert waited == [90]
+    assert [round(a, 2) for a, _ in asked] == [1.31, 4.16]
+    assert [round(b, 2) for _, b in asked] == [2.75, 5.48]
+
+
+def test_a_window_that_closes_on_an_insert_is_measured_and_waited_for(monkeypatch):
+    tl = Timeline([[0.0, 4.0]], [
+        {"id": "i", "kind": "video", "asset_key": "o.mov",
+         "duration_s": 2.0, "at_output_s": 4.0, "source_start_s": 0.0}])
+    assert tl.out_to_src(5.9) is None
+    asked, waited = _asked_ranges(monkeypatch, tl, [(1.0, 5.95)])
+    assert waited == [90]
+    assert asked and round(asked[0][0], 2) == 1.0

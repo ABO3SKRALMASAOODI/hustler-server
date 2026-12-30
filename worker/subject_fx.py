@@ -560,6 +560,22 @@ def _partial(info, item):
             if w.get("status") not in (None, "ready")]
 
 
+def _no_matte_windows(plan, item):
+    """Program windows inside ``item`` that play an insert of another clip or
+    a still (matte_track.other_insert_windows): no person matte exists there."""
+    try:
+        import matte_track
+        a0, a1 = float(item["start"]), float(item["end"])
+        out = []
+        for a, b in matte_track.other_insert_windows(getattr(plan, "tl", None)):
+            lo, hi = max(a0, a), min(a1, b)
+            if hi - lo > 1e-3:
+                out.append((lo, hi))
+        return out
+    except Exception:  # noqa: BLE001 - nothing known: the matte decides
+        return []
+
+
 def _empty_windows(info, item):
     """Program spans of the item, clipped to it, where the measured person
     matte holds no person (#2897). Decided window by window: one window
@@ -646,6 +662,18 @@ class _Compiler:
                         f"{span:.1f} s of this window") + " (the person "
                         "matte is empty): the picture is composed as a "
                         "screen inside the asked background there")
+        if item.get("type") == "background":
+            keep = _no_matte_windows(plan, item)
+            if keep:
+                # #3766: an insert of another clip (or a still) has no person
+                # matte; covering it with the new background erased its
+                # picture. Its picture is kept there, and the rung says so.
+                st["keep_windows"] = keep
+                span = sum(b - a for a, b in keep)
+                note = (f"{span:.1f} s of this window play another clip or a "
+                        "still, with no person matte: their picture is kept "
+                        "there, without the new background")
+                rung = (rung[0], f"{rung[1]}; {note}") if rung else ("reduced", note)
         missing = _partial(info, item)
         if missing and not rung:
             rung = ("reduced", "the person matte is missing for part of "
@@ -1496,6 +1524,8 @@ class _Emit:
             sa = self.mask_window(masks[0], firm=FIRM_CRISP, region=False)
             if st.get("inset_windows"):
                 sp, sa = self.inset_subject(sp, sa)
+            if st.get("keep_windows"):
+                sa = self.keep_subject(sa)
         bg = self.background_layer(kind, pw, masks[1] if len(masks) > 1
                                    else None, pics)
         # The subject picture is the overlay's MAIN input and the new world
@@ -1508,6 +1538,20 @@ class _Emit:
         self.p.append(f"[{bl}x][{inv}]alphamerge[{bl}]")
         self.p.append(f"[{sp}][{bl}]overlay=eof_action=pass[{res}]")
         return self.lay(main, res, self.region_alpha())
+
+    def keep_subject(self, sa):
+        """Windows with no matte at all (#3766): the whole picture is the
+        subject there, so the background never covers it."""
+        f0 = self.f0 / float(self.F)
+        spans = [(max(0.0, a - f0), b - f0) for a, b in self.st.get("keep_windows") or []]
+        cond = "+".join(f"between(T,{a:.4f},{b - 0.5 / self.F:.4f})"
+                        for a, b in spans) or "0"
+        white, g, out = self.lab("kw"), self.lab("kg"), self.lab("ka")
+        self.p.append(f"color=c=white:s={self.W}x{self.H}:r={self.F:.3f},"
+                      f"trim=end_frame={self.n},format=gray,{self.restamp}[{white}]")
+        self.p.append(f"[{sa}]format=gray[{g}]")
+        self.p.append(f"[{g}][{white}]blend=all_expr='if({cond},B,A)'[{out}]")
+        return out
 
     def inset_subject(self, sp, sa):
         """No person in some windows (#2897): there the whole picture is the

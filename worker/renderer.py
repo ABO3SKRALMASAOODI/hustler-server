@@ -5818,6 +5818,14 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                                   / f3j))
                 else:
                     cover.append((float(hs["start"]), s0 + 2.0 / f3j))
+        # #3766 (p6966): an insert that plays the main upload has the same
+        # person on it; its matte is the source matte at the insert's own
+        # seconds, so the tap must decode them too.
+        pm_mins = {}
+        for a_, b_, ss_, rate_, it_ in matte_track.main_insert_windows(tl):
+            if any(t1 > a_ and t0 < b_ for t0, t1, *_r in pm.wants):
+                pm_mins[it_.get("id")] = (ss_, rate_)
+                cover.append((ss_, ss_ + (b_ - a_) * rate_ + 2.0 / f3j))
         for lab in pm.streams():
             x = lab[0]
             dims = pm.dims(lab)
@@ -5885,6 +5893,39 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
                     parts.extend(hold_video_parts(
                         f"{out}s", f"{out}y", blk_frames[("seg", i_prev)],
                         nf, None, tag=f"pm{x}h{j}"))
+                    parts.append(f"[{out}y]format=gray[{out}]")
+                elif nf and item.get("id") in pm_mins:
+                    # the insert's own seconds of the source matte, through
+                    # the insert's own rotation, crop and frame (as its picture)
+                    ss_, rate_ = pm_mins[item.get("id")]
+                    dur_ = float(item["duration_s"])
+                    tap = pm.source_tap(parts, lab, cover, grid)
+                    spts = "" if abs(rate_ - 1.0) < 1e-9 else f"/{rate_:.4f}"
+                    m_in = f"pm{x}ir{j}"
+                    parts.append(f"[{tap}]trim=start={ss_:.3f}:end="
+                                 f"{ss_ + dur_ * rate_:.3f},setpts=(PTS-STARTPTS)"
+                                 f"{spts}{up}[{m_in}]")
+                    imode_ = item.get("fit") or mode
+                    rot_ = int(item.get("rotation") or 0) % 360
+                    if rot_:
+                        rf_ = {90: "transpose=clock", 180: "hflip,vflip"}.get(
+                            rot_, "transpose=cclock")
+                        parts.append(f"[{m_in}]{rf_}[{m_in}t]")
+                        m_in = f"{m_in}t"
+                    if item.get("crop"):
+                        cx0, cy0, cx1, cy1 = (float(c) for c in item["crop"])
+                        parts.append(
+                            f"[{m_in}]crop=trunc(iw*{cx1 - cx0:.4f}/2)*2"
+                            f":trunc(ih*{cy1 - cy0:.4f}/2)*2"
+                            f":trunc(iw*{cx0:.4f}/2)*2"
+                            f":trunc(ih*{cy0:.4f}/2)*2[{m_in}c]")
+                        m_in, imode_ = f"{m_in}c", "pad"
+                    mark = len(parts)
+                    _normalize_video(parts, m_in, f"{out}y", W, H, fps, imode_,
+                                     f"m{x}i{j}", seg_dur=dur_,
+                                     picture=(edl.get("frame") or {}).get("picture"),
+                                     grade=None, frames=nf)
+                    _mask_kernels(parts, mark)
                     parts.append(f"[{out}y]format=gray[{out}]")
                 elif nf:
                     parts.append(f"color=c=black:s={W}x{H}:r={f3:.3f}:"

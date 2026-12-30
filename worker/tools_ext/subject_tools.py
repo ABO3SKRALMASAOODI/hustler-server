@@ -315,11 +315,14 @@ def _ensure_matte(ctx, edl, tl, windows, wait_s=0):
                                        proxy["storage_key"], info,
                                        ctx.project_id,
                                        (ctx.index or {}).get("shots"))
-        ranges = []
-        for a, b in windows:
-            sa, sb = tl.out_to_src(a), tl.out_to_src(max(a, b - 0.01))
-            if sa is not None and sb is not None:
-                ranges.append((min(sa, sb), max(sa, sb) + 0.05))
+        # The footage that plays inside each window, piece by piece. Mapping
+        # only the window's two ends dropped the whole window when either end
+        # sat on a spliced insert (a first cut opens on one): nothing was
+        # measured or waited for, and the editor called render_preview ten
+        # times in 28 s, each a paid step (p6966, 29 Dec 2026).
+        from matte_track import program_to_source
+        ranges = [(sa, round(sb + 0.04, 4)) for a, b in windows
+                  for sa, sb in program_to_source(tl, a, b, main_inserts=True)]
         if not ranges:
             return ""
         h = sidecars.ensure("matte.person", src, ranges,
