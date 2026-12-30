@@ -2846,26 +2846,80 @@ def relay_upload_part_route(project_id):
         resp = out[0] if isinstance(out, tuple) else out
         already = status == 200 and bool((resp.get_json(silent=True) or {})
                                          .get("already_stored"))
-        if status == 200 and not already and not _handoff_heard_lately(
-                project_id, "upload_progress", claims,
-                upload_handoff.BEAT_EVERY_S):
-            # Its sign of life for the intake, as a page's beat is: the first
-            # part that lands, then at most one a minute. P0 #401 (29 Dec 2026,
-            # project 6965): only parts 4, 8, 12... said so, a phone landed
-            # parts 2 and 3 two minutes after its page fell silent, and the
-            # upload was filed as "nothing heard".
-            beat = {"bytes": claims["n"], "kind": claims["t"], "via": "handoff"}
-            if request.args.get("by") == "sync":
-                beat["by"] = "sync"     # sent by the worker a sync woke (#1355)
-            held = upload_handoff.stored_bytes(storage, claims)
-            if held is not None:
-                beat["sent_bytes"] = held
-                _note_original_progress(project_id, claims["k"],
-                                        held / max(1, int(claims["n"])))
-            record_client_event(claims["u"], project_id, "upload_progress",
-                                detail=beat, origin="server")
+        if status == 200 and not already:
+            _handoff_beat(project_id, claims)
         return out
     return _relay_upload_part_signed_in(project_id=project_id)
+
+
+def _handoff_beat(project_id, claims, extra=0):
+    """A handed-off transfer's sign of life for the intake, as a page's beat
+    is: the first bytes that land, then at most one a minute. P0 #401 (29 Dec
+    2026, project 6965): only parts 4, 8, 12... said so, a phone landed parts
+    2 and 3 two minutes after its page fell silent, and the upload was filed as
+    "nothing heard". ``extra``: bytes of a part still kept in pieces."""
+    if _handoff_heard_lately(project_id, "upload_progress", claims,
+                             upload_handoff.BEAT_EVERY_S):
+        return
+    beat = {"bytes": claims["n"], "kind": claims["t"], "via": "handoff"}
+    if request.args.get("by") == "sync":
+        beat["by"] = "sync"     # sent by the worker a sync woke (#1355)
+    held = upload_handoff.stored_bytes(storage, claims)
+    if held is not None:
+        held = min(int(claims["n"]), held + extra)
+        beat["sent_bytes"] = held
+        _note_original_progress(project_id, claims["k"],
+                                held / max(1, int(claims["n"])))
+    record_client_event(claims["u"], project_id, "upload_progress",
+                        detail=beat, origin="server")
+
+
+@video_bp.route("/projects/<int:project_id>/uploads/relay-piece",
+                methods=["POST"])
+def relay_upload_piece(project_id):
+    """A byte range of one part, from the upload worker of a page that is gone
+    (storage.relay_piece says why, P0 #883). Same token and same reach as
+    relay-part: this one upload. An empty body asks how much is kept."""
+    key = request.args.get("key") or ""
+    upload_id = (request.args.get("upload_id") or "").strip()
+    claims = upload_handoff.read(request.args.get("ht"), project_id, key=key,
+                                 upload_id=upload_id)
+    if not claims:
+        return jsonify({"error": "This upload's handoff has expired"}), 401
+    try:
+        n = int(request.args.get("part_number") or 0)
+        start = int(request.args.get("from") or 0)
+    except ValueError:
+        n = start = 0
+    size = int(claims["s"])
+    if not 1 <= n <= (int(claims["n"]) + size - 1) // size or start < 0:
+        return jsonify({"error": "no such part"}), 400
+    part_bytes = storage.expected_part_bytes(int(claims["n"]), size, n)
+    with vdb() as conn:
+        cur = conn.cursor()
+        if not _project_for_user(cur, project_id, claims["u"]):
+            return jsonify({"error": "Project not found"}), 404
+        landed = _landed_upload_asset(cur, project_id, key)
+    if landed:
+        return jsonify({"ok": True, "held": part_bytes, "stored": True})
+    held = storage.stored_part(key, upload_id, n)
+    if held and held["size"] == part_bytes:
+        return jsonify({"ok": True, "held": part_bytes, "stored": True})
+    try:
+        out = storage.relay_piece(key, upload_id, n, start, request.stream,
+                                  part_bytes)
+    except storage.RelayTooLarge as e:
+        return jsonify({"error": str(e)}), 413
+    except Exception as e:  # noqa: BLE001
+        if storage.error_code(e) == "NoSuchUpload":
+            return jsonify({"error": "That upload can no longer be resumed; "
+                                     "starting it again.", "gone": True}), 410
+        current_app.logger.exception("relay piece failed")
+        return jsonify({"error": f"Could not save the upload: {e}"}), 502
+    if request.content_length:
+        _handoff_beat(project_id, claims, 0 if out["etag"] else out["held"])
+    return jsonify({"ok": True, "held": out["held"],
+                    "stored": bool(out["etag"])})
 
 
 def _handoff_heard_lately(project_id, kind, claims, seconds):
@@ -3042,6 +3096,8 @@ def handoff_complete(project_id):
                                             len(out.get("missing") or [])},
                                 origin="server")
         return jsonify(out), 409
+    if parts:
+        storage.drop_pieces(claims["k"], claims["x"])
     payload["upload_id"] = claims["x"] if parts else None
     payload["parts"] = parts
     record_client_event(user_id, project_id, "upload_handoff_landed", detail={

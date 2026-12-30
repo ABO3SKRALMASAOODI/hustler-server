@@ -1120,6 +1120,103 @@ def relay_part(key, upload_id, part_number, stream, declared_bytes=None):
     return str(res.get("ETag") or "")
 
 
+# A PART IN PIECES (P0 #883, 30 Dec 2026, project 6969). A part is all or
+# nothing: a phone on a 10 KB/s link hid the Studio with a 2 MB file to send,
+# the upload worker woke three times, and every wake sent its one part again
+# from byte 0. What a dying request had sent was thrown away. A piece is a byte
+# range of one part, kept as a small object of its own; the part is written
+# once its pieces cover it, so each wake carries on where the last one ended.
+PIECES_PREFIX = "upload-pieces"
+
+
+def _pieces_prefix(key, upload_id, part_number=None):
+    import hashlib
+    project = (str(key).split("/") + ["0"])[1]
+    mark = hashlib.sha256(f"{key}|{upload_id}".encode()).hexdigest()[:32]
+    base = f"{PIECES_PREFIX}/{project}/{mark}/"
+    return base if part_number is None else f"{base}{int(part_number):05d}/"
+
+
+def _pieces(c, b, prefix):
+    """[(from, to, key)] of the pieces stored under ``prefix``, in order."""
+    out, token = [], None
+    while True:
+        kw = {"Bucket": b, "Prefix": prefix}
+        if token:
+            kw["ContinuationToken"] = token
+        page = c.list_objects_v2(**kw)
+        for o in page.get("Contents") or []:
+            first, to = o["Key"].rsplit("/", 1)[1].split("-")
+            out.append((int(first), int(to), o["Key"]))
+        token = page.get("NextContinuationToken")
+        if not page.get("IsTruncated") or not token:
+            return sorted(out)
+
+
+def _covered(pieces):
+    """How many bytes from 0 the pieces cover without a gap."""
+    held = 0
+    for first, to, _key in pieces:
+        if first > held:
+            break
+        held = max(held, to)
+    return held
+
+
+def relay_piece(key, upload_id, part_number, start, stream, part_bytes):
+    """Keep one piece of a part; write the part once its pieces cover it.
+
+    Returns {"held": bytes from 0 that are kept, "etag": the part's ETag or
+    None}. An empty body asks what is held."""
+    import tempfile
+    store = _upload_store(key, upload_id)
+    c, b = store_client(store), store_bucket(store)
+    prefix = _pieces_prefix(key, upload_id, part_number)
+    data = _capped_reader(stream, RELAY_MAX_BYTES).read()
+    data = data[:max(0, part_bytes - start)]
+    if data:
+        c.put_object(Bucket=b, Key=f"{prefix}{start:012d}-{start + len(data):012d}",
+                     Body=data, ContentType="application/octet-stream")
+    pieces = _pieces(c, b, prefix)
+    held = _covered(pieces)
+    if held < part_bytes:
+        return {"held": held, "etag": None}
+    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as body:
+        at = 0
+        for first, to, piece in pieces:
+            if to <= at:
+                continue
+            got = c.get_object(Bucket=b, Key=piece)["Body"].read()
+            body.write(got[at - first:])
+            at = to
+        body.truncate(part_bytes)
+        body.seek(0)
+        res = c.upload_part(Bucket=b, Key=key, UploadId=upload_id,
+                            PartNumber=int(part_number), Body=body)
+    _drop(c, b, pieces)
+    return {"held": part_bytes, "etag": str(res.get("ETag") or "")}
+
+
+def _drop(c, b, pieces):
+    for i in range(0, len(pieces), 1000):
+        try:
+            c.delete_objects(Bucket=b, Delete={
+                "Objects": [{"Key": p[2]} for p in pieces[i:i + 1000]]})
+        except Exception as exc:  # noqa: BLE001 (left-overs, never the upload)
+            _log(f"pieces not deleted: {exc}")
+
+
+def drop_pieces(key, upload_id):
+    """Delete what is left of a finished upload's pieces, when the page sent a
+    part whole that the worker had begun in pieces. Best effort."""
+    try:
+        store = _upload_store(key, upload_id)
+        c, b = store_client(store), store_bucket(store)
+        _drop(c, b, _pieces(c, b, _pieces_prefix(key, upload_id)))
+    except Exception as exc:  # noqa: BLE001
+        _log(f"pieces of {key} not looked up: {exc}")
+
+
 def stored_part(key, upload_id, part_number):
     """{part_number, etag, size} of the one part storage already holds for
     this open multipart upload, or None (not stored, or storage cannot say).
@@ -1473,7 +1570,8 @@ def content_matches_kind(head, kind):
 # render lands now. A prefix missing here silently orphans bytes on delete.
 DELETE_PREFIXES = ("originals", "proxies", "audio", "thumbs", "sheets",
                    "renders", "media", "music", "images", "clips", "generated",
-                   "generated_sfx", "generated_video", "fetched")
+                   "generated_sfx", "generated_video", "fetched",
+                   PIECES_PREFIX)
 
 
 def delete_project_objects(project_id, keep=()):

@@ -461,7 +461,8 @@ PROJECT_PREFIXES = frozenset((
     "originals", "proxies", "audio", "thumbs", "sheets", "renders", "media",
     "music", "images", "clips", "generated", "generated_sfx",
     "generated_video", "fetched", "clientproxies", "tiles", "filmstrip",
-    "patches", "scratch", "sfx", "matte", "cleaned", "scene"))
+    "patches", "scratch", "sfx", "matte", "cleaned", "scene",
+    "upload-pieces"))
 DELETION_READ_ATTEMPTS = 3
 
 
