@@ -2889,7 +2889,10 @@ def relay_upload_piece(project_id):
     if not claims:
         return jsonify({"error": "This upload's handoff has expired"}), 401
     try:
-        n = int(request.args.get("part_number") or 0)
+        # "n" is the browser's own transfer in pieces: an upload worker from
+        # before it knew pieces must not find a part number there, or it would
+        # answer a failed piece with the whole part.
+        n = int(request.args.get("part_number") or request.args.get("n") or 0)
         start = int(request.args.get("from") or 0)
     except ValueError:
         n = start = 0
@@ -2918,6 +2921,12 @@ def relay_upload_piece(project_id):
         if storage.error_code(e) == "NoSuchUpload":
             return jsonify({"error": "That upload can no longer be resumed; "
                                      "starting it again.", "gone": True}), 410
+        # Two last pieces at once: the other one wrote the part and took the
+        # pieces away while this one was reading them.
+        held = storage.stored_part(key, upload_id, n)
+        if held and held["size"] == part_bytes:
+            return jsonify({"ok": True, "held": part_bytes, "stored": True,
+                            "etag": held["etag"]})
         current_app.logger.exception("relay piece failed")
         return jsonify({"error": f"Could not save the upload: {e}"}), 502
     # An open page beats for itself; only a page that is gone needs this one.

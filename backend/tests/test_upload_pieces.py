@@ -157,3 +157,19 @@ def test_an_open_page_gets_the_parts_etag_and_leaves_no_handoff_beat(
     assert out["stored"] and out["etag"] == '"e1"' and fake.bodies[1] == DATA
     assert call(video.relay_upload_piece, q, data=b"")[1]["etag"] == '"e1"'
     assert heard.of("upload_progress") == []
+
+
+def test_the_browsers_pieces_name_their_part_n_and_survive_a_race(routes, s3):
+    call, *_ = routes
+    fake = s3(_Store(N, 8 * MIB, stored=[]))
+    q = f"?key={KEY}&kind=original&upload_id=u1&n=1&ht={_token(N, 8 * MIB)}"
+    assert call(video.relay_upload_piece, q + "&from=1000000",
+                data=DATA[1000000:])[1]["held"] == 0
+
+    def raced(Bucket, Key):                       # the other request finished it
+        fake.sizes[1], fake.stored[1] = N, '"other"'
+        raise RuntimeError("NoSuchKey")
+    fake.get_object = raced
+    status, out = call(video.relay_upload_piece, q + "&from=0",
+                       data=DATA[:1000000])
+    assert status == 200 and out["stored"] and out["etag"] == '"other"'
