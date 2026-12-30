@@ -86,6 +86,7 @@ PLATE_STATIC_MAD = 7.0       # mean abs deviation (0-255) for "same shot"
 REPAINT_VERSION = 2
 PLATE_FRAME_DIFF = 8.0       # mean abs diff (0-255) of a frame's context from the plate
 MEMBRANE_PX = 60000          # the membrane is solved at most this many pixels
+COARSE_SIGMA = 9.0           # a wide blur runs on a copy where its sigma is this (_coarse_blur)
 
 
 def _odd(n, lo=3):
@@ -336,6 +337,7 @@ class _Region:
         self.plate_ok = None        # bool mask: plate is trustworthy here
         self.static_fill_mask = None  # temporal text union, band coordinates
         self.static = False
+        self.cache = {}               # what one hole's frames share (_membrane)
         self.repaint = None           # REPAINT_VERSION of the caller (None = round 92)
 
     def set_box(self, bx0, by0, bx1, by1):
@@ -676,26 +678,50 @@ def _grain_sigma_robust(band, mask):
     return float(np.clip(1.4826 * np.median(np.abs(hi[keep])), 0.0, 12.0))
 
 
-def _membrane(band, m, levels=(3, 8, 20, 45)):
+def _coarse_blur(a, s, size=None):
+    """cv2.GaussianBlur(a, s) for a wide s, drawn where it is cheap: a blur of
+    45 px holds no detail finer than a few pixels, so it is taken on a copy
+    shrunk until its own sigma is COARSE_SIGMA. The kernel at full size is 361
+    taps a pixel; that was 40 of the 47 ms a frame of a small box cost on the
+    render box (#842: 158 s of a silent erase on a 44 s film)."""
+    h, w = a.shape[:2]
+    r = max(1.0, s / COARSE_SIGMA)
+    sw, sh = max(8, int(round(w / r))), max(8, int(round(h / r)))
+    if r <= 1.0 or sw >= w or sh >= h:
+        return cv2.GaussianBlur(a, (0, 0), s)
+    small = cv2.resize(a, (sw, sh), interpolation=cv2.INTER_AREA)
+    small = cv2.GaussianBlur(small, (0, 0), sigmaX=s * sw / w, sigmaY=s * sh / h)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC)
+
+
+def _membrane(band, m, levels=(3, 8, 20, 45), cache=None):
     """A smooth fill for a whole-box hole (repaint v2): every pixel the
     weighted mean of the known pixels around it, coarse scales first and
     finer ones where they reach, so the fill meets its surroundings at the
     edge and blends them inside — a soft gradient, never a wedge. Solved at
-    MEMBRANE_PX (it is smooth), untouched pixels bit-exact."""
+    MEMBRANE_PX (it is smooth), untouched pixels bit-exact.
+
+    ``cache``: a dict the caller keeps for one region. The weights depend on
+    the hole alone, and a box is the same hole on every frame."""
     h, w = m.shape
     k = min(1.0, (MEMBRANE_PX / float(max(1, h * w))) ** 0.5)
     sw, sh = max(8, int(round(w * k))), max(8, int(round(h * k)))
+    kept = cache.get("membrane") if cache is not None else None
+    if kept is not None and np.array_equal(kept[0], m):
+        known, dens = kept[1], kept[2]
+    else:
+        sm = m if k >= 1.0 else cv2.resize(m.astype(np.uint8), (sw, sh),
+                                             interpolation=cv2.INTER_NEAREST) > 0
+        known = (~sm).astype(np.float32)[..., None]
+        dens = [_coarse_blur(known[..., 0], max(1.0, s * k))[..., None]
+                for s in reversed(levels)]
+        if cache is not None:
+            cache["membrane"] = (m.copy(), known, dens)
     small = band if k >= 1.0 else cv2.resize(band, (sw, sh), interpolation=cv2.INTER_AREA)
-    sm = m if k >= 1.0 else cv2.resize(m.astype(np.uint8), (sw, sh),
-                                         interpolation=cv2.INTER_NEAREST) > 0
-    known = (~sm).astype(np.float32)
-    img = small.astype(np.float32)
+    img = small.astype(np.float32) * known
     est = None
-    for s in reversed(levels):
-        s = max(1.0, s * k)
-        num = cv2.GaussianBlur(img * known[..., None], (0, 0), s)
-        den = cv2.GaussianBlur(known, (0, 0), s)[..., None]
-        cur = num / np.maximum(den, 1e-6)
+    for s, den in zip(reversed(levels), dens):
+        cur = _coarse_blur(img, max(1.0, s * k)) / np.maximum(den, 1e-6)
         if est is None:
             est = cur
         else:
@@ -738,7 +764,7 @@ def _repaint(band, mask, region, rng=None):
         # the plate has covered whatever it could. _telea picks the resolution
         # from the mask's own area (see config.INPAINT_MAX_PX). A whole-box
         # hole (v2) is a membrane instead (_membrane).
-        out = _membrane(out, m) if v2 and region.fill == "box" else _telea(out, m)
+        out = _membrane(out, m, cache=region.cache) if v2 and region.fill == "box" else _telea(out, m)
         filled = m
     # Thin text removal already inherits surrounding texture through TELEA
     # and the final video encode. Adding fresh random grain to glyph holes was
@@ -748,11 +774,21 @@ def _repaint(band, mask, region, rng=None):
     sigma = 0.0 if region.fill == "text" else (
         _grain_sigma_robust(band, mask) if v2 else _grain_sigma(band, mask))
     if sigma > 0.6 and filled.any():
-        noise = (rng or np.random).normal(0.0, sigma, filled.shape)
+        if rng is None:
+            noise = np.empty(filled.shape, np.float32)
+            cv2.randn(noise, 0.0, sigma)
+        else:
+            noise = rng.normal(0.0, sigma, filled.shape)
         out = np.clip(out.astype(np.float32)
                       + noise[..., None] * filled[..., None], 0, 255)
-    soft = cv2.GaussianBlur((mask > 0).astype(np.float32), (0, 0), 1.6)
-    soft = np.clip(soft, 0.0, 1.0)[..., None]
+    kept = region.cache.get("soft")          # a box is one hole on every frame
+    if kept is not None and np.array_equal(kept[0], mask):
+        soft = kept[1]
+    else:
+        soft = cv2.GaussianBlur((mask > 0).astype(np.float32), (0, 0), 1.6)
+        soft = np.clip(soft, 0.0, 1.0)[..., None]
+        if region.fill == "box":
+            region.cache["soft"] = (mask.copy(), soft)
     return (band.astype(np.float32) * (1.0 - soft)
             + np.asarray(out, np.float32) * soft).astype(np.uint8)
 
@@ -904,8 +940,37 @@ def clean_video(src, regions, out_full, out_proxy=None, *, progress_cb=None,
                         "escalated": r.escalated} for r in regs]}
 
 
+CROP_TAG = "valmera-crop="
+
+
+def _crop_box(regs, W, H, margin=16):
+    """(x, y, w, h) of the frame the regions touch, on even pixels (4:2:0),
+    with a margin so no repainted pixel shares a block with the clip's edge.
+    The whole frame when that saves little."""
+    x0 = max(0, min(r.x0 for r in regs) - margin) // 2 * 2
+    y0 = max(0, min(r.y0 for r in regs) - margin) // 2 * 2
+    x1 = min(W, (max(r.x1 for r in regs) + margin + 1) // 2 * 2)
+    y1 = min(H, (max(r.y1 for r in regs) + margin + 1) // 2 * 2)
+    w, h = (x1 - x0) // 2 * 2, (y1 - y0) // 2 * 2
+    if x1 - x0 != w or y1 - y0 != h or w * h > 0.7 * W * H:
+        return 0, 0, W, H
+    return x0, y0, w, h
+
+
+def patch_crop(path):
+    """[x, y, w, h, frame w, frame h] of a cropped patch clip, None for a
+    clip of whole frames."""
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format_tags=comment",
+         "-of", "default=nw=1:nk=1", path],
+        capture_output=True, text=True, timeout=30).stdout.strip()
+    if not out.startswith(CROP_TAG):
+        return None
+    return [int(v) for v in out[len(CROP_TAG):].split(":")]
+
+
 def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
-                progress_cb=None, repaint=None):
+                progress_cb=None, repaint=None, crop=False):
     """Repaint `regions` inside ONE window of `src` and write a short,
     video-only PATCH CLIP covering exactly that window — round 92.
 
@@ -928,6 +993,11 @@ def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
 
     ``repaint``: the algorithm (REPAINT_VERSION; None = round 92, which an
     old EDL's export twin keeps).
+
+    ``crop``: keep only the part of the frame the regions touch. A full 1080p
+    frame decoded, piped and re-encoded around a small box was two thirds of
+    the 190 s a 44 s export twin took (#842). The clip carries where it sits
+    (patch_crop), so only a caller that places it there may ask for it.
 
     Returns clean_video's stats shape plus the snapped window.
     """
@@ -965,23 +1035,29 @@ def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
             r.escalated = True
         _build_plate(src, r, W, H, dur)
 
-    frame_bytes = W * H * 3
+    cx, cy, cw, ch = _crop_box(regs, W, H) if crop and abs(sar - 1.0) <= 0.001 \
+        else (0, 0, W, H)
+    cropped = (cw, ch) != (W, H)
+    frame_bytes = cw * ch * 3
     expected = max(1, int(round((pe - ps) * fps)))
     dec = subprocess.Popen(http_inputs.resilient(
         ["ffmpeg", "-v", "error", "-ss", f"{ps:.6f}", "-i", src,
          "-t", f"{pe - ps:.6f}",
-         "-vf", f"scale={W}:{H},fps={fps:.5f}",
+         "-vf", f"scale={W}:{H},fps={fps:.5f}"
+                + (f",crop={cw}:{ch}:{cx}:{cy}:exact=1" if cropped else ""),
          "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]),
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         bufsize=min(frame_bytes * 4, 8 << 20))
     x264p = f"rc-lookahead={config.CLEAN_X264_LOOKAHEAD}:sync-lookahead=0"
     enc = subprocess.Popen(
         ["ffmpeg", "-y", "-v", "error",
-         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}",
+         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{cw}x{ch}",
          "-r", f"{fps:.5f}", "-i", "pipe:0",
          "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
          "-threads", str(config.CLEAN_X264_THREADS),
          "-x264-params", x264p, "-pix_fmt", "yuv420p",
+         *(["-metadata", f"comment={CROP_TAG}{cx}:{cy}:{cw}:{ch}:{W}:{H}"]
+           if cropped else []),
          "-movflags", "+faststart", out_path],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE)
@@ -995,12 +1071,13 @@ def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
             t = ps + i / fps
             active = [r for r in regs if r.active(t)]
             if active:
-                frame = np.frombuffer(buf, np.uint8).reshape(H, W, 3).copy()
+                frame = np.frombuffer(buf, np.uint8).reshape(ch, cw, 3).copy()
                 for r in active:
-                    band = r.crop(frame)
+                    ys, xs = slice(r.y0 - cy, r.y1 - cy), slice(r.x0 - cx, r.x1 - cx)
+                    band = frame[ys, xs]
                     mask = r.repaint_mask(band)
                     if mask.any():
-                        frame[r.y0:r.y1, r.x0:r.x1] = _repaint(band, mask, r)
+                        frame[ys, xs] = _repaint(band, mask, r)
                         touched += 1
                 out = (frame.tobytes() if frame.flags["C_CONTIGUOUS"]
                        else np.ascontiguousarray(frame).tobytes())
@@ -1022,7 +1099,8 @@ def build_patch(src, regions, window, out_path, *, crf=23, preset="veryfast",
     if rc != 0 or not os.path.exists(out_path) or i == 0:
         raise media.MediaError(f"patch encode failed: {err or 'no frames'}")
     return {"frames": i, "frames_touched": touched,
-            "width": W, "height": H, "fps": round(fps, 3),
+            "width": W, "height": H,
+            "crop": [cx, cy, cw, ch] if cropped else None, "fps": round(fps, 3),
             "src_start": round(ps, 3), "src_end": round(ps + i / fps, 3),
             "plates": [{"static": r.static, "plate": r.plate is not None,
                         "fill": r.fill, "escalated": r.escalated}

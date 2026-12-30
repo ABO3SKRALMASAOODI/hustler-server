@@ -3002,15 +3002,17 @@ def patch_fingerprint(src_sha, regions, window):
     return hashlib.sha1(f"{src_sha}|patch|{payload}".encode()).hexdigest()
 
 
-def patch_clip_key(project_id, fp, repaint=None, full=False):
+def patch_clip_key(project_id, fp, repaint=None, full=False, crop=False):
     """Storage key of a patch clip: the proxy-res clip the erase builds, or
     (``full``) the full-res twin an export materializes. A round-92 repaint
     (``repaint`` None) keeps the keys every release has used; a newer repaint
     gets its own (``_r2``), so a clip of one algorithm is never served as the
     other's — while an older renderer, which derives the round-92 full key
-    from fp, builds and finds round-92 twins only there."""
+    from fp, builds and finds round-92 twins only there. A full twin that
+    holds only the repainted part of the frame (``crop``) has its own key too:
+    a renderer that cannot place one never finds it."""
     tag = f"_r{int(repaint)}" if repaint else ""
-    return f"patches/{project_id}/{fp[:16]}{tag}{'_full' if full else ''}.mp4"
+    return f"patches/{project_id}/{fp[:16]}{tag}{('_fullc' if crop else '_full') if full else ''}.mp4"
 
 
 def clean_fingerprint(src_sha, regions, cursor=None):

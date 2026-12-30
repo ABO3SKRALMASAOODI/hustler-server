@@ -5248,6 +5248,15 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             # already include autorotation; scale also restores anamorphic SAR.
             patch_w = max(2, int(src_w or W or 1920))
             patch_h = max(2, int(src_h or H or 1080))
+            place = ""
+            if pit.get("crop"):
+                # Only the repainted part of the frame (inpaint.patch_crop):
+                # the same pixels, put back where they were cut from.
+                px, py, pw, ph, fw, fh = pit["crop"]
+                kx, ky = patch_w / float(fw), patch_h / float(fh)
+                place = f"x={round(px * kx)}:y={round(py * ky)}:"
+                patch_w = max(2, round(pw * kx))
+                patch_h = max(2, round(ph * ky))
             parts.append(
                 f"[ptc{pj}]scale={patch_w}:{patch_h}[pts{pj}]")
             # Spell out both framesync flags.  FFmpeg 7 (and the Debian
@@ -5255,7 +5264,7 @@ def build_filtergraph(edl, src_dur, has_audio, tl, ass_path,
             # when this short secondary reaches EOF despite eof_action=pass;
             # with the renderer's output -shortest that truncated an 8s
             # programme to the patch window.  The primary must always run on.
-            parts.append(f"[{vsrc}][pts{pj}]overlay=eof_action=pass:"
+            parts.append(f"[{vsrc}][pts{pj}]overlay={place}eof_action=pass:"
                          "shortest=0:repeatlast=0"
                          f":enable='between(t,{pon:.6f},{ppe:.6f})'"
                          f"[vptc{pj}]")
@@ -9518,7 +9527,9 @@ def render_edl(edl_dict, index, src_path, out_path, workdir, preview,
                   "rendering that window un-repainted", flush=True)
             continue
         extra_inputs += ["-i", local]
-        patch_inputs.append((next_idx, item))
+        import inpaint
+        at = inpaint.patch_crop(local)
+        patch_inputs.append((next_idx, dict(item, crop=at) if at else item))
         next_idx += 1
 
     # Chroma key (green / blue screen): its background picture is one more
@@ -12747,9 +12758,14 @@ def _run_render_job(worker_db, job):
                         pt["asset_key"], workdir) \
                         or _fetch_into(workdir, pt["asset_key"], pt["id"])
                 else:
-                    fkey = pt.get("full_key") or patch_clip_key(
+                    whole = pt.get("full_key") or patch_clip_key(
                         project_id, pt["fp"], pt.get("repaint"), full=True)
-                    if not storage.exists(fkey):
+                    fkey = patch_clip_key(project_id, pt["fp"],
+                                          pt.get("repaint"), full=True,
+                                          crop=True)
+                    if not storage.exists(fkey) and storage.exists(whole):
+                        fkey = whole       # built before twins were cropped
+                    elif not storage.exists(fkey):
                         import inpaint as _inp
                         flocal = os.path.join(workdir,
                                               f"patch_{pt['id']}_full.mp4")
@@ -12757,7 +12773,8 @@ def _run_render_job(worker_db, job):
                             src_local,
                             [dict(r) for r in pt.get("regions") or []],
                             (float(pt["src_start"]), float(pt["src_end"])),
-                            flocal, crf=18, repaint=pt.get("repaint"))
+                            flocal, crf=18, repaint=pt.get("repaint"),
+                            crop=True)
                         storage.upload_file(flocal, fkey, "video/mp4")
                         patch_locals[pt["id"]] = flocal
                     else:
