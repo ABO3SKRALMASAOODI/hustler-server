@@ -1241,16 +1241,31 @@ def build_gfx_ass(edl, out_duration_s, path, play_res=BASE_PLAY_RES):
             fam = GFX_FAMILY_ALIAS.get(ev["font"], ev["font"])
             styles.append((names[ev["font"]], fam))
 
+    # p6889: a title whose characters its face lacks (a Chinese hook in
+    # Anton) drew as boxes. Each such run is set in an installed face that
+    # holds it (glyph_faces), and the file lists the fonts it needs.
+    import glyph_faces
+    texts, used = [], []
+    for ev in events:
+        fam = GFX_FAMILY_ALIAS.get(ev["font"], ev["font"])
+        try:
+            t, u = glyph_faces.cover_ass(ev["text"], fam)
+        except Exception as exc:  # noqa: BLE001 - the text as written
+            print(f"[graphics] face coverage not measured: {str(exc)[:120]}", flush=True)
+            t, u = ev["text"], []
+        texts.append(t)
+        used += u
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(GFX_HEADER.format(resx=int(play_res[0]),
                                    resy=int(play_res[1])))
+        fh.write(glyph_faces.tag_lines(used))
         for name, fam in styles:
             fh.write(_gfx_style_line(name, fam, play_res) + "\n")
         fh.write(GFX_EVENTS_HEADER)
-        for ev in events:
+        for ev, text in zip(events, texts):
             fh.write(f"Dialogue: 0,{_ass_time(ev['start'])},"
                      f"{_ass_time(ev['end'])},{names[ev['font']]}"
-                     f",,0,0,0,,{ev['text']}\n")
+                     f",,0,0,0,,{text}\n")
     return path
 
 

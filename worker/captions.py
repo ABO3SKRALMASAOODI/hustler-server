@@ -3073,9 +3073,23 @@ def write_ass(events, path, global_style=None, play_res=BASE_PLAY_RES):
             y = int(float(eff["anchor_y"]) * play_res[1])
             ev["text"] = rf"{{\an{align}\pos({x},{y})}}" + ev["text"]
 
+    # Every caption run its face lacks is set in a face that holds it
+    # (glyph_faces; #2123 Urdu, p6889 Chinese): measured on the font, never
+    # read from the language.
+    import glyph_faces
+    fam_of = {name: (st.get("font") or "DejaVu Sans") for name, st in styles}
+    used = []
+    for ev in events:
+        try:
+            ev["text"], u = glyph_faces.cover_ass(
+                ev["text"], fam_of.get(ev.get("style_name"), "DejaVu Sans"))
+            used += u
+        except Exception as exc:  # noqa: BLE001 - the text as written
+            print(f"[captions] face coverage not measured: {str(exc)[:120]}", flush=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write(ASS_HEADER_TOP.format(resx=int(play_res[0]),
                                       resy=int(play_res[1])))
+        f.write(glyph_faces.tag_lines(used))
         for name, st in styles:
             f.write(style_line(name, st, play_res) + "\n")
         f.write(EVENTS_HEADER)
