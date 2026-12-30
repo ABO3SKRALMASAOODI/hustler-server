@@ -2783,6 +2783,7 @@ def resume_upload(user_id, project_id):
         "parts_done": len(out.get("completed_parts") or []),
         "n_parts": len(out.get("part_urls") or []),
         "bytes_done": out.get("bytes_done"),
+        "bytes_in_pieces": sum((out.get("kept_pieces") or {}).values()),
         **({"adopted_from": out["adopted_from"]}
            if out.get("adopted_from") else {})}, origin="server")
     return jsonify(out)
@@ -2878,7 +2879,8 @@ def _handoff_beat(project_id, claims, extra=0):
                 methods=["POST"])
 def relay_upload_piece(project_id):
     """A byte range of one part, from the upload worker of a page that is gone
-    (storage.relay_piece says why, P0 #883). Same token and same reach as
+    (storage.relay_piece says why, P0 #883) or from an open page on a slow link
+    (``by=page``, P0 #401). Same token and same reach as
     relay-part: this one upload. An empty body asks how much is kept."""
     key = request.args.get("key") or ""
     upload_id = (request.args.get("upload_id") or "").strip()
@@ -2901,10 +2903,12 @@ def relay_upload_piece(project_id):
             return jsonify({"error": "Project not found"}), 404
         landed = _landed_upload_asset(cur, project_id, key)
     if landed:
-        return jsonify({"ok": True, "held": part_bytes, "stored": True})
+        return jsonify({"ok": True, "held": part_bytes, "stored": True,
+                        "etag": '"landed"'})
     held = storage.stored_part(key, upload_id, n)
     if held and held["size"] == part_bytes:
-        return jsonify({"ok": True, "held": part_bytes, "stored": True})
+        return jsonify({"ok": True, "held": part_bytes, "stored": True,
+                        "etag": held["etag"]})
     try:
         out = storage.relay_piece(key, upload_id, n, start, request.stream,
                                   part_bytes)
@@ -2916,10 +2920,11 @@ def relay_upload_piece(project_id):
                                      "starting it again.", "gone": True}), 410
         current_app.logger.exception("relay piece failed")
         return jsonify({"error": f"Could not save the upload: {e}"}), 502
-    if request.content_length:
+    # An open page beats for itself; only a page that is gone needs this one.
+    if request.content_length and request.args.get("by") != "page":
         _handoff_beat(project_id, claims, 0 if out["etag"] else out["held"])
     return jsonify({"ok": True, "held": out["held"],
-                    "stored": bool(out["etag"])})
+                    "stored": bool(out["etag"]), "etag": out["etag"]})
 
 
 def _handoff_heard_lately(project_id, kind, claims, seconds):

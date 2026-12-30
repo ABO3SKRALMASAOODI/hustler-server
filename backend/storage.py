@@ -970,6 +970,7 @@ def resume_multipart(key, upload_id, nbytes, content_type=None,
             "part_size": size, "part_urls": urls,
             "completed_parts": [have[i] for i in sorted(have)],
             "content_type": content_type, "resumed": True,
+            "kept_pieces": kept_pieces(key, upload_id, have),
             "bytes_done": sum(expected_part_bytes(n, size, i) for i in have)}
 
 
@@ -1195,6 +1196,25 @@ def relay_piece(key, upload_id, part_number, start, stream, part_bytes):
                             PartNumber=int(part_number), Body=body)
     _drop(c, b, pieces)
     return {"held": part_bytes, "etag": str(res.get("ETag") or "")}
+
+
+def kept_pieces(key, upload_id, have=()):
+    """{part number: bytes from its start kept in pieces} for the parts not in
+    ``have``. P0 #401 (30 Dec 2026, project 6974): a Studio opened again read 0%
+    while storage kept 1.5 to 7.4 MB of its upload in pieces, because a resume
+    counted whole parts only. Empty when storage cannot say."""
+    try:
+        store = _upload_store(key, upload_id)
+        parts = {}
+        for piece in _pieces(store_client(store), store_bucket(store),
+                             _pieces_prefix(key, upload_id)):
+            parts.setdefault(int(piece[2].split("/")[-2]), []).append(piece)
+        held = {n: _covered(sorted(p)) for n, p in parts.items()
+                if n not in have}
+        return {str(n): b for n, b in sorted(held.items()) if b}
+    except Exception as exc:  # noqa: BLE001 (they are sent again)
+        _log(f"pieces of {key} not looked up: {exc}")
+        return {}
 
 
 def _drop(c, b, pieces):

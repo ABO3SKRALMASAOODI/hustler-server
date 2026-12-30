@@ -66,7 +66,8 @@ def test_pieces_from_separate_wakes_become_the_part(routes, s3, monkeypatch):
     heard = _Heard(monkeypatch)
     fake = s3(_Store(N, 8 * MIB, stored=[], page=2))
     tok = _token(N, 8 * MIB)
-    assert _send(call, tok, 0, b"")[1] == {"ok": True, "held": 0, "stored": False}
+    assert _send(call, tok, 0, b"")[1] == {"ok": True, "held": 0, "stored": False,
+                                            "etag": None}
     step, at = 262144, 0
     while at < N:
         # Every wake asks first and carries on from there.
@@ -129,3 +130,30 @@ def test_a_finished_upload_leaves_no_pieces(routes, s3):
     assert call(video.handoff_complete, f"?ht={tok}", data=b"{}")[0] == 200
     assert completes and fake.objects == {}
     assert storage.PIECES_PREFIX in storage.DELETE_PREFIXES
+
+
+def test_a_resume_says_what_is_kept_in_pieces(routes, s3):
+    """P0 #401 (project 6974): the reopened Studio read 0% over kept bytes."""
+    call, *_ = routes
+    n = 20 * MIB
+    s3(_Store(n, 8 * MIB, stored=[2]))
+    tok = _token(n, 8 * MIB)
+    _send(call, tok, 0, b"a" * 1000, n=1)
+    _send(call, tok, 1000, b"b" * 500, n=1)
+    _send(call, tok, 700, b"c" * 10, n=3)              # a gap: nothing usable
+    out = storage.resume_multipart(KEY, "u1", n, "video/mp4", 8 * MIB)
+    assert out["kept_pieces"] == {"1": 1500}
+    assert out["bytes_done"] == 8 * MIB
+
+
+def test_an_open_page_gets_the_parts_etag_and_leaves_no_handoff_beat(
+        routes, s3, monkeypatch):
+    call, *_ = routes
+    heard = _Heard(monkeypatch)
+    fake = s3(_Store(N, 8 * MIB, stored=[]))
+    q = (f"?key={KEY}&kind=original&upload_id=u1&part_number=1"
+         f"&ht={_token(N, 8 * MIB)}&by=page&from=0")
+    out = call(video.relay_upload_piece, q, data=DATA)[1]
+    assert out["stored"] and out["etag"] == '"e1"' and fake.bodies[1] == DATA
+    assert call(video.relay_upload_piece, q, data=b"")[1]["etag"] == '"e1"'
+    assert heard.of("upload_progress") == []
