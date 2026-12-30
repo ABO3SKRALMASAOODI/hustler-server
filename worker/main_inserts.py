@@ -100,8 +100,12 @@ def patch_insert(local, item, patches, workdir, crop_of=None):
         r = subprocess.run(args, capture_output=True, timeout=600)
         if r.returncode != 0 or not os.path.exists(out):
             raise RuntimeError(r.stderr.decode("utf-8", "replace")[-300:])
+    # the key and second it was cut from travel with it: the person matte
+    # (matte_track.main_insert_source) reads the upload's own seconds
     new = dict(item, source_start_s=round(start - begin, 4),
-               asset_key=f"patched-insert/{tag}.mp4")
+               asset_key=f"patched-insert/{tag}.mp4",
+               main_src_key=item.get("main_src_key") or item.get("asset_key"),
+               main_src_start_s=item.get("main_src_start_s", start))
     return out, new
 
 
